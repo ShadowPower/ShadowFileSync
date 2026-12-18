@@ -440,3 +440,216 @@ fn system_temp_preset_covers_macos_windows_linux_nas_and_locks() {
     assert!(exported.contains("<Item>*/#recycle/</Item>"));
     assert!(!exported.contains("\\#recycle"));
 }
+
+#[test]
+fn npm_multi_segment_negation_preserves_directory_exclusions() {
+    let file = Spec::parse(".npmignore")
+        .unwrap()
+        .compile(
+            Path::new(""),
+            b"secrets/\nnode_modules/\ndist/\n!dist/README.md\n!**/public.md\n",
+        )
+        .unwrap();
+    // Excluded directories with later partial negations return Descend (not Include).
+    assert!(matches!(
+        file.decision(Path::new("dist"), true).unwrap(),
+        Decision::Descend(_)
+    ));
+    assert!(matches!(
+        file.decision(Path::new("secrets"), true).unwrap(),
+        Decision::Descend(_)
+    ));
+    // Unmatched children inside excluded directories stay excluded.
+    assert!(matches!(
+        file.decision(Path::new("dist/secret.js"), false).unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        file.decision(Path::new("secrets/private.key"), false)
+            .unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        file.decision(Path::new("node_modules/pkg/index.js"), false)
+            .unwrap(),
+        Decision::Exclude(_)
+    ));
+    // Explicitly re-included files are allowed.
+    assert!(matches!(
+        file.decision(Path::new("dist/README.md"), false).unwrap(),
+        Decision::Include
+    ));
+    assert!(matches!(
+        file.decision(Path::new("secrets/public.md"), false)
+            .unwrap(),
+        Decision::Include
+    ));
+
+    // Re-including an entire subdirectory un-ignores its descendants unless excluded later.
+    let sub = Spec::parse(".npmignore")
+        .unwrap()
+        .compile(Path::new(""), b"dist/\n!dist/keep/\n*.log\n")
+        .unwrap();
+    assert!(matches!(
+        sub.decision(Path::new("dist"), true).unwrap(),
+        Decision::Descend(_)
+    ));
+    assert!(matches!(
+        sub.decision(Path::new("dist/other.js"), false).unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        sub.decision(Path::new("dist/keep"), true).unwrap(),
+        Decision::Include
+    ));
+    assert!(matches!(
+        sub.decision(Path::new("dist/keep/app.js"), false).unwrap(),
+        Decision::None
+    ));
+    assert!(matches!(
+        sub.decision(Path::new("dist/keep/debug.log"), false)
+            .unwrap(),
+        Decision::Exclude(_)
+    ));
+
+    // Fallback matcher (extglob lookaround) behaves identically.
+    let fb = Spec::parse(".npmignore")
+        .unwrap()
+        .compile(Path::new(""), b"dist/\n!dist/!(secret).md\n")
+        .unwrap();
+    assert!(matches!(
+        fb.decision(Path::new("dist"), true).unwrap(),
+        Decision::Descend(_)
+    ));
+    assert!(matches!(
+        fb.decision(Path::new("dist/secret.md"), false).unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        fb.decision(Path::new("dist/other.js"), false).unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        fb.decision(Path::new("dist/readme.md"), false).unwrap(),
+        Decision::Include
+    ));
+}
+
+#[test]
+fn custom_ignore_files_stay_isolated_from_ripgrep_precedence() {
+    let custom = Spec::parse(".syncignore").unwrap();
+    let git = Spec::parse(".gitignore").unwrap();
+    let ignore = Spec::parse(".ignore").unwrap();
+    let rg = Spec::parse(".rgignore").unwrap();
+
+    // A child .gitignore / .ignore / .rgignore negation must NOT cancel a parent custom .syncignore.
+    let root = make_layer(
+        super::Layer::default(),
+        vec![custom.compile(Path::new(""), b"*.pem\n").unwrap()],
+    );
+    let child = make_layer(
+        root,
+        vec![
+            git.compile(Path::new("vendor"), b"!test.pem\n").unwrap(),
+            ignore.compile(Path::new("vendor"), b"!test.pem\n").unwrap(),
+            rg.compile(Path::new("vendor"), b"!test.pem\n").unwrap(),
+        ],
+    );
+    let block = child
+        .reason(Path::new("vendor/test.pem"), false, 0)
+        .unwrap()
+        .expect("custom .syncignore exclusion must survive ripgrep/git negations");
+    assert!(!block.descend);
+
+    // Same-directory .syncignore negation must NOT cancel .gitignore exclusion.
+    let same = make_layer(
+        super::Layer::default(),
+        vec![
+            git.compile(Path::new(""), b"*.key\n").unwrap(),
+            custom.compile(Path::new(""), b"!keep.key\n").unwrap(),
+        ],
+    );
+    let block = same
+        .reason(Path::new("keep.key"), false, 0)
+        .unwrap()
+        .expect(".gitignore exclusion must survive custom .syncignore negation");
+    assert!(!block.descend);
+}
+
+#[test]
+fn docker_and_prettier_positive_char_classes_never_cross_slashes_and_descend_respects_boundaries() {
+    // Positive character classes like `[.-0]` and `[[:punct:]]` must never match `/`.
+    check(
+        ".dockerignore",
+        "a[.-0]b\na[[:punct:]]c\n",
+        &["a.b", "a0b", "a-c"],
+        &["a/b", "a/c", "a/b/nested"],
+    );
+    check(
+        ".prettierignore",
+        "a[.-0]b\na[[:punct:]]c\n",
+        &["a.b", "a0b", "a-c"],
+        &["a/b", "a/c"],
+    );
+    // `.dockerignore` negation descent must check path-segment boundaries.
+    let f1 = Spec::parse(".dockerignore")
+        .unwrap()
+        .compile(Path::new(""), b"*\n!foobar/keep.txt\n")
+        .unwrap();
+    assert!(matches!(
+        f1.decision(Path::new("foo"), true).unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        f1.decision(Path::new("foobar"), true).unwrap(),
+        Decision::Descend(_)
+    ));
+    let f2 = Spec::parse(".dockerignore")
+        .unwrap()
+        .compile(Path::new(""), b"*\n!foo\n")
+        .unwrap();
+    assert!(matches!(
+        f2.decision(Path::new("foobar"), true).unwrap(),
+        Decision::Exclude(_)
+    ));
+    assert!(matches!(
+        f2.decision(Path::new("foobar/sub"), true).unwrap(),
+        Decision::Exclude(_)
+    ));
+}
+
+#[test]
+fn npm_nested_negative_extglobs_and_char_class_hyphens() {
+    // Nested negative extglobs and trailing wildcards after `!(...)`.
+    check(
+        ".npmignore",
+        "@(foo|!(bar)).js\n",
+        &["foo.js", "baz.js", "a.js"],
+        &["bar.js"],
+    );
+    check(
+        ".npmignore",
+        "src/!(a|!(b)).js\n",
+        &["src/b.js"],
+        &["src/a.js", "src/c.js"],
+    );
+    check(
+        ".npmignore",
+        "src/!(test)foo.js\n",
+        &["src/appfoo.js", "src/foo.js", "src/test2foo.js"],
+        &["src/testfoo.js"],
+    );
+    check(".npmignore", "src/!(*)\n", &[], &["src/a.js", "src/foo"]);
+
+    // Hyphen edge cases inside character classes must not hijack regex set-difference (`--`)
+    // or fail compilation when adjacent to POSIX classes.
+    for file in [".npmignore", ".prettierignore", ".dockerignore"] {
+        check(file, "[a-z--b]\n", &["b", "-", "a", "z"], &["~"]);
+        check(
+            file,
+            "[a--]\n[a-[:digit:]]\n[[:digit:]-z]\n",
+            &["-", "a", "0", "z"],
+            &["_", "~"],
+        );
+    }
+}

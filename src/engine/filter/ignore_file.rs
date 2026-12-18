@@ -275,12 +275,13 @@ impl super::Layer {
             }
             current = layer.parent.0.as_ref();
             for file in layer.files[side].iter().rev() {
-                // As in ripgrep, a higher-priority file at an ancestor can
-                // override a lower-priority file closer to the candidate.
-                let rank = match file.syntax {
-                    Syntax::Ripgrep => 3,
-                    Syntax::Ignore => 2,
-                    Syntax::Git => 1,
+                // As in ripgrep, a higher-priority built-in file at an ancestor can
+                // override a lower-priority built-in file closer to the candidate.
+                // Custom/extra ignore files stay isolated by filename (rank 0).
+                let rank = match (file.syntax, file.name.as_str()) {
+                    (Syntax::Ripgrep, ".rgignore") => 3,
+                    (Syntax::Ignore, ".ignore") => 2,
+                    (Syntax::Git, ".gitignore") => 1,
                     _ => 0,
                 };
                 if rank != 0 && rank <= priority {

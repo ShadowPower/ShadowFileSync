@@ -301,7 +301,6 @@ impl Rules {
         paths: [&Path; 2],
         sides: &[Option<Stamp>; 2],
     ) -> Result<Option<Block>> {
-        let dir = sides.iter().flatten().any(|m| m.dir);
         let both_identical = layer.both_identical();
         let mut visit = None;
         for (i, rel) in paths.into_iter().enumerate() {
@@ -311,19 +310,18 @@ impl Rules {
             if internal(rel) {
                 return Ok(Some(Block::prune("内部数据或暂存文件")));
             }
-            if !self.imported.is_empty() {
-                let norm = super::masks::normalize(rel);
-                if self
-                    .imported
-                    .iter()
-                    .any(|rule| rule.excluded_normalized(&norm, dir))
-                {
-                    return Ok(Some(Block::prune("FreeFileSync 路径过滤规则")));
-                }
-            }
+            let norm = (!self.imported.is_empty()).then(|| super::masks::normalize(rel));
             for is_dir in [false, true] {
                 if !sides.iter().flatten().any(|m| m.dir == is_dir) {
                     continue;
+                }
+                if let Some(norm) = &norm
+                    && self
+                        .imported
+                        .iter()
+                        .any(|rule| rule.excluded_normalized(norm, is_dir))
+                {
+                    return Ok(Some(Block::prune("FreeFileSync 路径过滤规则")));
                 }
                 if let ignore::Match::Ignore(glob) = self.exclude.matched(rel, is_dir) {
                     return Ok(Some(Block::prune(format!(

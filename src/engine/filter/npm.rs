@@ -1,9 +1,8 @@
 //! npm ignore-walk uses minimatch with dot, matchBase, flipNegate and
 //! nocase. Directories also get a partial match against inclusion rules.
 use super::ignore_file::Decision;
-use super::javascript::SegmentFlags;
+use super::javascript::{Extglob, SegmentFlags};
 use anyhow::{Context, Result, ensure};
-use fancy_regex::RegexBuilder as FancyBuilder;
 use regex::{RegexBuilder as FastBuilder, RegexSet};
 
 pub(super) struct Rules {
@@ -39,6 +38,7 @@ impl MatchMode {
 struct FastEntry {
     line: usize,
     mode: MatchMode,
+    partial: bool,
 }
 
 struct FallbackLine {
@@ -48,14 +48,14 @@ struct FallbackLine {
 
 enum Segment {
     Fast(regex::Regex),
-    Fancy(fancy_regex::Regex),
+    Extglob(Extglob),
 }
 
 impl Segment {
     fn is_match(&self, text: &str) -> Result<bool> {
         Ok(match self {
             Self::Fast(re) => re.is_match(text),
-            Self::Fancy(re) => re.is_match(text)?,
+            Self::Extglob(ext) => ext.is_match(text),
         })
     }
 }
@@ -70,7 +70,7 @@ struct Pattern {
 struct ParsedPattern {
     basename: bool,
     directory: bool,
-    parts: Vec<Option<(String, SegmentFlags)>>,
+    parts: Vec<Option<(String, String, SegmentFlags)>>,
 }
 
 impl ParsedPattern {
@@ -89,8 +89,8 @@ impl ParsedPattern {
                     parts.pop();
                 }
                 _ => {
-                    let info = super::javascript::segment_info(part, true)?;
-                    parts.push(Some(info));
+                    let (compiled, flags) = super::javascript::segment_info(part, true)?;
+                    parts.push(Some((compiled, part.to_owned(), flags)));
                 }
             }
         }
@@ -105,7 +105,7 @@ impl ParsedPattern {
         self.parts
             .iter()
             .flatten()
-            .all(|(_, flags)| !flags.has_lookaround && !flags.has_class)
+            .all(|(_, _, flags)| !flags.has_lookaround && !flags.has_class)
     }
 
     fn push_fast_regexes(
@@ -126,38 +126,31 @@ impl ParsedPattern {
             };
             let re = match &self.parts[0] {
                 None => r"(?is)\A.*\z".to_owned(),
-                Some((seg, _)) => format!(r"(?is)\A(?:.*/)?(?:{seg})\z"),
+                Some((seg, _, _)) => format!(r"(?is)\A(?:.*/)?(?:{seg})\z"),
             };
             regexes.push(re);
-            meta.push(FastEntry { line, mode });
+            meta.push(FastEntry {
+                line,
+                mode,
+                partial: false,
+            });
             return;
         }
         let trailing_star = self.parts.len() > 1 && self.parts.last().is_some_and(Option::is_none);
-        if include && self.parts.len() > 1 {
+        if trailing_star {
             if !self.directory {
                 regexes.push(build_full_regex(&self.parts, false));
                 meta.push(FastEntry {
                     line,
                     mode: MatchMode::FileOnly,
-                });
-            }
-            regexes.push(build_partial_regex(&self.parts));
-            meta.push(FastEntry {
-                line,
-                mode: MatchMode::DirOnly,
-            });
-        } else if trailing_star {
-            if !self.directory {
-                regexes.push(build_full_regex(&self.parts, false));
-                meta.push(FastEntry {
-                    line,
-                    mode: MatchMode::FileOnly,
+                    partial: false,
                 });
             }
             regexes.push(build_full_regex(&self.parts, true));
             meta.push(FastEntry {
                 line,
                 mode: MatchMode::DirOnly,
+                partial: false,
             });
         } else {
             let mode = if self.directory {
@@ -166,7 +159,19 @@ impl ParsedPattern {
                 MatchMode::Both
             };
             regexes.push(build_full_regex(&self.parts, false));
-            meta.push(FastEntry { line, mode });
+            meta.push(FastEntry {
+                line,
+                mode,
+                partial: false,
+            });
+        }
+        if include && self.parts.len() > 1 {
+            regexes.push(build_partial_regex(&self.parts));
+            meta.push(FastEntry {
+                line,
+                mode: MatchMode::DirOnly,
+                partial: true,
+            });
         }
     }
 
@@ -175,16 +180,11 @@ impl ParsedPattern {
         for part in &self.parts {
             match part {
                 None => parts.push(None),
-                Some((body, flags)) => {
-                    let pattern = format!(r"(?s)\A{body}\z");
+                Some((body, raw, flags)) => {
                     let seg = if flags.has_lookaround {
-                        Segment::Fancy(
-                            FancyBuilder::new(&pattern)
-                                .case_insensitive(true)
-                                .backtrack_limit(100_000)
-                                .build()?,
-                        )
+                        Segment::Extglob(Extglob::compile(raw)?)
                     } else {
+                        let pattern = format!(r"(?s)\A{body}\z");
                         Segment::Fast(FastBuilder::new(&pattern).case_insensitive(true).build()?)
                     };
                     parts.push(Some(seg));
@@ -200,7 +200,7 @@ impl ParsedPattern {
 }
 
 fn build_full_regex(
-    parts: &[Option<(String, SegmentFlags)>],
+    parts: &[Option<(String, String, SegmentFlags)>],
     allow_empty_trailing_star: bool,
 ) -> String {
     if parts.len() == 1 && parts[0].is_none() {
@@ -223,7 +223,7 @@ fn build_full_regex(
                     out.push_str("/(?:.*/)?");
                 }
             }
-            Some((seg, _)) => {
+            Some((seg, _, _)) => {
                 if i > 0 && parts[i - 1].is_some() {
                     out.push('/');
                 }
@@ -237,7 +237,7 @@ fn build_full_regex(
     out
 }
 
-fn build_partial_regex(parts: &[Option<(String, SegmentFlags)>]) -> String {
+fn build_partial_regex(parts: &[Option<(String, String, SegmentFlags)>]) -> String {
     let first_star = parts.iter().position(Option::is_none);
     if first_star == Some(0) {
         return r"(?is)\A.*\z".to_owned();
@@ -246,7 +246,7 @@ fn build_partial_regex(parts: &[Option<(String, SegmentFlags)>]) -> String {
     let mut out = String::from(r"(?is)\A");
     let mut opens = 0usize;
     for (i, part) in parts[..limit].iter().enumerate() {
-        let (seg, _) = part.as_ref().unwrap();
+        let (seg, _, _) = part.as_ref().unwrap();
         if i > 0 {
             out.push_str("(?:/");
             opens += 1;
@@ -343,16 +343,26 @@ impl Rules {
         })
     }
 
-    pub fn decision(&self, path: &str, dir: bool) -> Result<Decision<'_>> {
-        if self.lines.is_empty() {
-            return Ok(Decision::None);
-        }
-        let mut best: Option<usize> = None;
+    fn match_line(
+        &self,
+        path: &str,
+        dir: bool,
+        include_partial: bool,
+    ) -> Result<(Option<usize>, Option<usize>)> {
+        let mut best_exact: Option<usize> = None;
+        let mut best_partial: Option<usize> = None;
         if !self.fast_set.is_empty() {
             for idx in self.fast_set.matches(path) {
                 let entry = &self.fast_meta[idx];
-                if entry.mode.applies(dir) && best.is_none_or(|b| entry.line > b) {
-                    best = Some(entry.line);
+                if !entry.mode.applies(dir) {
+                    continue;
+                }
+                if entry.partial {
+                    if include_partial && best_partial.is_none_or(|b| entry.line > b) {
+                        best_partial = Some(entry.line);
+                    }
+                } else if best_exact.is_none_or(|b| entry.line > b) {
+                    best_exact = Some(entry.line);
                 }
             }
         }
@@ -380,34 +390,82 @@ impl Rules {
                 &spill
             };
             for fb in self.fallback.iter().rev() {
-                if best.is_some_and(|b| fb.line <= b) {
+                let need_exact = best_exact.is_none_or(|b| fb.line > b);
+                let need_partial = include_partial
+                    && dir
+                    && self.lines[fb.line].include
+                    && best_partial.is_none_or(|b| fb.line > b);
+                if !need_exact && !need_partial {
                     break;
                 }
-                let partial = self.lines[fb.line].include && dir;
-                let mut matched = false;
                 for pattern in &fb.patterns {
-                    if pattern.matches(parts, dir, partial)? {
-                        matched = true;
+                    if need_exact && pattern.matches(parts, dir, false)? {
+                        best_exact = Some(fb.line);
                         break;
                     }
                 }
-                if matched {
-                    best = Some(fb.line);
-                    break;
+                if need_partial {
+                    for pattern in &fb.patterns {
+                        if !pattern.basename
+                            && pattern.parts.len() > 1
+                            && pattern.matches(parts, true, true)?
+                        {
+                            best_partial = Some(fb.line);
+                            break;
+                        }
+                    }
                 }
             }
         }
-        Ok(match best {
-            None => Decision::None,
-            Some(i) => {
-                let line = &self.lines[i];
-                if line.include {
-                    Decision::Include
-                } else {
-                    Decision::Exclude(line.raw.as_str().into())
+        Ok((best_exact, best_partial))
+    }
+
+    pub fn decision(&self, path: &str, dir: bool) -> Result<Decision<'_>> {
+        if self.lines.is_empty() {
+            return Ok(Decision::None);
+        }
+        let mut ancestor_excluded: Option<usize> = None;
+        for (slash, _) in path.match_indices('/') {
+            let (anc_exact, _) = self.match_line(&path[..slash], true, false)?;
+            if let Some(line_idx) = anc_exact {
+                if self.lines[line_idx].include {
+                    if ancestor_excluded.is_some_and(|ex| line_idx > ex) {
+                        ancestor_excluded = None;
+                    }
+                } else if ancestor_excluded.is_none_or(|ex| line_idx > ex) {
+                    ancestor_excluded = Some(line_idx);
                 }
             }
-        })
+        }
+        let (best_exact, best_partial) = self.match_line(path, dir, dir)?;
+        let excluded_by = match (ancestor_excluded, best_exact) {
+            (Some(anc), Some(exact)) => {
+                if self.lines[exact].include {
+                    if anc > exact {
+                        Some(anc)
+                    } else {
+                        return Ok(Decision::Include);
+                    }
+                } else {
+                    Some(anc.max(exact))
+                }
+            }
+            (None, Some(exact)) => {
+                if self.lines[exact].include {
+                    return Ok(Decision::Include);
+                }
+                Some(exact)
+            }
+            (Some(anc), None) => Some(anc),
+            (None, None) => return Ok(Decision::None),
+        };
+        let idx = excluded_by.unwrap();
+        let line = &self.lines[idx];
+        if dir && best_partial.is_some_and(|p| p > idx) {
+            Ok(Decision::Descend(line.raw.as_str()))
+        } else {
+            Ok(Decision::Exclude(line.raw.as_str().into()))
+        }
     }
 }
 

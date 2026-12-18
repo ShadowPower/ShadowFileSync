@@ -8,7 +8,7 @@ use regex::RegexSet;
 pub(super) struct Rules {
     patterns: RegexSet,
     lines: Vec<Line>,
-    includes: Vec<(usize, String)>,
+    includes: Vec<(usize, String, bool)>,
 }
 struct Line {
     raw: String,
@@ -37,7 +37,8 @@ impl Rules {
             patterns.push(format!(r"(?s)\A{glob}(?:/.*)?\z"));
             if include {
                 let prefix = path.split(['*', '?', '[', '\\']).next().unwrap().to_owned();
-                includes.push((lines.len(), prefix));
+                let has_wildcard = prefix.len() < path.len();
+                includes.push((lines.len(), prefix, has_wildcard));
             }
             lines.push(Line {
                 raw: raw.to_owned(),
@@ -63,10 +64,19 @@ impl Rules {
             return Decision::Include;
         }
         if dir && !self.includes.is_empty() {
-            let start = self.includes.partition_point(|(idx, _)| *idx <= last);
+            let start = self.includes.partition_point(|(idx, _, _)| *idx <= last);
             if self.includes[start..]
                 .iter()
-                .any(|(_, prefix)| prefix.starts_with(path) || path.starts_with(prefix.as_str()))
+                .any(|(_, prefix, has_wildcard)| {
+                    if prefix.is_empty() {
+                        *has_wildcard
+                    } else {
+                        prefix == path
+                            || (prefix.starts_with(path)
+                                && prefix.as_bytes().get(path.len()) == Some(&b'/'))
+                            || (*has_wildcard && path.starts_with(prefix.as_str()))
+                    }
+                })
             {
                 return Decision::Descend(&line.raw);
             }
@@ -138,18 +148,26 @@ fn compile(path: &str) -> Result<String> {
                 at_boundary = false;
             }
             '[' => {
-                out.push('[');
                 let negated = chars.next_if_eq(&'^').is_some();
                 if negated {
                     // Negated character classes must never cross directory separators.
-                    out.push_str("^/");
+                    out.push_str("[^/");
+                } else {
+                    // Positive character classes use subtraction (`[[...]--[/]]`) so
+                    // ranges like `[.-0]` and POSIX classes like `[[:punct:]]` never match `/`.
+                    out.push_str("[[");
                 }
                 let mut count = 0;
                 let mut had_content = false;
+                let mut can_start_range = false;
                 let mut prev_was_range = false;
                 let next_is_range = |iter: &std::iter::Peekable<std::str::Chars<'_>>| {
                     let mut look = iter.clone();
                     look.next() == Some('-') && look.next().is_some_and(|n| n != ']')
+                };
+                let next_is_posix = |iter: &std::iter::Peekable<std::str::Chars<'_>>| {
+                    let mut look = iter.clone();
+                    look.next() == Some('[') && look.next() == Some(':')
                 };
                 loop {
                     let ch = chars.next().context("字符组缺少 ]")?;
@@ -170,38 +188,47 @@ fn compile(path: &str) -> Result<String> {
                         out.push_str(&name);
                         out.push_str(":]");
                         had_content = true;
+                        can_start_range = false;
                         prev_was_range = false;
                     } else if ch == '\\' {
                         let escaped = chars.next().context("字符组转义不完整")?;
                         if !negated && escaped == '/' && !prev_was_range && !next_is_range(&chars) {
                             // Positive character classes must not match path separators.
+                            can_start_range = false;
                         } else {
                             push_escaped(&mut out, escaped);
                             had_content = true;
+                            can_start_range = !prev_was_range;
                         }
                         prev_was_range = false;
                     } else if ch == '-'
-                        && had_content
-                        && chars.peek() != Some(&']')
+                        && can_start_range
+                        && chars.peek().is_some_and(|&n| n != ']' && n != '-')
+                        && !next_is_posix(&chars)
                         && !prev_was_range
                     {
                         out.push('-');
                         had_content = true;
+                        can_start_range = false;
                         prev_was_range = true;
                     } else if !negated && ch == '/' && !prev_was_range && !next_is_range(&chars) {
                         // Positive character classes must not match path separators.
+                        can_start_range = false;
                         prev_was_range = false;
                     } else {
                         push_escaped(&mut out, ch);
                         had_content = true;
+                        can_start_range = !prev_was_range;
                         prev_was_range = false;
                     }
                     count += 1;
                 }
                 ensure!(count > 0, "字符组不能为空");
                 if !negated && !had_content {
-                    out.pop();
+                    out.truncate(out.len() - 2);
                     out.push_str(r"(?:\z.)");
+                } else if !negated {
+                    out.push_str("]--[/]]");
                 } else {
                     out.push(']');
                 }
