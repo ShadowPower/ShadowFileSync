@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
+### Fixed
+- Hardened sync execution, decision propagation, directory lock handling, snapshot/file-ID tracking, and manual rename/recycle edge cases.
+- Improved Google Drive remote reliability, lease management, and MTP/PTP USB device handling on Linux and macOS.
+- Fixed version retention/bridge edge cases, real-time watch rollover, migration/export, job merging, and run log/report safety.
+- Fixed desktop UI state handling across dialogs, history, monitor/command view, results table, settings, taskbar, tray, and workspace navigation.
+- Consolidated release automation to 3 cross-building OS runners (Linux, Windows, macOS) producing all 6 architecture packages.
+
+## [0.1.0] - 2026-12-18
+
 ### Added
 - Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
 - CLI flags: `--task <NAME>`, `--list-tasks`, `--tolerance`, `--shift-minutes`, `--export-csv`, `--quiet`, `--dry-run`, `--continue-jobs`.
