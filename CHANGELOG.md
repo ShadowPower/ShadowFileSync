@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-19
+
+### Fixed
+- **Sync engine & versioning**: Hardened staging publication, Windows directory-symlink replacement, history parent normalization, two-way deleted-directory/omitted-rename baselines, file-handle/FD tracking across followed symlinks, directory lock lease waits, and cross-device/remote `Style::Replace` backup rollback so previous backups are preserved until live commit succeeds.
+- **Ignore-file filtering**: Isolated custom ignore files from ripgrep/git precedence, fixed positive/negative character-class slash exclusion and hyphen/POSIX-class range handling in `.dockerignore`/`.npmignore`/`.prettierignore`, replaced `fancy-regex` with a memoized ReDoS-free `Extglob` matcher for nested negative extglobs, and fixed `.dockerignore` negation descent boundary matching.
+- **Remote backends (Drive, MTP/PTP, WPD, OAuth)**: Fixed MTP/PTP `SendObjectPropList` size ordering, USB bulk-framing cleanup when a source file grows mid-upload, WPD missing imports and streaming bounds, MTP mtime verification exemptions in cross-endpoint archives, Drive resumable/shortcut/pagination edge cases, OAuth redirect handling, and serialized keyring writes with error reporting.
+- **Watch, migration & CLI**: Hardened Unix command-watch variable quoting across nested command substitutions, backticks, and compound keywords (`if`/`then`/`case`), fixed watch polling/rollover, migration/export edge cases, `Overrides::has_rules()` (`additional_shifts`), and CLI batch/post-sync error propagation.
+- **Desktop UI & Windows shell**: Prevented multi-select right-click actions from mutating selection sides or silently bypassing recycle confirmation on side mismatch, prevented tray auto-close from hiding the app with no tray icon when close is vetoed, deferred remote-editor plan resets while busy or modal dialogs are open, fixed legacy archive restore auto-recompare behavior, and released Windows `ITaskbarList3` COM pointers explicitly on main-window close instead of inside a TLS destructor.
+
 ## [0.1.3] - 2026-12-18
 
 ### Changed
