@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-18
+
+### Changed
+- Expanded the built-in "System temp files" preset to exclude macOS AppleDouble (`._*`) and volume/AFP metadata (`.fseventsd/`, `.TemporaryItems/`, `.DocumentRevisions-V100/`, `.AppleDouble/`, `.AppleDB/`, `.AppleDesktop/`), Windows thumbnail/volume files (`ehthumbs.db`, `ehthumbs_vista.db`, `RECYCLER/`, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`), Linux volume metadata (`.Trash-*/`, `lost+found/`), Synology/QNAP NAS metadata (`@eaDir/`, `#recycle/`, `.@__thumb/`), and additional editor/Office lock files (`*.swo`, `*.swn`, `.~lock.*#`).
+
+### Fixed
+- Unescaped leading `\` on `.gitignore`-escaped preset rules (such as `\#recycle/`) when exporting tasks to FreeFileSync.
+
 ## [0.1.2] - 2026-12-18
 
 ### Fixed
