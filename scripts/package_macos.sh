@@ -20,6 +20,16 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
+skip_build=false
+target=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-build) skip_build=true; shift ;;
+        --target) target="${2:?Missing value for --target}"; shift 2 ;;
+        *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+host_arch="$(uname -m)"
 if [[ "$universal" == "1" ]]; then
     OPENSSL_STATIC=1 cargo build --locked --release --target aarch64-apple-darwin
     OPENSSL_STATIC=1 cargo build --locked --release --target x86_64-apple-darwin
@@ -29,14 +39,33 @@ if [[ "$universal" == "1" ]]; then
         target/x86_64-apple-darwin/release/shadowfilesync \
         -output "$binary"
     arch="universal"
+elif [[ -n "$target" ]]; then
+    case "$target" in
+        aarch64-apple-darwin) arch="arm64" ;;
+        x86_64-apple-darwin) arch="x86_64" ;;
+        *) echo "Unsupported macOS target: $target" >&2; exit 1 ;;
+    esac
+    binary="target/$target/release/shadowfilesync"
+    if [[ "$skip_build" != true || ! -x "$binary" ]]; then
+        OPENSSL_STATIC=1 cargo build --locked --release --target "$target"
+    fi
 else
     binary=target/release/shadowfilesync
-    if [[ "${1:-}" != "--skip-build" || ! -x "$binary" ]]; then
+    if [[ "$skip_build" != true || ! -x "$binary" ]]; then
         OPENSSL_STATIC=1 cargo build --locked --release
     fi
-    arch="$(uname -m)"
+    arch="$host_arch"
 fi
-version=$("$binary" --version | cut -d' ' -f2)
+if [[ "$arch" == "$host_arch" || "$arch" == "universal" ]]; then
+    version=$("$binary" --version | cut -d' ' -f2)
+else
+    version=$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml").read())["package"]["version"])')
+    actual_arch="$(lipo -archs "$binary")"
+    if [[ "$actual_arch" != "$arch" ]]; then
+        echo "Expected $arch Mach-O binary, got $actual_arch" >&2
+        exit 1
+    fi
+fi
 app="$tmp/image/ShadowFileSync.app"
 contents="$app/Contents"
 icons="$tmp/AppIcon.iconset"
@@ -161,11 +190,15 @@ install_root="$tmp/Applications"
 mkdir -p "$install_root"
 ditto "$bundle" "$install_root/ShadowFileSync.app"
 codesign --verify --deep --strict "$install_root/ShadowFileSync.app"
-"$install_root/ShadowFileSync.app/Contents/MacOS/shadowfilesync" --version
+if [[ "$arch" == "$host_arch" || "$arch" == "universal" ]]; then
+    "$install_root/ShadowFileSync.app/Contents/MacOS/shadowfilesync" --version
+fi
 rm -rf "$install_root/ShadowFileSync.app"
 ditto "$bundle" "$install_root/ShadowFileSync.app"
 codesign --verify --deep --strict "$install_root/ShadowFileSync.app"
-python3 scripts/check_package.py "$install_root/ShadowFileSync.app"
+if [[ "$arch" == "$host_arch" || "$arch" == "universal" ]]; then
+    python3 scripts/check_package.py "$install_root/ShadowFileSync.app"
+fi
 hdiutil detach "$mountpoint"
 mounted=false
 dest="target/dist/shadowfilesync-$version-macos-$arch.dmg"

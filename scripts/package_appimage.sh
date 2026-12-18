@@ -3,21 +3,47 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-arch="$(uname -m)"
-case "$arch" in
-    x86_64|aarch64) ;;
-    *)
-        echo "Unsupported Linux architecture for AppImage: $arch" >&2
-        exit 1
-        ;;
-esac
+skip_build=false
+target=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --skip-build) skip_build=true; shift ;;
+        --target) target="${2:?Missing value for --target}"; shift 2 ;;
+        *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
 
-binary=target/release/shadowfilesync
-if [[ "${1:-}" != "--skip-build" || ! -x "$binary" ]]; then
-    OPENSSL_STATIC=1 cargo build --locked --release
+host_arch="$(uname -m)"
+if [[ -n "$target" ]]; then
+    case "$target" in
+        x86_64-unknown-linux-gnu) arch="x86_64" ;;
+        aarch64-unknown-linux-gnu) arch="aarch64" ;;
+        *) echo "Unsupported Linux target for AppImage: $target" >&2; exit 1 ;;
+    esac
+    binary="target/$target/release/shadowfilesync"
+    if [[ "$skip_build" != true || ! -x "$binary" ]]; then
+        OPENSSL_STATIC=1 cargo build --locked --release --target "$target"
+    fi
+else
+    arch="$host_arch"
+    case "$arch" in
+        x86_64|aarch64) ;;
+        *)
+            echo "Unsupported Linux architecture for AppImage: $arch" >&2
+            exit 1
+            ;;
+    esac
+    binary=target/release/shadowfilesync
+    if [[ "$skip_build" != true || ! -x "$binary" ]]; then
+        OPENSSL_STATIC=1 cargo build --locked --release
+    fi
 fi
 
-version="$("$binary" --version | cut -d' ' -f2)"
+if [[ "$arch" == "$host_arch" ]]; then
+    version="$("$binary" --version | cut -d' ' -f2)"
+else
+    version="$(python3 -c 'import tomllib; print(tomllib.loads(open("Cargo.toml").read())["package"]["version"])')"
+fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -34,11 +60,13 @@ mkdir -p \
 
 install -Dm755 "$binary" "$appdir/usr/bin/shadowfilesync"
 
-# Bundle OpenSSL libraries if the binary was built dynamically (e.g. local --skip-build).
-while IFS= read -r lib; do
-    [[ -n "$lib" && -f "$lib" ]] || continue
-    cp -L "$lib" "$appdir/usr/lib/"
-done < <(ldd "$binary" | awk '/lib(ssl|crypto)\.so/ && $3 ~ /^\// { print $3 }')
+# Bundle OpenSSL libraries if the native binary was built dynamically (e.g. local --skip-build).
+if [[ "$arch" == "$host_arch" ]]; then
+    while IFS= read -r lib; do
+        [[ -n "$lib" && -f "$lib" ]] || continue
+        cp -L "$lib" "$appdir/usr/lib/"
+    done < <(ldd "$binary" | awk '/lib(ssl|crypto)\.so/ && $3 ~ /^\// { print $3 }')
+fi
 
 # Strip TryExec so desktop integration does not require shadowfilesync on host PATH.
 grep -v '^TryExec=' packaging/linux/io.shadowfilesync.ShadowFileSync.desktop \
@@ -76,19 +104,32 @@ if [[ -z "$appimagetool" ]]; then
     if command -v appimagetool >/dev/null 2>&1; then
         appimagetool="$(command -v appimagetool)"
     else
-        appimagetool="$tmp/appimagetool-$arch.AppImage"
-        url="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage"
+        appimagetool="$tmp/appimagetool-$host_arch.AppImage"
+        url="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$host_arch.AppImage"
         curl -fSL --retry 3 --retry-delay 2 "$url" -o "$appimagetool"
         chmod +x "$appimagetool"
     fi
 fi
 
+runtime_args=()
+if [[ "$arch" != "$host_arch" ]]; then
+    runtime="$tmp/runtime-$arch"
+    curl -fSL --retry 3 --retry-delay 2 \
+        "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch" \
+        -o "$runtime"
+    runtime_args=(--runtime-file "$runtime")
+fi
+
 out="target/dist/shadowfilesync-$version-linux-$arch.AppImage"
 rm -f "$out" "$out.sha256"
-ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream "$appdir" "$out"
+ARCH="$arch" APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream "${runtime_args[@]}" "$appdir" "$out"
 chmod +x "$out"
 
-# Smoke-test the produced AppImage without requiring FUSE on CI runners.
-APPIMAGE_EXTRACT_AND_RUN=1 "$out" --version
+if [[ "$arch" == "$host_arch" ]]; then
+    # Smoke-test the produced AppImage without requiring FUSE on CI runners.
+    APPIMAGE_EXTRACT_AND_RUN=1 "$out" --version
+else
+    readelf -h "$out" | grep -qi "AArch64\|X86-64"
+fi
 (cd target/dist && sha256sum "${out##*/}" >"${out##*/}.sha256")
 echo "$out"

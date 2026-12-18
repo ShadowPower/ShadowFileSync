@@ -5,6 +5,9 @@
 #ifndef AppArch
   #define AppArch "x64"
 #endif
+#ifndef AppBin
+  #define AppBin "..\target\release\shadowfilesync.exe"
+#endif
 #if AppArch == "arm64"
   #define AllowedArch "arm64"
 #else
@@ -35,7 +38,7 @@ Compression=lzma2
 SolidCompression=yes
 
 [Files]
-Source: "..\target\release\shadowfilesync.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppBin}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\icons\LICENSE-LUCIDE"; DestDir: "{app}"; Flags: ignoreversion
