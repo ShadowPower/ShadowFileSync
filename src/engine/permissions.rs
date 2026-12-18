@@ -67,6 +67,14 @@ pub(super) fn copy_with_meta(
             fchown(output, owner, group).context("无法保留所有者和组，请检查目标卷和写入权限")?;
         }
     }
+    // Linux requires inode write permission (MAY_WRITE) to set `user.*`
+    // xattrs for non-root users, so copy them before `chmod` can strip
+    // owner write bits. POSIX ACLs must still follow `chmod`, since `chmod`
+    // updates the ACL access mask.
+    #[cfg(target_os = "linux")]
+    if options.xattrs {
+        linux::xattrs(input, output)?;
+    }
     // Changing owner may clear mode bits. Set the mode before restoring
     // ACLs, since a subsequent chmod can change the access mask.
     #[cfg(not(windows))]
@@ -74,8 +82,8 @@ pub(super) fn copy_with_meta(
         output.set_permissions(source.permissions())?;
     }
     #[cfg(target_os = "linux")]
-    if options.permissions || options.xattrs {
-        linux::attributes(input, output, options, source.is_dir())?;
+    if options.permissions {
+        linux::acls(input, output, source.is_dir())?;
     }
     #[cfg(target_os = "macos")]
     if options.permissions || options.xattrs {
@@ -377,22 +385,8 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn attributes(
-        input: &File,
-        output: &File,
-        options: MetadataOptions,
-        dir: bool,
-    ) -> Result<()> {
-        if options.permissions {
-            attribute(input, output, b"system.posix_acl_access", true)
-                .context("无法复制访问控制列表")?;
-            if dir {
-                attribute(input, output, b"system.posix_acl_default", true)
-                    .context("无法复制目录默认访问控制列表")?;
-            }
-        }
-        if options.xattrs
-            && let Some(n) = size(flistxattr_query(input))?
+    pub(super) fn xattrs(input: &File, output: &File) -> Result<()> {
+        if let Some(n) = size(flistxattr_query(input))?
             && n != 0
         {
             let mut names = vec![0; n];
@@ -405,6 +399,16 @@ mod linux {
                     format!("无法复制扩展属性 {}", String::from_utf8_lossy(name))
                 })?;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn acls(input: &File, output: &File, dir: bool) -> Result<()> {
+        attribute(input, output, b"system.posix_acl_access", true)
+            .context("无法复制访问控制列表")?;
+        if dir {
+            attribute(input, output, b"system.posix_acl_default", true)
+                .context("无法复制目录默认访问控制列表")?;
         }
         Ok(())
     }

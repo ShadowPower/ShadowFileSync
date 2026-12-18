@@ -287,16 +287,24 @@ impl Monitor {
     }
 
     pub fn pass_time(&mut self) -> crate::paths::Instant {
+        let previous = self.at;
         self.at = chrono::Local::now();
         let mut rebound = false;
         for (phrase, dir) in &mut self.directories {
             if !phrase.contains('%') {
                 continue;
             }
-            if let Ok(new_raw) = crate::paths::resolve(phrase, self.at)
-                && dir.original.as_ref().is_none_or(|b| b.raw != new_raw)
-            {
-                dir.original = Binding::read(new_raw).ok();
+            // Avoid synchronous filesystem or mount queries here so an offline
+            // share cannot stall the monitor; probe_worker rebinds on demand.
+            let changed = if phrase.starts_with('[') {
+                crate::paths::expand_macros(phrase, previous, true).ok()
+                    != crate::paths::expand_macros(phrase, self.at, true).ok()
+            } else {
+                crate::paths::resolve(phrase, self.at)
+                    .is_ok_and(|new_raw| dir.original.as_ref().is_none_or(|b| b.raw != new_raw))
+            };
+            if changed {
+                dir.original = None;
                 rebound = true;
             }
         }
@@ -462,9 +470,14 @@ impl Monitor {
                     continue;
                 }
                 // Removable volumes addressed by [VolumeName] can receive a new
-                // device ID after unplugging and re-plugging; allow re-binding once
-                // the subscription was torn down while offline.
-                if phrase_key.starts_with('[') && self.subscription.is_none() {
+                // device ID after unplugging and re-plugging, and dynamic
+                // %macro% paths can roll over to a new target path while offline;
+                // allow re-binding once the subscription was torn down.
+                if self.subscription.is_none()
+                    && (phrase_key.starts_with('[')
+                        || (phrase_key.contains('%')
+                            && slot.as_ref().is_some_and(|old| old.raw != current.raw)))
+                {
                     *slot = Some(current);
                     continue;
                 }
@@ -557,6 +570,8 @@ impl Monitor {
             // Queue one rescan to cover changes during discovery.
             self.subscription = Some(self.subscribe(p)?);
             self.refresh = true;
+        } else if self.subscription.is_none() {
+            self.subscription = Some(self.subscribe(p)?);
         }
         Ok(())
     }
@@ -607,6 +622,12 @@ impl Monitor {
         let mut check = Instant::now();
         loop {
             p.check()?;
+            if self.subscription.is_none() {
+                if self.ready(p)? {
+                    since = Some(Instant::now());
+                }
+                check = Instant::now();
+            }
             let timeout = since.map_or(Duration::from_millis(200), |t| {
                 Duration::from_millis(200).min(self.quiet.saturating_sub(t.elapsed()))
             });

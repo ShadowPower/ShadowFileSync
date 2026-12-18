@@ -25,13 +25,23 @@ impl Vault {
             && row.action.target().is_some_and(|side| archives(row, side))
     }
 
-    fn check(root: &Path, plan: &Plan) -> Result<()> {
+    fn check(&self, root: &Path, plan: &Plan) -> Result<()> {
         ensure!(!roots::overlap(root, &plan.data), "版本目录与应用数据重叠");
+        for pair in &plan.pairs {
+            for (anchor, path) in pair.anchors.iter().zip(&pair.roots) {
+                if path.as_os_str().is_empty() {
+                    continue;
+                }
+                ensure!(
+                    !roots::overlap(path, root) && !anchor.alias_overlap(path, &self.anchor, root),
+                    "版本目录与同步目录或链接目标重叠：{}",
+                    root.display()
+                );
+            }
+        }
         for path in plan
-            .pairs
-            .iter()
-            .flat_map(|pair| &pair.roots)
-            .chain(plan.external_targets.keys())
+            .external_targets
+            .keys()
             .filter(|path| !path.as_os_str().is_empty())
         {
             ensure!(
@@ -64,7 +74,7 @@ impl Vault {
         creation: &mut remote::RootCreation,
         p: &Progress,
     ) -> Result<bridge::Guard> {
-        Self::check(root, plan)?;
+        self.check(root, plan)?;
         retry::run(&plan.job, p, || {
             self.verify_paths(root, plan, p)?;
             if let Some(server) = &self.anchor.server {
@@ -142,10 +152,11 @@ impl Vaults {
                 "版本目录与同步目录重叠"
             );
             ensure!(
-                !result
-                    .0
-                    .iter()
-                    .any(|(path, v)| path != &root && v.anchor.alias_overlap(path, &anchor, &root)),
+                !result.0.iter().any(|(path, v)| {
+                    path != &root
+                        && (roots::overlap(path, &root)
+                            || v.anchor.alias_overlap(path, &anchor, &root))
+                }),
                 "版本目录相互重叠"
             );
             known.insert(phrase.clone(), root.clone());
@@ -182,6 +193,15 @@ impl Vaults {
             if vault.pairs.iter().all(|i| skipped.contains(i)) {
                 continue;
             }
+            vault.check(root, plan)?;
+            ensure!(
+                !self.0.iter().any(|(other, v)| {
+                    other != root
+                        && (roots::overlap(other, root)
+                            || v.anchor.alias_overlap(other, &vault.anchor, root))
+                }),
+                "版本目录相互重叠"
+            );
             if vault.anchor.path() == root {
                 vault.verify_paths(root, plan, p)?;
                 continue;

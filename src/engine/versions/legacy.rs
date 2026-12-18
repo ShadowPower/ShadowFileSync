@@ -1,12 +1,29 @@
 //! Read a user-selected FreeFileSync archive. No inferred entry ever
 //! enters the retention ledger. The archive itself has no side marker.
 use super::*;
-use chrono::{NaiveDateTime, TimeZone};
+use chrono::{NaiveDateTime, TimeZone, Timelike};
 use same_file::Handle;
 use std::sync::Arc;
 
 const TIME: &str = "%Y-%m-%d %H%M%S";
-pub(super) fn timestamp(text: &str) -> Option<DateTime<Local>> {
+
+pub(super) fn resolve_local<T: TimeZone>(tz: &T, date: NaiveDateTime) -> Option<DateTime<T>> {
+    if let Some(dt) = tz.from_local_datetime(&date).earliest() {
+        return Some(dt);
+    }
+    // Inside a DST spring-forward gap: advance to the first valid local
+    // instant after the skipped wall-clock interval (gaps are at most 2h).
+    let floor_min = date.date().and_hms_opt(date.hour(), date.minute(), 0)?;
+    for minutes in 1..=180 {
+        let candidate = floor_min + chrono::Duration::minutes(minutes);
+        if let Some(dt) = tz.from_local_datetime(&candidate).earliest() {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+pub(super) fn timestamp_parts(text: &str) -> Option<(NaiveDateTime, DateTime<Local>)> {
     if text.len() != 17 {
         return None;
     }
@@ -14,10 +31,15 @@ pub(super) fn timestamp(text: &str) -> Option<DateTime<Local>> {
     if date.format(TIME).to_string() != text {
         return None;
     }
-    Local.from_local_datetime(&date).earliest()
+    let time = resolve_local(&Local, date)?;
+    Some((date, time))
 }
 
-pub(super) fn stamped_name(name: &str) -> Option<(&str, DateTime<Local>)> {
+pub(super) fn timestamp(text: &str) -> Option<DateTime<Local>> {
+    timestamp_parts(text).map(|(_, time)| time)
+}
+
+pub(super) fn stamped_name_parts(name: &str) -> Option<(&str, NaiveDateTime, DateTime<Local>)> {
     // A leading dot counts as the extension too (e.g. .env).
     let ext = name.rfind('.').map_or("", |i| &name[i..]);
     let stem = name.strip_suffix(ext)?;
@@ -25,7 +47,12 @@ pub(super) fn stamped_name(name: &str) -> Option<(&str, DateTime<Local>)> {
     if original.is_empty() || !original.ends_with(ext) || original == "." || original == ".." {
         return None;
     }
-    Some((original, timestamp(suffix.strip_prefix(' ')?)?))
+    let (date, time) = timestamp_parts(suffix.strip_prefix(' ')?)?;
+    Some((original, date, time))
+}
+
+pub(super) fn stamped_name(name: &str) -> Option<(&str, DateTime<Local>)> {
+    stamped_name_parts(name).map(|(original, _, time)| (original, time))
 }
 
 #[derive(Clone)]
@@ -336,5 +363,69 @@ mod tests {
         ] {
             assert!(stamped_name(bad).is_none());
         }
+    }
+
+    #[test]
+    fn resolve_local_handles_dst_spring_forward_gap() {
+        #[derive(Clone, Copy)]
+        struct SpringForwardGap {
+            gap_start_hour: u32,
+        }
+        impl TimeZone for SpringForwardGap {
+            type Offset = chrono::FixedOffset;
+            fn from_offset(_offset: &Self::Offset) -> Self {
+                Self { gap_start_hour: 2 }
+            }
+            fn offset_from_local_date(
+                &self,
+                _local: &chrono::NaiveDate,
+            ) -> chrono::MappedLocalTime<Self::Offset> {
+                chrono::MappedLocalTime::Single(chrono::FixedOffset::west_opt(4 * 3600).unwrap())
+            }
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> chrono::MappedLocalTime<Self::Offset> {
+                if local.hour() == self.gap_start_hour {
+                    chrono::MappedLocalTime::None
+                } else if local.hour() < self.gap_start_hour {
+                    chrono::MappedLocalTime::Single(
+                        chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+                    )
+                } else {
+                    chrono::MappedLocalTime::Single(
+                        chrono::FixedOffset::west_opt(4 * 3600).unwrap(),
+                    )
+                }
+            }
+            fn offset_from_utc_date(&self, _utc: &chrono::NaiveDate) -> Self::Offset {
+                chrono::FixedOffset::west_opt(4 * 3600).unwrap()
+            }
+            fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Self::Offset {
+                chrono::FixedOffset::west_opt(4 * 3600).unwrap()
+            }
+        }
+        let tz2 = SpringForwardGap { gap_start_hour: 2 };
+        let in_gap = NaiveDateTime::parse_from_str("2026-03-08 023045", TIME).unwrap();
+        let resolved = resolve_local(&tz2, in_gap).unwrap();
+        assert_eq!(resolved.format(TIME).to_string(), "2026-03-08 030000");
+
+        let tz0 = SpringForwardGap { gap_start_hour: 0 };
+        let midnight = NaiveDateTime::parse_from_str("2026-10-18 000000", TIME).unwrap();
+        let resolved_midnight = resolve_local(&tz0, midnight).unwrap();
+        assert_eq!(
+            resolved_midnight.format(TIME).to_string(),
+            "2026-10-18 010000"
+        );
+        let rule = Protection {
+            days: 1,
+            ..Default::default()
+        };
+        let noon = tz0
+            .with_ymd_and_hms(2026, 10, 18, 12, 0, 0)
+            .single()
+            .unwrap();
+        let limits = Limits::new(&rule, noon);
+        assert_eq!(limits.cutoff, Some(resolved_midnight.timestamp() - 86_400));
     }
 }

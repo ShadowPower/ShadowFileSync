@@ -85,9 +85,10 @@ impl Location {
             let base = resolved
                 .canonicalize()
                 .context("无法打开版本目录，请选择现有目录")?;
+            let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
             ensure!(
-                base.is_dir() && !base.starts_with(&root) && !base.starts_with(data),
-                "版本目录不能位于同步目录或应用数据目录内"
+                base.is_dir() && !roots::overlap(&base, &root) && !roots::overlap(&base, &data),
+                "版本目录不能与同步目录或应用数据目录重叠"
             );
             let id = transfer::key(&root)?;
             prefix.push(&id[..24]);
@@ -143,8 +144,74 @@ pub(super) struct Store {
     time: DateTime<Local>,
     policy: Policy,
     added: Mutex<Vec<Saved>>,
+    retired: Mutex<Vec<(PathBuf, PathBuf)>>,
     latest: HashMap<PathBuf, Stamp>,
+    latest_by_key: HashMap<String, Vec<PathBuf>>,
     portable: bool,
+}
+
+// Verify that two differently cased relative paths under `base` resolve to
+// the exact same filesystem object through a case-insensitive directory entry,
+// rather than two distinct entries (including hard links) on a case-sensitive
+// filesystem.
+pub(super) fn same_local_alias(base: &Path, old_rel: &Path, new_rel: &Path) -> Result<bool> {
+    if old_rel == new_rel || old_rel.components().count() != new_rel.components().count() {
+        return Ok(false);
+    }
+    if !check_parents(base, old_rel, false)? {
+        return Ok(false);
+    }
+    let old_abs = base.join(old_rel);
+    let new_abs = base.join(new_rel);
+    let (Ok(m_old), Ok(m_new)) = (
+        fs::symlink_metadata(&old_abs),
+        fs::symlink_metadata(&new_abs),
+    ) else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    let same_entry = {
+        use std::os::unix::fs::MetadataExt;
+        m_old.dev() == m_new.dev() && m_old.ino() == m_new.ino()
+    };
+    #[cfg(windows)]
+    let same_entry = if m_old.is_symlink() || m_new.is_symlink() {
+        m_old.is_symlink()
+            && m_new.is_symlink()
+            && Stamp::read_entry(&old_abs, &m_old)
+                .ok()
+                .zip(Stamp::read_entry(&new_abs, &m_new).ok())
+                .is_some_and(|(a, b)| a.same(&b) && a.file_id == b.file_id)
+    } else {
+        same_file::is_same_file(&old_abs, &new_abs).unwrap_or(false)
+    };
+    if !same_entry {
+        return Ok(false);
+    }
+    let mut dir = base.to_path_buf();
+    for (c_old, c_new) in old_rel.components().zip(new_rel.components()) {
+        if c_old == c_new {
+            dir.push(c_old);
+            continue;
+        }
+        let Some(new_name) = c_new.as_os_str().to_str() else {
+            return Ok(false);
+        };
+        let target_key = names::canonical(new_name);
+        let mut matches = 0usize;
+        for entry in fs::read_dir(&dir)? {
+            if let Some(name) = entry?.file_name().to_str()
+                && names::canonical(name) == target_key
+            {
+                matches += 1;
+                if matches > 1 {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(matches == 1);
+    }
+    Ok(false)
 }
 
 fn has_limits(rule: &Protection) -> bool {
@@ -185,9 +252,7 @@ impl<'a> Limits<'a> {
             None
         } else {
             let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN);
-            now.timezone()
-                .from_local_datetime(&midnight)
-                .earliest()
+            legacy::resolve_local(&now.timezone(), midnight)
                 .map(|t| t.timestamp() - i64::from(rule.days) * 86_400)
         };
         Self {
@@ -274,17 +339,24 @@ impl Store {
                 .iter()
                 .flat_map(|p| &p.roots)
                 .chain(plan.external_targets.keys())
+                .filter(|path| !path.as_os_str().is_empty())
             {
                 ensure!(
-                    !loc.base.starts_with(other) && !other.starts_with(loc.base.join(&loc.prefix)),
+                    !roots::overlap(&loc.base, other),
                     "自定义版本目录与同步任务重叠"
                 );
             }
         }
         let mut latest = HashMap::new();
+        let mut latest_by_key: HashMap<String, Vec<PathBuf>> = HashMap::new();
         if rule.style == Style::Replace {
             for entry in loc.load()? {
                 if entry.style == Style::Replace {
+                    let key = names::key(&entry.rel);
+                    let list = latest_by_key.entry(key).or_default();
+                    if !list.contains(&entry.rel) {
+                        list.push(entry.rel.clone());
+                    }
                     latest.insert(entry.rel, entry.file);
                 }
             }
@@ -301,11 +373,31 @@ impl Store {
             time,
             policy,
             added: Mutex::default(),
+            retired: Mutex::default(),
             latest,
+            latest_by_key,
             portable: plan.job.portable_history
                 && plan.pairs[pair].tracked
                 && plan.job.protection_for(pair).style != Style::Replace,
         })
+    }
+
+    fn case_alias_old(&self, rel: &Path, backup: &Path) -> Result<Option<(PathBuf, &Stamp)>> {
+        let Some(candidates) = self.latest_by_key.get(&names::key(rel)) else {
+            return Ok(None);
+        };
+        for old_rel in candidates {
+            if old_rel == rel {
+                continue;
+            }
+            let old_backup = self.loc.prefix.join("latest").join(old_rel);
+            if same_local_alias(&self.loc.base, &old_backup, backup)?
+                && let Some(stamp) = self.latest.get(old_rel)
+            {
+                return Ok(Some((old_rel.clone(), stamp)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn archive(
@@ -343,8 +435,18 @@ impl Store {
                 self.policy.buffer,
             )?;
         }
+        let mut replaced_rel = None;
         let old = if saved.style == Style::Replace {
-            self.latest.get(rel)
+            if let Some(exact) = self.latest.get(rel) {
+                Some(exact)
+            } else if fs::symlink_metadata(&dst).is_ok() {
+                self.case_alias_old(rel, &backup)?.map(|(old_rel, stamp)| {
+                    replaced_rel = Some(old_rel);
+                    stamp
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -419,6 +521,9 @@ impl Store {
                 return Err(e).with_context(|| format!("无法保留历史版本：{}", dst.display()));
             }
         };
+        if let Some(old_rel) = replaced_rel {
+            self.retired.lock_ok().push((rel.to_owned(), old_rel));
+        }
         self.added.lock_ok().push(saved);
         Ok(removal)
     }
@@ -433,7 +538,9 @@ impl Store {
         }
         let mut all = self.loc.load()?;
         if self.rule.style == Style::Replace {
-            let updated: std::collections::HashSet<_> = new.iter().map(|r| &r.rel).collect();
+            let mut updated: std::collections::HashSet<_> = new.iter().map(|r| &r.rel).collect();
+            let retired = self.retired.into_inner().unwrap();
+            updated.extend(retired.iter().map(|(_, old)| old));
             all.retain(|e| e.style != Style::Replace || !updated.contains(&e.rel));
         }
         if !new.is_empty() {
@@ -563,11 +670,19 @@ impl Archives {
                     let base = bases.get(&i).copied().unwrap_or(root);
                     shared::Pending::new(&store_index(&plan.data, root, base, bridge)?).exists()
                 };
-                if plan.trim_versions(i)
+                let shared_local = rule.folder.is_empty()
+                    && plan.pairs[i].server(side).is_none()
+                    && plan
+                        .pairs
+                        .iter()
+                        .filter(|pair| pair.roots.contains(&plan.pairs[i].roots[side]))
+                        .count()
+                        > 1;
+                if (!shared_local && plan.trim_versions(i))
                     || actions
                         .iter()
                         .any(|r| r.pair == i && vault::archives(r, side))
-                    || retry_registration()?
+                    || (!shared_local && retry_registration()?)
                 {
                     if bridge {
                         let b = bridge::Bridge::open(
@@ -870,6 +985,10 @@ impl Archives {
         );
         moves::rename(old, dst)?;
         store.added.lock_ok().retain(|item| item.rel != rel);
+        store
+            .retired
+            .lock_ok()
+            .retain(|(new_rel, _)| new_rel != rel);
         Ok(())
     }
 }

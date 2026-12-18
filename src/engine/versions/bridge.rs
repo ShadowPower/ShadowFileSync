@@ -280,6 +280,7 @@ pub(super) struct Bridge {
     initial: Vec<Saved>,
     portable: bool,
     added: Mutex<Vec<Saved>>,
+    retired: Mutex<Vec<PathBuf>>,
     time: DateTime<Local>,
     rule: Protection,
 }
@@ -360,6 +361,7 @@ impl Bridge {
             initial,
             portable: job.portable_history && job.changes_for(pair).is_some(),
             added: Mutex::default(),
+            retired: Mutex::default(),
             time,
             rule,
         })
@@ -379,6 +381,59 @@ impl Bridge {
     pub(super) fn lock(&self, p: &Progress) -> Result<Guard> {
         self.vault.hold(p)
     }
+    fn case_alias_old(
+        &self,
+        rel: &Path,
+        dest: &Path,
+        current: &Stamp,
+        p: &Progress,
+    ) -> Result<Option<&Saved>> {
+        let key = names::key(rel);
+        for candidate in self
+            .initial
+            .iter()
+            .filter(|e| e.style == Style::Replace && e.rel != rel && names::key(&e.rel) == key)
+        {
+            let old_path = self.prefix.join(candidate.archived()?);
+            if let Some(server) = &self.vault.server {
+                let Some(old_stat) = self.vault.stat(&old_path)? else {
+                    continue;
+                };
+                if !old_stat.same(current)
+                    || old_stat.file_id != current.file_id
+                    || old_stat.drive_revision != current.drive_revision
+                {
+                    continue;
+                }
+                if old_path.components().count() != dest.components().count() {
+                    continue;
+                }
+                let mut dir = PathBuf::new();
+                for (c_old, c_new) in old_path.components().zip(dest.components()) {
+                    if c_old == c_new {
+                        dir.push(c_old);
+                        continue;
+                    }
+                    let Some(new_name) = c_new.as_os_str().to_str() else {
+                        break;
+                    };
+                    let target_key = names::canonical(new_name);
+                    let matches = server
+                        .list(&dir, p)?
+                        .into_iter()
+                        .filter(|(name, _)| names::canonical(name) == target_key)
+                        .count();
+                    if matches == 1 {
+                        return Ok(Some(candidate));
+                    }
+                    break;
+                }
+            } else if same_local_alias(&self.vault.root, &old_path, dest)? {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
     pub(super) fn archive(
         &self,
         rel: &Path,
@@ -396,15 +451,33 @@ impl Bridge {
             pid: std::process::id(),
         };
         let path = self.prefix.join(saved.archived()?);
-        let old = self
-            .initial
-            .iter()
-            .find(|e| e.style == Style::Replace && saved.style == Style::Replace && e.rel == rel);
+        let mut replaced_rel = None;
+        let old = if saved.style == Style::Replace {
+            if let Some(exact) = self
+                .initial
+                .iter()
+                .find(|e| e.style == Style::Replace && e.rel == rel)
+            {
+                Some(exact)
+            } else if let Some(current) = self.vault.stat(&path)? {
+                self.case_alias_old(rel, &path, &current, p)?
+                    .inspect(|entry| {
+                        replaced_rel = Some(entry.rel.clone());
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         saved.file =
             self.vault
                 .copy_from(&self.target, &saved, &path, old.map(|e| &e.file), guard, p)?;
         let mut expected = stamp.clone();
         expected.hash = saved.file.hash;
+        if let Some(old_rel) = replaced_rel {
+            self.retired.lock_ok().push(old_rel);
+        }
         self.added.lock_ok().push(saved);
         self.target.validate(rel, &expected, p)?;
         guard.verify()?;
@@ -420,11 +493,13 @@ impl Bridge {
         let pending = shared::Pending::new(&self.index);
         let portable = self.portable && self.rule.style != Style::Replace;
         if !added.is_empty() {
-            let updated: std::collections::HashSet<_> = added
+            let mut updated: std::collections::HashSet<_> = added
                 .iter()
                 .filter(|e| e.style == Style::Replace)
                 .map(|e| &e.rel)
                 .collect();
+            let retired = self.retired.into_inner().unwrap();
+            updated.extend(retired.iter());
             all.retain(|e| e.style != Style::Replace || !updated.contains(&e.rel));
             all.extend(added);
             write_json(&self.index, &all)?;
@@ -762,6 +837,7 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
         initial: vec![],
         portable: true,
         added: Mutex::default(),
+        retired: Mutex::default(),
         time,
         rule: Default::default(),
     };

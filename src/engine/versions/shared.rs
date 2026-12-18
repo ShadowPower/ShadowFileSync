@@ -61,34 +61,41 @@ fn portable_path(text: &str) -> bool {
     })
 }
 
+// Normalize path separators to `/` without folding case so case-variant
+// archive entries on case-sensitive filesystems/SFTP remain distinct.
+pub(super) fn wire_key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if text.contains('\\') {
+        return text.replace('\\', "/");
+    }
+    text.into_owned()
+}
+
 fn decode(raw: &[u8], custom: bool) -> Result<Receipts> {
     let mut seen = std::collections::HashSet::new();
     let mut records = Vec::new();
     for (text, stamp) in serde_json::from_slice::<Vec<(String, Stamp)>>(raw)? {
         ensure!(portable_path(&text), "版本记录路径无效");
-        // Normalize wire separators before computing Windows comparison keys.
         let path: PathBuf = text.split('/').collect();
         if custom {
             let saved = legacy::native(&path, stamp.clone()).context("跨端版本路径无效")?;
             ensure!(
                 saved.style != Style::Replace
                     && stamp.verified_receipt()
-                    && seen.insert(names::key(&path)),
+                    && seen.insert(wire_key(&path)),
                 "跨端保留记录含重复或无效版本"
             );
             records.push((path, stamp));
             continue;
         }
-        let saved = server::decode(&path, &stamp).context("远程保留记录含无效版本")?;
+        let (saved, label) =
+            server::decode_with_label(&path, &stamp).context("远程保留记录含无效版本")?;
         ensure!(
             saved.style != Style::Replace
                 && stamp.verified_receipt()
-                && seen.insert(names::key(&path))
-                && server::remote_archive(
-                    &saved.rel,
-                    saved.style,
-                    &saved.time.format("%Y-%m-%d %H%M%S").to_string()
-                )? == path,
+                && seen.insert(wire_key(&path))
+                && server::remote_archive(&saved.rel, saved.style, &label)? == path,
             "远程保留记录含重复或无效版本"
         );
         records.push((path, stamp));
@@ -178,10 +185,10 @@ impl<'a> Catalog<'a> {
         let (mut catalog, others) = Self::open(vault, path, p)?;
         let mut known = HashMap::new();
         for (index, saved) in all.iter().enumerate() {
-            known.insert(names::key(&saved.archived()?), index);
+            known.insert(wire_key(&saved.archived()?), index);
         }
         for (path, stamp) in others {
-            if let Some(&index) = known.get(&names::key(&path)) {
+            if let Some(&index) = known.get(&wire_key(&path)) {
                 ensure!(
                     all[index].file.same_receipt(&stamp),
                     "本机和共享版本{}不一致：{}",
@@ -305,6 +312,25 @@ fn retention_rejects_escapes_duplicates_and_unverified_files() {
     stamp.hash = Some(transfer::digest(b"a"));
     assert!(decode(&records(&[path], &stamp)).is_ok());
     assert!(decode(&records(&[path, path], &stamp)).is_err());
+    // Distinct case-variant archive paths in the same second must not collide.
+    let upper = ".shadowfilesync/versions/2025-04-01 020304/Readme.txt";
+    let lower = ".shadowfilesync/versions/2025-04-01 020304/readme.txt";
+    assert_eq!(decode(&records(&[upper, lower], &stamp)).unwrap().len(), 2);
+    assert_eq!(
+        self::decode(
+            &records(
+                &[
+                    "20250401-020304-000000000-42/Readme.txt",
+                    "20250401-020304-000000000-42/readme.txt",
+                ],
+                &stamp
+            ),
+            true
+        )
+        .unwrap()
+        .len(),
+        2
+    );
     for bad in [
         "../test",
         "latest/file",

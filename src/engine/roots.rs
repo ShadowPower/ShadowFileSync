@@ -75,19 +75,52 @@ impl Anchor {
         ))
     }
     // A mapped share or second mount may have an unrelated spelling.
-    // If both existing ancestors are the same object, compare the missing
-    // suffixes. Independent siblings can share an ancestor and its lock.
+    // If both existing ancestors are the same object, or one existing
+    // directory is an ancestor of the other through an alternate mount,
+    // compare the relative suffixes. Independent siblings can share an
+    // ancestor and its lock.
     pub(super) fn alias_overlap(&self, root: &Path, other: &Self, peer: &Path) -> bool {
-        if self.existing != other.existing && self.same_directory(other) {
-            return match (
-                root.strip_prefix(self.path()),
-                peer.strip_prefix(other.path()),
-            ) {
-                (Ok(left), Ok(right)) => component_overlap(left, right),
-                _ => true,
-            };
+        if self.identity.is_some() && other.identity.is_some() {
+            if self.existing != other.existing && self.same_directory(other) {
+                return match (
+                    root.strip_prefix(self.path()),
+                    peer.strip_prefix(other.path()),
+                ) {
+                    (Ok(left), Ok(right)) => component_overlap(left, right),
+                    _ => true,
+                };
+            }
+            for anc in other.existing.ancestors().skip(1) {
+                if anc != self.existing && self.same_path(anc) {
+                    return match (root.strip_prefix(self.path()), peer.strip_prefix(anc)) {
+                        (Ok(left), Ok(right)) => component_overlap(left, right),
+                        _ => true,
+                    };
+                }
+            }
+            for anc in self.existing.ancestors().skip(1) {
+                if anc != other.existing && other.same_path(anc) {
+                    return match (root.strip_prefix(anc), peer.strip_prefix(other.path())) {
+                        (Ok(left), Ok(right)) => component_overlap(left, right),
+                        _ => true,
+                    };
+                }
+            }
         }
         matches!((&self.drive, &other.drive), (Some(a),Some(b)) if a.overlaps(b))
+    }
+    fn same_path(&self, path: &Path) -> bool {
+        let Some(identity) = &self.identity else {
+            return false;
+        };
+        let Ok(handle) = same_file::Handle::from_path(path) else {
+            return false;
+        };
+        #[cfg(windows)]
+        if let (Some(left), Some(right)) = (self.wide, file_id::wide(handle.as_file())) {
+            return left == right;
+        }
+        handle == **identity
     }
     pub(super) fn same_drive_base(&self, other: &Self) -> bool {
         match (&self.drive, &other.drive) {
@@ -406,4 +439,21 @@ fn aliases_of_existing_ancestors_compare_their_missing_suffixes() {
         second.wide = Some((volume, id));
         assert!(!first.alias_overlap(&real, &second, second.path()));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn aliases_detect_subdirectory_under_second_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().canonicalize().unwrap().join("data");
+    let sub = real.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let alias = tmp.path().canonicalize().unwrap().join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let alias_sub = alias.join("sub");
+    let first = Anchor::local(real.clone()).unwrap();
+    let second = Anchor::local(alias_sub.clone()).unwrap();
+    assert!(first.alias_overlap(&real, &second, &alias_sub));
+    assert!(second.alias_overlap(&alias_sub, &first, &real));
+    assert!(!first.alias_overlap(&real.join("other"), &second, &alias_sub));
 }

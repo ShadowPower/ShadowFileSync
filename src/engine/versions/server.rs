@@ -26,22 +26,33 @@ pub(in crate::engine) fn remote_archive(rel: &Path, style: Style, stamp: &str) -
     })
 }
 
-pub(super) fn decode(path: &Path, stamp: &Stamp) -> Option<Saved> {
+pub(super) fn decode_with_label(path: &Path, stamp: &Stamp) -> Option<(Saved, String)> {
     let path = path.strip_prefix(BASE).ok()?;
     let first = path.components().next()?.as_os_str().to_str()?;
     let tail: PathBuf = path.components().skip(1).collect();
-    let (rel, time, style) = if !tail.as_os_str().is_empty() && first == "latest" {
+    let (rel, time, style, label) = if !tail.as_os_str().is_empty() && first == "latest" {
         (
             tail,
             DateTime::<Local>::from(stamp.modified),
             Style::Replace,
+            String::new(),
         )
-    } else if let Some(at) = legacy::timestamp(first) {
-        (tail, at, Style::Folder)
+    } else if let Some((date, at)) = legacy::timestamp_parts(first) {
+        (
+            tail,
+            at,
+            Style::Folder,
+            date.format("%Y-%m-%d %H%M%S").to_string(),
+        )
     } else {
         let path = path.strip_prefix(FILES).unwrap_or(path);
-        let (name, time) = legacy::stamped_name(path.file_name()?.to_str()?)?;
-        (path.with_file_name(name), time, Style::File)
+        let (name, date, time) = legacy::stamped_name_parts(path.file_name()?.to_str()?)?;
+        (
+            path.with_file_name(name),
+            time,
+            Style::File,
+            date.format("%Y-%m-%d %H%M%S").to_string(),
+        )
     };
     if rel.as_os_str().is_empty()
         || !rel
@@ -57,15 +68,22 @@ pub(super) fn decode(path: &Path, stamp: &Stamp) -> Option<Saved> {
     {
         return None;
     }
-    Some(Saved {
-        metadata: Default::default(),
-        linked_parent: None,
-        rel,
-        time,
-        style,
-        file: stamp.clone(),
-        pid: 0,
-    })
+    Some((
+        Saved {
+            metadata: Default::default(),
+            linked_parent: None,
+            rel,
+            time,
+            style,
+            file: stamp.clone(),
+            pid: 0,
+        },
+        label,
+    ))
+}
+
+pub(super) fn decode(path: &Path, stamp: &Stamp) -> Option<Saved> {
+    decode_with_label(path, stamp).map(|(saved, _)| saved)
 }
 
 pub(super) fn list(
@@ -177,8 +195,11 @@ impl remote::Remote {
             Vec::new()
         };
         if !added.is_empty() {
-            let paths: std::collections::HashSet<_> = added.iter().map(|(path, _)| path).collect();
-            receipts.retain(|(path, _)| !paths.contains(path));
+            let paths: std::collections::HashSet<_> = added
+                .iter()
+                .map(|(path, _)| shared::wire_key(path))
+                .collect();
+            receipts.retain(|(path, _)| !paths.contains(&shared::wire_key(path)));
             receipts.extend(added);
             // Preserve committed receipts before any fallible network read.
             write_json(&file, &receipts)?;
@@ -190,10 +211,10 @@ impl remote::Remote {
             let (catalog, others) = shared::Catalog::load(self, p)?;
             let seen = others
                 .iter()
-                .map(|(path, stamp)| (names::key(path), stamp))
+                .map(|(path, stamp)| (shared::wire_key(path), stamp))
                 .collect::<HashMap<_, _>>();
             for (path, stamp) in &receipts {
-                if let Some(other) = seen.get(&names::key(path)) {
+                if let Some(other) = seen.get(&shared::wire_key(path)) {
                     ensure!(
                         stamp.same_receipt(other),
                         "本机和共享版本{}不一致：{}",
@@ -206,7 +227,7 @@ impl remote::Remote {
                     );
                 }
             }
-            receipts.retain(|(path, _)| !seen.contains_key(&names::key(path)));
+            receipts.retain(|(path, _)| !seen.contains_key(&shared::wire_key(path)));
             receipts.extend(others);
             Some(catalog)
         } else {

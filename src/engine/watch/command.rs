@@ -7,6 +7,8 @@ use super::*;
 fn event_variables(script: &str) -> String {
     let mut out = String::with_capacity(script.len());
     let mut quote = None;
+    let mut paren_depth: usize = 0;
+    let mut stack: Vec<(Option<char>, usize)> = Vec::new();
     let mut in_comment = false;
     let mut word_start = true;
     let mut chars = script.char_indices().peekable();
@@ -31,6 +33,31 @@ fn event_variables(script: &str) -> String {
                 out.push(next);
             }
             continue;
+        }
+        // `$(...)` opens a fresh quoting context even inside double quotes.
+        if c == '$' && quote != Some('\'') && chars.peek().is_some_and(|&(_, next)| next == '(') {
+            chars.next();
+            out.push_str("$(");
+            stack.push((quote, paren_depth));
+            quote = None;
+            paren_depth = 0;
+            word_start = true;
+            continue;
+        }
+        if quote.is_none() && !stack.is_empty() {
+            if c == '(' {
+                paren_depth += 1;
+            } else if c == ')' {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else if let Some((outer_quote, outer_depth)) = stack.pop() {
+                    quote = outer_quote;
+                    paren_depth = outer_depth;
+                    word_start = false;
+                    out.push(c);
+                    continue;
+                }
+            }
         }
         if matches!(c, '\'' | '"') {
             if quote == Some(c) {
@@ -168,4 +195,32 @@ fn event_names_are_opaque_across_shell_quoting_styles() {
     let rows: Vec<_> = text.lines().collect();
     assert_eq!(&rows[..4], [path, path, path, "Update"]);
     assert!(rows[4].parse::<u16>().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn command_substitution_inside_double_quotes_quotes_event_variables() {
+    assert_eq!(
+        event_variables(
+            r#"printf '%s\n' "$(basename %change_path%)" "$(basename "%change_path%")" "$(basename %change_path%) %change_action%""#
+        ),
+        r#"printf '%s\n' "$(basename "${change_path}")" "$(basename "${change_path}")" "$(basename "${change_path}") ${change_action}""#
+    );
+    let path = "/tmp/my dir/file * with $HOME spaces.txt";
+    let output = prepare(r#"printf '%s\n' "$(basename %change_path%)" "$(printf '%s' "$(basename %change_path%)") %change_action%""#)
+        .unwrap()
+        .env("change_path", path)
+        .env("change_action", "Create")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = text.lines().collect();
+    assert_eq!(
+        rows,
+        [
+            "file * with $HOME spaces.txt",
+            "file * with $HOME spaces.txt Create",
+        ]
+    );
 }
