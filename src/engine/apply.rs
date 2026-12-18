@@ -756,10 +756,12 @@ impl Plan {
         );
         self.register_errors(p);
         p.set_phase(Phase::Preflight);
-        for state in &self.pairs {
-            for side in 0..2 {
-                if state.exists(side) && state.server(side).is_none() {
-                    dir_lock::available(&state.roots[side], p)?;
+        if self.job.lock_directories {
+            for state in &self.pairs {
+                for side in 0..2 {
+                    if state.exists(side) && state.server(side).is_none() {
+                        dir_lock::available(&state.roots[side], p)?;
+                    }
                 }
             }
         }
@@ -1025,7 +1027,7 @@ impl Plan {
             remaining = actions
                 .iter()
                 .copied()
-                .filter(|r| !p.skipped_copy(r))
+                .filter(|r| !self.skipped_copy(p, r))
                 .collect::<Vec<_>>();
             remaining.as_slice()
         } else {
@@ -1048,7 +1050,7 @@ impl Plan {
             ready = visible
                 .iter()
                 .copied()
-                .filter(|r| !p.skipped_copy(r) && r.independent_copy())
+                .filter(|r| !self.skipped_copy(p, r) && r.independent_copy())
                 .collect::<Vec<_>>();
             ready.as_slice()
         } else {
@@ -1140,6 +1142,14 @@ impl Plan {
                         .map(|r| names::key(&r.rel)),
                 )
                 .collect();
+            let hidden_parents: std::collections::HashSet<String> = self
+                .excluded
+                .iter()
+                .filter(|e| e.pair == i)
+                .flat_map(|e| e.path.ancestors().skip(1))
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(names::key)
+                .collect();
             if !hidden.is_empty() {
                 let next = &mut next[i];
                 for (source, dest) in [
@@ -1147,17 +1157,21 @@ impl Plan {
                     (&state.deferred, &mut next.deferred),
                 ] {
                     for (name, old) in source {
-                        if Path::new(&names::key(name))
+                        let key = names::key(name);
+                        if Path::new(&key)
                             .ancestors()
                             .any(|path| hidden.contains(path.to_str().unwrap()))
+                            || (old[0].dir && old[1].dir && hidden_parents.contains(&key))
                         {
                             dest.insert(name.clone(), old.clone());
                         }
                     }
                 }
-                // A Docker exception can expose a file below a hidden parent.
-                // Give visible rows the normal history handling below, including
-                // retiring deleted files and moving deferred entries to synced.
+                // A Docker exception can expose a file below a hidden parent,
+                // and an unaffected directory above an excluded descendant stays
+                // visible in `self.rows`. Give visible rows the normal history
+                // handling below, including retiring deleted files and moving
+                // deferred entries to synced.
                 if !next.synced.is_empty() || !next.deferred.is_empty() {
                     let start = self.rows.partition_point(|r| r.pair < i);
                     for row in self.rows[start..].iter().take_while(|r| r.pair == i) {
@@ -1177,6 +1191,7 @@ impl Plan {
                     .insert(r.rel.clone(), r.sides.clone().map(Option::unwrap));
             } else if !success
                 || self.limited
+                || r.omitted
                 || r.diff != Diff::Moved
                 || r.old_name() == r.path(0)
                 || r.old_name() == r.path(1)
@@ -1310,7 +1325,7 @@ impl Plan {
                     p.check()?;
                     root.verify_local()?;
                     root.verify_drive(p)?;
-                    if root.server.is_none() {
+                    if root.server.is_none() && self.job.lock_directories {
                         writers.verify_root(&state.roots[side])?;
                     }
                     // FTP MLST can return 550 for an inaccessible root as
@@ -1584,7 +1599,9 @@ impl Plan {
                     }
                 } else {
                     anchor.verify_local()?;
-                    writers.verify_root(&state.roots[side])?;
+                    if self.job.lock_directories {
+                        writers.verify_root(&state.roots[side])?;
+                    }
                 }
             }
             if let Some(server) = state.server(t) {
@@ -1735,7 +1752,7 @@ impl Plan {
                 anchor.verify_drive(p)?;
                 if let Some(server) = &anchor.server {
                     server.check_root(p)?;
-                } else {
+                } else if self.job.lock_directories {
                     writers.verify_root(&state.roots[side])?;
                 }
             }
@@ -2241,6 +2258,145 @@ mod tests {
         assert_eq!(
             rewrite_renamed_path(Path::new("other/file.txt"), &renamed),
             PathBuf::from("other/file.txt")
+        );
+    }
+
+    #[test]
+    fn deleted_directory_with_excluded_descendant_keeps_two_way_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::create_dir_all(left.join("work")).unwrap();
+        fs::write(left.join("work/keep.txt"), "keep").unwrap();
+        fs::create_dir_all(right.join("work")).unwrap();
+        fs::write(right.join("work/cache.tmp"), "temp").unwrap();
+
+        let mut job = Job::default();
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.filters.exclude = "*.tmp".into();
+
+        let p = Progress::default();
+        compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+        assert!(right.join("work/keep.txt").exists());
+
+        fs::remove_dir_all(left.join("work")).unwrap();
+        let first = compare(job.clone(), &data, &p).unwrap();
+        assert!(first.rows.iter().all(|r| r.rel != Path::new("work")));
+        first.apply(&p).unwrap();
+        assert!(!right.join("work/keep.txt").exists());
+        assert!(right.join("work/cache.tmp").exists());
+
+        let second = compare(job.clone(), &data, &p).unwrap();
+        assert!(second.rows.iter().all(|r| r.rel != Path::new("work")));
+        second.apply(&p).unwrap();
+        assert!(!left.join("work").exists());
+
+        fs::remove_file(right.join("work/cache.tmp")).unwrap();
+        let third = compare(job, &data, &p).unwrap();
+        let dir = third
+            .rows
+            .iter()
+            .find(|r| r.rel == Path::new("work"))
+            .unwrap();
+        assert_eq!(dir.action, Action::DeleteRight);
+        third.apply(&p).unwrap();
+        assert!(!right.join("work").exists());
+    }
+
+    #[test]
+    fn omitted_dual_rename_preserves_history_baseline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("orig.txt"), "same-bytes").unwrap();
+        fs::write(left.join("other.txt"), "v1").unwrap();
+
+        let mut job = Job::default();
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.detect_moves = true;
+
+        let p = Progress::default();
+        compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+
+        fs::rename(left.join("orig.txt"), left.join("left-name.txt")).unwrap();
+        fs::rename(right.join("orig.txt"), right.join("right-name.txt")).unwrap();
+        fs::write(left.join("other.txt"), "v2-updated").unwrap();
+
+        let mut plan = compare(job.clone(), &data, &p).unwrap();
+        let moved_id = plan
+            .rows
+            .iter()
+            .position(|r| r.diff == Diff::Moved)
+            .expect("expected dual-rename moved row");
+        assert_eq!(plan.rows[moved_id].action, Action::Conflict);
+        let exclude = std::collections::HashSet::from([moved_id]);
+        plan.filter_selection(&exclude, Selection::Exclude);
+        assert!(plan.rows[moved_id].omitted);
+        assert!(!plan.limited);
+        plan.apply(&p).unwrap();
+        assert_eq!(
+            fs::read_to_string(right.join("other.txt")).unwrap(),
+            "v2-updated"
+        );
+
+        let next = compare(job, &data, &p).unwrap();
+        let moved = next
+            .rows
+            .iter()
+            .find(|r| r.diff == Diff::Moved)
+            .expect("omitted dual-rename baseline should remain in history");
+        assert_eq!(moved.action, Action::Conflict);
+    }
+
+    #[test]
+    fn lock_directories_false_ignores_foreign_lock_markers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("a.txt"), "one").unwrap();
+        fs::write(right.join("stale.txt"), "bye").unwrap();
+        fs::write(left.join("sync.ffs_lock"), b"foreign-left").unwrap();
+        fs::write(right.join("sync.ffs_lock"), b"foreign-right").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            lock_directories: false,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        compare(job, &data, &p).unwrap().apply(&p).unwrap();
+        assert_eq!(fs::read_to_string(right.join("a.txt")).unwrap(), "one");
+        assert!(!right.join("stale.txt").exists());
+        assert_eq!(
+            fs::read(left.join("sync.ffs_lock")).unwrap(),
+            b"foreign-left"
+        );
+        assert_eq!(
+            fs::read(right.join("sync.ffs_lock")).unwrap(),
+            b"foreign-right"
         );
     }
 }

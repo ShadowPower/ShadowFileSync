@@ -870,4 +870,32 @@ mod tests {
         let parsed = super::super::parse(&xml, "batch-test").unwrap();
         assert_eq!(parsed.batch, job.batch);
     }
+
+    #[test]
+    fn disjoint_size_bounds_round_trip_as_empty_filter() {
+        let mut job = Job::default();
+        job.protection.deletion = Deletion::Recycle;
+        let pair = &mut job.pairs[0];
+        pair.left = "A".into();
+        pair.right = "B".into();
+        pair.local.masks = Some(Masks {
+            include: "*.txt".into(),
+            min: Some(1000),
+            ..Default::default()
+        });
+        pair.local.extra_masks = vec![Masks {
+            include: "*".into(),
+            max: Some(500),
+            ..Default::default()
+        }];
+        let xml = document(&job, true).unwrap();
+        let parsed = super::super::parse(&xml, "disjoint-size").unwrap();
+        let mask = parsed.pairs[0].local.masks.as_ref().unwrap();
+        assert_eq!(mask.include, "*");
+        assert_eq!(mask.exclude, "*");
+        assert_eq!((mask.min, mask.max), (None, None));
+        let exclude = crate::model::mask::Expressions::compile(&mask.exclude).unwrap();
+        assert!(exclude.matches("REPORT.TXT", false));
+        assert!(exclude.matches("SUB", true));
+    }
 }

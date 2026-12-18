@@ -5,6 +5,7 @@
 //! upload/download with cooperative cancellation and single-pass XXH3 hashing.
 use super::*;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 
 // Container types (ISO 15740 Table 2)
@@ -98,6 +99,7 @@ pub(super) struct Session {
     tx_id: u32,
     session_open: bool,
     timeout_ms: u32,
+    rx_extra: VecDeque<u8>,
 }
 
 impl Drop for Session {
@@ -108,6 +110,22 @@ impl Drop for Session {
     }
 }
 
+fn looks_like_response(pkt: &[u8], expected_tx: u32) -> bool {
+    if pkt.len() < HEADER_LEN {
+        return false;
+    }
+    let len = u32::from_le_bytes(pkt[0..4].try_into().unwrap()) as usize;
+    let ctype = u16::from_le_bytes(pkt[4..6].try_into().unwrap());
+    let code = u16::from_le_bytes(pkt[6..8].try_into().unwrap());
+    let tx_id = u32::from_le_bytes(pkt[8..12].try_into().unwrap());
+    ctype == CONTAINER_RESPONSE
+        && (0x2000..=0x2FFF).contains(&code)
+        && (tx_id == expected_tx || expected_tx == 0)
+        && (HEADER_LEN..=HEADER_LEN + 5 * 4).contains(&len)
+        && (len - HEADER_LEN).is_multiple_of(4)
+        && pkt.len() == len
+}
+
 impl Session {
     pub fn open(usb: Box<dyn UsbBulk>) -> Result<Self> {
         let mut s = Self {
@@ -115,6 +133,7 @@ impl Session {
             tx_id: 0,
             session_open: false,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            rx_extra: VecDeque::new(),
         };
         let resp = s.command_only_raw(OP_OPEN_SESSION, &[1], 0)?;
         if resp.code == RESP_SESSION_ALREADY_OPEN {
@@ -144,6 +163,7 @@ impl Session {
             tx_id: 1,
             session_open: false,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            rx_extra: VecDeque::new(),
         }
     }
 
@@ -218,12 +238,37 @@ impl Session {
         Ok(())
     }
 
+    fn stash_rx_front(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if self.rx_extra.is_empty() {
+            self.rx_extra.extend(bytes);
+        } else {
+            self.rx_extra.reserve(bytes.len());
+            for &b in bytes.iter().rev() {
+                self.rx_extra.push_front(b);
+            }
+        }
+    }
+
+    fn read_usb_or_extra(&mut self, dst: &mut [u8]) -> Result<usize> {
+        if !self.rx_extra.is_empty() {
+            let take = dst.len().min(self.rx_extra.len());
+            for slot in &mut dst[..take] {
+                *slot = self.rx_extra.pop_front().unwrap();
+            }
+            return Ok(take);
+        }
+        self.usb.bulk_read(dst, self.timeout_ms)
+    }
+
     fn read_container_packet(&mut self) -> Result<(u32, u16, u16, u32, Vec<u8>)> {
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut got = 0usize;
         let mut skipped_zlp = false;
         while got < HEADER_LEN {
-            let n = self.usb.bulk_read(&mut buf[got..], self.timeout_ms)?;
+            let n = self.read_usb_or_extra(&mut buf[got..])?;
             if n == 0 && got == 0 && !skipped_zlp {
                 // Consume a trailing ZLP left by a previous exact-MPS Data container.
                 skipped_zlp = true;
@@ -246,16 +291,29 @@ impl Session {
         total_len: u32,
         mut payload: Vec<u8>,
         max_bytes: usize,
+        expected_tx: u32,
     ) -> Result<Vec<u8>> {
         if total_len == u32::MAX {
-            // Streaming container: a Bulk IN URB completes early on short packet or ZLP,
-            // so only continue reading when the previous read filled the entire CHUNK_SIZE.
+            // Streaming container: ends only on a USB short packet (n == 0 or
+            // not a multiple of max packet size) once payload data has started.
+            // Split-header responders send the 12-byte header as its own transfer
+            // before any payload, so `payload.is_empty()` must still read ahead.
+            let mps = self.usb.max_packet_size().max(64);
             let first_len = HEADER_LEN + payload.len();
-            if first_len == CHUNK_SIZE {
+            if !payload.is_empty() && looks_like_response(&payload, expected_tx) {
+                self.stash_rx_front(&payload);
+                payload.clear();
+                return Ok(payload);
+            }
+            if payload.is_empty() || first_len.is_multiple_of(mps) {
                 let mut chunk = vec![0u8; CHUNK_SIZE];
                 loop {
-                    let n = self.usb.bulk_read(&mut chunk, self.timeout_ms)?;
+                    let n = self.read_usb_or_extra(&mut chunk)?;
                     if n == 0 {
+                        break;
+                    }
+                    if payload.is_empty() && looks_like_response(&chunk[..n], expected_tx) {
+                        self.stash_rx_front(&chunk[..n]);
                         break;
                     }
                     ensure!(
@@ -263,7 +321,7 @@ impl Session {
                         "MTP 响应数据包超过上限（{max_bytes} 字节）"
                     );
                     payload.extend_from_slice(&chunk[..n]);
-                    if n < CHUNK_SIZE {
+                    if !n.is_multiple_of(mps) {
                         break;
                     }
                 }
@@ -275,7 +333,10 @@ impl Session {
             want <= max_bytes,
             "MTP 响应数据包超过上限（{max_bytes} 字节）"
         );
-        if payload.len() > want {
+        if payload.len() >= want {
+            if payload.len() > want {
+                self.stash_rx_front(&payload[want..]);
+            }
             payload.truncate(want);
             return Ok(payload);
         }
@@ -283,20 +344,26 @@ impl Session {
         let mut chunk = vec![0u8; CHUNK_SIZE];
         while payload.len() < want {
             let rem = want - payload.len();
-            let ask = rem.min(chunk.len());
-            let n = self.usb.bulk_read(&mut chunk[..ask], self.timeout_ms)?;
+            let n = if !self.rx_extra.is_empty() {
+                let ask = rem.min(chunk.len());
+                self.read_usb_or_extra(&mut chunk[..ask])?
+            } else {
+                self.usb.bulk_read(&mut chunk, self.timeout_ms)?
+            };
             ensure!(n > 0, "MTP 数据包传输中断");
-            payload.extend_from_slice(&chunk[..n]);
+            let take = n.min(rem);
+            payload.extend_from_slice(&chunk[..take]);
+            if n > take {
+                self.stash_rx_front(&chunk[take..n]);
+            }
         }
-        // Consume ZLP if exact multiple of max packet size? Most responders either
-        // send exact length or ZLP; reading next container handles any empty packet.
         Ok(payload)
     }
 
     fn read_response(&mut self, expected_tx: u32) -> Result<Response> {
         let (total_len, ctype, code, tx_id, first) = self.read_container_packet()?;
         if ctype == CONTAINER_RESPONSE {
-            let payload = self.finish_container(total_len, first, 4096)?;
+            let payload = self.finish_container(total_len, first, 4096, tx_id)?;
             ensure!(
                 tx_id == expected_tx || expected_tx == 0,
                 "MTP 事务编号不匹配（期望 {expected_tx}，收到 {tx_id}）"
@@ -333,7 +400,7 @@ impl Session {
         self.send_command(opcode, params, tx)?;
         let (total_len, ctype, code, rx_tx, first) = self.read_container_packet()?;
         if ctype == CONTAINER_RESPONSE {
-            let _ = self.finish_container(total_len, first, 4096)?;
+            let _ = self.finish_container(total_len, first, 4096, rx_tx)?;
             bail!("MTP 操作 0x{opcode:04x} 失败：{}", response_name(code));
         }
         ensure!(
@@ -341,7 +408,7 @@ impl Session {
             "期望 MTP Data 容器，收到类型 0x{ctype:04x}"
         );
         ensure!(rx_tx == tx, "MTP 数据事务编号不匹配");
-        let data = self.finish_container(total_len, first, 64 * 1024 * 1024)?;
+        let data = self.finish_container(total_len, first, 64 * 1024 * 1024, tx)?;
         let resp = self.read_response(tx)?;
         ensure!(
             resp.code == RESP_OK,
@@ -479,6 +546,7 @@ impl Session {
     pub fn get_object_to_writer(
         &mut self,
         handle: u32,
+        expected_size: Option<u64>,
         dst: &mut dyn Write,
         cancel: &AtomicBool,
     ) -> Result<u64> {
@@ -486,49 +554,80 @@ impl Session {
         self.send_command(OP_GET_OBJECT, &[handle], tx)?;
         let (total_len, ctype, code, rx_tx, first) = self.read_container_packet()?;
         if ctype == CONTAINER_RESPONSE {
-            let _ = self.finish_container(total_len, first, 4096)?;
+            let _ = self.finish_container(total_len, first, 4096, rx_tx)?;
             bail!("读取 MTP 文件失败：{}", response_name(code));
         }
         ensure!(ctype == CONTAINER_DATA && rx_tx == tx, "MTP 文件数据头无效");
         let mut written = 0u64;
-        if total_len == u32::MAX {
-            let first_len = HEADER_LEN + first.len();
-            dst.write_all(&first)?;
-            written += first.len() as u64;
-            if first_len == CHUNK_SIZE {
-                let mut chunk = vec![0u8; CHUNK_SIZE];
-                loop {
-                    if cancel.load(Relaxed) {
-                        self.usb.clear_halt();
-                        bail!("操作已取消");
-                    }
-                    let n = self.usb.bulk_read(&mut chunk, self.timeout_ms)?;
-                    if n == 0 {
-                        break;
-                    }
-                    dst.write_all(&chunk[..n])?;
-                    written += n as u64;
-                    if n < CHUNK_SIZE {
-                        break;
-                    }
-                }
-            }
+        let known_want = if total_len == u32::MAX {
+            expected_size.filter(|&w| w > 0)
         } else {
-            let want = (total_len as u64).saturating_sub(HEADER_LEN as u64);
+            Some((total_len as u64).saturating_sub(HEADER_LEN as u64))
+        };
+        if let Some(want) = known_want {
             let initial = (first.len() as u64).min(want) as usize;
-            dst.write_all(&first[..initial])?;
-            written += initial as u64;
+            if initial > 0 {
+                dst.write_all(&first[..initial])?;
+                written += initial as u64;
+            }
+            if first.len() > initial {
+                self.stash_rx_front(&first[initial..]);
+            }
             let mut chunk = vec![0u8; CHUNK_SIZE];
             while written < want {
                 if cancel.load(Relaxed) {
+                    self.rx_extra.clear();
                     self.usb.clear_halt();
                     bail!("操作已取消");
                 }
-                let ask = (want - written).min(chunk.len() as u64) as usize;
-                let n = self.usb.bulk_read(&mut chunk[..ask], self.timeout_ms)?;
+                let rem = want - written;
+                let n = if !self.rx_extra.is_empty() {
+                    let ask = rem.min(chunk.len() as u64) as usize;
+                    self.read_usb_or_extra(&mut chunk[..ask])?
+                } else {
+                    self.usb.bulk_read(&mut chunk, self.timeout_ms)?
+                };
                 ensure!(n > 0, "MTP 文件下载中断");
-                dst.write_all(&chunk[..n])?;
-                written += n as u64;
+                let take = rem.min(n as u64) as usize;
+                dst.write_all(&chunk[..take])?;
+                written += take as u64;
+                if n > take {
+                    self.stash_rx_front(&chunk[take..n]);
+                }
+            }
+        } else {
+            let mps = self.usb.max_packet_size().max(64);
+            let first_len = HEADER_LEN + first.len();
+            if !first.is_empty() && looks_like_response(&first, tx) {
+                self.stash_rx_front(&first);
+            } else {
+                if !first.is_empty() {
+                    dst.write_all(&first)?;
+                    written += first.len() as u64;
+                }
+                if first.is_empty() || first_len.is_multiple_of(mps) {
+                    let mut chunk = vec![0u8; CHUNK_SIZE];
+                    loop {
+                        if cancel.load(Relaxed) {
+                            self.rx_extra.clear();
+                            self.usb.clear_halt();
+                            bail!("操作已取消");
+                        }
+                        let n = self.read_usb_or_extra(&mut chunk)?;
+                        if n == 0 {
+                            break;
+                        }
+                        if written == 0 && looks_like_response(&chunk[..n], tx) {
+                            self.stash_rx_front(&chunk[..n]);
+                            break;
+                        }
+                        dst.write_all(&chunk[..n])?;
+                        written += n as u64;
+                        if !n.is_multiple_of(mps) {
+                            break;
+                        }
+                    }
+                }
             }
         }
         let resp = self.read_response(tx)?;
@@ -582,6 +681,7 @@ impl Session {
         // Fill the first packet with header + initial file bytes
         while first_fill < buf.len() && sent < size {
             if cancel.load(Relaxed) {
+                self.rx_extra.clear();
                 self.usb.clear_halt();
                 bail!("操作已取消");
             }
@@ -602,6 +702,7 @@ impl Session {
             let mut filled = 0usize;
             while filled < want {
                 if cancel.load(Relaxed) {
+                    self.rx_extra.clear();
                     self.usb.clear_halt();
                     bail!("操作已取消");
                 }
@@ -620,6 +721,7 @@ impl Session {
             self.write_all_usb(&buf[..filled])?;
         }
         if sent < size {
+            self.rx_extra.clear();
             self.usb.clear_halt();
             bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
         }
@@ -873,7 +975,7 @@ fn encode_object_info(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
 
     struct MockObj {
         parent: u32,
@@ -1271,7 +1373,9 @@ mod tests {
         // Stream download
         let mut out = Vec::new();
         let cancel = AtomicBool::new(false);
-        let n = s.get_object_to_writer(11, &mut out, &cancel).unwrap();
+        let n = s
+            .get_object_to_writer(11, Some(19), &mut out, &cancel)
+            .unwrap();
         assert_eq!(n, 19);
         assert_eq!(out, b"hello-mtp-pure-rust");
 
@@ -1300,7 +1404,7 @@ mod tests {
         assert_eq!(s.get_object_info(uploaded).unwrap().filename, "renamed.bin");
         s.move_object(uploaded, st.id, 10).unwrap();
         let mut readback = Vec::new();
-        s.get_object_to_writer(uploaded, &mut readback, &cancel)
+        s.get_object_to_writer(uploaded, Some(payload.len() as u64), &mut readback, &cancel)
             .unwrap();
         assert_eq!(readback, payload);
         s.delete_object(uploaded).unwrap();
@@ -1405,8 +1509,176 @@ mod tests {
         drop(recorded);
 
         let mut readback = Vec::new();
-        s.get_object_to_writer(handle, &mut readback, &cancel)
+        s.get_object_to_writer(handle, Some(payload.len() as u64), &mut readback, &cancel)
             .unwrap();
         assert_eq!(readback, payload);
+    }
+
+    #[test]
+    fn coalesced_fixed_length_data_and_response_preserves_trailing_response() {
+        struct RawScriptUsb {
+            mps: usize,
+            rx: VecDeque<Vec<u8>>,
+        }
+        impl UsbBulk for RawScriptUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(mut front) = self.rx.pop_front() else {
+                    return Ok(0);
+                };
+                let take = buf.len().min(front.len());
+                buf[..take].copy_from_slice(&front[..take]);
+                if take < front.len() {
+                    self.rx.push_front(front.split_off(take));
+                }
+                Ok(take)
+            }
+            fn max_packet_size(&self) -> usize {
+                self.mps
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let make_pkt = |total_len: u32, ctype: u16, code: u16, tx: u32, body: &[u8]| {
+            let mut pkt = Vec::with_capacity(HEADER_LEN + body.len());
+            pkt.extend_from_slice(&total_len.to_le_bytes());
+            pkt.extend_from_slice(&ctype.to_le_bytes());
+            pkt.extend_from_slice(&code.to_le_bytes());
+            pkt.extend_from_slice(&tx.to_le_bytes());
+            pkt.extend_from_slice(body);
+            pkt
+        };
+
+        // 1. Fixed-length exact-MPS (512B = 12 header + 500 payload) Data + 12B Response
+        //    coalesced into a SINGLE bulk_read (no ZLP), for get_object_to_writer (tx=2).
+        let file_payload: Vec<u8> = (0..500).map(|i| (i % 251) as u8).collect();
+        let mut coalesced_file = make_pkt(512, CONTAINER_DATA, OP_GET_OBJECT, 2, &file_payload);
+        coalesced_file.extend_from_slice(&make_pkt(12, CONTAINER_RESPONSE, RESP_OK, 2, &[]));
+
+        // 2. Fixed-length exact-MPS Data + Response coalesced in one bulk_read for
+        //    command_get_data / finish_container (tx=3: get_storage_ids returning 124 u32s = 500B).
+        let mut ids_payload = Vec::with_capacity(500);
+        ids_payload.extend_from_slice(&124u32.to_le_bytes());
+        for i in 0..124u32 {
+            ids_payload.extend_from_slice(&i.to_le_bytes());
+        }
+        assert_eq!(ids_payload.len(), 500);
+        let mut coalesced_meta = make_pkt(512, CONTAINER_DATA, OP_GET_STORAGE_IDS, 3, &ids_payload);
+        coalesced_meta.extend_from_slice(&make_pkt(12, CONTAINER_RESPONSE, RESP_OK, 3, &[]));
+
+        let usb = RawScriptUsb {
+            mps: 512,
+            rx: VecDeque::from([coalesced_file, coalesced_meta]),
+        };
+        let mut session = Session::from_usb_for_test(Box::new(usb));
+        let cancel = AtomicBool::new(false);
+
+        let mut out = Vec::new();
+        let got = session
+            .get_object_to_writer(11, Some(500), &mut out, &cancel)
+            .unwrap();
+        assert_eq!(got, 500);
+        assert_eq!(out, file_payload);
+
+        let ids = session.get_storage_ids().unwrap();
+        assert_eq!(ids.len(), 124);
+        assert_eq!(ids[0], 0);
+        assert_eq!(ids[123], 123);
+    }
+
+    #[test]
+    fn streaming_u32_max_handles_split_header_and_sub_16k_full_mps_reads() {
+        struct RawScriptUsb {
+            mps: usize,
+            rx: VecDeque<Vec<u8>>,
+        }
+        impl UsbBulk for RawScriptUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(mut front) = self.rx.pop_front() else {
+                    return Ok(0);
+                };
+                let take = buf.len().min(front.len());
+                buf[..take].copy_from_slice(&front[..take]);
+                if take < front.len() {
+                    self.rx.push_front(front.split_off(take));
+                }
+                Ok(take)
+            }
+            fn max_packet_size(&self) -> usize {
+                self.mps
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let make_hdr = |total_len: u32, ctype: u16, code: u16, tx: u32| {
+            let mut pkt = Vec::with_capacity(HEADER_LEN);
+            pkt.extend_from_slice(&total_len.to_le_bytes());
+            pkt.extend_from_slice(&ctype.to_le_bytes());
+            pkt.extend_from_slice(&code.to_le_bytes());
+            pkt.extend_from_slice(&tx.to_le_bytes());
+            pkt
+        };
+
+        let chunk1 = vec![0x11u8; 512];
+        let chunk2 = vec![0x22u8; 512];
+        let chunk3 = vec![0x33u8; 512];
+        let tail = vec![0x44u8; 100];
+
+        // Case 1 (tx=2): split 12-byte 0xFFFF_FFFF header + three 512B full-MPS chunks
+        // with known expected_size=1536, followed by ZLP and Response.
+        // Case 2 (tx=3): split 12-byte 0xFFFF_FFFF header + two 512B chunks + 100B short
+        // packet with expected_size=None, followed by Response.
+        // Case 3 (tx=4): split 12-byte 0xFFFF_FFFF header for a 0-byte payload immediately
+        // followed by Response (no ZLP).
+        let rx = VecDeque::from([
+            // tx=2
+            make_hdr(u32::MAX, CONTAINER_DATA, OP_GET_OBJECT, 2),
+            chunk1.clone(),
+            chunk2.clone(),
+            chunk3.clone(),
+            Vec::new(), // ZLP
+            make_hdr(12, CONTAINER_RESPONSE, RESP_OK, 2),
+            // tx=3
+            make_hdr(u32::MAX, CONTAINER_DATA, OP_GET_OBJECT, 3),
+            chunk1.clone(),
+            chunk2.clone(),
+            tail.clone(),
+            make_hdr(12, CONTAINER_RESPONSE, RESP_OK, 3),
+            // tx=4
+            make_hdr(u32::MAX, CONTAINER_DATA, OP_GET_OBJECT, 4),
+            make_hdr(12, CONTAINER_RESPONSE, RESP_OK, 4),
+        ]);
+        let mut session = Session::from_usb_for_test(Box::new(RawScriptUsb { mps: 512, rx }));
+        let cancel = AtomicBool::new(false);
+
+        let mut out1 = Vec::new();
+        let n1 = session
+            .get_object_to_writer(12, Some(1536), &mut out1, &cancel)
+            .unwrap();
+        assert_eq!(n1, 1536);
+        assert_eq!(&out1[0..512], &chunk1[..]);
+        assert_eq!(&out1[512..1024], &chunk2[..]);
+        assert_eq!(&out1[1024..1536], &chunk3[..]);
+
+        let mut out2 = Vec::new();
+        let n2 = session
+            .get_object_to_writer(12, None, &mut out2, &cancel)
+            .unwrap();
+        assert_eq!(n2, 1124);
+        assert_eq!(&out2[0..512], &chunk1[..]);
+        assert_eq!(&out2[512..1024], &chunk2[..]);
+        assert_eq!(&out2[1024..1124], &tail[..]);
+
+        let mut out3 = Vec::new();
+        let n3 = session
+            .get_object_to_writer(12, None, &mut out3, &cancel)
+            .unwrap();
+        assert_eq!(n3, 0);
+        assert!(out3.is_empty());
     }
 }

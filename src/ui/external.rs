@@ -30,6 +30,22 @@ impl Dialog {
         };
         ui.open_dialog("external");
     }
+    pub fn open_with_app(
+        &mut self,
+        ui: &mut Ui<'_>,
+        items: Vec<Item>,
+        sources: Sources,
+        app_idx: usize,
+        apps: &[(String, String)],
+    ) {
+        *self = Self {
+            items,
+            sources,
+            ..Default::default()
+        };
+        self.choose(app_idx + 2, apps);
+        ui.open_dialog("external");
+    }
     fn choose(&mut self, index: usize, apps: &[(String, String)]) {
         self.write_back = false;
         self.selected = index;

@@ -386,10 +386,17 @@ impl Desktop {
                     });
             }
             line(ui);
-            ui.text(if b.legacy {
-                tr("同名文件将自动另存副本，原存档保持不变。")
-            } else {
+            let legacy = b.legacy;
+            let will_recompare = !legacy
+                && self
+                    .job()
+                    .pairs
+                    .iter()
+                    .all(|p| !p.left.trim().is_empty() && !p.right.trim().is_empty());
+            ui.text(if will_recompare {
                 tr("同名文件将自动另存副本，恢复完成后自动重新比较。")
+            } else {
+                tr("同名文件将自动另存副本，原存档保持不变。")
             })
             .muted()
             .text_size(13)
@@ -399,8 +406,14 @@ impl Desktop {
             }
         });
         if let Some(v) = restore {
+            let recompare = !self.history.legacy
+                && self
+                    .job()
+                    .pairs
+                    .iter()
+                    .all(|p| !p.left.trim().is_empty() && !p.right.trim().is_empty());
             ui.close_dialog("versions");
-            self.launch(false, Some(v));
+            self.launch(false, Some((v, recompare)));
         }
     }
 }

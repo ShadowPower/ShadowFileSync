@@ -171,10 +171,31 @@ enum Outcome {
     CommandStopped(Result<()>),
     CommandNotice(Option<String>),
     Compared(Plan, Option<PathBuf>),
+    Restored(Option<PathBuf>),
     RunFinished(RunInfo, Option<PathBuf>),
     Copied(Plan, Result<Totals>, bool),
     Included(Plan, Result<Vec<usize>>),
     Edited(Plan, &'static str, Result<()>),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BgAction {
+    Stay,
+    Focus,
+    Closing,
+}
+fn restore_summary_path(paths: Vec<PathBuf>) -> Option<PathBuf> {
+    if paths.is_empty() {
+        return None;
+    }
+    if paths.len() == 1 {
+        paths.into_iter().next()
+    } else {
+        paths[0]
+            .ancestors()
+            .find(|parent| paths.iter().all(|path| path.starts_with(parent)))
+            .map(Path::to_owned)
+            .or_else(|| Some(paths[0].clone()))
+    }
 }
 struct Work {
     meter: meter::Meter,
@@ -188,6 +209,9 @@ struct Desktop {
     tray: tray::Controller,
     #[cfg(any(windows, target_os = "macos"))]
     indicator: taskbar::Status,
+    #[cfg(windows)]
+    main_hwnd: Option<isize>,
+    bg_ticker: Option<mpsc::Sender<()>>,
     deferred: Option<Result<Outcome>>,
     scale: u16,
     pending_alert: std::sync::Weak<engine::FileIssue>,
@@ -198,10 +222,18 @@ struct Desktop {
     connection: remote::Editor,
     monitor_apply: bool,
     monitor_minimize: bool,
+    monitor_dir_pick: Option<(u64, usize)>,
+    monitor_pick_gen: u64,
     sync_post_action: crate::model::PostSyncPower,
     sync_minimize: bool,
     sync_auto_close: bool,
     power_countdown: Option<(crate::model::PostSyncPower, Instant)>,
+    open_power_countdown: bool,
+    pending_toasts: Vec<(String, bool)>,
+    pending_dir_pick: std::collections::HashMap<&'static str, (usize, usize)>,
+    pending_export_job: Option<Job>,
+    pending_ffs_job: Option<Job>,
+    pending_group_archive_pair: Option<usize>,
     command_watch: monitor::CommandWatch,
     log_filter: logs::LogFilter,
     settings: Settings,
@@ -241,6 +273,29 @@ struct Desktop {
     guide: help::Guide,
 }
 impl Desktop {
+    pub(super) fn clear_settings_transient(&mut self) {
+        self.connection = Default::default();
+        self.smtp_password.clear();
+        self.pending_group_archive_pair = None;
+    }
+
+    pub(super) fn execute_power_action(&mut self, action: crate::model::PostSyncPower) {
+        let label = match action {
+            crate::model::PostSyncPower::Sleep => tr("睡眠"),
+            crate::model::PostSyncPower::Shutdown => tr("关机"),
+            _ => return,
+        };
+        let power = match action {
+            crate::model::PostSyncPower::Sleep => crate::post_actions::Power::Sleep,
+            crate::model::PostSyncPower::Shutdown => crate::post_actions::Power::Shutdown,
+            _ => return,
+        };
+        self.spawn_bg(move || {
+            power.execute_now()?;
+            Ok(tf("已触发系统{0}", &[&label]))
+        });
+    }
+
     pub(super) fn clear_sync_options(&mut self) {
         self.sync_post_action = crate::model::PostSyncPower::None;
         self.sync_minimize = false;
@@ -401,18 +456,29 @@ impl Desktop {
         }
         self.launch(syncing, None);
     }
-    fn launch(&mut self, syncing: bool, restore: Option<Vec<engine::versions::Version>>) {
+    fn launch(&mut self, syncing: bool, restore: Option<(Vec<engine::versions::Version>, bool)>) {
         if self.work.is_some() || !self.has_job() {
             return;
         }
+        let (restore_items, recompare) = match restore {
+            Some((items, recompare)) => (Some(items), recompare),
+            None => (None, true),
+        };
         let post = self.post();
         let job = self.job().clone();
         let data = self.data.clone();
-        let old = self.plan.take().filter(|plan| syncing && plan.job == job);
+        let old = if syncing {
+            self.plan.take().filter(|plan| plan.job == job)
+        } else {
+            if recompare {
+                self.plan = None;
+            }
+            None
+        };
         if syncing && old.is_none() {
             return;
         }
-        self.status = if restore.is_some() {
+        self.status = if restore_items.is_some() {
             tr("正在恢复")
         } else if syncing {
             tr("正在同步")
@@ -422,7 +488,7 @@ impl Desktop {
         .into();
         let progress = Arc::new(Progress::default());
         let p = progress.clone();
-        let (tx, receiver) = mpsc::sync_channel(1);
+        let (tx, receiver) = mpsc::sync_channel(16);
         self.work = Some(Work {
             meter: Default::default(),
             live: false,
@@ -437,24 +503,16 @@ impl Desktop {
                 if let Some(plan) = old {
                     tasks::apply(&plan, &p, false, &tx, &post)?;
                 }
-                let paths = restore
+                let paths = restore_items
                     .map(|v| engine::versions::Version::restore_batch(&v, &data, &p))
                     .transpose()?;
+                if !recompare {
+                    return Ok(Outcome::Restored(paths.and_then(restore_summary_path)));
+                }
                 let mut plan = engine::compare(job, &data, &p)?;
                 let path = paths.and_then(|paths| {
                     plan.protect_recovery(&paths);
-                    if paths.is_empty() {
-                        return None;
-                    }
-                    if paths.len() == 1 {
-                        paths.into_iter().next()
-                    } else {
-                        paths[0]
-                            .ancestors()
-                            .find(|parent| paths.iter().all(|path| path.starts_with(parent)))
-                            .map(Path::to_owned)
-                            .or_else(|| Some(paths[0].clone()))
-                    }
+                    restore_summary_path(paths)
                 });
                 Ok(Outcome::Compared(plan, path))
             })();
@@ -811,6 +869,14 @@ impl Desktop {
                         ),
                     }
                 }
+                Ok(Outcome::Restored(path)) => {
+                    ui.toast(tr("已恢复历史版本")).success();
+                    let status = match path {
+                        Some(path) => tf("已恢复至 {0}", &[&path.display()]),
+                        None => tr("已恢复历史版本").into(),
+                    };
+                    self.log(status, RunResult::Success);
+                }
                 Ok(Outcome::Compared(plan, restored)) => {
                     if restored.is_some() {
                         ui.toast(tr("已恢复历史版本")).success();
@@ -867,6 +933,251 @@ impl Desktop {
             }
         }
     }
+    fn drain_bg_tasks_headless(&mut self) -> (bool, bool) {
+        let mut any_done = false;
+        let mut any_error = false;
+        let mut bg_done = Vec::new();
+        self.bg_tasks.retain(|rx| match rx.try_recv() {
+            Ok(res) => {
+                bg_done.push(res);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for res in bg_done {
+            any_done = true;
+            match res {
+                Ok(msg) if !msg.is_empty() => {
+                    self.log(msg.clone(), RunResult::Success);
+                    self.pending_toasts.push((msg, false));
+                }
+                Ok(_) => (),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    notifications::play(&self.settings.sounds[2]);
+                    self.log(msg.clone(), RunResult::Error);
+                    self.error_queue.push_back(msg);
+                    any_error = true;
+                }
+            }
+        }
+        (any_done, any_error)
+    }
+
+    pub(super) fn background_tick(
+        &mut self,
+        app: &mut cpui::AppControl<'_>,
+        in_tray: bool,
+    ) -> BgAction {
+        let mut action = BgAction::Stay;
+        let mut processed = false;
+
+        let (bg_done, bg_error) = self.drain_bg_tasks_headless();
+        if bg_done {
+            processed = true;
+        }
+        if bg_error {
+            action = BgAction::Focus;
+        }
+
+        if let Some((power_action, since)) = self.power_countdown
+            && since.elapsed() >= Duration::from_secs(30)
+        {
+            self.power_countdown = None;
+            self.open_power_countdown = false;
+            self.execute_power_action(power_action);
+        }
+
+        if let Some(w) = &self.work
+            && let Some(issue) = w.progress.file_issue()
+            && !self.pending_alert.ptr_eq(&Arc::downgrade(&issue))
+        {
+            notifications::play(&self.settings.sounds[2]);
+            self.pending_alert = Arc::downgrade(&issue);
+            action = BgAction::Focus;
+        }
+
+        while self.deferred.is_none() {
+            let received = self.work.as_ref().and_then(Work::receive);
+            let Some(result) = received else {
+                break;
+            };
+            processed = true;
+            let w = self.work.take().unwrap();
+            let time = w.start.elapsed().as_secs_f32();
+            match result {
+                Ok(Outcome::RunFinished(run, report)) => {
+                    self.record_run(run, report);
+                    self.work = Some(w);
+                }
+                Ok(Outcome::CommandNotice(error)) => {
+                    if let Some(message) = error {
+                        notifications::play(&self.settings.sounds[2]);
+                        self.log(message.clone(), RunResult::Error);
+                        self.pending_toasts.push((message, true));
+                        action = BgAction::Focus;
+                    } else {
+                        self.status = tr("命令监视已恢复，等待目录变动").into();
+                    }
+                    self.work = Some(w);
+                }
+                Ok(Outcome::Compared(plan, restored)) if w.live => {
+                    let stop = self.accept_plan(&w, plan, restored, time);
+                    if !stop {
+                        self.work = Some(w);
+                    } else {
+                        action = BgAction::Focus;
+                        break;
+                    }
+                }
+                Ok(Outcome::Compared(plan, restored)) => {
+                    if restored.is_some() {
+                        self.pending_toasts
+                            .push((tr("已恢复历史版本").into(), false));
+                    }
+                    let was_sync = w.syncing;
+                    let had_errors = !w.progress.file_errors.lock_ok().is_empty();
+                    let conflicts = self.accept_plan(&w, plan, restored, time);
+                    let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
+                    if was_sync {
+                        let post_action = std::mem::take(&mut self.sync_post_action);
+                        let auto_close = std::mem::take(&mut self.sync_auto_close);
+                        self.sync_minimize = false;
+                        if !had_errors && !conflicts {
+                            match post_action {
+                                crate::model::PostSyncPower::Sleep
+                                | crate::model::PostSyncPower::Shutdown => {
+                                    self.power_countdown = Some((post_action, Instant::now()));
+                                    self.open_power_countdown = true;
+                                    action = BgAction::Focus;
+                                }
+                                crate::model::PostSyncPower::Exit => {
+                                    let _ = self.flush_settings();
+                                    app.request_close(cpui::Window::MAIN);
+                                    return BgAction::Closing;
+                                }
+                                crate::model::PostSyncPower::None if auto_close => {
+                                    let _ = self.flush_settings();
+                                    app.request_close(cpui::Window::MAIN);
+                                    return BgAction::Closing;
+                                }
+                                crate::model::PostSyncPower::None => {
+                                    if in_tray {
+                                        action = BgAction::Focus;
+                                    }
+                                }
+                            }
+                        } else {
+                            action = BgAction::Focus;
+                        }
+                    } else if in_tray || had_errors || conflicts || scan_errors {
+                        action = BgAction::Focus;
+                    }
+                    break;
+                }
+                Ok(Outcome::Restored(path)) => {
+                    self.pending_toasts
+                        .push((tr("已恢复历史版本").into(), false));
+                    let status = match path {
+                        Some(path) => tf("已恢复至 {0}", &[&path.display()]),
+                        None => tr("已恢复历史版本").into(),
+                    };
+                    self.log(status, RunResult::Success);
+                    if in_tray {
+                        action = BgAction::Focus;
+                    }
+                    break;
+                }
+                Err(_) if w.live && w.progress.cancel.load(Relaxed) => {
+                    self.reset();
+                    self.log(tr("已停止监视").into(), RunResult::Success);
+                    if !self.quit_after_cancel && w.progress.offline.lock_ok().is_none() {
+                        self.start(false);
+                    } else if in_tray {
+                        action = BgAction::Focus;
+                    }
+                    break;
+                }
+                Err(_) if w.progress.cancel.load(Relaxed) => {
+                    self.clear_sync_options();
+                    self.log(
+                        tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)]),
+                        RunResult::Stopped,
+                    );
+                    if in_tray && !self.quit_after_cancel {
+                        action = BgAction::Focus;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    self.clear_sync_options();
+                    if w.live {
+                        self.reset();
+                    }
+                    let msg = format!("{e:#}");
+                    notifications::play(&self.settings.sounds[2]);
+                    self.log(msg.clone(), RunResult::Error);
+                    self.error_queue.push_back(msg);
+                    action = BgAction::Focus;
+                    break;
+                }
+                other => {
+                    self.work = Some(w);
+                    self.deferred = Some(other);
+                    action = BgAction::Focus;
+                    break;
+                }
+            }
+        }
+
+        if self.quit_after_cancel && self.work.is_none() {
+            self.quit_after_cancel = false;
+            let _ = self.flush_settings();
+            app.request_close(cpui::Window::MAIN);
+            return BgAction::Closing;
+        }
+
+        if processed && let Err(e) = self.flush_settings() {
+            self.tray.error = Some(tf("保存失败：{0}", &[&e]));
+            if action == BgAction::Stay {
+                action = BgAction::Focus;
+            }
+        }
+
+        action
+    }
+
+    fn sync_bg_ticker(&mut self, app: &cpui::AppControl<'_>) {
+        let need = self.tray.is_active()
+            || self.work.is_some()
+            || !self.bg_tasks.is_empty()
+            || self.power_countdown.is_some();
+        if !need {
+            self.bg_ticker = None;
+            return;
+        }
+        if self.bg_ticker.is_some() {
+            return;
+        }
+        let waker = app.waker();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("ui-bg-tick".into())
+            .spawn(move || {
+                while matches!(
+                    rx.recv_timeout(Duration::from_millis(250)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    waker.wake();
+                }
+            })
+            .is_ok()
+        {
+            self.bg_ticker = Some(tx);
+        }
+    }
+
     fn poll_bg_tasks(&mut self, ui: &mut Ui<'_>, show_error_dialog: bool) {
         let mut bg_done = Vec::new();
         self.bg_tasks.retain(|rx| match rx.try_recv() {
@@ -914,22 +1225,40 @@ impl Work {
 impl App for Desktop {
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if app.windows().is_empty() {
+            self.bg_ticker = None;
             app.quit();
             return;
         }
         self.update_tray(app);
+        if !self.tray.is_active()
+            && (!app.is_window_visible(cpui::Window::MAIN)
+                || app.is_window_minimized(cpui::Window::MAIN))
+            && (self.work.is_some()
+                || !self.bg_tasks.is_empty()
+                || self.power_countdown.is_some()
+                || self.quit_after_cancel)
+            && self.background_tick(app, false) == BgAction::Focus
+        {
+            app.focus_window(cpui::Window::MAIN);
+        }
         #[cfg(target_os = "macos")]
         self.update_dock();
+        #[cfg(windows)]
+        self.update_taskbar();
         #[cfg(target_os = "macos")]
         if finder::pending(app) && self.work.is_none() && !self.incoming.show {
             app.focus_window(cpui::Window::MAIN);
         }
+        self.sync_bg_ticker(app);
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == settings::window() {
             self.poll_bg_tasks(ui, false);
             self.settings_window(ui);
             self.poll_save(ui);
+            if !self.bg_tasks.is_empty() && self.bg_ticker.is_none() {
+                ui.waker().wake();
+            }
             return;
         }
         let settings_open = ui.is_window_open(settings::window());
@@ -937,6 +1266,13 @@ impl App for Desktop {
             self.task_list.day = None;
         }
         self.poll_bg_tasks(ui, !settings_open);
+        for (msg, danger) in self.pending_toasts.drain(..) {
+            if danger {
+                ui.toast(&msg).danger();
+            } else {
+                ui.toast(&msg).success();
+            }
+        }
         if !ui.is_dialog_open("error")
             && let Some(next) = self.error_queue.pop_front()
         {
@@ -961,7 +1297,10 @@ impl App for Desktop {
         let had_plan = self.plan.is_some();
         self.poll(ui);
         #[cfg(windows)]
-        self.update_taskbar(ui);
+        {
+            self.cache_taskbar_hwnd(ui);
+            self.update_taskbar();
+        }
         if !had_plan
             && self.plan.is_some()
             && self.results.prefs.tree.docked
@@ -1169,11 +1508,18 @@ impl App for Desktop {
         if !ui.is_dialog_open("exit-unsaved") {
             self.poll_save(ui);
         }
+        if self.tray.request
+            || (self.bg_ticker.is_none()
+                && (self.work.is_some()
+                    || !self.bg_tasks.is_empty()
+                    || self.power_countdown.is_some()))
+        {
+            ui.waker().wake();
+        }
     }
     fn close_requested(&mut self, window: cpui::Window) -> bool {
         if window == settings::window() {
-            self.connection = Default::default();
-            self.smtp_password.clear();
+            self.clear_settings_transient();
             return true;
         }
         if !self.editors.is_empty() {
@@ -1206,6 +1552,9 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         tray: Default::default(),
         #[cfg(any(windows, target_os = "macos"))]
         indicator: Default::default(),
+        #[cfg(windows)]
+        main_hwnd: None,
+        bg_ticker: None,
         deferred: None,
         scale: 0,
         pending_alert: Default::default(),
@@ -1216,10 +1565,18 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         connection: Default::default(),
         monitor_apply: false,
         monitor_minimize: false,
+        monitor_dir_pick: None,
+        monitor_pick_gen: 0,
         sync_post_action: crate::model::PostSyncPower::None,
         sync_minimize: false,
         sync_auto_close: false,
         power_countdown: None,
+        open_power_countdown: false,
+        pending_toasts: Vec::new(),
+        pending_dir_pick: Default::default(),
+        pending_export_job: None,
+        pending_ffs_job: None,
+        pending_group_archive_pair: None,
         command_watch: Default::default(),
         log_filter: Default::default(),
         settings,

@@ -60,8 +60,20 @@ impl Desktop {
     }
 
     #[cfg(windows)]
-    pub(super) fn update_taskbar(&mut self, ui: &Ui<'_>) {
+    pub(super) fn cache_taskbar_hwnd(&mut self, ui: &Ui<'_>) {
+        if self.main_hwnd.is_some() {
+            return;
+        }
         use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = ui.window_handle()
+            && let RawWindowHandle::Win32(raw) = handle.as_raw()
+        {
+            self.main_hwnd = Some(raw.hwnd.get());
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn update_taskbar(&mut self) {
         use std::cell::RefCell;
         use std::ptr::null_mut;
         use winapi::{
@@ -94,7 +106,7 @@ impl Desktop {
         thread_local! {
             static BAR: RefCell<Option<CachedBar>> = const { RefCell::new(None) };
         }
-        let state = if self.tray.request {
+        let state = if self.tray.request || self.tray.is_hidden() {
             Status::Idle
         } else {
             self.shell_status()
@@ -102,14 +114,11 @@ impl Desktop {
         if state == self.indicator {
             return;
         }
-        let Ok(handle) = ui.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        let Some(hwnd) = self.main_hwnd else {
             return;
         };
         self.indicator = state;
-        let hwnd = raw.hwnd.get() as _;
+        let hwnd = hwnd as _;
         let (flags, percent) = match state {
             Status::Idle => (TBPF_NOPROGRESS, None),
             Status::Busy => (TBPF_INDETERMINATE, None),

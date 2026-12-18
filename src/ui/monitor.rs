@@ -8,10 +8,16 @@ pub(super) struct CommandWatch {
     pub(super) line: String,
     pub(super) reviewed: bool,
     pub(super) minimize: bool,
+    pub(super) dir_pick: Option<(u64, usize)>,
+    pub(super) pick_gen: u64,
 }
 
 impl Desktop {
     pub(super) fn monitor_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("monitor") {
+            self.monitor_dir_pick = None;
+            return;
+        }
         sheet(ui, "monitor", "实时监视", 480, |ui| {
             let t = ui.theme();
             let opts = &mut self.draft.monitor;
@@ -54,12 +60,19 @@ impl Desktop {
                 if ui.switch(&mut custom, tr("自定义监视目录")).changed() {
                     if custom {
                         for path in &roots {
-                            if !opts.directories.contains(path) {
+                            if !path.is_empty()
+                                && !engine::remote::is_remote(path)
+                                && !opts.directories.contains(path)
+                            {
                                 opts.directories.push((*path).clone());
                             }
                         }
+                        if opts.directories.is_empty() {
+                            opts.directories.push(String::new());
+                        }
                     } else {
                         opts.directories.clear();
+                        self.monitor_dir_pick = None;
                     }
                 }
                 ui.spacer();
@@ -85,24 +98,32 @@ impl Desktop {
             .muted()
             .w_fill();
 
+            if let Some((token, idx)) = self.monitor_dir_pick {
+                let key = ("monitor-folder", token);
+                if let Some(dir) = ui.file_dialog_result(key).and_then(|v| v.first()) {
+                    self.monitor_dir_pick = None;
+                    if let Some(slot) = opts.directories.get_mut(idx) {
+                        *slot = dir.display().to_string();
+                    }
+                } else if matches!(
+                    ui.file_dialog_outcome(key),
+                    Some(cpui::FileDialogOutcome::Cancelled | cpui::FileDialogOutcome::Unavailable)
+                ) {
+                    self.monitor_dir_pick = None;
+                }
+            }
             let mut remove = None;
+            let mut pick = None;
             ui.scroll().fill().pr(6).gap(8).children(|ui| {
                 if custom {
                     for (i, path) in opts.directories.iter_mut().enumerate() {
                         ui.row().w_fill().gap(5).children(|ui| {
-                            let key = ("monitor-folder", i);
                             ui.text_input(path)
                                 .w_fill()
                                 .clearable()
                                 .placeholder(tr("输入或选择目录"));
                             if icon_btn(ui, I::FolderOpen, "选择监视目录").clicked() {
-                                ui.show_file_dialog(
-                                    key,
-                                    FileDialog::open_folder().title(tr("选择监视目录")),
-                                );
-                            }
-                            if let Some(dir) = ui.file_dialog_result(key).and_then(|v| v.first()) {
-                                *path = dir.display().to_string();
+                                pick = Some(i);
                             }
                             if icon_btn(ui, I::Minus, "从列表移除").clicked() {
                                 remove = Some(i);
@@ -142,8 +163,24 @@ impl Desktop {
                     }
                 }
             });
+            if let Some(i) = pick {
+                self.monitor_pick_gen += 1;
+                let token = self.monitor_pick_gen;
+                self.monitor_dir_pick = Some((token, i));
+                ui.show_file_dialog(
+                    ("monitor-folder", token),
+                    FileDialog::open_folder().title(tr("选择监视目录")),
+                );
+            }
             if let Some(i) = remove {
                 opts.directories.remove(i);
+                if let Some((_, idx)) = &mut self.monitor_dir_pick {
+                    if *idx == i {
+                        self.monitor_dir_pick = None;
+                    } else if *idx > i {
+                        *idx -= 1;
+                    }
+                }
                 if opts.directories.is_empty() {
                     opts.directories.push(String::new());
                 }
@@ -166,9 +203,19 @@ impl Desktop {
                 ui.radio(&mut self.monitor_apply, true, tr("自动执行同步"));
             });
             ui.checkbox(&mut self.monitor_minimize, tr("启动后自动最小化到系统托盘"));
+            let has_remote_watch = opts
+                .directories
+                .iter()
+                .any(|s| engine::remote::is_remote(s));
             let disabled = roots.iter().any(|s| s.trim().is_empty())
-                || opts.directories.iter().any(|s| s.trim().is_empty());
-            if disabled {
+                || opts.directories.iter().any(|s| s.trim().is_empty())
+                || has_remote_watch;
+            if has_remote_watch {
+                ui.text(tr("请选择本地监视目录"))
+                    .text_color(orange(t))
+                    .w_fill()
+                    .text_size(13);
+            } else if disabled {
                 ui.text(tr("请先补全同步目录和监视目录。"))
                     .text_color(orange(t))
                     .w_fill()
@@ -237,6 +284,7 @@ impl Desktop {
                     self.monitor();
                     if self.monitor_minimize {
                         self.tray.request = true;
+                        ui.waker().wake();
                     }
                 }
             });
@@ -265,7 +313,7 @@ impl Desktop {
         let apply = self.monitor_apply;
         let delay = Duration::from_secs(job.monitor.delay.into());
         let p = Arc::new(Progress::default());
-        let (tx, receiver) = mpsc::sync_channel(1);
+        let (tx, receiver) = mpsc::sync_channel(16);
         self.work = Some(Work {
             meter: Default::default(),
             live: true,

@@ -2,6 +2,10 @@ use super::*;
 
 impl Desktop {
     pub(in crate::ui) fn command_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("watch-command") {
+            self.command_watch.dir_pick = None;
+            return;
+        }
         sheet(ui, "watch-command", "RealTimeSync 命令监视", 550, |ui| {
             let t = ui.theme();
             let mut start = None;
@@ -57,6 +61,7 @@ impl Desktop {
                             .collect();
                         if !dirs.is_empty() {
                             editor.options.directories = dirs;
+                            editor.dir_pick = None;
                         }
                         let exe = std::env::current_exe()
                             .map(|p| p.display().to_string())
@@ -74,18 +79,34 @@ impl Desktop {
                     Ok((options, line)) => {
                         editor.options = options;
                         editor.line = line;
+                        editor.dir_pick = None;
                     }
                     Err(e) => {
                         ui.toast(format!("{e:#}")).danger();
                     }
                 }
             }
+            if let Some((token, idx)) = editor.dir_pick {
+                let key = ("rts-folder", token);
+                if let Some(dir) = ui.file_dialog_result(key).and_then(|v| v.first()) {
+                    editor.dir_pick = None;
+                    if let Some(slot) = editor.options.directories.get_mut(idx) {
+                        *slot = dir.display().to_string();
+                        editor.reviewed = false;
+                    }
+                } else if matches!(
+                    ui.file_dialog_outcome(key),
+                    Some(cpui::FileDialogOutcome::Cancelled | cpui::FileDialogOutcome::Unavailable)
+                ) {
+                    editor.dir_pick = None;
+                }
+            }
             let mut remove = None;
+            let mut pick = None;
             ui.scroll().fill().pr(6).gap(8).children(|ui| {
                 let single = editor.options.directories.len() == 1;
                 for (i, path) in editor.options.directories.iter_mut().enumerate() {
                     ui.row().w_fill().gap(5).children(|ui| {
-                        let key = ("rts-folder", i);
                         if ui
                             .text_input(path)
                             .w_fill()
@@ -96,14 +117,7 @@ impl Desktop {
                             editor.reviewed = false;
                         }
                         if icon_btn(ui, I::FolderOpen, "选择目录").clicked() {
-                            ui.show_file_dialog(
-                                key,
-                                FileDialog::open_folder().title(tr("选择监视目录")),
-                            );
-                        }
-                        if let Some(dir) = ui.file_dialog_result(key).and_then(|v| v.first()) {
-                            *path = dir.display().to_string();
-                            editor.reviewed = false;
+                            pick = Some(i);
                         }
                         if !single && icon_btn(ui, I::Minus, "移除目录").clicked() {
                             remove = Some(i);
@@ -111,8 +125,24 @@ impl Desktop {
                     });
                 }
             });
+            if let Some(i) = pick {
+                editor.pick_gen += 1;
+                let token = editor.pick_gen;
+                editor.dir_pick = Some((token, i));
+                ui.show_file_dialog(
+                    ("rts-folder", token),
+                    FileDialog::open_folder().title(tr("选择监视目录")),
+                );
+            }
             if let Some(i) = remove {
                 editor.options.directories.remove(i);
+                if let Some((_, idx)) = &mut editor.dir_pick {
+                    if *idx == i {
+                        editor.dir_pick = None;
+                    } else if *idx > i {
+                        *idx -= 1;
+                    }
+                }
                 editor.reviewed = false;
             }
             ui.row().w_fill().children(|ui| {
@@ -200,6 +230,7 @@ impl Desktop {
                 self.start_command_watch(command);
                 if minimize {
                     self.tray.request = true;
+                    ui.waker().wake();
                 }
             }
         });
@@ -213,7 +244,7 @@ impl Desktop {
         self.monitor_apply = false;
         let data = self.data.clone();
         let p = Arc::new(Progress::default());
-        let (tx, receiver) = mpsc::sync_channel(1);
+        let (tx, receiver) = mpsc::sync_channel(16);
         self.work = Some(Work {
             meter: Default::default(),
             live: true,

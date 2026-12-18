@@ -278,7 +278,15 @@ pub(super) fn locked(error: &anyhow::Error) -> bool {
 
 pub(super) fn source(src: &Path, stamp: &Stamp, p: &Progress) -> Result<PathBuf> {
     p.check()?;
-    let live = File::options().access_mode(0).open(src)?;
+    let live = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(src)?;
+    let live_meta = live.metadata()?;
+    ensure!(
+        live_meta.is_file() && live_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "源文件包含重解析点或已改变"
+    );
     let (volume, rel) = resolve(&live)?;
     let slot = {
         let mut cache = p.snapshots.0.lock_ok();
@@ -302,15 +310,25 @@ pub(super) fn source(src: &Path, stamp: &Stamp, p: &Progress) -> Result<PathBuf>
             "快照中存在重解析点，已停止复制"
         );
     }
-    let file = File::open(&path)?;
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
     let meta = file.metadata()?;
+    let live_id = file_id::exact_handle(&live);
+    let snap_id = file_id::exact_handle(&file);
+    let wide_matches = match (file_id::wide(&live), file_id::wide(&file)) {
+        (Some((_, a)), Some((_, b))) => a == b,
+        _ => true,
+    };
     ensure!(
         meta.is_file()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
             && Stamp::read(&meta)?.same(stamp)
-            && file_id::handle(&live) == file_id::handle(&file)
-            && stamp
-                .file_id
-                .is_none_or(|id| Some(id) == file_id::handle(&file)),
+            && live_id.is_some()
+            && live_id == snap_id
+            && wide_matches
+            && stamp.file_id.is_none_or(|id| Some(id) == snap_id),
         "快照与预览不一致，请重新比较"
     );
     Ok(path)

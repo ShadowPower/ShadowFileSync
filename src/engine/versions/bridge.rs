@@ -405,28 +405,19 @@ impl Bridge {
                 {
                     continue;
                 }
-                if old_path.components().count() != dest.components().count() {
-                    continue;
-                }
-                let mut dir = PathBuf::new();
-                for (c_old, c_new) in old_path.components().zip(dest.components()) {
-                    if c_old == c_new {
-                        dir.push(c_old);
-                        continue;
+                if same_alias_components(Path::new(""), &old_path, dest, |dir, target_key| {
+                    let mut matched = None;
+                    for (name, _) in server.list(dir, p)? {
+                        if names::canonical(&name) == target_key {
+                            if matched.is_some() {
+                                return Ok(None);
+                            }
+                            matched = Some(std::ffi::OsString::from(name));
+                        }
                     }
-                    let Some(new_name) = c_new.as_os_str().to_str() else {
-                        break;
-                    };
-                    let target_key = names::canonical(new_name);
-                    let matches = server
-                        .list(&dir, p)?
-                        .into_iter()
-                        .filter(|(name, _)| names::canonical(name) == target_key)
-                        .count();
-                    if matches == 1 {
-                        return Ok(Some(candidate));
-                    }
-                    break;
+                    Ok(matched)
+                })? {
+                    return Ok(Some(candidate));
                 }
             } else if same_local_alias(&self.vault.root, &old_path, dest)? {
                 return Ok(Some(candidate));

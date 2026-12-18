@@ -299,6 +299,7 @@ impl Desktop {
         let _ = self.autosave.finish();
         match remove_task(&mut self.settings, id, &self.data.join("tasks.json")) {
             Ok(removed) => {
+                self.pending_dir_pick.clear();
                 self.deleted_task = Some((id, removed));
                 self.task_list.day = None;
                 self.autosave = Default::default();
@@ -328,6 +329,7 @@ impl Desktop {
         // Only one deletion is undoable. Other operations append to storage.
         let selected = self.settings.selected;
         let was_empty = self.settings.jobs.is_empty();
+        self.pending_dir_pick.clear();
         self.settings.jobs.insert(id, stored);
         if !was_empty && selected >= id {
             self.settings.selected += 1;

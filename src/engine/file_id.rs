@@ -56,28 +56,39 @@ pub(super) fn wide(file: &File) -> Option<(u64, [u8; 16])> {
 }
 
 #[cfg(windows)]
-fn single_info(
+fn file_info(
     file: &File,
+    single_link: bool,
 ) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        GetFileInformationByHandle,
     };
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: The borrowed handle and the output structure live through the call.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    let links_ok = if single_link {
+        info.nNumberOfLinks == 1
+    } else {
+        info.nNumberOfLinks >= 1
     };
     (ok != 0
-        && info.nNumberOfLinks == 1
+        && links_ok
         && info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0)
         .then_some(info)
 }
 
 #[cfg(windows)]
-pub(super) fn handle(file: &File) -> FileId {
-    let info = single_info(file)?;
+fn single_info(
+    file: &File,
+) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    file_info(file, true)
+}
+
+#[cfg(windows)]
+fn handle_id(file: &File, single_link: bool) -> FileId {
+    let info = file_info(file, single_link)?;
     if let Some((_, id)) = wide(file) {
         return windows_print(id);
     }
@@ -87,6 +98,16 @@ pub(super) fn handle(file: &File) -> FileId {
     }
     let raw = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     windows_print(u128::from(raw).to_le_bytes())
+}
+
+#[cfg(windows)]
+pub(super) fn handle(file: &File) -> FileId {
+    handle_id(file, true)
+}
+
+#[cfg(windows)]
+pub(super) fn exact_handle(file: &File) -> FileId {
+    handle_id(file, false)
 }
 
 #[cfg(windows)]

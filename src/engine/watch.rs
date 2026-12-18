@@ -286,24 +286,38 @@ impl Monitor {
         Ok(monitor)
     }
 
-    pub fn pass_time(&mut self) -> crate::paths::Instant {
+    fn phrase_rolled_over(
+        phrase: &str,
+        dir: &Directory,
+        previous: crate::paths::Instant,
+        now: crate::paths::Instant,
+    ) -> bool {
+        if !phrase.contains('%') {
+            return false;
+        }
+        // Avoid synchronous filesystem or mount queries here so an offline
+        // share cannot stall the monitor; probe_worker rebinds on demand.
+        if phrase.starts_with('[') {
+            crate::paths::expand_macros(phrase, previous, true).ok()
+                != crate::paths::expand_macros(phrase, now, true).ok()
+        } else {
+            crate::paths::resolve(phrase, now)
+                .is_ok_and(|new_raw| dir.original.as_ref().is_none_or(|b| b.raw != new_raw))
+        }
+    }
+
+    fn macro_rolled_over(&self, now: crate::paths::Instant) -> bool {
+        self.directories
+            .iter()
+            .any(|(phrase, dir)| Self::phrase_rolled_over(phrase, dir, self.at, now))
+    }
+
+    fn pass_time_at(&mut self, now: crate::paths::Instant) -> crate::paths::Instant {
         let previous = self.at;
-        self.at = chrono::Local::now();
+        self.at = now;
         let mut rebound = false;
         for (phrase, dir) in &mut self.directories {
-            if !phrase.contains('%') {
-                continue;
-            }
-            // Avoid synchronous filesystem or mount queries here so an offline
-            // share cannot stall the monitor; probe_worker rebinds on demand.
-            let changed = if phrase.starts_with('[') {
-                crate::paths::expand_macros(phrase, previous, true).ok()
-                    != crate::paths::expand_macros(phrase, self.at, true).ok()
-            } else {
-                crate::paths::resolve(phrase, self.at)
-                    .is_ok_and(|new_raw| dir.original.as_ref().is_none_or(|b| b.raw != new_raw))
-            };
-            if changed {
+            if Self::phrase_rolled_over(phrase, dir, previous, self.at) {
                 dir.original = None;
                 rebound = true;
             }
@@ -312,6 +326,10 @@ impl Monitor {
             self.subscription = None;
         }
         self.at
+    }
+
+    pub fn pass_time(&mut self) -> crate::paths::Instant {
+        self.pass_time_at(chrono::Local::now())
     }
 
     fn paths(&self) -> Paths {
@@ -600,7 +618,13 @@ impl Monitor {
         let mut monitor = Self::start(&job, data, quiet, p)?;
         monitor.refresh = true;
         loop {
-            monitor.wait(p)?;
+            let now = chrono::Local::now();
+            if monitor.macro_rolled_over(now) {
+                monitor.pass_time_at(now);
+                monitor.ready(p)?;
+                monitor.last_change.lock_ok().take();
+            }
+            monitor.wait_inner(p, true)?;
             p.check()?;
             let (path, action) = monitor.last_change.lock_ok().take().unwrap_or_default();
             // RealTimeSync/monitor.cpp waits after errors and then resumes
@@ -618,6 +642,10 @@ impl Monitor {
     }
 
     pub fn wait(&mut self, p: &Progress) -> Result<()> {
+        self.wait_inner(p, false)
+    }
+
+    fn wait_inner(&mut self, p: &Progress, rebind_in_place: bool) -> Result<()> {
         let mut since = std::mem::take(&mut self.refresh).then(Instant::now);
         let mut check = Instant::now();
         loop {
@@ -682,6 +710,19 @@ impl Monitor {
                 }
             };
             if due || check.elapsed() >= Duration::from_secs(1) {
+                if !rebind_in_place || since.is_none() {
+                    let now = chrono::Local::now();
+                    if self.macro_rolled_over(now) {
+                        self.pass_time_at(now);
+                        self.ready(p)?;
+                        if rebind_in_place {
+                            self.last_change.lock_ok().take();
+                            check = Instant::now();
+                            continue;
+                        }
+                        return Ok(());
+                    }
+                }
                 if self.ready(p)? {
                     since = Some(Instant::now());
                 } else if due {
@@ -821,5 +862,99 @@ mod tests {
             assert!(!relevant(&event(file), data));
         }
         assert!(relevant(&event("/pair/report"), data));
+    }
+
+    #[test]
+    fn macro_rolled_over_detects_date_rollover_and_rebinds() {
+        use chrono::TimeZone;
+        let tmp = tempfile::tempdir().unwrap();
+        let day1_dir = tmp.path().join("2026-06-01");
+        let day2_dir = tmp.path().join("2026-06-02");
+        let static_dir = tmp.path().join("static");
+        for path in [&day1_dir, &day2_dir, &static_dir] {
+            fs::create_dir(path).unwrap();
+        }
+        let day1 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 1, 23, 59, 59)
+            .single()
+            .unwrap();
+        let day2 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 2, 0, 0, 1)
+            .single()
+            .unwrap();
+        let macro_phrase = tmp.path().join("%Date%").display().to_string();
+        let static_phrase = static_dir.display().to_string();
+        let mut directories = std::collections::BTreeMap::new();
+        directories.insert(
+            macro_phrase.clone(),
+            Directory {
+                subscribe: true,
+                original: None,
+            },
+        );
+        directories.insert(
+            static_phrase.clone(),
+            Directory {
+                subscribe: true,
+                original: None,
+            },
+        );
+        let p = Progress::default();
+        p.polling.store(true, Relaxed);
+        let mut monitor = Monitor {
+            probe: probe_worker().unwrap(),
+            at: day1,
+            directories,
+            data: tmp.path().join("app"),
+            subscription: None,
+            quiet: Duration::ZERO,
+            refresh: false,
+            last_change: Default::default(),
+            targets: Default::default(),
+            linked: Default::default(),
+        };
+        assert!(monitor.ready(&p).unwrap());
+        assert_eq!(
+            monitor.directories[&macro_phrase]
+                .original
+                .as_ref()
+                .unwrap()
+                .resolved,
+            day1_dir.canonicalize().unwrap()
+        );
+        assert!(!monitor.macro_rolled_over(day1));
+        assert!(monitor.macro_rolled_over(day2));
+
+        assert_eq!(monitor.pass_time_at(day2), day2);
+        assert!(monitor.subscription.is_none());
+        assert!(monitor.directories[&macro_phrase].original.is_none());
+        assert!(monitor.directories[&static_phrase].original.is_some());
+
+        assert!(monitor.ready(&p).unwrap());
+        assert_eq!(
+            monitor.directories[&macro_phrase]
+                .original
+                .as_ref()
+                .unwrap()
+                .resolved,
+            day2_dir.canonicalize().unwrap()
+        );
+        assert!(!monitor.macro_rolled_over(day2));
+
+        // Static-only monitor never reports rollover.
+        monitor.directories.remove(&macro_phrase);
+        assert!(!monitor.macro_rolled_over(day2 + chrono::Duration::days(1)));
+
+        // Volume-prefixed macro phrases detect rollover without touching mounts.
+        let vol_phrase = "[BACKUP_VOL]/%Date%".to_owned();
+        monitor.directories.insert(
+            vol_phrase.clone(),
+            Directory {
+                subscribe: true,
+                original: None,
+            },
+        );
+        assert!(!monitor.macro_rolled_over(day2));
+        assert!(monitor.macro_rolled_over(day2 + chrono::Duration::days(1)));
     }
 }

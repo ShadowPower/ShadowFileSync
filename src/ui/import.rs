@@ -53,6 +53,7 @@ impl Desktop {
                 line,
                 reviewed: false,
                 minimize: false,
+                ..Default::default()
             };
             self.incoming.command = true;
         }

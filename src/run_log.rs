@@ -29,6 +29,30 @@ pub fn is_report_path(path: &Path) -> bool {
         })
 }
 
+fn is_offline(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            use std::io::ErrorKind::*;
+            matches!(
+                e.kind(),
+                NotConnected
+                    | NetworkUnreachable
+                    | HostUnreachable
+                    | ConnectionAborted
+                    | ConnectionReset
+                    | TimedOut
+                    | StaleNetworkFileHandle
+            ) || cfg!(windows)
+                && matches!(
+                    e.raw_os_error(),
+                    Some(21 | 53 | 55 | 64 | 67 | 121 | 1167 | 1201 | 1231)
+                )
+                || cfg!(target_os = "macos")
+                    && matches!(e.raw_os_error(), Some(6 | 19 | 57 | 60 | 64 | 65))
+        })
+    })
+}
+
 pub fn directory(job: &Job, jobs: &[Job], data: &Path, at: paths::Instant) -> Result<PathBuf> {
     let default = job.log.folder.is_empty();
     let raw = if default {
@@ -52,7 +76,11 @@ pub fn directory(job: &Job, jobs: &[Job], data: &Path, at: paths::Instant) -> Re
             if crate::engine::remote::is_remote(path) {
                 continue;
             }
-            let (root, _) = Anchor::locate(path, at)?;
+            let (root, _) = match Anchor::locate(path, at) {
+                Ok(located) => located,
+                Err(e) if is_offline(&e) => continue,
+                Err(e) => return Err(e),
+            };
             ensure!(!dir.starts_with(&root), "日志目录不能位于同步或监视目录中");
         }
     }
@@ -323,5 +351,40 @@ mod tests {
         let file = tmp.path().join("report.txt");
         export_records(&file, &[&record]).unwrap();
         assert!(fs::read_to_string(file).unwrap().contains(&record.message));
+    }
+
+    #[test]
+    fn directory_ignores_offline_roots_of_other_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+
+        let mut healthy = Job {
+            name: "healthy".into(),
+            ..Default::default()
+        };
+        healthy.log.enabled = true;
+        healthy.pairs[0].left = left.to_string_lossy().into_owned();
+        healthy.pairs[0].right = right.to_string_lossy().into_owned();
+
+        let mut offline = Job {
+            name: "removable".into(),
+            ..Default::default()
+        };
+        offline.pairs[0].left = left.to_string_lossy().into_owned();
+        offline.pairs[0].right = format!("[ShadowFileSyncMissingVol{}]/backup", std::process::id());
+
+        let dir = directory(&healthy, &[healthy.clone(), offline], &data, Local::now()).unwrap();
+        assert_eq!(dir, data.join("Logs").canonicalize().unwrap());
+
+        let nested_log = left.join("logs");
+        fs::create_dir_all(&nested_log).unwrap();
+        let mut overlapping = healthy;
+        overlapping.log.folder = nested_log.to_string_lossy().into_owned();
+        assert!(directory(&overlapping, &[overlapping.clone()], &data, Local::now()).is_err());
     }
 }

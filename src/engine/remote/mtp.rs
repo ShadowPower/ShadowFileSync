@@ -91,6 +91,21 @@ impl MtpPool {
     }
 }
 
+struct ClosingUsbGuard<'a> {
+    pool: &'a SharedMtpPool,
+    count: usize,
+}
+
+impl Drop for ClosingUsbGuard<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            let mut pool = self.pool.state.lock_ok();
+            pool.active_usb = pool.active_usb.saturating_sub(self.count);
+            self.pool.ready.notify_all();
+        }
+    }
+}
+
 struct SharedMtpPool {
     state: Mutex<MtpPool>,
     ready: std::sync::Condvar,
@@ -104,13 +119,27 @@ impl SharedMtpPool {
         }
     }
 
+    fn reserve_closing(pool: &mut MtpPool, handles: &[Mtp]) -> usize {
+        let usb_count = handles.iter().filter(|h| h.is_exclusive_usb()).count();
+        pool.active_usb += usb_count;
+        usb_count
+    }
+
+    fn drop_evicted(&self, handles: Vec<Mtp>, usb_count: usize) {
+        let _guard = ClosingUsbGuard {
+            pool: self,
+            count: usb_count,
+        };
+        drop(handles);
+    }
+
     fn register(&self, key: MtpKey) {
         let mut pool = self.state.lock_ok();
         *pool.refs.entry(key).or_insert(0) += 1;
     }
 
     fn unregister(&self, key: &MtpKey) {
-        let evicted = {
+        let (evicted, usb_count) = {
             let mut pool = self.state.lock_ok();
             let mut drop_idle = false;
             if let Some(count) = pool.refs.get_mut(key) {
@@ -131,14 +160,15 @@ impl SharedMtpPool {
                     }
                 }
             }
-            evicted
+            let usb_count = Self::reserve_closing(&mut pool, &evicted);
+            (evicted, usb_count)
         };
-        drop(evicted);
+        self.drop_evicted(evicted, usb_count);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn begin_enumerate(&self) -> EnumerateGuard<'_> {
-        let evicted = {
+        let (evicted, usb_count) = {
             let mut pool = self.state.lock_ok();
             while pool.enumerating || pool.active_usb > 0 {
                 pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
@@ -146,11 +176,13 @@ impl SharedMtpPool {
             pool.enumerating = true;
             let mut evicted = pool.take_expired();
             evicted.extend(pool.take_idle_usb());
-            evicted
+            let usb_count = Self::reserve_closing(&mut pool, &evicted);
+            (evicted, usb_count)
         };
+        let guard = EnumerateGuard(self);
         // Synchronously close idle exclusive-USB handles before probing USB.
-        drop(evicted);
-        EnumerateGuard(self)
+        self.drop_evicted(evicted, usb_count);
+        guard
     }
 
     fn acquire_with(
@@ -158,36 +190,39 @@ impl SharedMtpPool {
         key: MtpKey,
         connect: impl FnOnce() -> Result<Mtp>,
     ) -> Result<MtpLease<'_>> {
-        let (cached, evicted) = {
+        let (cached, evicted, usb_count) = loop {
             let mut pool = self.state.lock_ok();
-            let mut evicted = Vec::new();
-            loop {
-                while pool.active.contains(&key) || pool.enumerating {
-                    pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
-                }
-                evicted.extend(pool.take_expired());
-                if let Some(pos) = pool.idle.iter().position(|e| e.key == key) {
-                    let client = pool.idle.swap_remove(pos).client;
-                    let is_usb = client.is_exclusive_usb();
-                    pool.active.insert(key.clone());
-                    if is_usb {
-                        pool.active_usb += 1;
-                    }
-                    break (Some((client, is_usb)), evicted);
-                }
-                if pool.active_usb > 0 {
-                    pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
-                    continue;
-                }
-                // Release any idle exclusive-USB handles before opening a different
-                // storage or device alias so we never collide with our own claim.
-                evicted.extend(pool.take_idle_usb());
-                pool.active.insert(key.clone());
-                pool.active_usb += 1;
-                break (None, evicted);
+            while pool.active.contains(&key) || pool.enumerating {
+                pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
             }
+            let expired = pool.take_expired();
+            if !expired.is_empty() {
+                let usb_count = Self::reserve_closing(&mut pool, &expired);
+                drop(pool);
+                self.drop_evicted(expired, usb_count);
+                continue;
+            }
+            if let Some(pos) = pool.idle.iter().position(|e| e.key == key) {
+                let client = pool.idle.swap_remove(pos).client;
+                let is_usb = client.is_exclusive_usb();
+                pool.active.insert(key.clone());
+                if is_usb {
+                    pool.active_usb += 1;
+                }
+                break (Some((client, is_usb)), Vec::new(), 0);
+            }
+            if pool.active_usb > 0 {
+                drop(self.ready.wait(pool).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            // Release any idle exclusive-USB handles before opening a different
+            // storage or device alias so we never collide with our own claim.
+            let evicted = pool.take_idle_usb();
+            pool.active.insert(key.clone());
+            pool.active_usb += 1;
+            let usb_count = Self::reserve_closing(&mut pool, &evicted);
+            break (None, evicted, usb_count);
         };
-        drop(evicted);
 
         if let Some((client, is_usb)) = cached {
             return Ok(MtpLease {
@@ -206,6 +241,7 @@ impl SharedMtpPool {
             client: None,
             released: false,
         };
+        self.drop_evicted(evicted, usb_count);
         let client = connect()?;
         if !client.is_exclusive_usb() {
             let mut pool = self.state.lock_ok();
@@ -218,10 +254,10 @@ impl SharedMtpPool {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 struct EnumerateGuard<'a>(&'a SharedMtpPool);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl Drop for EnumerateGuard<'_> {
     fn drop(&mut self) {
         let mut pool = self.0.state.lock_ok();
@@ -250,7 +286,7 @@ impl MtpLease<'_> {
     }
 
     pub(super) fn checkin(mut self, client: Mtp) {
-        let discarded = {
+        let (discarded, usb_count) = {
             let mut pool = self.pool.state.lock_ok();
             pool.active.remove(&self.key);
             if self.is_usb {
@@ -267,27 +303,37 @@ impl MtpLease<'_> {
             } else {
                 discarded.push(client);
             }
+            let usb_count = SharedMtpPool::reserve_closing(&mut pool, &discarded);
             self.released = true;
             self.pool.ready.notify_all();
-            discarded
+            (discarded, usb_count)
         };
-        drop(discarded);
+        self.pool.drop_evicted(discarded, usb_count);
     }
 }
 
 impl Drop for MtpLease<'_> {
     fn drop(&mut self) {
-        // Close any owned USB/WPD client before waking waiting callers.
-        drop(self.client.take());
-        if !self.released {
-            let mut pool = self.pool.state.lock_ok();
-            pool.active.remove(&self.key);
-            if self.is_usb {
-                pool.active_usb = pool.active_usb.saturating_sub(1);
-            }
-            self.released = true;
-            self.pool.ready.notify_all();
+        struct LeaseRelease<'a, 'b> {
+            lease: &'a mut MtpLease<'b>,
         }
+        impl Drop for LeaseRelease<'_, '_> {
+            fn drop(&mut self) {
+                if !self.lease.released {
+                    let mut pool = self.lease.pool.state.lock_ok();
+                    pool.active.remove(&self.lease.key);
+                    if self.lease.is_usb {
+                        pool.active_usb = pool.active_usb.saturating_sub(1);
+                    }
+                    self.lease.released = true;
+                    self.lease.pool.ready.notify_all();
+                }
+            }
+        }
+        let client = self.client.take();
+        let _release = LeaseRelease { lease: self };
+        // Close any owned USB/WPD client before waking waiting callers.
+        drop(client);
     }
 }
 
@@ -677,9 +723,9 @@ impl PtpMtp {
         };
         ensure!(!st.dir, "不能按文件读取 MTP 目录：{path}");
         let mut temp = tempfile::tempfile()?;
-        let received = self
-            .session
-            .get_object_to_writer(id, &mut temp, &p.cancel)?;
+        let received =
+            self.session
+                .get_object_to_writer(id, Some(st.size), &mut temp, &p.cancel)?;
         ensure!(
             received == st.size,
             "MTP 文件下载长度与设备报告不一致：{path}"
@@ -1109,5 +1155,182 @@ mod tests {
         pool.unregister(&key_a);
         pool.unregister(&key_a);
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_mtp_pool_waits_for_slow_usb_close_before_reopening_or_enumerating() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
+
+        struct SlowCloseUsb {
+            live: Arc<AtomicUsize>,
+            drop_started: Option<mpsc::Sender<()>>,
+            allow_finish: Option<mpsc::Receiver<()>>,
+        }
+        impl SlowCloseUsb {
+            fn open(
+                live: Arc<AtomicUsize>,
+                max_live: &AtomicUsize,
+                drop_started: Option<mpsc::Sender<()>>,
+                allow_finish: Option<mpsc::Receiver<()>>,
+            ) -> Result<Self> {
+                let cur = live.fetch_add(1, Ordering::SeqCst) + 1;
+                max_live.fetch_max(cur, Ordering::SeqCst);
+                ensure!(cur == 1, "simulated USB EBUSY: concurrent claims ({cur})");
+                Ok(Self {
+                    live,
+                    drop_started,
+                    allow_finish,
+                })
+            }
+        }
+        impl Drop for SlowCloseUsb {
+            fn drop(&mut self) {
+                if let Some(tx) = self.drop_started.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.allow_finish.take() {
+                    let _ = rx.recv();
+                }
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl ptp::UsbBulk for SlowCloseUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, _buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(0)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let pool = Arc::new(SharedMtpPool::new());
+        let live = Arc::new(AtomicUsize::new(0));
+        let max_live = Arc::new(AtomicUsize::new(0));
+        let key_a = MtpKey {
+            device: "pixel 8".into(),
+            storage: "internal".into(),
+        };
+        let key_b = MtpKey {
+            device: "pixel 8".into(),
+            storage: "sd".into(),
+        };
+
+        // Case 1: unregister() evicting an idle exclusive-USB handle blocks begin_enumerate()
+        // until the evicted handle's Drop actually completes.
+        pool.register(key_a.clone());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let mut lease = pool
+            .acquire_with(key_a.clone(), || {
+                let usb =
+                    SlowCloseUsb::open(live.clone(), &max_live, Some(started_tx), Some(finish_rx))?;
+                Ok(Mtp(Backend::Ptp(PtpMtp::from_session(
+                    Session::from_usb_for_test(Box::new(usb)),
+                    1,
+                ))))
+            })
+            .unwrap();
+        let client = lease.take();
+        lease.checkin(client);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        let pool_unreg = pool.clone();
+        let key_a_unreg = key_a.clone();
+        let unreg_thread = std::thread::spawn(move || {
+            pool_unreg.unregister(&key_a_unreg);
+        });
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let (enum_entered_tx, enum_entered_rx) = mpsc::channel();
+        let pool_enum = pool.clone();
+        let live_enum = live.clone();
+        let enum_thread = std::thread::spawn(move || {
+            let _guard = pool_enum.begin_enumerate();
+            let observed_live = live_enum.load(Ordering::SeqCst);
+            enum_entered_tx.send(observed_live).unwrap();
+        });
+        assert!(
+            enum_entered_rx
+                .recv_timeout(Duration::from_millis(80))
+                .is_err()
+        );
+
+        finish_tx.send(()).unwrap();
+        assert_eq!(
+            enum_entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap(),
+            0
+        );
+        unreg_thread.join().unwrap();
+        enum_thread.join().unwrap();
+
+        // Case 2: MtpLease::checkin() discarding a non-kept exclusive-USB handle blocks
+        // acquire_with() until Drop finishes, preventing concurrent USB claims (EBUSY).
+        pool.register(key_a.clone());
+        pool.register(key_b.clone());
+        let (started_tx2, started_rx2) = mpsc::channel();
+        let (finish_tx2, finish_rx2) = mpsc::channel();
+        let mut lease2 = pool
+            .acquire_with(key_a.clone(), || {
+                let usb = SlowCloseUsb::open(
+                    live.clone(),
+                    &max_live,
+                    Some(started_tx2),
+                    Some(finish_rx2),
+                )?;
+                Ok(Mtp(Backend::Ptp(PtpMtp::from_session(
+                    Session::from_usb_for_test(Box::new(usb)),
+                    1,
+                ))))
+            })
+            .unwrap();
+        let client2 = lease2.take();
+        // Unregister key_a while checked out so checkin() discards it instead of pooling.
+        pool.unregister(&key_a);
+
+        std::thread::scope(|scope| {
+            let checkin_thread = scope.spawn(move || {
+                lease2.checkin(client2);
+            });
+            started_rx2.recv_timeout(Duration::from_secs(3)).unwrap();
+
+            let (acq_tx, acq_rx) = mpsc::channel();
+            let pool_acq = pool.clone();
+            let live_acq = live.clone();
+            let max_live_acq = max_live.clone();
+            let key_b_acq = key_b.clone();
+            let acq_thread = scope.spawn(move || {
+                let mut l = pool_acq
+                    .acquire_with(key_b_acq, || {
+                        let usb = SlowCloseUsb::open(live_acq.clone(), &max_live_acq, None, None)?;
+                        Ok(Mtp(Backend::Ptp(PtpMtp::from_session(
+                            Session::from_usb_for_test(Box::new(usb)),
+                            2,
+                        ))))
+                    })
+                    .unwrap();
+                acq_tx.send(()).unwrap();
+                let c = l.take();
+                l.checkin(c);
+            });
+            assert!(acq_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+            finish_tx2.send(()).unwrap();
+            acq_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            checkin_thread.join().unwrap();
+            acq_thread.join().unwrap();
+        });
+        pool.unregister(&key_b);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        assert_eq!(max_live.load(Ordering::SeqCst), 1);
     }
 }

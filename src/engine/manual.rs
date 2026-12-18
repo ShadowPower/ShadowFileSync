@@ -356,6 +356,7 @@ impl Plan {
         let writers = dir_lock::Writers::hold(&targets, p)?;
         let fresh = self.recheck_ignores(p)?;
         let mut parents = HashMap::new();
+        let mut renaming = HashSet::new();
         let mut deleting = HashSet::new();
         for item in &edits.items {
             p.check()?;
@@ -365,6 +366,7 @@ impl Plan {
             self.validate_edit(item, p)?;
             let path = self.edit_path(item);
             if let Some(name) = &item.name {
+                ensure!(renaming.insert(path), "多个选中项指向同一文件，请分别操作");
                 self.check_rename_name(item, name, &mut parents, p)?;
             } else {
                 ensure!(deleting.insert(path), "多个选中项指向同一文件，请分别操作");
@@ -393,5 +395,72 @@ impl Plan {
         self.execute_edits(edits, &writers, p)?;
         p.set_phase(Phase::Saving);
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_rename_rejects_duplicate_physical_source_via_followed_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(left.join("real")).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("real/a.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("real", left.join("alias")).unwrap();
+
+        let mut job = Job {
+            links: LinkMode::Follow,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let real_id = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("real/a.txt"))
+            .expect("expected real/a.txt row");
+        let alias_id = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("alias/a.txt"))
+            .expect("expected alias/a.txt row");
+        let edits = plan
+            .preview_edits(
+                &[real_id, alias_id],
+                &EditRequest {
+                    mode: EditMode::Rename,
+                    sides: [true, false],
+                    pattern: "renamed-{n}.txt".into(),
+                    first: 1,
+                    template: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(edits.items.len(), 2);
+
+        let err = plan.apply_edits(&edits, &p).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("多个选中项指向同一文件"),
+            "{err:#}"
+        );
+        assert_eq!(p.done.load(Relaxed), 0);
+        assert_eq!(
+            fs::read_to_string(left.join("real/a.txt")).unwrap(),
+            "hello"
+        );
+        assert!(!left.join("real/renamed-1.txt").exists());
+        assert!(!left.join("real/renamed-2.txt").exists());
     }
 }

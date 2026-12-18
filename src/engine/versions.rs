@@ -150,15 +150,69 @@ pub(super) struct Store {
     portable: bool,
 }
 
+fn unique_local_entry(dir: &Path, target_key: &str) -> Result<Option<std::ffi::OsString>> {
+    let mut matched = None;
+    for entry in fs::read_dir(dir)? {
+        let file_name = entry?.file_name();
+        if let Some(name) = file_name.to_str()
+            && names::canonical(name) == target_key
+        {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some(file_name);
+        }
+    }
+    Ok(matched)
+}
+
+pub(super) fn same_alias_components<F>(
+    base: &Path,
+    old_rel: &Path,
+    new_rel: &Path,
+    mut unique_entry: F,
+) -> Result<bool>
+where
+    F: FnMut(&Path, &str) -> Result<Option<std::ffi::OsString>>,
+{
+    if old_rel == new_rel || old_rel.components().count() != new_rel.components().count() {
+        return Ok(false);
+    }
+    let mut dir = base.to_path_buf();
+    let mut saw_diff = false;
+    for (c_old, c_new) in old_rel.components().zip(new_rel.components()) {
+        if c_old == c_new {
+            dir.push(c_old);
+            continue;
+        }
+        let (Component::Normal(old_os), Component::Normal(new_os)) = (c_old, c_new) else {
+            return Ok(false);
+        };
+        let (Some(old_name), Some(new_name)) = (old_os.to_str(), new_os.to_str()) else {
+            return Ok(false);
+        };
+        let target_key = names::canonical(old_name);
+        if names::canonical(new_name) != target_key {
+            return Ok(false);
+        }
+        let Some(actual) = unique_entry(&dir, &target_key)? else {
+            return Ok(false);
+        };
+        saw_diff = true;
+        dir.push(actual);
+    }
+    Ok(saw_diff)
+}
+
 // Verify that two differently cased relative paths under `base` resolve to
-// the exact same filesystem object through a case-insensitive directory entry,
+// the exact same filesystem object through case-insensitive directory entries,
 // rather than two distinct entries (including hard links) on a case-sensitive
 // filesystem.
 pub(super) fn same_local_alias(base: &Path, old_rel: &Path, new_rel: &Path) -> Result<bool> {
     if old_rel == new_rel || old_rel.components().count() != new_rel.components().count() {
         return Ok(false);
     }
-    if !check_parents(base, old_rel, false)? {
+    if !check_parents(base, old_rel, false)? || !check_parents(base, new_rel, false)? {
         return Ok(false);
     }
     let old_abs = base.join(old_rel);
@@ -188,30 +242,7 @@ pub(super) fn same_local_alias(base: &Path, old_rel: &Path, new_rel: &Path) -> R
     if !same_entry {
         return Ok(false);
     }
-    let mut dir = base.to_path_buf();
-    for (c_old, c_new) in old_rel.components().zip(new_rel.components()) {
-        if c_old == c_new {
-            dir.push(c_old);
-            continue;
-        }
-        let Some(new_name) = c_new.as_os_str().to_str() else {
-            return Ok(false);
-        };
-        let target_key = names::canonical(new_name);
-        let mut matches = 0usize;
-        for entry in fs::read_dir(&dir)? {
-            if let Some(name) = entry?.file_name().to_str()
-                && names::canonical(name) == target_key
-            {
-                matches += 1;
-                if matches > 1 {
-                    return Ok(false);
-                }
-            }
-        }
-        return Ok(matches == 1);
-    }
-    Ok(false)
+    same_alias_components(base, old_rel, new_rel, unique_local_entry)
 }
 
 fn has_limits(rule: &Protection) -> bool {
@@ -307,6 +338,117 @@ fn version_cutoff_is_inclusive_and_uses_elapsed_days_across_clock_changes() {
     }
     rule.days = u32::MAX;
     assert!(!Limits::new(&rule, Local::now()).excess(&item));
+}
+
+#[test]
+fn same_local_alias_verifies_every_differing_component() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let dir = base.join("Dir");
+    fs::create_dir(&dir).unwrap();
+    let upper = dir.join("Foo.txt");
+    let lower = dir.join("foo.txt");
+    fs::write(&upper, "data").unwrap();
+    match fs::hard_link(&upper, &lower) {
+        Ok(()) => {
+            assert!(
+                !same_local_alias(&base, Path::new("Dir/Foo.txt"), Path::new("Dir/foo.txt"))
+                    .unwrap()
+            );
+            // First differing component (`Dir` vs `dir`) has 1 match, while the deeper
+            // differing component has 2 hard-linked case variants (`Foo.txt`, `foo.txt`).
+            assert!(
+                !same_alias_components(
+                    &base,
+                    Path::new("Dir/Foo.txt"),
+                    Path::new("dir/foo.txt"),
+                    |parent, key| {
+                        if parent == base {
+                            Ok((key == "DIR").then(|| std::ffi::OsString::from("Dir")))
+                        } else {
+                            unique_local_entry(parent, key)
+                        }
+                    },
+                )
+                .unwrap()
+            );
+            fs::remove_file(&lower).unwrap();
+            assert!(
+                same_alias_components(
+                    &base,
+                    Path::new("Dir/Foo.txt"),
+                    Path::new("dir/foo.txt"),
+                    |parent, key| {
+                        if parent == base {
+                            Ok((key == "DIR").then(|| std::ffi::OsString::from("Dir")))
+                        } else {
+                            unique_local_entry(parent, key)
+                        }
+                    },
+                )
+                .unwrap()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => panic!("unexpected hard_link error: {e}"),
+    }
+
+    // Platform-independent verification of multi-component differing paths.
+    let lookup = |parent: &Path, key: &str| -> Result<Option<std::ffi::OsString>> {
+        let entries: &[&str] = if parent == Path::new("") {
+            &["Dir"]
+        } else if parent == Path::new("Dir") {
+            &["Foo.txt", "foo.txt"]
+        } else {
+            &[]
+        };
+        let mut matched = None;
+        for &name in entries {
+            if names::canonical(name) == key {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some(std::ffi::OsString::from(name));
+            }
+        }
+        Ok(matched)
+    };
+    assert!(
+        !same_alias_components(
+            Path::new(""),
+            Path::new("Dir/Foo.txt"),
+            Path::new("dir/foo.txt"),
+            lookup,
+        )
+        .unwrap()
+    );
+    assert!(
+        !same_alias_components(
+            Path::new(""),
+            Path::new("Dir/Foo.txt"),
+            Path::new("Dir/Foo.txt"),
+            lookup,
+        )
+        .unwrap()
+    );
+    assert!(
+        !same_alias_components(
+            Path::new(""),
+            Path::new("Dir/Foo.txt"),
+            Path::new("dir/Other.txt"),
+            lookup,
+        )
+        .unwrap()
+    );
+    assert!(
+        !same_alias_components(
+            Path::new(""),
+            Path::new("Dir/Foo.txt"),
+            Path::new("dir/sub/foo.txt"),
+            lookup,
+        )
+        .unwrap()
+    );
 }
 
 // A side with no pending writes can still own expired versions. Include

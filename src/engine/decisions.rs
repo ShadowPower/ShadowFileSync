@@ -158,7 +158,7 @@ impl Row {
 }
 
 impl Progress {
-    pub(super) fn skipped_copy(&self, row: &Row) -> bool {
+    pub(super) fn skipped_copy(&self, row: &Row, dir_pair: usize, dir_path: &Path) -> bool {
         if !self.decisions.failed.load(Acquire) {
             return false;
         }
@@ -184,13 +184,13 @@ impl Progress {
             return true;
         }
         if self.decisions.has_skipped_dirs.load(Acquire) {
-            let norm = names::key(&row.rel);
+            let norm = names::key(dir_path);
             let dirs = self
                 .decisions
                 .skipped_dirs
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(set) = dirs.get(&row.pair) {
+            if let Some(set) = dirs.get(&dir_pair) {
                 return set.contains("")
                     || norm
                         .match_indices(std::path::MAIN_SEPARATOR)
@@ -202,6 +202,23 @@ impl Progress {
 }
 
 impl Plan {
+    fn skipped_dir_key<'a>(&self, row: &'a Row) -> (usize, &'a Path) {
+        if self.copy_destination.is_some() {
+            (
+                0,
+                row.action
+                    .target()
+                    .map_or(row.rel.as_path(), |t| row.path(t)),
+            )
+        } else {
+            (row.pair, row.rel.as_path())
+        }
+    }
+
+    pub(super) fn skipped_copy(&self, p: &Progress, row: &Row) -> bool {
+        let (dir_pair, dir_path) = self.skipped_dir_key(row);
+        p.skipped_copy(row, dir_pair, dir_path)
+    }
     pub(super) fn retry_or_skip(
         &self,
         p: &Progress,
@@ -267,7 +284,7 @@ impl Plan {
         p: &Progress,
         mut attempt: impl FnMut(bool) -> Result<T>,
     ) -> Result<Option<T>> {
-        if p.skipped_copy(row)
+        if self.skipped_copy(p, row)
             || (p.phase() == Phase::Transferring
                 && p.decisions.failed.load(Relaxed)
                 && !row.independent_copy())
@@ -289,13 +306,14 @@ impl Plan {
                 continue;
             }
             if row.is_dir() {
+                let (dir_pair, dir_path) = self.skipped_dir_key(row);
                 p.decisions
                     .skipped_dirs
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
-                    .entry(row.pair)
+                    .entry(dir_pair)
                     .or_default()
-                    .insert(names::key(&row.rel));
+                    .insert(names::key(dir_path));
                 p.decisions.has_skipped_dirs.store(true, Release);
             }
             return Ok(None);
@@ -391,5 +409,110 @@ impl Plan {
         if any {
             p.decisions.failed.store(true, Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_to_mixed_propagates_skipped_dirs_across_synthetic_pairs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let dst = tmp.path().join("dst");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(left.join("sub/l.txt"), "L").unwrap();
+        fs::write(right.join("sub/r.txt"), "R").unwrap();
+
+        let mut job = Job::default();
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let dir_id = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("sub"))
+            .unwrap();
+        let right_file_id = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("sub/r.txt"))
+            .unwrap();
+
+        let mixed = CopyTo {
+            destination: dst.display().to_string(),
+            side: CopyTo::MIXED,
+            mixed: std::sync::Arc::new(HashMap::from([(dir_id, 0), (right_file_id, 1)])),
+            relative: true,
+            overwrite: true,
+        };
+        let (mut export, _) = plan
+            .prepare_copy(&[dir_id, right_file_id], &mixed, &p)
+            .unwrap();
+        export.job.continue_on_error = true;
+        let dir_row = export.rows.iter().find(|r| r.is_dir()).unwrap();
+        let file_row = export.rows.iter().find(|r| !r.is_dir()).unwrap();
+        assert_ne!(dir_row.pair, file_row.pair);
+
+        let p_mixed = Progress::default();
+        assert!(
+            export
+                .file_step::<()>(dir_row, &p_mixed, |_| bail!("mkdir failed"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(export.skipped_copy(&p_mixed, file_row));
+
+        let both = CopyTo {
+            destination: dst.display().to_string(),
+            side: CopyTo::BOTH,
+            relative: true,
+            overwrite: true,
+            ..Default::default()
+        };
+        let left_file_id = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("sub/l.txt"))
+            .unwrap();
+        let (mut both_export, _) = plan
+            .prepare_copy(&[dir_id, left_file_id, right_file_id], &both, &p)
+            .unwrap();
+        both_export.job.continue_on_error = true;
+        let left_dir = both_export
+            .rows
+            .iter()
+            .find(|r| r.is_dir() && r.path(1) == Path::new("Left/sub"))
+            .unwrap();
+        let left_file = both_export
+            .rows
+            .iter()
+            .find(|r| !r.is_dir() && r.path(1) == Path::new("Left/sub/l.txt"))
+            .unwrap();
+        let right_file = both_export
+            .rows
+            .iter()
+            .find(|r| !r.is_dir() && r.path(1) == Path::new("Right/sub/r.txt"))
+            .unwrap();
+
+        let p_both = Progress::default();
+        assert!(
+            both_export
+                .file_step::<()>(left_dir, &p_both, |_| bail!("mkdir failed"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(both_export.skipped_copy(&p_both, left_file));
+        assert!(!both_export.skipped_copy(&p_both, right_file));
     }
 }

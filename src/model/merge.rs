@@ -31,6 +31,7 @@ impl Masks {
     // layers. Only expand a union when the two XML slots do not suffice.
     pub(crate) fn export_intersection(&mut self, other: &Self, expand: bool) -> bool {
         if self.intersect(other) {
+            self.normalize_empty_bounds();
             return true;
         }
         if !expand {
@@ -47,10 +48,22 @@ impl Masks {
         if items.is_empty() {
             self.include = "*".into();
             self.exclude = "*".into();
+            self.min = None;
+            self.max = None;
         } else {
             self.include = items.join("\n");
+            self.normalize_empty_bounds();
         }
         true
+    }
+
+    fn normalize_empty_bounds(&mut self) {
+        if self.min.zip(self.max).is_some_and(|(lo, hi)| lo > hi) {
+            self.include = "*".into();
+            self.exclude = "*".into();
+            self.min = None;
+            self.max = None;
+        }
     }
 
     // Fold layers only where the two expressions are exactly representable

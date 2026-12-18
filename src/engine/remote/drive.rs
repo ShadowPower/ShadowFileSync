@@ -283,6 +283,12 @@ fn normalize_folder_key(path: &str) -> String {
     }
 }
 
+fn is_lock_related(path: &str) -> bool {
+    path.trim_matches('/')
+        .split('/')
+        .any(|part| part == lease::LOCK)
+}
+
 fn cacheable_folder(path: &str) -> bool {
     let trimmed = path.trim_matches('/');
     if trimmed.is_empty() {
@@ -391,13 +397,33 @@ impl Drive {
             cache.get(&normalize_folder_key(path)).cloned()
         }
     }
+    fn cache_update_live(&self, entries: Vec<(String, String)>) {
+        if self.targets.is_some() || entries.is_empty() {
+            return;
+        }
+        let mut cache = self.folders.write_ok();
+        for (k, v) in entries {
+            if !cacheable_folder(&k) {
+                continue;
+            }
+            let key = normalize_folder_key(&k);
+            if cache.get(&key).is_some_and(|old| old != &v) {
+                // Folder ID changed: evict all descendants cached under the old folder ID.
+                cache.retain(|existing, _| {
+                    existing != &key
+                        && !existing
+                            .strip_prefix(&key)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
+            }
+            cache.insert(key, v);
+        }
+    }
     fn cache_insert(&self, path: &str, id: &str) {
         if self.targets.is_some() || !cacheable_folder(path) {
             return;
         }
-        self.folders
-            .write_ok()
-            .insert(normalize_folder_key(path), id.to_owned());
+        self.cache_update_live(vec![(path.to_owned(), id.to_owned())]);
     }
     fn cache_invalidate(&self, path: &str) {
         let trimmed = path.trim_matches('/');
@@ -643,11 +669,12 @@ impl Drive {
         if trimmed.is_empty() {
             return Ok(Some((self.root.clone(), false)));
         }
+        let allow_cache = allow_cache && self.targets.is_none() && !is_lock_related(dir);
         let parts: Vec<&str> = trimmed.split('/').collect();
         let mut parent = self.root.clone();
         let mut start_idx = 0usize;
         let mut cached_prefix = None::<String>;
-        if allow_cache && self.targets.is_none() {
+        if allow_cache {
             let cache = self.folders.read_ok();
             if !cache.is_empty() {
                 let mut key = format!("/{trimmed}");
@@ -684,25 +711,36 @@ impl Drive {
                 Err(err) => return Err(err),
             };
             let Some(item) = items.into_iter().next() else {
+                // Drive files.list returns 200 OK {"files": []} (never 404) for a
+                // trashed/replaced parent ID, so always re-verify from root on miss.
+                if let Some(prefix) = cached_prefix.as_deref() {
+                    self.cache_invalidate(prefix);
+                    return self.resolve_dir_opt(dir, false);
+                }
+                self.cache_invalidate(&cur_path);
                 return Ok(None);
             };
             let item = self.resolve(&parent, item)?;
             ensure!(seen.insert(item.id.clone()), "Drive 快捷方式形成目录循环");
-            ensure!(item.mime_type == FOLDER, "Drive 父路径不是目录");
+            if item.mime_type != FOLDER {
+                self.cache_invalidate(&cur_path);
+                bail!("Drive 父路径不是目录");
+            }
             if self.targets.is_none() && cacheable_folder(&cur_path) {
                 new_entries.push((cur_path.clone(), item.id.clone()));
             }
             parent = item.id;
         }
-        if !new_entries.is_empty() {
-            let mut cache = self.folders.write_ok();
-            for (k, v) in new_entries {
-                cache.insert(k, v);
-            }
-        }
+        self.cache_update_live(new_entries);
         Ok(Some((parent, false)))
     }
     fn find(&self, path: &str) -> Result<Option<Entry>> {
+        self.find_with_cache(path, true)
+    }
+    fn find_fresh(&self, path: &str) -> Result<Option<Entry>> {
+        self.find_with_cache(path, false)
+    }
+    fn find_with_cache(&self, path: &str, allow_cache: bool) -> Result<Option<Entry>> {
         if self.targets.is_some() {
             let mut parent = self.root.clone();
             let mut seen = HashSet::from([parent.clone()]);
@@ -725,8 +763,11 @@ impl Drive {
         if trimmed.is_empty() {
             return Ok(None);
         }
+        let allow_cache = allow_cache && !is_lock_related(path);
         if let Some((parent_dir, leaf)) = trimmed.rsplit_once('/') {
-            let Some((mut parent_id, from_cache)) = self.resolve_dir_opt(parent_dir, true)? else {
+            let Some((mut parent_id, from_cache)) =
+                self.resolve_dir_opt(parent_dir, allow_cache)?
+            else {
                 return Ok(None);
             };
             let items = match self.children(&parent_id, Some(leaf), None) {
@@ -741,8 +782,26 @@ impl Drive {
                 }
                 Err(err) => return Err(err),
             };
-            let Some(item) = items.into_iter().next() else {
-                return Ok(None);
+            let item = match items.into_iter().next() {
+                Some(item) => item,
+                None if from_cache => {
+                    let Some((fresh_id, _)) = self.resolve_dir_opt(parent_dir, false)? else {
+                        return Ok(None);
+                    };
+                    if fresh_id == parent_id {
+                        return Ok(None);
+                    }
+                    parent_id = fresh_id;
+                    let Some(item) = self
+                        .children(&parent_id, Some(leaf), None)?
+                        .into_iter()
+                        .next()
+                    else {
+                        return Ok(None);
+                    };
+                    item
+                }
+                None => return Ok(None),
             };
             ensure!(item.id != parent_id, "Drive 快捷方式形成目录循环");
             Ok(Some(item))
@@ -763,6 +822,9 @@ impl Drive {
             ensure!(entry.mime_type == FOLDER, "Drive 路径不是目录");
             return Ok((entry.id, false));
         }
+        if is_lock_related(path) {
+            return self.directory_fresh(path).map(|id| (id, false));
+        }
         if let Some(id) = self.cache_get(path) {
             return Ok((id, true));
         }
@@ -782,22 +844,77 @@ impl Drive {
                 }
                 Err(err) => return Err(err),
             };
-            let item = items.into_iter().next().context("Drive 目录不存在")?;
-            ensure!(item.mime_type == FOLDER, "Drive 路径不是目录");
+            let item = match items.into_iter().next() {
+                Some(item) => item,
+                None if from_cache => {
+                    let (fresh_id, _) = self
+                        .resolve_dir_opt(parent_dir, false)?
+                        .context("Drive 目录不存在")?;
+                    if fresh_id == parent_id {
+                        self.cache_invalidate(path);
+                        bail!("Drive 目录不存在");
+                    }
+                    self.children(&fresh_id, Some(leaf), None)?
+                        .into_iter()
+                        .next()
+                        .context("Drive 目录不存在")?
+                }
+                None => {
+                    self.cache_invalidate(path);
+                    bail!("Drive 目录不存在");
+                }
+            };
+            if item.mime_type != FOLDER {
+                self.cache_invalidate(path);
+                bail!("Drive 路径不是目录");
+            }
             self.cache_insert(path, &item.id);
             Ok((item.id, false))
         } else {
-            let item = self
-                .children(&self.root, Some(trimmed), None)?
-                .pop()
-                .context("Drive 目录不存在")?;
-            ensure!(item.mime_type == FOLDER, "Drive 路径不是目录");
+            let Some(item) = self.children(&self.root, Some(trimmed), None)?.pop() else {
+                self.cache_invalidate(path);
+                bail!("Drive 目录不存在");
+            };
+            if item.mime_type != FOLDER {
+                self.cache_invalidate(path);
+                bail!("Drive 路径不是目录");
+            }
             self.cache_insert(path, &item.id);
             Ok((item.id, false))
         }
     }
     pub(super) fn directory(&self, path: &str) -> Result<String> {
         self.directory_with_origin(path).map(|(id, _)| id)
+    }
+    pub(super) fn directory_fresh(&self, path: &str) -> Result<String> {
+        if path.is_empty() || path == "/" {
+            return Ok(self.root.clone());
+        }
+        if self.targets.is_some() {
+            let entry = self.find(path)?.context("Drive 目录不存在")?;
+            ensure!(entry.mime_type == FOLDER, "Drive 路径不是目录");
+            return Ok(entry.id);
+        }
+        let trimmed = path.trim_matches('/');
+        let (parent_id, leaf) = match trimmed.rsplit_once('/') {
+            Some((parent_dir, leaf)) => (
+                self.resolve_dir_opt(parent_dir, false)?
+                    .context("Drive 目录不存在")?
+                    .0,
+                leaf,
+            ),
+            None => (self.root.clone(), trimmed),
+        };
+        let Some(entry) = self.children(&parent_id, Some(leaf), None)?.pop() else {
+            self.cache_invalidate(path);
+            bail!("Drive 目录不存在");
+        };
+        if entry.mime_type != FOLDER {
+            self.cache_invalidate(path);
+            bail!("Drive 路径不是目录");
+        }
+        self.cache_insert(path, &entry.id);
+        Ok(entry.id)
     }
     pub(super) fn directory_uncached(&self, path: &str) -> Result<String> {
         self.cache_invalidate(path);
@@ -828,26 +945,14 @@ impl Drive {
     }
     fn destination<'a>(&self, path: &'a str) -> Result<(String, &'a str, DestinationLock)> {
         let (dir, name) = path.rsplit_once('/').context("无效 Drive 目标")?;
-        let (parent, from_cache) = self.directory_with_origin(dir)?;
+        // Never trust a cached parent ID on writes: Drive allows creating
+        // children inside trashed or externally renamed folders by ID.
+        let parent = self.directory_fresh(dir)?;
         if lock_path(dir) {
             self.check_stage(dir, &parent)?;
         }
         let guard = DestinationLock::hold(&parent, name);
-        let existing = match self.children(&parent, Some(name), None) {
-            Ok(items) => items,
-            Err(err) if from_cache && is_not_found(&err) => {
-                drop(guard);
-                self.cache_invalidate(dir);
-                let parent = self.directory(dir)?;
-                let guard = DestinationLock::hold(&parent, name);
-                ensure!(
-                    self.children(&parent, Some(name), None)?.is_empty(),
-                    "Drive 目标已存在"
-                );
-                return Ok((parent, name, guard));
-            }
-            Err(err) => return Err(err),
-        };
+        let existing = self.children(&parent, Some(name), None)?;
         ensure!(existing.is_empty(), "Drive 目标已存在");
         Ok((parent, name, guard))
     }
@@ -861,15 +966,24 @@ impl Drive {
         defer: bool,
     ) -> Result<Vec<(String, Option<Stamp>)>> {
         let (mut parent, from_cache) = self.directory_with_origin(path)?;
-        let entries = match self.children(&parent, None, Some(p)) {
+        let mut entries = match self.children(&parent, None, Some(p)) {
             Ok(entries) => entries,
             Err(err) if from_cache && is_not_found(&err) => {
                 self.cache_invalidate(path);
-                parent = self.directory(path)?;
+                parent = self.directory_fresh(path)?;
                 self.children(&parent, None, Some(p))?
             }
             Err(err) => return Err(err),
         };
+        if from_cache && entries.is_empty() {
+            // Drive files.list returns 200 OK [] for a trashed parent folder ID.
+            // Re-resolve live from root so a deleted or replaced folder is detected.
+            let fresh_parent = self.directory_fresh(path)?;
+            if fresh_parent != parent {
+                parent = fresh_parent;
+                entries = self.children(&parent, None, Some(p))?;
+            }
+        }
         if let Some(pins) = &self.targets {
             let pinned: Vec<Option<String>> = {
                 let mut guard = pins.lock_ok();
@@ -915,12 +1029,7 @@ impl Drive {
                     }
                 }
             }
-            if !child_folders.is_empty() {
-                let mut cache = self.folders.write_ok();
-                for (k, v) in child_folders {
-                    cache.insert(k, v);
-                }
-            }
+            self.cache_update_live(child_folders);
             entries
                 .into_iter()
                 .map(|e| {
@@ -955,7 +1064,7 @@ impl Drive {
         name: &str,
         p: &Progress,
     ) -> Result<impl Read + Send + use<>> {
-        let parent = self.directory(folder)?;
+        let parent = self.directory_fresh(folder)?;
         let item = self
             .children(&parent, Some(name), Some(p))?
             .pop()
@@ -1159,7 +1268,9 @@ impl Drive {
         expected: Option<&Stamp>,
     ) -> Result<()> {
         self.writable()?;
-        let item = self.find(path)?.context("Drive 项目已不存在")?;
+        let item = self
+            .find_with_cache(path, expected.is_none() && !is_lock_related(path))?
+            .context("Drive 项目已不存在")?;
         self.check_stage(path, &item.id)?;
         let actual = item
             .stamp(self.direct, self.documents)?
@@ -1177,7 +1288,7 @@ impl Drive {
                 actual.drive_revision.is_some(),
                 "缺少 Drive 文档版本号，已保留原件"
             );
-            let parent = self.directory(path.rsplit_once('/').context("无效路径")?.0)?;
+            let parent = self.directory_fresh(path.rsplit_once('/').context("无效路径")?.0)?;
             Some(self.document_tag(&item, &actual, &parent)?)
         } else {
             None
@@ -1256,7 +1367,7 @@ impl Drive {
     }
 
     pub(super) fn check_lock(&self, path: &str, token: &str) -> Result<()> {
-        let parent = self.directory(path)?;
+        let parent = self.directory_fresh(path)?;
         self.check_stage(path, &parent)?;
         let children = self.children(&parent, None, None)?;
         let [marker] = children.as_slice() else {
@@ -1275,7 +1386,7 @@ impl Drive {
         old: Option<&str>,
         next: &str,
     ) -> Result<()> {
-        let parent = self.directory(path)?;
+        let parent = self.directory_fresh(path)?;
         self.check_stage(path, &parent)?;
         let children = self.children(&parent, None, None)?;
         let [marker] = children.as_slice() else {
@@ -1325,7 +1436,7 @@ impl Drive {
     // A later removal by path must not target a new writer's directory.
     pub(super) fn retire_heartbeat(&self, path: &str, token: &str) -> Result<()> {
         self.writable()?;
-        let parent = self.directory(path)?;
+        let parent = self.directory_fresh(path)?;
         let entries = self.children(&parent, None, None)?;
         let [entry] = entries.as_slice() else {
             bail!("Drive 锁已释放或包含未知标识");
@@ -1343,7 +1454,7 @@ impl Drive {
     // the final update to the same folder, parent, name and strong ETag.
     fn prune_archive(&self, path: &str, verify: impl FnOnce() -> Result<()>) -> Result<()> {
         let (folder, name) = path.rsplit_once('/').context("无效的 Drive 存档路径")?;
-        let parent = self.directory(folder)?;
+        let parent = self.directory_fresh(folder)?;
         let (id, parent) = if parent == "root" {
             let item = self
                 .children(&parent, Some(name), None)?
@@ -1356,7 +1467,7 @@ impl Drive {
             valid_id(owner)?;
             (item.id, owner.clone())
         } else {
-            (self.directory(path)?, parent)
+            (self.directory_fresh(path)?, parent)
         };
         if !self.children(&id, None, None)?.is_empty() {
             return Ok(());
@@ -1546,7 +1657,7 @@ impl Drive {
         expected: Option<&Stamp>,
     ) -> Result<Option<DriveRevision>> {
         self.writable()?;
-        let item = self.find(src)?.context("Drive 来源不存在")?;
+        let item = self.find_fresh(src)?.context("Drive 来源不存在")?;
         self.check_stage(src, &item.id)?;
         let actual = item
             .stamp(self.direct, self.documents)?
@@ -1564,7 +1675,7 @@ impl Drive {
         let old = if src_dir == dst_dir {
             parent.clone()
         } else {
-            self.directory(src_dir)?
+            self.directory_fresh(src_dir)?
         };
         let mut req = self
             .http
@@ -1663,15 +1774,8 @@ impl Drive {
         let id = self
             .create(path, "application/octet-stream", None, |_| {})?
             .id;
-        let hash = self.upload_resumable(&upload, &id, file, stamp.size, p, counter)?;
-        let date = DateTime::<Utc>::from(stamp.modified)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        let req = self
-            .http
-            .patch(format!("{}/files/{id}", self.api))
-            .header("Authorization", self.auth.clone())
-            .query("supportsAllDrives", "true");
-        send_json_response(req, json!({"modifiedTime":date}))?;
+        let hash =
+            self.upload_resumable(&upload, &id, file, stamp.size, stamp.modified, p, counter)?;
         Ok((stamp.size, hash))
     }
 
@@ -1775,12 +1879,14 @@ impl Drive {
         Ok((stamp.size, body.hash.finish_128().to_le_bytes()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upload_resumable(
         &self,
         upload_api: &str,
         id: &str,
         file: &mut dyn Read,
         total: u64,
+        modified: SystemTime,
         p: &Progress,
         counter: &AtomicU64,
     ) -> Result<Digest> {
@@ -1789,6 +1895,7 @@ impl Drive {
             id,
             file,
             total,
+            modified,
             RESUMABLE_CHUNK,
             Duration::from_millis(500),
             p,
@@ -1803,11 +1910,20 @@ impl Drive {
         id: &str,
         file: &mut dyn Read,
         total: u64,
+        modified: SystemTime,
         chunk_size: usize,
         retry_base: Duration,
         p: &Progress,
         counter: &AtomicU64,
     ) -> Result<Digest> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Uploaded {
+            size: Option<String>,
+            modified_time: Option<DateTime<Utc>>,
+        }
+        let date =
+            DateTime::<Utc>::from(modified).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let init_req = self
             .http
             .patch(format!("{upload_api}/files/{id}"))
@@ -1815,8 +1931,9 @@ impl Drive {
             .header("X-Upload-Content-Type", "application/octet-stream")
             .header("X-Upload-Content-Length", total.to_string())
             .query("supportsAllDrives", "true")
-            .query("uploadType", "resumable");
-        let init_resp = send_body_response(init_req, ureq::SendBody::none())?;
+            .query("uploadType", "resumable")
+            .query("fields", "id,size,modifiedTime");
+        let init_resp = send_json_response(init_req, json!({"modifiedTime": date}))?;
         let session_uri = init_resp
             .headers()
             .get("location")
@@ -1892,6 +2009,21 @@ impl Drive {
                     let code = resp.status().as_u16();
                     if (200..300).contains(&code) {
                         ensure!(is_final, "Drive 在最终分块前提前结束了续传上传");
+                        if let Ok(reply) = read_json_limited::<Uploaded>(resp, 1024 * 1024) {
+                            if let Some(size) = &reply.size {
+                                ensure!(
+                                    size.parse::<u64>()? == total,
+                                    "Drive 上传文件大小不一致"
+                                );
+                            }
+                            if let Some(saved_modified) = reply.modified_time {
+                                ensure!(
+                                    timestamp::seconds(saved_modified.into())
+                                        == timestamp::seconds(modified),
+                                    "Drive 上传修改时间不一致"
+                                );
+                            }
+                        }
                         break;
                     }
                     if code == 308 {
@@ -2118,7 +2250,7 @@ impl Remote {
             let Client::Drive(d) = client else {
                 bail!("在线文档只能存档到 Drive")
             };
-            let parent = d.directory(folder)?;
+            let parent = d.directory_fresh(folder)?;
             let parent = if parent == "root" {
                 d.resolve_root_id()?
             } else {

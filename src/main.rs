@@ -616,7 +616,7 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
         let at = monitor
             .as_mut()
             .map_or_else(chrono::Local::now, |w| w.pass_time());
-        if jobs.len() > 1 {
+        if jobs.len() > 1 && args.watch.is_none() && !args.continue_jobs {
             for job in jobs.iter().filter(|j| j.log.enabled) {
                 run_log::directory(job, &jobs, &data, at)?;
             }

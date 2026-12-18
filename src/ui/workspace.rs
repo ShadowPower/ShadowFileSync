@@ -296,6 +296,7 @@ impl Desktop {
                             .icon(I::Download)
                             .clicked()
                         {
+                            self.pending_export_job = Some(self.job().clone());
                             ui.show_file_dialog(
                                 "export",
                                 FileDialog::save_file()
@@ -457,22 +458,38 @@ impl Desktop {
         if let Some(paths) = ui.file_dialog_result("export")
             && let Some(path) = paths.first().cloned()
         {
-            let job = self.job().clone();
+            let job = self
+                .pending_export_job
+                .take()
+                .unwrap_or_else(|| self.job().clone());
             self.spawn_bg(move || {
                 write_json_limited(&path, &job, crate::safety::MAX_CONFIG_BYTES)?;
                 Ok(tf("已导出至 {0}", &[&path.display()]))
             });
+        } else if matches!(
+            ui.file_dialog_outcome("export"),
+            Some(FileDialogOutcome::Cancelled | FileDialogOutcome::Unavailable)
+        ) {
+            self.pending_export_job = None;
         }
         if let Some(path) = ui
             .file_dialog_result("save-ffs")
             .and_then(|p| p.first())
             .cloned()
         {
-            let job = self.job().clone();
+            let job = self
+                .pending_ffs_job
+                .take()
+                .unwrap_or_else(|| self.job().clone());
             self.spawn_bg(move || {
                 crate::migration::export::save(&job, &path)?;
                 Ok(tf("已导出至 {0}", &[&path.display()]))
             });
+        } else if matches!(
+            ui.file_dialog_outcome("save-ffs"),
+            Some(FileDialogOutcome::Cancelled | FileDialogOutcome::Unavailable)
+        ) {
+            self.pending_ffs_job = None;
         }
         for key in ["left", "right", "import", "export", "csv", "save-ffs"] {
             if matches!(
@@ -485,22 +502,35 @@ impl Desktop {
                 )
             }
         }
-        let i = self.pair;
         for (key, left) in [("left", true), ("right", false)] {
-            if let Some(path) = ui.file_dialog_result(key).and_then(|v| v.first())
-                && self.has_job()
-            {
-                let pair = &mut self.edit().pairs[i];
-                let dst = if left {
-                    &mut pair.left
-                } else {
-                    &mut pair.right
-                };
-                let value = path.display().to_string();
-                if *dst != value {
-                    *dst = value;
-                    self.paths_changed();
+            if let Some(path) = ui.file_dialog_result(key).and_then(|v| v.first()) {
+                if let Some((task_idx, pair_idx)) = self.pending_dir_pick.remove(key)
+                    && let Some(pair) = self
+                        .settings
+                        .jobs
+                        .get_mut(task_idx)
+                        .and_then(|stored| stored.job.pairs.get_mut(pair_idx))
+                {
+                    let dst = if left {
+                        &mut pair.left
+                    } else {
+                        &mut pair.right
+                    };
+                    let value = path.display().to_string();
+                    if *dst != value {
+                        *dst = value;
+                        if task_idx == self.settings.selected {
+                            self.paths_changed();
+                        } else {
+                            self.changed();
+                        }
+                    }
                 }
+            } else if matches!(
+                ui.file_dialog_outcome(key),
+                Some(FileDialogOutcome::Cancelled | FileDialogOutcome::Unavailable)
+            ) {
+                self.pending_dir_pick.remove(key);
             }
         }
         let files = ui.dropped_files();
@@ -568,11 +598,13 @@ impl Desktop {
         let count = self.job().pairs.len();
         if keys && i > 0 && ui.action(Cmd::PairUp) {
             self.edit().pairs.swap(i, i - 1);
+            self.pending_dir_pick.clear();
             changed = true;
             i -= 1;
         }
         if keys && i + 1 < count && ui.action(Cmd::PairDown) {
             self.edit().pairs.swap(i, i + 1);
+            self.pending_dir_pick.clear();
             changed = true;
             i += 1;
         }
@@ -595,7 +627,8 @@ impl Desktop {
                                         (p.empty_side != Some(i)).then_some(p.roots[i].as_path())
                                     })
                                 });
-                        let pair = &mut self.settings.jobs[self.settings.selected].job.pairs[i];
+                        let task_idx = self.settings.selected;
+                        let pair = &mut self.settings.jobs[task_idx].job.pairs[i];
                         let folders = &self.settings.folders.0;
                         let (left, picked_left) = path_box(
                             ui,
@@ -605,6 +638,8 @@ impl Desktop {
                             &folders[0],
                             resolved.and_then(|r| r[0]),
                             &mut self.connection,
+                            &mut self.pending_dir_pick,
+                            (task_idx, i),
                         );
                         ui.column().pt(27).children(|ui| {
                             if ui
@@ -627,6 +662,8 @@ impl Desktop {
                             &folders[1],
                             resolved.and_then(|r| r[1]),
                             &mut self.connection,
+                            &mut self.pending_dir_pick,
+                            (task_idx, i),
                         );
                         changed |= picked_left || picked_right || left.changed() || right.changed();
                         editing = left.focused()
@@ -773,6 +810,7 @@ impl Desktop {
                                     .clicked()
                                 {
                                     self.edit().pairs.swap(i, i - 1);
+                                    self.pending_dir_pick.clear();
                                     changed = true;
                                     i -= 1;
                                 }
@@ -782,6 +820,7 @@ impl Desktop {
                                     .clicked()
                                 {
                                     self.edit().pairs.swap(i, i + 1);
+                                    self.pending_dir_pick.clear();
                                     changed = true;
                                     i += 1;
                                 }
@@ -823,6 +862,7 @@ impl Desktop {
                             });
                             if icon_btn(ui, I::Minus, "移除当前文件夹对").clicked() {
                                 self.edit().pairs.remove(i);
+                                self.pending_dir_pick.clear();
                                 changed = true;
                                 i = i.saturating_sub(1)
                             }
@@ -940,6 +980,7 @@ impl Desktop {
             }
             if let Some(idx) = remove_idx {
                 self.edit().pairs.remove(idx);
+                self.pending_dir_pick.clear();
                 changed = true;
                 i = i.min(self.job().pairs.len().saturating_sub(1));
                 if self.job().pairs.len() <= 1 {
@@ -1076,6 +1117,7 @@ fn separator(ui: &mut Ui<'_>) {
     let c = ui.theme().border;
     ui.row().w(1).h(16).mx(4).bg(c);
 }
+#[allow(clippy::too_many_arguments)]
 fn path_box(
     ui: &mut Ui<'_>,
     left: bool,
@@ -1084,6 +1126,8 @@ fn path_box(
     history: &[String],
     resolved: Option<&Path>,
     connection: &mut remote::Editor,
+    pending_dir_pick: &mut std::collections::HashMap<&'static str, (usize, usize)>,
+    target: (usize, usize),
 ) -> (Response, bool) {
     let mut changed = false;
     let t = ui.theme();
@@ -1185,6 +1229,7 @@ fn path_box(
                 } else if !value.is_empty() && !crate::paths::dynamic(value) {
                     dialog = dialog.directory(&*value)
                 }
+                pending_dir_pick.insert(key, target);
                 ui.show_file_dialog(key, dialog);
             }
             input

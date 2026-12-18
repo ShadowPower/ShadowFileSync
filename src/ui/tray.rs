@@ -9,10 +9,24 @@ pub(super) struct Controller {
     active: Option<Active>,
     pub error: Option<String>,
 }
+impl Controller {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+    #[cfg(windows)]
+    pub(super) fn is_hidden(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.hidden_window == Some(true))
+    }
+}
 struct Active {
     icon: platform::Icon,
     last: State,
-    _timer: mpsc::Sender<()>,
+    /// `None` until the update turn after `hide_window` executes; `Some(true)`
+    /// when the platform actually hid the window, `Some(false)` when hiding is
+    /// unsupported (Wayland) and we fell back to minimizing instead.
+    hidden_window: Option<bool>,
 }
 #[derive(Clone, PartialEq)]
 struct State {
@@ -66,36 +80,57 @@ impl Desktop {
             && self.tray.active.is_none()
             && let Some(w) = &self.work
         {
-            match Active::new(app, self.tray_state(w)) {
+            match Active::new(self.tray_state(w)) {
                 Ok(active) => {
                     self.tray.active = Some(active);
                     app.hide_window(Window::MAIN);
+                    // On Wayland `hide_window` is ignored once shown; `minimize_window`
+                    // skips already-hidden windows, so it cleanly falls back to minimize
+                    // on Wayland without affecting platforms where `hide_window` works.
+                    app.minimize_window(Window::MAIN);
+                    app.waker().wake();
                 }
                 Err(e) => self.tray.error = Some(tf("无法使用系统托盘，任务继续运行。{0}", &[&e])),
             }
             return;
         }
-        if self.tray.active.is_none() {
+        let Some(active) = self.tray.active.as_mut() else {
             return;
+        };
+        if active.hidden_window.is_none() {
+            active.hidden_window = Some(!app.is_window_visible(Window::MAIN));
         }
-        if app.reopened() || app.is_window_visible(Window::MAIN) || self.tray_tick() {
+        let visible_restored =
+            active.hidden_window == Some(true) && app.is_window_visible(Window::MAIN);
+        let action = self.tray_tick(app);
+        if app.reopened() || visible_restored || action == BgAction::Focus {
             self.tray.active = None;
             app.focus_window(Window::MAIN);
+        } else if action == BgAction::Closing {
+            self.tray.active = None;
         }
     }
-    fn tray_tick(&mut self) -> bool {
-        let Some(w) = &self.work else { return true };
+    fn tray_tick(&mut self, app: &mut AppControl<'_>) -> BgAction {
+        let Some(w) = &self.work else {
+            return BgAction::Focus;
+        };
         let state = self.tray_state(w);
         let active = self.tray.active.as_mut().unwrap();
         let p = &w.progress;
         if p.cancel.load(Relaxed) || p.file_issue().is_some() {
-            return true;
+            if let Some(issue) = p.file_issue()
+                && !self.pending_alert.ptr_eq(&Arc::downgrade(&issue))
+            {
+                notifications::play(&self.settings.sounds[2]);
+                self.pending_alert = Arc::downgrade(&issue);
+            }
+            return BgAction::Focus;
         }
         match active.icon.command() {
-            Some(Command::Open) => return true,
+            Some(Command::Open) => return BgAction::Focus,
             Some(Command::Cancel) => {
                 p.cancel.store(true, Relaxed);
-                return true;
+                return BgAction::Focus;
             }
             Some(Command::Toggle) if p.phase() != engine::Phase::Saving || p.paused() => {
                 p.toggle_pause()
@@ -104,58 +139,20 @@ impl Desktop {
         }
         if state != active.last {
             if !active.icon.set(&state) {
-                return true;
+                return BgAction::Focus;
             }
             active.last = state;
         }
-        let Some(result) = w.receive() else {
-            return false;
-        };
-        let restore = match result {
-            Ok(Outcome::RunFinished(run, report)) => {
-                self.record_run(run, report);
-                false
-            }
-            Ok(Outcome::CommandNotice(None)) if w.live => false,
-            Ok(Outcome::Compared(plan, None)) if w.live => {
-                let w = self.work.take().unwrap();
-                let stop = self.accept_plan(&w, plan, None, w.start.elapsed().as_secs_f32());
-                if !stop {
-                    self.work = Some(w);
-                }
-                stop
-            }
-            result => {
-                self.deferred = Some(result);
-                true
-            }
-        };
-        if let Err(e) = self.flush_settings() {
-            self.tray.error = Some(tf("保存失败：{0}", &[&e]));
-            return true;
-        }
-        restore
+        self.background_tick(app, true)
     }
 }
 impl Active {
-    fn new(app: &AppControl<'_>, last: State) -> Result<Self> {
+    fn new(last: State) -> Result<Self> {
         let icon = platform::Icon::new(&last)?;
-        let waker = app.waker();
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("tray".into())
-            .spawn(move || {
-                while matches!(
-                    rx.recv_timeout(Duration::from_millis(300)),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    waker.wake();
-                }
-            })?;
         Ok(Self {
             icon,
             last,
-            _timer: tx,
+            hidden_window: None,
         })
     }
 }

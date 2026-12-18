@@ -57,13 +57,18 @@ const USBDEVFS_CLAIMINTERFACE: libc::Ioctl = ioc(IOC_READ, b'U', 15, std::mem::s
 const USBDEVFS_RELEASEINTERFACE: libc::Ioctl = ioc(IOC_READ, b'U', 16, std::mem::size_of::<u32>());
 const USBDEVFS_CLEAR_HALT: libc::Ioctl = ioc(IOC_READ, b'U', 21, std::mem::size_of::<u32>());
 
-#[derive(Clone, Debug)]
-pub(super) struct Candidate {
-    pub dev_path: PathBuf,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InterfaceCandidate {
     pub interface_num: u32,
     pub ep_in: u8,
     pub ep_out: u8,
     pub max_packet: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Candidate {
+    pub dev_path: PathBuf,
+    pub interfaces: Vec<InterfaceCandidate>,
     pub product: String,
     pub serial: String,
     pub vendor_id: u16,
@@ -134,6 +139,21 @@ fn find_bulk_endpoints(iface_dir: &Path) -> Option<(u8, u8, usize, bool)> {
     Some((ep_in?, ep_out?, max_packet, has_intr))
 }
 
+fn select_device_interfaces(
+    mut definite: Vec<InterfaceCandidate>,
+    mut vendor: Vec<InterfaceCandidate>,
+) -> Option<(Vec<InterfaceCandidate>, bool)> {
+    if !definite.is_empty() {
+        definite.sort_by_key(|i| i.interface_num);
+        return Some((definite, false));
+    }
+    if !vendor.is_empty() {
+        vendor.sort_by_key(|i| i.interface_num);
+        return Some((vendor, true));
+    }
+    None
+}
+
 /// Enumerate USB devices in `/sys/bus/usb/devices` that expose a Still Imaging
 /// (PTP/MTP class `06/01/01`) or Vendor-specific MTP (`ff`) bulk interface.
 pub(super) fn discover_candidates() -> Vec<Candidate> {
@@ -162,7 +182,8 @@ pub(super) fn discover_candidates() -> Vec<Candidate> {
         let Ok(children) = fs::read_dir(&dev_dir) else {
             continue;
         };
-        let mut best: Option<(u8, Candidate)> = None;
+        let mut definite = Vec::new();
+        let mut vendor = Vec::new();
         for child in children.flatten() {
             let cname = child.file_name().to_string_lossy().into_owned();
             if !cname.contains(':') {
@@ -196,35 +217,52 @@ pub(super) fn discover_candidates() -> Vec<Candidate> {
             if is_vendor && !label_is_mtp && !has_intr {
                 continue;
             }
-            let priority = if is_ptp || label_is_mtp { 0 } else { 1 };
-            let needs_os_desc_probe = is_vendor && !label_is_mtp;
-            let cand = Candidate {
-                dev_path: dev_path.clone(),
+            let iface = InterfaceCandidate {
                 interface_num: inum as u32,
                 ep_in,
                 ep_out,
                 max_packet,
-                product: product.clone(),
-                serial: serial.clone(),
+            };
+            if is_ptp || label_is_mtp {
+                definite.push(iface);
+            } else {
+                vendor.push(iface);
+            }
+        }
+        if let Some((interfaces, needs_os_desc_probe)) = select_device_interfaces(definite, vendor)
+        {
+            out.push(Candidate {
+                dev_path,
+                interfaces,
+                product,
+                serial,
                 vendor_id: vid,
                 product_id: pid,
                 needs_os_desc_probe,
-            };
-            if best.as_ref().is_none_or(|(p, _)| priority < *p) {
-                best = Some((priority, cand));
-                if priority == 0 {
-                    break;
-                }
-            }
-        }
-        if let Some((_, cand)) = best {
-            out.push(cand);
+            });
         }
     }
+    out.sort_by(|a, b| a.dev_path.cmp(&b.dev_path));
     out
 }
 
-fn probe_ms_os_mtp(file: &File, interface_num: u32) -> bool {
+fn parse_ms_os_mtp_ifaces(compat: &[u8]) -> Option<Vec<u32>> {
+    if compat.len() < 40 {
+        return None;
+    }
+    // Header is 16 bytes, followed by 24-byte function sections:
+    // [0]=bFirstInterfaceNumber, [2..10]=compatibleID ("MTP\0...")
+    let ifaces: Vec<u32> = compat[16..]
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .filter(|sec| sec[2..5] == *b"MTP")
+        .map(|sec| sec[0] as u32)
+        .collect();
+    (!ifaces.is_empty()).then_some(ifaces)
+}
+
+fn probe_ms_os_mtp_ifaces(file: &File) -> Option<Vec<u32>> {
     let mut os_str = [0u8; 18];
     let mut ctrl = UsbDevFsCtrlTransfer {
         b_request_type: 0x80, // Device-to-Host | Standard | Device
@@ -238,14 +276,14 @@ fn probe_ms_os_mtp(file: &File, interface_num: u32) -> bool {
     // SAFETY: `file` is a valid usbfs fd and `ctrl` points to live `os_str`.
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_CONTROL, &mut ctrl) };
     if rc < 18 || os_str[1] != 0x03 {
-        return false;
+        return None;
     }
     // Check UTF-16LE signature "MSFT100" at bytes 2..16
     const MSFT100: [u8; 14] = [
         b'M', 0, b'S', 0, b'F', 0, b'T', 0, b'1', 0, b'0', 0, b'0', 0,
     ];
     if os_str[2..16] != MSFT100 {
-        return false;
+        return None;
     }
     let vendor_code = os_str[16];
     let mut compat = [0u8; 256];
@@ -260,16 +298,10 @@ fn probe_ms_os_mtp(file: &File, interface_num: u32) -> bool {
     };
     let rc2 = unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_CONTROL, &mut ctrl2) };
     if rc2 < 40 {
-        return false;
+        return None;
     }
     let got = (rc2 as usize).min(compat.len());
-    // Header is 16 bytes, followed by 24-byte function sections:
-    // [0]=bFirstInterfaceNumber, [2..10]=compatibleID ("MTP\0...")
-    compat[16..got]
-        .as_chunks::<24>()
-        .0
-        .iter()
-        .any(|sec| sec[0] as u32 == interface_num && sec[2..5] == *b"MTP")
+    parse_ms_os_mtp_ifaces(&compat[..got])
 }
 
 pub(super) struct LinuxUsb {
@@ -295,28 +327,50 @@ impl LinuxUsb {
                     .with_context(|| format!("无法打开 USB 设备 {}", c.dev_path.display()));
             }
         };
-        if c.needs_os_desc_probe && !probe_ms_os_mtp(&file, c.interface_num) {
-            return Ok(None);
-        }
-        let mut iface = c.interface_num;
-        // SAFETY: `file` is a valid usbfs fd and `iface` is a valid u32 pointer.
-        let rc = unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &mut iface) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EBUSY) {
-                bail!(
-                    "USB MTP 设备正被其他程序占用（请先在系统文件管理器中卸载该手机的 MTP 挂载，再重试）"
-                );
+        let mtp_ifaces = if c.needs_os_desc_probe {
+            match probe_ms_os_mtp_ifaces(&file) {
+                Some(ifaces) => Some(ifaces),
+                None => return Ok(None),
             }
-            return Err(err).context("占用 USB MTP 接口失败");
+        } else {
+            None
+        };
+        let mut first_err: Option<anyhow::Error> = None;
+        for iface_cand in &c.interfaces {
+            if let Some(ref allowed) = mtp_ifaces
+                && !allowed.contains(&iface_cand.interface_num)
+            {
+                continue;
+            }
+            let mut iface = iface_cand.interface_num;
+            // SAFETY: `file` is a valid usbfs fd and `iface` is a valid u32 pointer.
+            let rc = unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_CLAIMINTERFACE, &mut iface) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                let mapped = if err.raw_os_error() == Some(libc::EBUSY) {
+                    anyhow::anyhow!(
+                        "USB MTP 设备正被其他程序占用（请先在系统文件管理器中卸载该手机的 MTP 挂载，再重试）"
+                    )
+                } else {
+                    anyhow::Error::from(err).context("占用 USB MTP 接口失败")
+                };
+                if first_err.is_none() {
+                    first_err = Some(mapped);
+                }
+                continue;
+            }
+            return Ok(Some(Self {
+                file,
+                interface_num: iface_cand.interface_num,
+                ep_in: iface_cand.ep_in,
+                ep_out: iface_cand.ep_out,
+                max_packet: iface_cand.max_packet,
+            }));
         }
-        Ok(Some(Self {
-            file,
-            interface_num: c.interface_num,
-            ep_in: c.ep_in,
-            ep_out: c.ep_out,
-            max_packet: c.max_packet,
-        }))
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(None)
     }
 }
 
@@ -401,5 +455,47 @@ mod tests {
     #[test]
     fn sysfs_discovery_is_safe_without_usb_devices() {
         let _ = discover_candidates();
+    }
+
+    #[test]
+    fn vendor_interface_candidates_keep_all_interfaces_sorted_and_match_ms_os_descriptor() {
+        let iface = |num: u32| InterfaceCandidate {
+            interface_num: num,
+            ep_in: 0x81,
+            ep_out: 0x01,
+            max_packet: 512,
+        };
+        // Multiple 0xFF vendor interfaces discovered out-of-order are ALL kept in sorted order.
+        let (selected, needs_probe) =
+            select_device_interfaces(vec![], vec![iface(3), iface(1), iface(2)]).unwrap();
+        assert!(needs_probe);
+        assert_eq!(
+            selected.iter().map(|i| i.interface_num).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // Build an MS OS Extended Compat ID descriptor declaring interface 2 as "MTP".
+        let mut compat = vec![0u8; 16 + 24 * 2];
+        compat[16] = 1; // section 0: interface 1 -> "WINUSB"
+        compat[18..24].copy_from_slice(b"WINUSB");
+        compat[40] = 2; // section 1: interface 2 -> "MTP"
+        compat[42..45].copy_from_slice(b"MTP");
+        let mtp_ifaces = parse_ms_os_mtp_ifaces(&compat).unwrap();
+        assert_eq!(mtp_ifaces, vec![2]);
+        let matched: Vec<u32> = selected
+            .iter()
+            .filter(|i| mtp_ifaces.contains(&i.interface_num))
+            .map(|i| i.interface_num)
+            .collect();
+        assert_eq!(matched, vec![2]);
+
+        // Definite MTP interface takes precedence over vendor interfaces.
+        let (definite, needs_probe) =
+            select_device_interfaces(vec![iface(0)], vec![iface(2), iface(3)]).unwrap();
+        assert!(!needs_probe);
+        assert_eq!(
+            definite.iter().map(|i| i.interface_num).collect::<Vec<_>>(),
+            vec![0]
+        );
     }
 }

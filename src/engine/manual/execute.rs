@@ -42,6 +42,7 @@ impl Plan {
                 path.with_file_name(name).display()
             );
         }
+        occupied.insert(from, None);
         Ok(())
     }
 

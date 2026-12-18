@@ -103,6 +103,7 @@ impl Desktop {
     pub(super) fn options(&mut self, ui: &mut Ui<'_>, tab: Page) {
         self.draft = self.job().clone();
         self.task_draft.post = self.post();
+        self.pending_group_archive_pair = None;
         self.tab = tab;
         open(ui, tr("任务设置"));
     }
@@ -111,6 +112,35 @@ impl Desktop {
         let prefs = PREFS.iter().any(|p| p.0 == self.tab);
         let pages = if prefs { PREFS } else { TASK };
         let t = ui.theme();
+        if !prefs {
+            if let Some(path) = ui
+                .file_dialog_result("archive-folder")
+                .and_then(|files| files.first())
+                && self.draft.protection.deletion == Deletion::Versions
+            {
+                self.draft.protection.folder = path.display().to_string();
+            }
+            if let Some(path) = ui
+                .file_dialog_result("group-archive-folder")
+                .and_then(|files| files.first())
+            {
+                if let Some(pair_idx) = self.pending_group_archive_pair.take()
+                    && let Some(rule) = self
+                        .draft
+                        .pairs
+                        .get_mut(pair_idx)
+                        .and_then(|pair| pair.local.protection.as_mut())
+                    && rule.deletion == Deletion::Versions
+                {
+                    rule.folder = path.display().to_string();
+                }
+            } else if matches!(
+                ui.file_dialog_outcome("group-archive-folder"),
+                Some(cpui::FileDialogOutcome::Cancelled | cpui::FileDialogOutcome::Unavailable)
+            ) {
+                self.pending_group_archive_pair = None;
+            }
+        }
         if !prefs && !ui.is_dialog_open("remote") {
             for (key, id) in SHORTCUTS {
                 if ui.action(key) {
@@ -239,6 +269,7 @@ impl Desktop {
                             ui.text(tr("自动保存")).muted().text_size(13);
                             ui.spacer();
                             if ui.button(tr("完成")).primary().clicked() {
+                                self.clear_settings_transient();
                                 ui.close_window();
                             }
                         } else {
@@ -260,6 +291,7 @@ impl Desktop {
             && !ui.is_dialog_open("remote")
             && !ui.dialog_dismissed("remote")
         {
+            self.clear_settings_transient();
             ui.close_window();
         }
     }
@@ -341,6 +373,7 @@ impl Desktop {
                     &mut self.draft.protection,
                     &mut self.connection,
                     remote::Archive::Task,
+                    None,
                 );
             }
             Page::Logs => {
@@ -390,7 +423,9 @@ impl Desktop {
                 ui,
                 &mut self.draft.pairs[self.pair].local,
                 self.pair,
+                self.draft.shift_minutes,
                 &mut self.connection,
+                &mut self.pending_group_archive_pair,
             ),
         }
     }
@@ -442,7 +477,8 @@ impl Desktop {
         }
         ui.spacer();
         if ui.button(tr("取消")).outline().clicked() {
-            ui.close_window()
+            self.clear_settings_transient();
+            ui.close_window();
         }
         if ui.button(tr("应用设置")).primary().clicked() {
             if let Err(e) = self
@@ -474,6 +510,7 @@ impl Desktop {
                     *self.edit() = self.draft.clone();
                     self.changed();
                 }
+                self.clear_settings_transient();
                 ui.close_window();
             }
         }
@@ -1139,6 +1176,7 @@ fn protection(
     rule: &mut Protection,
     editor: &mut remote::Editor,
     source: remote::Archive,
+    pending_group_pair: Option<(&mut Option<usize>, usize)>,
 ) {
     let t = ui.theme();
     ui.select(
@@ -1175,16 +1213,14 @@ fn protection(
                     .outline()
                     .clicked()
                 {
-                    ui.show_file_dialog(
-                        "archive-folder",
-                        FileDialog::open_folder().title(tr("选择存档目录")),
-                    );
-                }
-                if let Some(path) = ui
-                    .file_dialog_result("archive-folder")
-                    .and_then(|files| files.first())
-                {
-                    rule.folder = path.display().to_string()
+                    let key = match source {
+                        remote::Archive::Task | remote::Archive::Legacy => "archive-folder",
+                        remote::Archive::Group => "group-archive-folder",
+                    };
+                    if let Some((slot, pair_idx)) = pending_group_pair {
+                        *slot = Some(pair_idx);
+                    }
+                    ui.show_file_dialog(key, FileDialog::open_folder().title(tr("选择存档目录")));
                 }
             });
             ui.select(
@@ -1313,7 +1349,14 @@ fn filters(ui: &mut Ui<'_>, f: &mut Filters) {
     });
 }
 
-fn local_options(ui: &mut Ui<'_>, opts: &mut Overrides, index: usize, editor: &mut remote::Editor) {
+fn local_options(
+    ui: &mut Ui<'_>,
+    opts: &mut Overrides,
+    index: usize,
+    task_shift: u32,
+    editor: &mut remote::Editor,
+    pending_group_pair: &mut Option<usize>,
+) {
     caption(ui, &tf("第 {0} 组文件夹", &[&(index + 1)]));
     help(ui, tr("未设置的选项沿用任务默认值"));
     ui.text(tr("比较方式"));
@@ -1331,15 +1374,18 @@ fn local_options(ui: &mut Ui<'_>, opts: &mut Overrides, index: usize, editor: &m
         .changed()
         && opts.compare.is_none()
     {
-        opts.shift_minutes = None
+        opts.shift_minutes = None;
+        opts.additional_shifts.clear();
     }
     if opts.compare.is_some() {
         shifts(ui, &mut opts.additional_shifts);
         ui.row().w_fill().children(|ui| {
             ui.text(tr("忽略固定时差（分钟）"));
             ui.spacer();
-            ui.number_input(opts.shift_minutes.get_or_insert(0), 0..=1440)
-                .w(150);
+            let mut shift = opts.shift_minutes.unwrap_or(task_shift);
+            if ui.number_input(&mut shift, 0..=1440).w(150).changed() {
+                opts.shift_minutes = Some(shift);
+            }
         });
     }
     ui.text(tr("符号链接"));
@@ -1433,7 +1479,13 @@ fn local_options(ui: &mut Ui<'_>, opts: &mut Overrides, index: usize, editor: &m
         opts.protection = protect.then(Protection::default)
     }
     if let Some(rule) = &mut opts.protection {
-        protection(ui, rule, editor, remote::Archive::Group);
+        protection(
+            ui,
+            rule,
+            editor,
+            remote::Archive::Group,
+            Some((pending_group_pair, index)),
+        );
     }
     line(ui);
     for masks in &mut opts.extra_masks {

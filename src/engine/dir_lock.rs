@@ -181,27 +181,58 @@ impl Drop for Active {
 #[derive(Default)]
 pub(super) struct Writers {
     locks: Vec<Active>,
+    enforced: bool,
 }
 
 impl Writers {
     pub fn hold<'a>(roots: impl IntoIterator<Item = &'a PathBuf>, p: &Progress) -> Result<Self> {
+        Self::hold_with(roots, p, || {})
+    }
+
+    fn hold_with<'a>(
+        roots: impl IntoIterator<Item = &'a PathBuf>,
+        p: &Progress,
+        mut on_rollback: impl FnMut(),
+    ) -> Result<Self> {
         let roots = roots.into_iter().collect::<std::collections::BTreeSet<_>>();
         let mut transitions = std::collections::HashSet::new();
+        let mut vanished: HashMap<&PathBuf, u8> = HashMap::new();
         'acquire: loop {
-            let mut writers = Self::default();
+            let mut writers = Self {
+                locks: Vec::new(),
+                enforced: true,
+            };
             for root in &roots {
                 p.check()?;
                 match Lease::create(root) {
                     Ok(lease) => writers.locks.push(Active::start(lease, p, INTERVAL)?),
                     Err(error) => {
+                        let ffs_lock_present = preflight::check_ffs_lock(root).is_err();
+                        let native_busy = matches!(
+                            error.downcast_ref::<fs::TryLockError>(),
+                            Some(fs::TryLockError::WouldBlock)
+                        );
+                        let marker_exists = error
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists);
+                        let ffs_lock_error = error.downcast_ref::<std::io::Error>().is_none()
+                            && error.to_string().starts_with("发现 FreeFileSync 目录锁");
                         // Release the partial set before waiting on a peer.
                         drop(writers);
+                        on_rollback();
                         if preflight::check_ffs_lock(root).is_ok() {
-                            if matches!(
-                                error.downcast_ref::<fs::TryLockError>(),
-                                Some(fs::TryLockError::WouldBlock)
-                            ) && transitions.insert(*root)
-                            {
+                            if ffs_lock_present || marker_exists || ffs_lock_error {
+                                let count = vanished.entry(*root).or_insert(0);
+                                if *count < 16 {
+                                    *count += 1;
+                                    if *count > 1 {
+                                        wait::poll(p, Duration::from_millis(50))?;
+                                    }
+                                    transitions.remove(*root);
+                                    continue 'acquire;
+                                }
+                            }
+                            if native_busy && transitions.insert(*root) {
                                 wait::native_transition(root, p)?;
                                 continue 'acquire;
                             }
@@ -209,6 +240,7 @@ impl Writers {
                         }
                         available(root, p)?;
                         transitions.remove(*root);
+                        vanished.remove(*root);
                         continue 'acquire;
                     }
                 }
@@ -221,6 +253,9 @@ impl Writers {
     // A reader does not hold a lease. A second writer may have arrived
     // during preflight or an interactive retry. Do not wait under locks.
     pub(super) fn verify_root(&self, root: &Path) -> Result<()> {
+        if !self.enforced {
+            return Ok(());
+        }
         // hold() acquires roots in BTreeSet order.
         let owned = self
             .locks
@@ -396,5 +431,38 @@ mod tests {
         p.cancel.store(true, Relaxed);
         drop(writer);
         assert!(!a.join(LOCK).exists());
+    }
+
+    #[test]
+    fn competing_lock_released_during_rollback_retries_and_acquires() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let a = base.join("a");
+        let b = base.join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        let mut competing = Some(Lease::create(&b).unwrap());
+        let p = Progress::default();
+        let writers = Writers::hold_with([&a, &b], &p, || {
+            competing.take();
+        })
+        .unwrap();
+        assert!(competing.is_none());
+        writers.verify().unwrap();
+        writers.verify_root(&a).unwrap();
+        writers.verify_root(&b).unwrap();
+        drop(writers);
+        assert!(!a.join(LOCK).exists());
+        assert!(!b.join(LOCK).exists());
+    }
+
+    #[test]
+    fn default_writers_skips_verify_root_when_locking_is_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::write(root.join(LOCK), b"foreign").unwrap();
+        let p = Progress::default();
+        Writers::default().verify_root(&root).unwrap();
+        assert!(Writers::hold([], &p).unwrap().verify_root(&root).is_err());
     }
 }

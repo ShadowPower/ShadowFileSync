@@ -164,7 +164,16 @@ impl Remote {
 }
 
 fn acquire(server: &Remote, path: &str, p: &Progress) -> Result<()> {
-    const POLL: Duration = Duration::from_secs(1);
+    acquire_with_timing(server, path, p, Duration::from_secs(1), STALE)
+}
+
+pub(super) fn acquire_with_timing(
+    server: &Remote,
+    path: &str,
+    p: &Progress,
+    poll: Duration,
+    stale: Duration,
+) -> Result<()> {
     let mut elapsed = Duration::ZERO;
     let mut previous = String::new();
     let mut unchanged = Duration::ZERO;
@@ -180,8 +189,8 @@ fn acquire(server: &Remote, path: &str, p: &Progress) -> Result<()> {
             message.push_str(&format!("  距失效复核 {} 秒", left.as_secs()));
         }
         *p.lock_wait.lock_ok() = Some(message);
-        dir_lock::poll(p, POLL)?;
-        elapsed += POLL;
+        dir_lock::poll(p, poll)?;
+        elapsed += poll;
         Ok(())
     };
     let drive = server.address.protocol == Protocol::Drive;
@@ -241,7 +250,7 @@ fn acquire(server: &Remote, path: &str, p: &Progress) -> Result<()> {
         if *name != previous {
             unchanged = Duration::ZERO;
             previous.clone_from(name);
-        } else if (!drive || renewable) && unchanged >= STALE {
+        } else if (!drive || renewable) && unchanged >= stale {
             p.check()?;
             let result = server.with(|c| {
                 c.check_lock_dir(path)?;
@@ -258,22 +267,29 @@ fn acquire(server: &Remote, path: &str, p: &Progress) -> Result<()> {
                 // removal. Observe the successor from scratch, never try
                 // to delete it using the prior owner's elapsed time.
                 p.check()?;
-                if drive
-                    || server.stat(root)?.is_some()
-                        && server.list(root, p)?.iter().any(|(entry, _)| entry == name)
-                {
+                let still_present = if server.stat(root)?.is_none() {
+                    false
+                } else {
+                    match server.list(root, p) {
+                        Ok(entries) => entries.iter().any(|(entry, _)| entry == name),
+                        Err(_) if p.check().is_ok() && server.stat(root)?.is_none() => false,
+                        Err(e) => return Err(e),
+                    }
+                };
+                if still_present {
                     return Err(error);
                 }
                 previous.clear();
+                unchanged = Duration::ZERO;
                 pause(true, None)?;
             }
             continue;
         }
         let io_elapsed = iter_start.elapsed();
         let timed = !drive || renewable;
-        let countdown = (timed && unchanged > INTERVAL).then(|| STALE.saturating_sub(unchanged));
+        let countdown = (timed && unchanged > INTERVAL).then(|| stale.saturating_sub(unchanged));
         pause(timed, countdown)?;
-        unchanged = unchanged.saturating_add(io_elapsed.saturating_add(POLL));
+        unchanged = unchanged.saturating_add(io_elapsed.saturating_add(poll));
     }
 }
 

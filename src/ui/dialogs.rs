@@ -75,6 +75,7 @@ impl Desktop {
                         [(tr("界面任务"), "ffs_gui"), (tr("批处理任务"), "ffs_batch")]
                     {
                         if ui.button(title).primary().clicked() {
+                            self.pending_ffs_job = Some(self.job().clone());
                             ui.close_dialog("export-ffs");
                             ui.show_file_dialog(
                                 "save-ffs",
@@ -401,11 +402,15 @@ impl Desktop {
                     self.start(true);
                     if self.work.is_some() && self.sync_minimize {
                         self.tray.request = true;
+                        ui.waker().wake();
                     }
                 }
             });
         if !ui.is_dialog_open("confirm") && self.work.is_none() {
             self.clear_sync_options();
+        }
+        if std::mem::take(&mut self.open_power_countdown) && self.power_countdown.is_some() {
+            ui.open_dialog("power-countdown");
         }
         if !ui.is_dialog_open("power-countdown") {
             self.power_countdown = None;
@@ -442,22 +447,9 @@ impl Desktop {
                     });
                     if execute {
                         self.power_countdown = None;
+                        self.open_power_countdown = false;
                         ui.close_dialog("power-countdown");
-                        let power = match action {
-                            crate::model::PostSyncPower::Sleep => {
-                                Some(crate::post_actions::Power::Sleep)
-                            }
-                            crate::model::PostSyncPower::Shutdown => {
-                                Some(crate::post_actions::Power::Shutdown)
-                            }
-                            _ => None,
-                        };
-                        if let Some(power) = power {
-                            self.spawn_bg(move || {
-                                power.execute_now()?;
-                                Ok(tf("已触发系统{0}", &[&label]))
-                            });
-                        }
+                        self.execute_power_action(action);
                     }
                 } else {
                     ui.close_dialog("power-countdown");

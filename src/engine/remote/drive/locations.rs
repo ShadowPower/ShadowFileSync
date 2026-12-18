@@ -191,7 +191,7 @@ impl Drive {
             #[serde(default)]
             parents: Vec<String>,
         }
-        let mut current = self.directory(folder)?;
+        let mut current = self.directory_fresh(folder)?;
         let mut ancestors = HashSet::new();
         let mut first = None;
         loop {

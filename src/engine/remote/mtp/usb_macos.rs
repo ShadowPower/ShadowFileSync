@@ -30,7 +30,7 @@ const K_IO_USB_TRANSACTION_TIMEOUT: IOReturn = 0xE000_4051_u32 as i32;
 const K_IO_MASTER_PORT_DEFAULT: MachPort = 0;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 
 const K_IO_USB_FIND_INTERFACE_DONT_CARE: u16 = 0xFFFF;
 const K_USB_OUT: u8 = 0;
@@ -345,14 +345,14 @@ fn cf_u32_prop(entry: IOObject, key: &CStr) -> Option<u32> {
             return None;
         }
         let out = if CFGetTypeID(val) == CFNumberGetTypeID() {
-            let mut num: i32 = 0;
+            let mut num: i64 = 0;
             if CFNumberGetValue(
                 val,
-                K_CF_NUMBER_SINT32_TYPE,
-                &mut num as *mut i32 as *mut c_void,
+                K_CF_NUMBER_SINT64_TYPE,
+                &mut num as *mut i64 as *mut c_void,
             ) != 0
             {
-                Some(num as u32)
+                u32::try_from(num).ok()
             } else {
                 None
             }

@@ -41,7 +41,12 @@ impl Report {
         report["comparedItems"] = json!(plan.rows.len());
         report["excludedItems"] = json!(plan.excluded.len());
         report["differenceWarnings"] = json!(differences);
-        report["externalWriteDirectories"] = json!(plan.external_writes());
+        report["externalWriteDirectories"] = json!(
+            plan.external_writes()
+                .into_iter()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+        );
         report["foldersToCreate"] = json!(
             plan.new_roots()
                 .map(|path| path.to_string_lossy())
@@ -99,7 +104,10 @@ impl Report {
                             "kind":if s.dir {"directory"} else if s.link_target().is_some() {"link"} else {"file"}
                         }));
                         json!({"pair":r.pair+1,"left":side(0),"right":side(1),
-                           "followedPaths":[r.followed_path(0), r.followed_path(1)],
+                           "followedPaths":[
+                               r.followed_path(0).map(|p| p.to_string_lossy().into_owned()),
+                               r.followed_path(1).map(|p| p.to_string_lossy().into_owned()),
+                           ],
                            "difference":r.diff,"action":r.action,"operation":r.label(r.action),"status":status})
                     }).collect());
     }
@@ -131,7 +139,9 @@ impl Report {
         let failures = p.file_errors.lock_ok();
         let file_errors: Vec<_> = failures
             .iter()
-            .map(|((pair, path), error)| json!({"pair":pair+1, "path":path, "error":error}))
+            .map(|((pair, path), error)| {
+                json!({"pair":pair+1, "path":path.to_string_lossy(), "error":error})
+            })
             .collect();
         let mut fields = json!({
             "job":job.name, "timeToleranceSec":job.tolerance, "verify":job.verify, "backgroundPriority":job.background_priority, "copyLocked":job.copy_locked,
@@ -202,4 +212,26 @@ pub fn apply_desktop(
     *published = report.values["logFile"].as_str().map(PathBuf::from);
     finished?;
     result
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn finish_handles_non_utf8_file_error_paths() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut report = Report::new(true);
+    let job = Job::default();
+    let progress = Progress::default();
+    let raw = PathBuf::from(OsString::from_vec(b"caf\xe9.txt".to_vec()));
+    progress
+        .file_errors
+        .lock_ok()
+        .insert((0, raw), "permission denied".into());
+    report.finish(&job, &progress, &Ok(())).unwrap();
+    let errors = report.values["fileErrors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["pair"], 1);
+    assert_eq!(errors[0]["path"], "caf\u{fffd}.txt");
+    assert_eq!(errors[0]["error"], "permission denied");
 }

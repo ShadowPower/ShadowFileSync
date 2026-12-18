@@ -571,9 +571,10 @@ fn parse(xml: &str, name: &str) -> Result<Job> {
         let right = path("Right")?;
         let paths = [&left, &right];
         if paths.iter().any(|s| crate::engine::remote::is_remote(s)) {
-            let direct = local.links.unwrap_or(job.links) == LinkMode::Direct
+            let effective = local.links.unwrap_or(job.links);
+            let direct = effective == LinkMode::Direct
                 && crate::engine::remote::direct_links([&left, &right]);
-            if !direct {
+            if effective != LinkMode::Exclude && !direct {
                 local.links = Some(LinkMode::Exclude);
                 warnings.push("已对远程组排除链接。".into());
             }
@@ -1488,6 +1489,18 @@ fn sftp_local_direct_link_migration_matches_platform_support() {
     );
     let doc = export::document(&job, true).unwrap();
     assert_eq!(parse(&doc, "test").unwrap().links_for(0), mode);
+}
+
+#[test]
+fn remote_import_with_excluded_links_keeps_pair_overrides_clean() {
+    let xml = r#"<FreeFileSync XmlType="BATCH"><Compare><Variant>Content</Variant><Symlinks>Exclude</Symlinks></Compare><Synchronize><Variant>Mirror</Variant><DeletionPolicy>Permanent</DeletionPolicy></Synchronize><FolderPairs><Pair><Left>source</Left><Right>sftp://user@host/folder</Right></Pair></FolderPairs></FreeFileSync>"#;
+    let job = parse(xml, "remote-exclude").unwrap();
+    assert_eq!(job.links, LinkMode::Exclude);
+    assert_eq!(job.pairs[0].local.links, None);
+    assert!(!job.pairs[0].local.has_rules());
+    let warnings = &job.migration.as_ref().unwrap().warnings;
+    assert!(!warnings.iter().any(|w| w.contains("已对远程组排除链接")));
+    assert!(!warnings.iter().any(|w| w.contains("独立设置")));
 }
 
 #[test]

@@ -170,7 +170,10 @@ impl View {
         Some(i)
     }
 
-    fn external_apps(&mut self, ui: &mut Ui<'_>, plan: &Plan) {
+    fn collect_external(
+        &self,
+        plan: &Plan,
+    ) -> (Vec<crate::external::Item>, crate::external::Sources) {
         let mut sources = crate::external::Sources::new();
         let items = self
             .indices
@@ -198,6 +201,11 @@ impl View {
                 })
             })
             .collect();
+        (items, sources)
+    }
+
+    fn external_apps(&mut self, ui: &mut Ui<'_>, plan: &Plan) {
+        let (items, sources) = self.collect_external(plan);
         self.external.open(ui, items, sources);
     }
 
@@ -538,6 +546,9 @@ impl View {
     }
 
     fn category_for(&self, r: &Row, query: &str, query_ascii: bool) -> Option<usize> {
+        if r.omitted && self.prefs.hidden[2] {
+            return None;
+        }
         if !r.browse_only && self.prefs.hidden[self.prefs.category(self.actions, r)] {
             return None;
         }
@@ -1522,43 +1533,46 @@ impl Desktop {
                                 }
                                 RowCommand::RunApp(app_idx) => {
                                     if let Some((_, cmd)) = apps_snapshot.get(app_idx) {
-                                        let r = &plan.rows[id];
-                                        let roots = &plan.pairs[r.pair].roots;
-                                        let side = if r.sides[v.menu_side].is_some() {
-                                            v.menu_side
-                                        } else {
-                                            1 - v.menu_side
-                                        };
-                                        if !engine::remote::is_path(&roots[0])
-                                            && !engine::remote::is_path(&roots[1])
-                                        {
-                                            let p0 = roots[side].join(r.path(side));
-                                            let p1 = if r.sides[1 - side].is_some() {
-                                                roots[1 - side].join(r.path(1 - side))
-                                            } else {
-                                                PathBuf::new()
-                                            };
-                                            match crate::external::prepare(
-                                                Some(cmd.as_str()),
-                                                &[[p0, p1]],
-                                                Default::default(),
-                                                Arc::new(Progress::default()),
-                                            )
-                                            .and_then(|prep| prep.launch(&mut self.external_cache))
+                                        v.side = v.menu_side;
+                                        v.marked_sides.insert(id, v.side);
+                                        let (items, sources) = v.collect_external(plan);
+                                        if !items.is_empty() {
+                                            let remote = !sources.is_empty()
+                                                || items.iter().any(|[p0, p1]| {
+                                                    engine::remote::is_path(p0)
+                                                        || engine::remote::is_path(p1)
+                                                });
+                                            if self.settings.confirm.external
+                                                || items.len() > 8
+                                                || remote
                                             {
-                                                Ok(()) => (),
-                                                Err(e) => {
-                                                    ui.toast(tf(
-                                                        "启动失败：{0}",
-                                                        &[&format_args!("{:#}", e)],
-                                                    ))
-                                                    .danger();
+                                                v.external.open_with_app(
+                                                    ui,
+                                                    items,
+                                                    sources,
+                                                    app_idx,
+                                                    &apps_snapshot,
+                                                );
+                                            } else {
+                                                match crate::external::prepare(
+                                                    Some(cmd.as_str()),
+                                                    &items,
+                                                    Default::default(),
+                                                    Arc::new(Progress::default()),
+                                                )
+                                                .and_then(|prep| {
+                                                    prep.launch(&mut self.external_cache)
+                                                }) {
+                                                    Ok(()) => (),
+                                                    Err(e) => {
+                                                        ui.toast(tf(
+                                                            "启动失败：{0}",
+                                                            &[&format_args!("{:#}", e)],
+                                                        ))
+                                                        .danger();
+                                                    }
                                                 }
                                             }
-                                        } else {
-                                            v.side = side;
-                                            v.marked_sides.insert(id, side);
-                                            v.external_apps(ui, plan);
                                         }
                                     }
                                 }
@@ -1578,7 +1592,15 @@ impl Desktop {
                             {
                                 let p0 = roots[0].join(r.path(0));
                                 let p1 = roots[1].join(r.path(1));
-                                if let Err(e) = crate::external::prepare(
+                                if self.settings.confirm.external {
+                                    v.external.open_with_app(
+                                        ui,
+                                        vec![[p0, p1]],
+                                        Default::default(),
+                                        app_idx,
+                                        &apps_snapshot,
+                                    );
+                                } else if let Err(e) = crate::external::prepare(
                                     Some(cmd.as_str()),
                                     &[[p0, p1]],
                                     Default::default(),
@@ -2577,5 +2599,45 @@ mod tests {
         assert_eq!(view.selectable, full.selectable);
         assert_eq!(view.indices, full.indices);
         assert!(view.dock.is_some());
+    }
+
+    #[test]
+    fn hide_omitted_works_in_single_side_browse_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("keep.txt"), "1").unwrap();
+        fs::write(left.join("skip.txt"), "2").unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right.clear();
+        assert!(job.browse_only());
+        let mut plan =
+            engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+        assert_eq!(plan.rows.len(), 2);
+        assert!(plan.rows.iter().all(|r| r.browse_only));
+
+        let skip_idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("skip.txt"))
+            .unwrap();
+        let keep_idx = 1 - skip_idx;
+        plan.rows[skip_idx].omitted = true;
+
+        let mut view = View::default();
+        view.refresh(&plan);
+        assert_eq!(view.indices.len(), 2);
+        assert_eq!(view.counts[5], 1);
+
+        view.prefs.hidden[2] = true;
+        view.refilter(&plan);
+        assert_eq!(view.indices, vec![keep_idx]);
+        assert_eq!(view.counts[5], 0);
+
+        view.prefs.hidden[2] = false;
+        view.refilter(&plan);
+        assert_eq!(view.indices.len(), 2);
+        assert_eq!(view.counts[5], 1);
     }
 }

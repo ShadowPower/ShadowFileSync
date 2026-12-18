@@ -1834,18 +1834,32 @@ fn resumable_upload_recovers_from_io_error_partial_308_and_rejects_final_308() {
     }
 
     // 1. Mid-chunk connection drop -> status query -> partial 308 resync -> final 200.
+    //    Also confirms modifiedTime is sent in the initiation PATCH and validated from
+    //    the final 200 OK without issuing any trailing authenticated PATCH.
     {
         let payload: Vec<u8> = b"0123456789abcdef".to_vec();
         let expected_payload = payload.clone();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_270_896);
+        let expected_date =
+            DateTime::<Utc>::from(modified).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let init_date = expected_date.clone();
+        let final_date = expected_date.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let upload_api = format!("http://{addr}/upload/drive/v3");
         let session_uri = format!("http://{addr}/session/1");
         let worker = thread::spawn(move || {
-            // Init resumable session
+            // Init resumable session with JSON modifiedTime metadata
             let (mut s, _) = listener.accept().unwrap();
-            let (line, _, _) = read_http_req(&s);
+            let (line, hdrs, body) = read_http_req(&s);
             assert!(line.contains("PATCH /upload/drive/v3/files/f1?"));
+            assert!(line.contains("uploadType=resumable"));
+            assert_eq!(
+                hdrs.get("content-type").map(|v| v.to_ascii_lowercase()),
+                Some("application/json; charset=utf-8".into())
+            );
+            let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(meta, json!({"modifiedTime": init_date}));
             write!(
                 s,
                 "HTTP/1.1 200 OK\r\nLocation: {session_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1895,7 +1909,7 @@ fn resumable_upload_recovers_from_io_error_partial_308_and_rejects_final_308() {
             .unwrap();
             drop(s);
 
-            // Chunk 2 (final): bytes 8-15/16 -> 200 OK
+            // Chunk 2 (final): bytes 8-15/16 -> 200 OK with size and modifiedTime
             let (mut s, _) = listener.accept().unwrap();
             let (_, hdrs, body) = read_http_req(&s);
             assert_eq!(
@@ -1903,9 +1917,12 @@ fn resumable_upload_recovers_from_io_error_partial_308_and_rejects_final_308() {
                 Some("bytes 8-15/16")
             );
             assert_eq!(body, &expected_payload[8..16]);
+            let reply = json!({"id": "f1", "size": "16", "modifiedTime": final_date}).to_string();
             write!(
                 s,
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
             )
             .unwrap();
         });
@@ -1935,6 +1952,7 @@ fn resumable_upload_recovers_from_io_error_partial_308_and_rejects_final_308() {
                 "f1",
                 &mut payload.as_slice(),
                 payload.len() as u64,
+                modified,
                 8,
                 Duration::from_millis(1),
                 &p,
@@ -2001,6 +2019,7 @@ fn resumable_upload_recovers_from_io_error_partial_308_and_rejects_final_308() {
                     "f2",
                     &mut payload.as_slice(),
                     payload.len() as u64,
+                    SystemTime::UNIX_EPOCH,
                     8,
                     Duration::from_millis(1),
                     &p,
@@ -2155,5 +2174,191 @@ fn prune_archive_and_retire_document_resolve_my_drive_real_root_id() {
             "moved={moved}"
         );
         worker.join().unwrap();
+    }
+}
+
+#[test]
+fn folder_cache_recovers_from_trashed_or_replaced_parent_returning_empty_200() {
+    let list_of =
+        |items: serde_json::Value| json!({"incompleteSearch":false,"files":items}).to_string();
+    let folder_entry = |id: &str, name: &str| json!({"id":id,"name":name,"mimeType":FOLDER});
+    let empty = list_of(json!([]));
+    let sub_new = list_of(json!([folder_entry("sub_new", "sub")]));
+    let created_entry = list_of(json!([folder_entry("created_id", "created")]));
+
+    let (d, server) = fixture(vec![
+        // 1. list("/sub") with stale cached sub_old returns 200 OK [] -> re-resolves
+        //    live from root -> finds sub_new -> evicts stale descendants -> lists sub_new.
+        ("sub_old", empty.clone()),
+        ("root", sub_new.clone()),
+        ("sub_new", page().to_string()),
+        // 2. stat("/sub/hello.txt") with stale sub_stale returning 200 OK [] ->
+        //    re-resolves live from root -> finds sub_new -> finds hello.txt.
+        ("sub_stale", empty.clone()),
+        ("root", sub_new.clone()),
+        ("sub_new", page().to_string()),
+        // 3. mkdir("/sub/created") with stale sub_stale -> destination() bypasses
+        //    cache via directory_fresh -> creates directly under sub_new.
+        ("root", sub_new),
+        ("sub_new", empty),
+        (
+            "POST /drive/v3/files?",
+            json!({"id":"created_id"}).to_string(),
+        ),
+        ("sub_new", created_entry),
+    ]);
+
+    d.folders.write_ok().insert("/sub".into(), "sub_old".into());
+    d.folders
+        .write_ok()
+        .insert("/sub/nested".into(), "nested_old".into());
+
+    let p = Progress::default();
+    let listed = d.list("/sub", &p).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "hello.txt");
+    assert_eq!(
+        d.folders.read_ok().get("/sub").map(String::as_str),
+        Some("sub_new")
+    );
+    assert!(!d.folders.read_ok().contains_key("/sub/nested"));
+
+    d.folders
+        .write_ok()
+        .insert("/sub".into(), "sub_stale".into());
+    assert_eq!(d.stat("/sub/hello.txt").unwrap().unwrap().size, 5);
+    assert_eq!(
+        d.folders.read_ok().get("/sub").map(String::as_str),
+        Some("sub_new")
+    );
+
+    d.folders
+        .write_ok()
+        .insert("/sub".into(), "sub_stale".into());
+    d.mkdir("/sub/created").unwrap();
+    assert_eq!(
+        d.folders.read_ok().get("/sub").map(String::as_str),
+        Some("sub_new")
+    );
+    assert_eq!(
+        d.folders.read_ok().get("/sub/created").map(String::as_str),
+        Some("created_id")
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn drive_lock_checks_bypass_folder_cache_for_nested_sync_root() {
+    let lock_path = format!("/sync_root/{}", lease::LOCK);
+    let list_of =
+        |items: serde_json::Value| json!({"incompleteSearch":false,"files":items}).to_string();
+    let root_new = list_of(json!([{"id":"root_new","name":"sync_root","mimeType":FOLDER}]));
+    let owner_new = list_of(json!([{"id":"owner_new","name":lease::LOCK,"mimeType":FOLDER}]));
+
+    let (d, server) = fixture(vec![
+        // check_lock must query from "root" (NOT cached "root_old") and see owner_new.
+        ("root", root_new.clone()),
+        ("root_new", owner_new.clone()),
+        // confirm_heartbeat must also query from "root" and reject owner_new.
+        ("root", root_new),
+        ("root_new", owner_new),
+    ]);
+    d.folders
+        .write_ok()
+        .insert("/sync_root".into(), "root_old".into());
+    d.record_stage(&lock_path, "owner_old");
+    d.record_stage(&format!("{lock_path}/beat"), "marker_old");
+
+    assert!(d.check_lock(&lock_path, "beat").is_err());
+    assert!(d.confirm_heartbeat(&lock_path, None, "beat").is_err());
+    assert_eq!(
+        d.folders.read_ok().get("/sync_root").map(String::as_str),
+        Some("root_new")
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn drive_stale_takeover_retries_when_live_owner_renews_or_releases() {
+    let lock_path = format!("/{}", lease::LOCK);
+    let old_beat = "sfs-drive-heartbeat-v2-00000000000000000000000000000001";
+    let new_beat = "sfs-drive-heartbeat-v2-00000000000000000000000000000002";
+    let page_of = |items: serde_json::Value| {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":items}).to_string(),
+        )
+    };
+    let owner = || page_of(json!([{"id":"owner","name":lease::LOCK,"mimeType":FOLDER}]));
+    let marker_obj = json!({
+        "id": "marker",
+        "trashed": false,
+        "name": old_beat,
+        "mimeType": FOLDER,
+        "parents": ["owner"]
+    });
+    let old_list = || page_of(json!([marker_obj]));
+    let new_list = || page_of(json!([{"id":"marker","name":new_beat,"mimeType":FOLDER}]));
+    let empty = || page_of(json!([]));
+
+    for renewed in [true, false] {
+        let remote = Remote::new(parse("lock@example.org").unwrap());
+        let mut workers = Vec::new();
+        let mut enqueue = |script| {
+            let (d, w) = fixture(script);
+            remote
+                .idle
+                .lock()
+                .unwrap()
+                .push((Client::Drive(d), std::time::Instant::now()));
+            workers.push(w);
+        };
+
+        // Clients are popped LIFO from remote.idle, so enqueue Client 4 -> Client 1.
+        if renewed {
+            // Client 4: re-check sees new_beat (old_beat gone) -> retries -> lock released -> mkdir succeeds.
+            enqueue(vec![
+                owner(),
+                owner(),
+                new_list(),
+                empty(),
+                (
+                    "POST /drive/v3/files?",
+                    json!({"id":"ours","parents":["real_root"]}).to_string(),
+                ),
+                page_of(json!([{"id":"ours","name":lease::LOCK,"mimeType":FOLDER}])),
+            ]);
+        } else {
+            // Client 4: re-check still sees old_beat -> must propagate takeover error.
+            enqueue(vec![owner(), owner(), old_list()]);
+        }
+        // Client 3: iter 2 stat + list + retire_heartbeat -> 412 Precondition Failed.
+        enqueue(vec![
+            owner(),
+            owner(),
+            old_list(),
+            owner(),
+            old_list(),
+            ("GET /drive/v3/files/marker?", marker_obj.to_string()),
+            empty(),
+            ("PATCH /drive/v3/files/marker?", "renewed".into()),
+        ]);
+        // Client 2: iter 1 stat + list + iter 2 mkdir (fails because lock exists).
+        enqueue(vec![owner(), owner(), old_list(), owner()]);
+        // Client 1: iter 1 mkdir (fails because lock exists).
+        enqueue(vec![owner()]);
+
+        let p = Progress::default();
+        let res = lease::acquire_with_timing(
+            &remote,
+            &lock_path,
+            &p,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+        assert_eq!(res.is_ok(), renewed, "renewed={renewed}: {res:?}");
+        for w in workers {
+            w.join().unwrap();
+        }
     }
 }
