@@ -1,0 +1,246 @@
+//! A command-line pass emits exactly one JSON object in machine-readable
+//! mode, even if comparison or an approved operation fails.
+use crate::run_log::Report;
+use crate::{
+    engine::{self, Plan, Progress, Totals},
+    model::Job,
+    paths,
+    safety::MutexExt,
+};
+use anyhow::{Result, ensure};
+use serde_json::json;
+use std::{
+    path::Path,
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
+};
+
+pub struct Options {
+    pub post: crate::model::PostSync,
+    pub apply: bool,
+    pub summary: bool,
+    pub quiet: bool,
+    pub export_csv: Option<std::path::PathBuf>,
+    pub show_excluded: bool,
+    pub json: bool,
+    pub details: bool,
+}
+impl Options {
+    fn preview(
+        &self,
+        job: &Job,
+        plan: &Plan,
+        total: Totals,
+        elapsed: Duration,
+        differences: &[String],
+    ) {
+        for i in 0..job.pairs.len() {
+            let pair = &job.pairs[i];
+            for (side, raw) in [&pair.left, &pair.right].iter().enumerate() {
+                if paths::dynamic(raw) {
+                    println!(
+                        "[{}] {}  {}",
+                        i + 1,
+                        if side == 0 { "左" } else { "右" },
+                        plan.pairs[i].roots[side].display()
+                    );
+                }
+            }
+            if let Some(empty) = pair.empty_side() {
+                println!(
+                    "[{}] 单侧浏览  {}",
+                    i + 1,
+                    plan.pairs[i].roots[1 - empty].display()
+                );
+                continue;
+            }
+            if job.portable_history && job.changes_for(i).is_some() {
+                println!("[{}] 启用两侧 FreeFileSync 历史读写", i + 1);
+            }
+            if plan.imported_history(i) {
+                println!("[{}] 已读取 FreeFileSync 历史", i + 1);
+            }
+            println!(
+                "[{}] {}   {}",
+                i + 1,
+                plan.policy(i).summary(),
+                job.protection_for(i).deletion.label()
+            );
+        }
+        println!(
+            "比较 {} 项   {:.3} 秒",
+            plan.rows.len(),
+            elapsed.as_secs_f32()
+        );
+        for warning in differences {
+            println!("警告：{warning}");
+        }
+        for root in plan.new_targets() {
+            println!("将创建目标目录  {}", root.display());
+        }
+        for root in plan.new_vaults() {
+            println!("将创建版本目录  {}", root.display());
+        }
+        for root in plan.external_writes() {
+            println!("将通过链接写入外部目录  {}", root.display());
+        }
+        if !self.summary {
+            for row in &plan.rows {
+                if row.diff != engine::Diff::Equal {
+                    println!(
+                        "[{}] {}\t{}",
+                        row.pair + 1,
+                        row.label(row.action),
+                        row.path_label()
+                    );
+                    for (i, side) in ["左", "右"].into_iter().enumerate() {
+                        if let Some(path) = row.followed_path(i) {
+                            println!("    {side}侧实际路径  {}", path.display());
+                        }
+                    }
+                }
+            }
+        }
+        if self.show_excluded {
+            for entry in &plan.excluded {
+                println!(
+                    "[{}] 排除  {}   {}",
+                    entry.pair + 1,
+                    entry.display_path().display(),
+                    entry.reason
+                );
+            }
+        }
+
+        println!(
+            "计划 {} 项，{} 字节，覆盖 {}，删除 {}，移动 {}，冲突 {}，排除 {}",
+            total.count,
+            total.bytes,
+            total.replace,
+            total.remove,
+            total.moved,
+            total.conflicts,
+            plan.excluded.len()
+        );
+    }
+
+    pub fn execute(
+        &self,
+        job: &Job,
+        data: &Path,
+        p: &Progress,
+        at: paths::Instant,
+        monitor: Option<&mut engine::watch::Monitor>,
+    ) -> Result<bool> {
+        let start = Instant::now();
+        let mut report = Report::new(self.apply);
+        let result = (|| -> Result<()> {
+            report.prepare(job, data, at)?;
+            let plan = engine::compare_at(job.clone(), data, p, at)?;
+            if let Some(monitor) = monitor {
+                monitor.verify(&plan, p)?;
+            }
+            let elapsed = start.elapsed();
+            let total = Totals::calculate(&plan.rows);
+
+            let differences = plan.difference_warnings();
+            p.difference_count.store(differences.len() as u64, Relaxed);
+            report.total = total;
+            if let Some(csv) = &self.export_csv {
+                plan.export_csv(csv)?;
+            }
+            if !self.json && !self.quiet {
+                self.preview(job, &plan, total, elapsed, &differences);
+            }
+
+            if self.json || report.file.is_some() {
+                report.values["compareTimeSec"] = json!(elapsed.as_secs_f64());
+                report.compared(&plan, self.show_excluded, &differences);
+            }
+            let mut completed = std::collections::HashSet::new();
+            let start = Instant::now();
+            let blocked = total.conflicts != 0 && !job.skip_conflicts;
+            let difference = self.apply && job.stop_on_difference && !differences.is_empty();
+            let outcome = if self.apply && !blocked && !difference {
+                Some(plan.apply_recorded(p, self.details.then_some(&mut completed)))
+            } else {
+                None
+            };
+            let seconds = start.elapsed().as_secs_f64();
+            if self.details {
+                report.items(&plan, &completed);
+            }
+            if !self.apply {
+                ensure!(
+                    plan.scan_errors() == 0,
+                    "比较不完整，{} 项读取失败",
+                    plan.scan_errors()
+                );
+            }
+            if self.apply {
+                ensure!(!blocked, "存在冲突，批处理已停止，请在界面中决定处理方式");
+                if difference {
+                    // BatchStatusHandler::reportWarning cancels before writes.
+                    p.cancel.store(true, Relaxed);
+                    anyhow::bail!("文件夹差异过大，未执行同步。请核对两侧目录和同步方向");
+                }
+                let done = outcome.unwrap()?;
+                if !self.json && !self.quiet {
+                    println!(
+                        "已执行 {} 项   {:.3} 秒   {:.1} MiB/s   内核复制 {} 字节",
+                        done.count,
+                        seconds,
+                        done.bytes as f64 / 1048576. / seconds.max(0.000001),
+                        p.native_bytes.load(Relaxed)
+                    );
+                }
+            }
+            Ok(())
+        })();
+        let result = if self.apply {
+            self.post.finish_blocking(&job.name, p, result)
+        } else {
+            result
+        };
+        let retries = p.retries.load(Relaxed);
+        if retries > 0 {
+            eprintln!("本轮重试 {retries} 次");
+        }
+
+        let mut publication = None;
+        let mut result = result;
+        if self.json || report.file.is_some() {
+            let saved = report.finish(job, p, &result);
+            if self.json {
+                println!("{}", report.values);
+            } else if !self.quiet
+                && let Some(path) = report.values["logFile"].as_str()
+            {
+                println!("日志已保存至 {path}");
+            }
+            if saved.is_ok() {
+                publication = report.values["logFile"]
+                    .as_str()
+                    .map(std::path::PathBuf::from);
+            }
+            if let Err(e) = saved {
+                result = Err(e);
+            }
+        }
+        if self.apply && !job.browse_only() {
+            let run = crate::run_log::latest::info(p, start, result.is_ok());
+            crate::run_log::latest::publish(data, job, run, publication);
+        }
+        let streams = p.omitted_streams.lock_ok();
+        for stream in streams.iter() {
+            eprintln!("警告：ReFS 无法保留备用数据流 {stream}");
+        }
+        let cleanup = p.cleanup_warnings.lock_ok();
+        for warning in cleanup.iter() {
+            eprintln!("警告：{warning}");
+        }
+        drop(streams);
+        drop(cleanup);
+        result.map(|_| p.has_warnings(job.browse_only()) || report.total.conflicts > 0)
+    }
+}

@@ -1,0 +1,1785 @@
+use super::*;
+use std::net::TcpListener;
+use std::thread;
+
+// A fixed script of responses keeps all OAuth and file operations local.
+fn fixture(replies: Vec<(&'static str, String)>) -> (Drive, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}/drive/v3", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let mut stage_name = String::new();
+        for (expected, reply) in replies {
+            let (expected, resource) = expected
+                .split_once(" | ")
+                .map_or((expected, None), |(path, header)| (path, Some(header)));
+            let mut actual_resource = None;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(expected), "{line} should contain {expected}");
+            if line.contains("corpora=allDrives") {
+                assert!(!line.contains("driveId="));
+                assert!(line.contains("includeItemsFromAllDrives=true"));
+                assert!(line.contains("spaces=drive"));
+            }
+            let mut size = 0;
+            let mut authorized = false;
+            let mut conditional = false;
+            let mut content_type = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let header = line.trim().to_lowercase();
+                if let Some((name, value)) = line.trim().split_once(':')
+                    && name.eq_ignore_ascii_case(RESOURCE_HEADER)
+                {
+                    assert!(actual_resource.replace(value.trim().to_owned()).is_none());
+                }
+                if let Some((name, value)) = line.trim().split_once(':')
+                    && name.eq_ignore_ascii_case("content-type")
+                {
+                    content_type = value.trim().to_owned();
+                }
+                if let Some(n) = header.strip_prefix("content-length: ") {
+                    size = n.parse().unwrap()
+                }
+                if header == r#"if-match: "marker-v1""# {
+                    conditional = true;
+                }
+                if header == "authorization: bearer fixture" {
+                    authorized = true
+                }
+            }
+            assert!(authorized);
+            assert_eq!(actual_resource.as_deref(), resource, "{expected}");
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            if expected.starts_with("POST ") && reply.contains("created_alias") {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(
+                    !body
+                        .windows(b"share_abc-1".len())
+                        .any(|s| s == b"share_abc-1")
+                );
+                assert_eq!(request["shortcutDetails"], json!({"targetId":"file_1"}));
+                assert_eq!(request["mimeType"], SHORTCUT);
+                assert_eq!(request["modifiedTime"], "2026-01-01T12:34:56.000Z");
+            }
+            if expected.contains("/copy?") {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                stage_name = request["name"].as_str().unwrap().to_owned();
+            }
+            let reply = reply.replace("__TEMP__", &stage_name);
+            if expected.contains("file_1/copy?") {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["name"], "stage");
+                assert_eq!(request["parents"], json!(["team"]));
+                assert_eq!(request["modifiedTime"], "2026-01-01T12:34:56.000Z");
+            }
+            if expected.starts_with("PATCH ") && reply.contains("real_root") {
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["name"], "new.txt");
+                assert_eq!(request["modifiedTime"], "2026-01-01T12:34:56.000Z");
+            }
+            if expected.starts_with("PATCH /upload/") {
+                assert_eq!(body, b"hello")
+            }
+            if expected.starts_with("POST /upload/") {
+                let boundary = content_type
+                    .strip_prefix("multipart/related; boundary=")
+                    .expect("expected multipart/related content-type");
+                let text = String::from_utf8_lossy(&body);
+                let marker = format!("--{boundary}\r\n");
+                let parts: Vec<&str> = text.split(&marker).collect();
+                assert_eq!(parts.len(), 3, "expected 2 multipart sections: {text}");
+                let (_, meta_json) = parts[1].split_once("\r\n\r\n").unwrap();
+                let meta: serde_json::Value =
+                    serde_json::from_str(meta_json.trim_end_matches("\r\n")).unwrap();
+                assert_eq!(meta["name"], "hello.txt");
+                assert_eq!(meta["parents"], json!(["root"]));
+                assert!(meta["modifiedTime"].is_string());
+                let (_, media_part) = parts[2].split_once("\r\n\r\n").unwrap();
+                let payload = media_part
+                    .strip_suffix(&format!("\r\n--{boundary}--\r\n"))
+                    .expect("missing closing multipart boundary");
+                assert_eq!(payload, "hello");
+            }
+            let mut status = if reply == "missing" {
+                "404 Not Found"
+            } else if reply == "forbidden" || reply.starts_with("{\"error\":") {
+                "403 Forbidden"
+            } else if reply == "unavailable" {
+                "503 Service Unavailable"
+            } else {
+                "200 OK"
+            };
+            let mut headers = "";
+            if matches!(
+                expected,
+                "PATCH /drive/v3/files/copied?" | "PATCH /drive/v3/files/restored?"
+            ) {
+                assert!(conditional);
+            }
+            if matches!(
+                expected,
+                "GET /drive/v3/files/marker?"
+                    | "GET /drive/v3/files/copied?"
+                    | "GET /drive/v3/files/restored?"
+            ) {
+                headers = "ETag: \"marker-v1\"\r\n";
+            }
+            if expected.starts_with("PATCH /drive/v3/files/marker?") {
+                assert!(conditional);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    json!({"trashed":true})
+                );
+                if reply == "renewed" {
+                    status = "412 Precondition Failed";
+                }
+            }
+            let payload = if reply == "fixture-v3-lock" {
+                dir_lock::header().unwrap()
+            } else {
+                reply.into_bytes()
+            };
+            let mut response = format!("HTTP/1.1 {status}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",payload.len()).into_bytes();
+            response.extend(payload);
+            stream.write_all(&response).unwrap();
+        }
+    });
+    let http = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .new_agent();
+    (
+        Drive {
+            http,
+            auth: bearer_header("fixture").unwrap(),
+            root: "root".into(),
+            drive_id: None,
+            api,
+            direct: false,
+            documents: false,
+            targets: None,
+            stages: Default::default(),
+            folders: Default::default(),
+        },
+        worker,
+    )
+}
+fn page() -> serde_json::Value {
+    json!({"incompleteSearch":false,"files":[{"id":"file_1","name":"hello.txt","size":"5","mimeType":"text/plain","modifiedTime":"2026-01-01T12:34:56Z"}]})
+}
+#[test]
+fn cache_tag_read_uses_drive_media_and_rejects_shortcut_substitution() {
+    let body = "Signature: 8a477f597d28d172789f06886806bc55\n# cache";
+    for shortcut in [false, true] {
+        let server = Remote::new(parse("tags@example.org|shortcuts").unwrap());
+        let mut item = page();
+        item["files"][0]["name"] = json!("CACHEDIR.TAG");
+        item["files"][0]["size"] = json!(body.len().to_string());
+        if shortcut {
+            item["files"][0]["mimeType"] = json!(SHORTCUT);
+            item["files"][0]["shortcutDetails"] = json!({"targetId":"unrelated"});
+        }
+        let mut replies = vec![("corpora=allDrives", item.to_string())];
+        if !shortcut {
+            replies.push(("alt=media", body.to_owned()));
+        }
+        let (drive, worker) = fixture(replies);
+        server
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(drive), std::time::Instant::now()));
+        let mut prefix = [0; 43];
+        let result = server.read_marker_prefix(
+            Path::new(""),
+            "CACHEDIR.TAG",
+            body.len() as u64,
+            &mut prefix,
+            &Progress::default(),
+        );
+        if shortcut {
+            assert!(result.unwrap_err().to_string().contains("快捷方式"));
+        } else {
+            result.unwrap();
+            assert_eq!(prefix, body.as_bytes()[..43]);
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn shortcut_source_waits_for_regular_lock_but_never_follows_a_marker_alias() {
+    let mut marker = page();
+    marker["files"][0]["name"] = json!("sync.ffs_lock");
+    let mut alias = marker.clone();
+    alias["files"][0]["mimeType"] = json!(SHORTCUT);
+    alias["files"][0]["shortcutDetails"] = json!({"targetId":"unrelated"});
+    for replaced in [false, true] {
+        let server = Remote::new(parse("locks@example.org|shortcuts").unwrap());
+        let enqueue = |replies| {
+            let (drive, worker) = fixture(replies);
+            server
+                .idle
+                .lock()
+                .unwrap()
+                .push((Client::Drive(drive), std::time::Instant::now()));
+            worker
+        };
+        let listing = || ("corpora=allDrives", marker.to_string());
+        if replaced {
+            // After the failed read, the retry uses the next pooled client.
+            // Neither client should fetch target metadata or media.
+            let changed = || ("corpora=allDrives", alias.to_string());
+            let second = enqueue(vec![changed()]);
+            let first = enqueue(vec![listing(), changed()]);
+            assert!(server.wait_root(&Progress::default()).is_err());
+            first.join().unwrap();
+            second.join().unwrap();
+        } else {
+            let worker = enqueue(vec![
+                listing(),
+                listing(),
+                ("alt=media", "fixture-v3-lock".to_owned()),
+                ("corpora=allDrives", page().to_string()),
+            ]);
+            let progress = Progress::default();
+            assert!(server.wait_root(&progress).unwrap());
+            assert!(progress.lock_wait.lock().unwrap().is_none());
+            worker.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn same_account_copy_uses_cloud_and_optional_readback() {
+    for verify in [false, true] {
+        let source = Remote::new(parse("a@example.org").unwrap());
+        let dest = Remote::new(parse("A@example.org:Team").unwrap());
+        let other = Remote::new(parse("other@example.org:Team").unwrap());
+        assert!(dest.can_copy_drive(&source));
+        assert!(!dest.can_copy_drive(&other));
+        let mut original = page();
+        original["files"][0]["md5Checksum"] = json!("server-side-digest");
+        let mut copy = original.clone();
+        copy["files"][0]["id"] = json!("copied");
+        copy["files"][0]["name"] = json!("stage");
+        let mut reads = vec![("GET /drive/v3/files?", original.to_string())];
+        let mut writes = vec![
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (
+                "POST /drive/v3/files/file_1/copy?",
+                json!({"id":"copied"}).to_string(),
+            ),
+            ("GET /drive/v3/files?", copy.to_string()),
+        ];
+        if verify {
+            reads.extend([
+                ("GET /drive/v3/files?", original.to_string()),
+                ("alt=media", "hello".to_owned()),
+            ]);
+            writes.extend([
+                ("GET /drive/v3/files?", copy.to_string()),
+                ("alt=media", "hello".to_owned()),
+            ]);
+        }
+        let (src, reader) = fixture(reads);
+        let (mut dst, writer) = fixture(writes);
+        dst.root = "team".to_owned();
+        source
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(src), std::time::Instant::now()));
+        dest.idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(dst), std::time::Instant::now()));
+        let entry: Entry = serde_json::from_value(original["files"][0].clone()).unwrap();
+        let stamp = entry.stamp(false, false).unwrap().unwrap();
+        let p = Progress::default();
+        let saved = dest
+            .stage_drive_copy(
+                &source,
+                Path::new("hello.txt"),
+                Path::new("stage"),
+                &stamp,
+                verify,
+                &p,
+            )
+            .unwrap();
+        assert_eq!(saved.file_id, remote_fingerprint("copied"));
+        assert_eq!(p.read.load(Relaxed), if verify { 10 } else { 0 });
+        assert_eq!(p.verified.load(Relaxed), if verify { 5 } else { 0 });
+        assert_eq!(saved.hash, verify.then(|| transfer::digest(b"hello")));
+        reader.join().unwrap();
+        writer.join().unwrap();
+    }
+}
+
+#[test]
+fn workspace_documents_require_explicit_same_account_time_comparison() {
+    let source = "gdrive:/user@example.org/work|shortcuts|documents";
+    let target = "gdrive:/USER@example.org:team/archive|documents";
+    let src = Address::parse(source).unwrap();
+    assert_eq!(src.phrase(), source);
+    assert!(Address::parse(target).unwrap().can_archive_documents(&src));
+    for vault in [
+        source,
+        "gdrive:/other@example.org|documents",
+        "gdrive:/user@example.org",
+    ] {
+        assert!(!Address::parse(vault).unwrap().can_archive_documents(&src));
+    }
+    assert!(validate_documents([source, target], Compare::Time).is_ok());
+    assert!(validate_documents(["", source], Compare::Content).is_ok());
+    for mode in [Compare::Size, Compare::Content] {
+        assert!(validate_documents([source, target], mode).is_err());
+    }
+    for invalid in [
+        "local",
+        "gdrive:/user@example.org/team",
+        "gdrive:/other@example.org/team|documents",
+    ] {
+        assert!(validate_documents([invalid, source], Compare::Time).is_err());
+    }
+}
+
+#[test]
+fn workspace_file_types_keep_distinct_metadata_without_media_downloads() {
+    for suffix in ["document", "spreadsheet", "presentation", "drawing", "form"] {
+        let mut file = page()["files"][0].clone();
+        file["mimeType"] = json!(format!("application/vnd.google-apps.{suffix}"));
+        file.as_object_mut().unwrap().remove("size");
+        let entry: Entry = serde_json::from_value(file.clone()).unwrap();
+        assert!(entry.stamp(true, false).unwrap().is_none());
+        let stamp = entry.stamp(false, true).unwrap().unwrap();
+        assert!(stamp.document_label().is_some());
+        assert_eq!(stamp.size, 0);
+        assert!(!stamp.same(&remote_stamp(false, 0, stamp.modified)));
+        let stored: Stamp = serde_json::from_value(serde_json::to_value(&stamp).unwrap()).unwrap();
+        assert_eq!(stored, stamp);
+        let (mut drive, worker) = fixture(vec![(
+            "/files?",
+            json!({"incompleteSearch":false,"files":[file]}).to_string(),
+        )]);
+        drive.documents = true;
+        assert!(drive.open("/hello.txt").is_err());
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn workspace_native_copy_requires_exact_type_and_never_reads_media() {
+    for wrong_type in [false, true] {
+        let mut original = page();
+        original["files"][0]["version"] = json!("9");
+        original["files"][0]["mimeType"] = json!("application/vnd.google-apps.document");
+        original["files"][0].as_object_mut().unwrap().remove("size");
+        let entry: Entry = serde_json::from_value(original["files"][0].clone()).unwrap();
+        let expected = entry.stamp(false, true).unwrap().unwrap();
+        let mut duplicate = original.clone();
+        duplicate["files"][0]["id"] = json!("copied");
+        duplicate["files"][0]["name"] = json!("stage");
+        if wrong_type {
+            duplicate["files"][0]["mimeType"] = json!("application/vnd.google-apps.spreadsheet");
+        }
+        let (src, reader) = fixture(vec![("/files?", original.to_string())]);
+        let (mut dst, writer) = fixture(vec![
+            (
+                "/files?",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (
+                "POST /drive/v3/files/file_1/copy?",
+                json!({"id":"copied","version":"9"}).to_string(),
+            ),
+            ("/files?", duplicate.to_string()),
+        ]);
+        dst.root = "team".into();
+        let input = Remote::new(parse("user@example.org|documents").unwrap());
+        let output = Remote::new(parse("user@example.org:team|documents").unwrap());
+        for (remote, drive) in [(&input, src), (&output, dst)] {
+            remote
+                .idle
+                .lock()
+                .unwrap()
+                .push((Client::Drive(drive), std::time::Instant::now()));
+        }
+        let p = Progress::default();
+        let stage = |verify| {
+            output.stage_drive_copy(
+                &input,
+                Path::new("hello.txt"),
+                Path::new("stage"),
+                &expected,
+                verify,
+                &p,
+            )
+        };
+        assert!(stage(true).is_err());
+        let result = stage(false);
+        if wrong_type {
+            assert!(result.is_err());
+        } else {
+            let saved = result.unwrap();
+            assert_eq!(saved.document, Some(DriveDocument::Document));
+            assert_eq!(saved.file_id, remote_fingerprint("copied"));
+            assert!(saved.hash.is_none());
+        }
+        assert_eq!(p.read.load(Relaxed), 0);
+        reader.join().unwrap();
+        writer.join().unwrap();
+    }
+}
+
+pub(in crate::engine) fn workspace_entry(id: &str, name: &str) -> serde_json::Value {
+    json!({"id":id,"name":name,"version":"9","parents":["team"],"trashed":false,"mimeType":"application/vnd.google-apps.document","modifiedTime":"2026-01-01T12:34:56Z"})
+}
+pub(in crate::engine) fn workspace_server(
+    script: Vec<(&'static str, String)>,
+) -> (Remote, thread::JoinHandle<()>) {
+    let (mut d, worker) = fixture(script);
+    d.root = "team".into();
+    d.documents = true;
+    let remote = Remote::new(parse("user@example.org:team|documents").unwrap());
+    remote
+        .idle
+        .lock()
+        .unwrap()
+        .push((Client::Drive(d), std::time::Instant::now()));
+    (remote, worker)
+}
+#[test]
+fn workspace_archive_binds_rename_to_revision_and_records_result() {
+    for case in ["saved", "edited", "stale-response"] {
+        let mut item = workspace_entry("copied", "stage");
+        let mut stamp = serde_json::from_value::<Entry>(item.clone())
+            .unwrap()
+            .stamp(false, true)
+            .unwrap()
+            .unwrap();
+        let mut script = vec![
+            (
+                "/files?",
+                json!({"files":[item],"incompleteSearch":false}).to_string(),
+            ),
+            (
+                "/files?",
+                json!({"files":[],"incompleteSearch":false}).to_string(),
+            ),
+        ];
+        if case == "edited" {
+            item["version"] = json!("10");
+        }
+        script.push(("GET /drive/v3/files/copied?", item.to_string()));
+        if case != "edited" {
+            item["name"] = json!("archive");
+            if case == "saved" {
+                item["version"] = json!("10");
+            }
+            script.push(("PATCH /drive/v3/files/copied?", item.to_string()));
+        }
+        let (remote, worker) = workspace_server(script);
+        let result =
+            remote.publish_saved(Path::new("stage"), Path::new("archive"), &mut stamp, || {
+                Ok(())
+            });
+        assert_eq!(result.is_ok(), case == "saved", "{case} {result:?}");
+        assert_eq!(
+            stamp.drive_revision.unwrap().version.get(),
+            if case == "saved" { 10 } else { 9 }
+        );
+        worker.join().unwrap();
+    }
+}
+#[test]
+fn workspace_cleanup_only_trashes_the_exact_archived_revision() {
+    for case in [
+        "success",
+        "edited",
+        "moved",
+        "replaced",
+        "unknown",
+        "missing-tag",
+        "renewed",
+    ] {
+        let mut item = workspace_entry("marker", "archived");
+        let stamp = serde_json::from_value::<Entry>(item.clone())
+            .unwrap()
+            .stamp(false, true)
+            .unwrap()
+            .unwrap();
+        match case {
+            "edited" => item["version"] = json!("10"),
+            "moved" => item["parents"] = json!(["other"]),
+            "replaced" => item["id"] = json!("new"),
+            "unknown" => item["trashed"] = json!(null),
+            _ => (),
+        }
+        let mut script = vec![(
+            if case == "missing-tag" {
+                "/files/marker?"
+            } else {
+                "GET /drive/v3/files/marker?"
+            },
+            item.to_string(),
+        )];
+        if matches!(case, "success" | "renewed") {
+            script.push((
+                "PATCH /drive/v3/files/marker?",
+                if case == "renewed" {
+                    "renewed".into()
+                } else {
+                    json!({"id":"marker","trashed":true}).to_string()
+                },
+            ));
+        }
+        let (remote, worker) = workspace_server(script);
+        let p = Progress::default();
+        assert_eq!(
+            remote
+                .retire_document(Path::new("archived"), &stamp, &p)
+                .unwrap(),
+            case == "success",
+            "{case}"
+        );
+        assert_eq!(p.warning_count(), u64::from(case != "success"));
+        worker.join().unwrap();
+    }
+}
+#[test]
+fn takeover_requires_an_unchanged_empty_marker_and_strong_validator() {
+    for case in ["success", "changed", "renewed", "nonempty", "missing-tag"] {
+        let mut marker = json!({"id":"marker","trashed":false,"name":"beat","mimeType":FOLDER,"parents":["lock_id"]});
+        let mut script = vec![
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[{"id":"lock_id","name":lease::LOCK,"mimeType":FOLDER}]})
+                    .to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[marker]}).to_string(),
+            ),
+        ];
+        if case == "changed" {
+            marker["name"] = json!("new-beat");
+        }
+        let get = if case == "missing-tag" {
+            "/files/marker?"
+        } else {
+            "GET /drive/v3/files/marker?"
+        };
+        script.push((get, marker.to_string()));
+        if !matches!(case, "changed" | "missing-tag") {
+            script.push((
+                "GET /drive/v3/files?",
+                if case == "nonempty" {
+                    page()
+                } else {
+                    json!({"incompleteSearch":false,"files":[]})
+                }
+                .to_string(),
+            ));
+        }
+        if matches!(case, "success" | "renewed") {
+            script.push((
+                "PATCH /drive/v3/files/marker?",
+                if case == "renewed" {
+                    "renewed".into()
+                } else {
+                    json!({"id":"marker","trashed":true}).to_string()
+                },
+            ));
+        }
+        let (drive, server) = fixture(script);
+        let result = drive.retire_heartbeat(&format!("/{}", lease::LOCK), "beat");
+        assert_eq!(result.is_ok(), case == "success", "{case}: {result:?}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn new_drive_root_keeps_post_receipt_during_listing_failure() {
+    let page = |files: serde_json::Value| {
+        (
+            "/files?",
+            json!({"incompleteSearch":false,"files":files}).to_string(),
+        )
+    };
+    for returned in ["ours", "other"] {
+        let (drive, worker) = fixture(vec![
+            page(json!([])),
+            ("POST /drive/v3/files?", json!({"id":"ours"}).to_string()),
+            ("/files?", "unavailable".into()),
+            page(json!([{"id":returned,"name":"target","mimeType":FOLDER}])),
+        ]);
+        let mut receipt = None;
+        let error = drive
+            .mkdir_with_receipt("/target", |id| receipt = Some(id.to_owned()))
+            .unwrap_err();
+        assert!(decisions::io_failure(&error));
+        assert_eq!(receipt.as_deref(), Some("ours"));
+        let remote = Remote::new(parse("user@example.org").unwrap());
+        remote
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(drive), std::time::Instant::now()));
+        let result = remote.verify_created(Path::new("target"), receipt.as_deref());
+        assert_eq!(result.is_ok(), returned == "ours", "{result:?}");
+        worker.join().unwrap();
+    }
+    for code in [401, 403, 404, 412] {
+        assert!(!decisions::io_failure(
+            &ureq::Error::StatusCode(code).into()
+        ));
+    }
+}
+
+#[test]
+fn drive_release_after_lost_marker_reply_requires_original_empty_owner() {
+    let path = format!("/{}", lease::LOCK);
+    let page = |files: serde_json::Value| {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":files}).to_string(),
+        )
+    };
+    let folder = |id: &str, name: &str| page(json!([{"id":id,"name":name,"mimeType":FOLDER}]));
+    for (id, empty) in [("owner", true), ("other", true), ("owner", false)] {
+        let mut script = vec![
+            folder("owner", lease::LOCK),
+            folder("child", "beat"),
+            page(json!([])),
+            ("PATCH /drive/v3/files/child?", "unavailable".into()),
+            folder(id, lease::LOCK),
+        ];
+        if id == "owner" {
+            if empty {
+                script.extend([
+                    page(json!([])),
+                    ("PATCH /drive/v3/files/owner?", "{}".into()),
+                ]);
+            } else {
+                script.push(folder("child", "beat"));
+            }
+        }
+        let (drive, worker) = fixture(script);
+        drive.record_stage(&path, "owner");
+        drive.record_stage(&format!("{path}/beat"), "child");
+        let released = drive.release_lock(&path, "beat");
+        assert_eq!(released.is_ok(), id == "owner" && empty, "{released:?}");
+        assert_eq!(drive.stages.lock().unwrap().is_empty(), released.is_ok());
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn drive_lock_ids_survive_renewal_and_clear_after_release() {
+    let name = lease::LOCK;
+    let path = format!("/{name}");
+    let empty = || {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":[]}).to_string(),
+        )
+    };
+    let folder = |id: &str, label: &str| {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":[{"id":id,"name":label,"mimeType":FOLDER}]})
+                .to_string(),
+        )
+    };
+    let owner = || folder("owner", name);
+    let old = || folder("child", "old");
+    let new = || folder("child", "new");
+    #[rustfmt::skip]
+    let script = vec![
+        empty(), ("POST /drive/v3/files?", json!({"id":"owner","parents":["real_root"]}).to_string()), owner(),
+        owner(), empty(), ("POST /drive/v3/files?", json!({"id":"child"}).to_string()), old(),
+        owner(), old(),
+        owner(), old(), owner(), empty(),
+        ("PATCH /drive/v3/files/child?", json!({"id":"child","name":"new","parents":["owner"]}).to_string()),
+        owner(), new(),
+        owner(), new(), empty(), ("PATCH /drive/v3/files/child?", "{}".into()),
+        owner(), empty(), ("PATCH /drive/v3/files/owner?", "{}".into()),
+    ];
+    let (drive, server) = fixture(script);
+    drive.mkdir(&path).unwrap();
+    drive.mkdir(&format!("{path}/old")).unwrap();
+    drive.check_lock(&path, "old").unwrap();
+    drive
+        .rename(&format!("{path}/old"), &format!("{path}/new"))
+        .unwrap();
+    drive.check_lock(&path, "new").unwrap();
+    drive.remove(&format!("{path}/new"), true, None).unwrap();
+    drive.remove(&path, true, None).unwrap();
+    assert!(drive.stages.lock().unwrap().is_empty());
+    server.join().unwrap();
+}
+
+#[test]
+fn drive_lock_validation_and_release_reject_same_name_replacements() {
+    let name = lease::LOCK;
+    let path = format!("/{name}");
+    for case in ["unchanged", "parent", "token", "release"] {
+        let parent = if matches!(case, "parent" | "release") {
+            "other"
+        } else {
+            "owner"
+        };
+        let marker = if case == "token" { "other" } else { "marker" };
+        let mut script = vec![(
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":[{"id":parent,"name":name,"mimeType":FOLDER}]})
+                .to_string(),
+        )];
+        if parent == "owner" {
+            script.push((
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[{"id":marker,"name":"beat","mimeType":FOLDER}]}).to_string(),
+            ));
+        }
+        let (drive, server) = fixture(script);
+        drive.record_stage(&path, "owner");
+        drive.record_stage(&format!("{path}/beat"), "marker");
+        let result = if case == "release" {
+            drive.remove(&path, true, None)
+        } else {
+            drive.check_lock(&path, "beat")
+        };
+        assert_eq!(result.is_ok(), case == "unchanged", "{case}: {result:?}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn archive_cleanup_requires_unchanged_empty_drive_folder_and_writer() {
+    for case in ["empty", "populated", "added", "moved", "lost", "edited"] {
+        let mut entry = json!({"id":"marker","trashed":false,"mimeType":FOLDER,
+            "parents":["root"],"name":"archive"});
+        let listing = |items: serde_json::Value| {
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":items}).to_string(),
+            )
+        };
+        let empty = || listing(json!([]));
+        let occupied = || ("GET /drive/v3/files?", page().to_string());
+        let mut script = vec![
+            listing(json!([entry])),
+            if case == "populated" {
+                occupied()
+            } else {
+                empty()
+            },
+        ];
+        if case == "moved" {
+            entry["parents"] = json!(["elsewhere"]);
+        }
+        if case != "populated" {
+            script.push(("GET /drive/v3/files/marker?", entry.to_string()));
+            if case != "moved" {
+                script.push(if case == "added" { occupied() } else { empty() });
+            }
+        }
+        if matches!(case, "empty" | "edited") {
+            script.push((
+                "PATCH /drive/v3/files/marker?",
+                if case == "edited" {
+                    "renewed".into()
+                } else {
+                    json!({"id":"marker","trashed":true}).to_string()
+                },
+            ));
+        }
+        let (drive, worker) = fixture(script);
+        let result = drive.prune_archive("/archive", || {
+            ensure!(case != "lost", "writer lost");
+            Ok(())
+        });
+        assert_eq!(
+            result.is_ok(),
+            matches!(case, "empty" | "populated"),
+            "{case}: {result:?}"
+        );
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn duplicate_lock_creation_retracts_only_our_unchanged_empty_folder() {
+    let name = lease::LOCK;
+    for case in ["empty", "moved", "populated", "renewed", "missing-parent"] {
+        let mut own = json!({"id":"marker","trashed":false,"name":name,"mimeType":FOLDER,"parents":["real_root"]});
+        let peer = json!({"id":"other","name":name,"mimeType":FOLDER});
+        let mut script = vec![
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (
+                "POST /drive/v3/files?",
+                if case == "missing-parent" {
+                    json!({"id":"marker"})
+                } else {
+                    json!({"id":"marker","parents":["real_root"]})
+                }
+                .to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[peer,own]}).to_string(),
+            ),
+        ];
+        if case == "moved" {
+            own["parents"] = json!(["new_parent"]);
+        }
+        if case != "missing-parent" {
+            script.push(("GET /drive/v3/files/marker?", own.to_string()));
+        }
+        if !matches!(case, "moved" | "missing-parent") {
+            script.push((
+                "GET /drive/v3/files?",
+                if case == "populated" {
+                    page()
+                } else {
+                    json!({"incompleteSearch":false,"files":[]})
+                }
+                .to_string(),
+            ));
+        }
+        if matches!(case, "empty" | "renewed") {
+            script.push((
+                "PATCH /drive/v3/files/marker?",
+                if case == "renewed" {
+                    "renewed".into()
+                } else {
+                    json!({"id":"marker","trashed":true}).to_string()
+                },
+            ));
+        }
+        let (drive, server) = fixture(script);
+        let err = drive.mkdir(&format!("/{name}")).unwrap_err();
+        assert!(format!("{err:#}").contains("重名"));
+        assert_eq!(
+            err.to_string().contains("未能安全撤回"),
+            !matches!(case, "empty" | "missing-parent")
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn edited_workspace_stage_cannot_be_removed_or_published() {
+    let name = ".shadow-0123456789abcdef0123456789abcdef.sfs_tmp";
+    let path = format!("/{name}");
+    let item = workspace_entry("copied", name);
+    let (mut drive, worker) = fixture(vec![
+        (
+            "/files?",
+            json!({"files":[item],"incompleteSearch":false}).to_string()
+        );
+        2
+    ]);
+    drive.documents = true;
+    drive.record_version(&path, "copied", Some("8".into()));
+    for error in [
+        drive.remove(&path, false, None).unwrap_err(),
+        drive.rename(&path, "/target").unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("暂存文档版本"), "{error:#}");
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn replaced_stage_is_never_deleted_or_published_by_name() {
+    let name = ".shadow-0123456789abcdef0123456789abcdef.sfs_tmp";
+    let path = format!("/{name}");
+    let replacement = page().to_string().replace("hello.txt", name);
+    let (d, server) = fixture(vec![
+        ("GET /drive/v3/files?", replacement.clone()),
+        ("GET /drive/v3/files?", replacement),
+    ]);
+    d.record_stage(&path, "previous");
+    for error in [
+        d.remove(&path, false, None).unwrap_err(),
+        d.rename(&path, "/target").unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("暂存文件标识"), "{error:#}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn parallel_writes_wait_only_on_identical_drive_destinations() {
+    let first = DestinationLock::hold("same-parent", "folder");
+    let _other = DestinationLock::hold("same-parent", "other");
+    let _distinct = DestinationLock::hold("another-parent", "folder");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        tx.send(false).unwrap();
+        let _guard = DestinationLock::hold("same-parent", "folder");
+        tx.send(true).unwrap();
+    });
+    assert!(!rx.recv().unwrap());
+    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+    drop(first);
+    assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    worker.join().unwrap();
+}
+
+#[test]
+fn drive_mutations_reject_replaced_aliases_files_and_directories() {
+    for kind in [SHORTCUT, FOLDER, "text/plain"] {
+        let mut listing = page();
+        let item = &mut listing["files"][0];
+        item["mimeType"] = json!(kind);
+        if kind == SHORTCUT {
+            item["shortcutDetails"] = json!({"targetId":"shared_target"});
+        }
+        let mut replaced = listing.clone();
+        replaced["files"][0]["id"] = json!("another_object");
+        let (mut drive, worker) = fixture(vec![
+            ("GET /drive/v3/files?", listing.to_string()),
+            ("GET /drive/v3/files?", replaced.to_string()),
+            ("GET /drive/v3/files?", replaced.to_string()),
+            ("GET /drive/v3/files?", replaced.to_string()),
+            ("GET /drive/v3/files?", replaced.to_string()),
+        ]);
+        drive.direct = true;
+        let path = "/hello.txt";
+        let stamp = drive.stat(path).unwrap().unwrap();
+        let other = drive.stat(path).unwrap().unwrap();
+        assert!(stamp.same(&other));
+        assert!(!stamp.matches_drive(&other));
+        assert_eq!(stamp.file_id, remote_fingerprint("file_1"));
+        for name in [None, Some("hello.txt")] {
+            let err = drive
+                .remove_bound(path, stamp.dir, name, Some(&stamp))
+                .unwrap_err();
+            assert!(err.to_string().contains("删除前 Drive 项目已改变"));
+        }
+        let err = drive
+            .rename_bound(path, "/other", Some(&stamp))
+            .unwrap_err();
+        assert!(err.to_string().contains("改名前 Drive 项目已改变"));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn direct_shortcut_copies_target_id_without_downloading_referent() {
+    let alias = json!({"incompleteSearch":false,"files":[{"id":"created_alias","name":"link","mimeType":SHORTCUT,
+        "modifiedTime":"2026-01-01T12:34:56Z","shortcutDetails":{"targetId":"file_1"}}]})
+    .to_string();
+    let (mut d, server) = fixture(vec![
+        ("GET /drive/v3/files?", alias.clone()),
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":[]}).to_string(),
+        ),
+        (
+            "POST /drive/v3/files?",
+            json!({"id":"created_alias"}).to_string(),
+        ),
+        ("GET /drive/v3/files?", alias.clone()),
+        ("GET /drive/v3/files?", alias.clone()),
+        ("GET /drive/v3/files?", alias),
+        ("DELETE /drive/v3/files/created_alias?", "{}".into()),
+    ]);
+    d.direct = true;
+    let stamp = d
+        .list("/", &Progress::default())
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
+        .unwrap();
+    assert_eq!(stamp.link_target(), Some("file_1"));
+    d.shortcut("/link", stamp.link_target().unwrap(), stamp.modified, None)
+        .unwrap();
+    assert!(d.stat("/link").unwrap().unwrap().same(&stamp));
+    d.remove("/link", false, None).unwrap();
+    server.join().unwrap();
+}
+fn keyed_alias() -> serde_json::Value {
+    json!({"id":"alias_source","name":"link","mimeType":SHORTCUT,
+           "modifiedTime":"2026-01-01T12:34:56Z",
+           "shortcutDetails":{"targetId":"file_1","targetResourceKey":"share_abc-1"}})
+}
+
+#[test]
+fn direct_alias_creation_scopes_the_resource_to_one_same_account_post() {
+    let alias = keyed_alias();
+    let expected = serde_json::from_value::<Entry>(alias.clone())
+        .unwrap()
+        .stamp(true, false)
+        .unwrap()
+        .unwrap();
+    let page = json!({"incompleteSearch":false,"files":[alias]});
+    for (account, post) in [
+        (
+            "A@example.org:Shared",
+            "POST /drive/v3/files? | file_1/share_abc-1",
+        ),
+        ("other@example.org", "POST /drive/v3/files?"),
+    ] {
+        let mut source = Remote::new(parse("a@example.org").unwrap());
+        source.direct = true;
+        let (reader, reads) = fixture(vec![("targetResourceKey", page.to_string())]);
+        source
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(reader), std::time::Instant::now()));
+        let mut destination = Remote::new(parse(account).unwrap());
+        destination.direct = true;
+        let mut output = page.clone();
+        output["files"][0]["id"] = json!("created_alias");
+        output["files"][0]["name"] = json!("stage");
+        let (writer, writes) = fixture(vec![
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (post, json!({"id":"created_alias"}).to_string()),
+            ("GET /drive/v3/files?", output.to_string()),
+        ]);
+        destination
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(writer), std::time::Instant::now()));
+        let saved = destination
+            .stage_link(
+                Some(&source),
+                Path::new("link"),
+                Path::new("stage"),
+                &expected,
+            )
+            .unwrap();
+        assert_eq!(saved.file_id, remote_fingerprint("created_alias"));
+        assert_eq!(saved.link, expected.link);
+        assert!(
+            !serde_json::to_string(&saved)
+                .unwrap()
+                .contains("share_abc-1")
+        );
+        reads.join().unwrap();
+        writes.join().unwrap();
+    }
+}
+
+#[test]
+fn direct_alias_rechecks_identity_time_target_and_key_before_creation() {
+    let expected = serde_json::from_value::<Entry>(keyed_alias())
+        .unwrap()
+        .stamp(true, false)
+        .unwrap()
+        .unwrap();
+    for (path, value) in [
+        ("/id", "replacement"),
+        ("/modifiedTime", "2026-01-01T12:34:56.500Z"),
+        ("/shortcutDetails/targetId", "different"),
+        ("/shortcutDetails/targetResourceKey", "invalid,extra"),
+    ] {
+        let mut alias = keyed_alias();
+        *alias.pointer_mut(path).unwrap() = json!(value);
+        let mut source = Remote::new(parse("a@example.org").unwrap());
+        source.direct = true;
+        let (reader, reads) = fixture(vec![(
+            "targetResourceKey",
+            json!({"incompleteSearch":false,"files":[alias]}).to_string(),
+        )]);
+        source
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(reader), std::time::Instant::now()));
+        let err = source
+            .stage_link(
+                Some(&source),
+                Path::new("link"),
+                Path::new("stage"),
+                &expected,
+            )
+            .unwrap_err();
+        let detail = format!("{err:#}");
+        assert!(
+            detail.contains("快捷方式已改变") || detail.contains("资源密钥格式无效"),
+            "{detail}"
+        );
+        assert!(!detail.contains(value));
+        reads.join().unwrap();
+    }
+}
+
+#[test]
+fn drive_read_errors_keep_unknown_or_mixed_denials_fatal() {
+    let reason = |s| json!({"reason":s});
+    for (errors, skippable, should_retry) in [
+        (vec![reason("appNotAuthorizedToFile")], true, false),
+        (vec![reason("rateLimitExceeded")], true, true),
+        (vec![reason("insufficientPermissions")], false, false),
+        (
+            vec![
+                reason("insufficientFilePermissions"),
+                reason("domainPolicy"),
+            ],
+            false,
+            false,
+        ),
+    ] {
+        let denied = json!({"error":{"message":"private details", "errors":errors}}).to_string();
+        let (drive, worker) = fixture(vec![
+            ("GET /drive/v3/files?", page().to_string()),
+            ("alt=media", denied),
+        ]);
+        let err = drive.open("/hello.txt").err().unwrap();
+        assert_eq!(decisions::io_failure(&err), skippable);
+        assert_eq!(retry::retryable(&err), should_retry);
+        assert!(!format!("{err:#}").contains("private details"));
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn shortcut_scan_filters_before_lookup_and_isolates_missing_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("link"), b"keep").unwrap();
+    let at = chrono::Local::now();
+    for case in [
+        "filtered",
+        "ignore_file",
+        "missing",
+        "trashed",
+        "document",
+        "retry",
+        "retarget",
+        "throttled",
+        "file_denied",
+        "forbidden",
+        "changed",
+        "strict",
+    ] {
+        let mut job = Job {
+            mode: Mode::Mirror,
+            continue_on_error: case != "strict",
+            retry_count: u32::from(matches!(case, "retry" | "retarget" | "throttled")),
+            retry_delay: 0,
+            ..Default::default()
+        };
+        if case == "ignore_file" {
+            job.filters.extra_names = "link".into();
+        }
+        if case == "filtered" {
+            job.filters.exclude = "link".into();
+        }
+        let (left, a) = roots::Anchor::endpoint("gdrive:/scan@example.org|shortcuts", at).unwrap();
+        let (right, b) = roots::Anchor::endpoint(dir.path().to_str().unwrap(), at).unwrap();
+        let state = PairState {
+            archive_workers: None,
+            policy: Policy::for_roots(&left, &right, &job.pairs[0].local.io),
+            roots: [left, right],
+            anchors: [a, b],
+            empty_side: None,
+            history: Default::default(),
+            deferred: Default::default(),
+            file: PathBuf::new(),
+            tracked: false,
+            reversed_history: false,
+            revision: None,
+            foreign: None,
+        };
+        let server = state.server(0).unwrap();
+        let mut listing = page();
+        listing["files"].as_array_mut().unwrap().push(json!({"id":"alias","name":"link","mimeType":SHORTCUT,"shortcutDetails":{"targetId":"target"}}));
+        let mut replies = vec![
+            ("/files?", listing.to_string()),
+            ("/files?", listing.to_string()),
+        ];
+        let mut target = page()["files"][0].clone();
+        target["id"] = json!("target");
+        let mut workers = vec![];
+        let mut enqueue = |script| {
+            let (d, worker) = fixture(script);
+            server
+                .idle
+                .lock()
+                .unwrap()
+                .push((Client::Drive(d), std::time::Instant::now()));
+            workers.push(worker);
+        };
+        if case != "filtered" {
+            let response = match case {
+                "retry" | "retarget" | "throttled" => {
+                    listing["files"].as_array_mut().unwrap().remove(0);
+                    if case == "retarget" {
+                        listing["files"][0]["shortcutDetails"]["targetId"] = json!("replaced");
+                        enqueue(vec![("/files?", listing.to_string())]);
+                    } else {
+                        enqueue(vec![
+                            ("/files?", listing.to_string()),
+                            ("/files/target?", target.to_string()),
+                        ]);
+                    }
+                    if case == "throttled" {
+                        json!({"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}).to_string()
+                    } else {
+                        "unavailable".into()
+                    }
+                }
+                "file_denied" => {
+                    json!({"error":{"errors":[{"reason":"insufficientFilePermissions"}]}})
+                        .to_string()
+                }
+                "ignore_file" => {
+                    listing["files"].as_array_mut().unwrap().remove(0);
+                    replies.push(("/files?", listing.to_string()));
+                    "missing".into()
+                }
+                "forbidden" => "forbidden".into(),
+                "trashed" => {
+                    target["trashed"] = json!(true);
+                    target.to_string()
+                }
+                "document" => {
+                    target["mimeType"] = json!("application/vnd.google-apps.document");
+                    target.to_string()
+                }
+                "changed" => page()["files"][0].to_string(),
+                _ => "missing".into(),
+            };
+            replies.push(("/files/target?", response));
+        }
+        enqueue(replies);
+        let p = Progress::default();
+        server.check_root(&p).unwrap();
+        let excluded = Mutex::new(Vec::new());
+        let rules = Rules::global(&job, at).unwrap();
+        let result = Scanner {
+            cache: Default::default(),
+            job: &job,
+            state: &state,
+            pairs: std::slice::from_ref(&state),
+            pair: 0,
+            rules: &rules,
+            progress: &p,
+            latest: SystemTime::now(),
+            index: Default::default(),
+            data: Path::new(""),
+            excluded: &excluded,
+            subset: None,
+        }
+        .walk();
+        if matches!(
+            case,
+            "changed" | "forbidden" | "strict" | "retarget" | "ignore_file"
+        ) {
+            assert!(result.is_err(), "{case}");
+        } else {
+            let rows = result.unwrap();
+            assert!(rows.iter().any(|r| r.rel == Path::new("hello.txt")));
+            if matches!(case, "retry" | "throttled") {
+                assert_eq!(p.retries.load(Relaxed), 1);
+                assert_eq!(rows.len(), 2);
+                assert!(excluded.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(rows.len(), 1, "{case}");
+                let excluded = excluded.lock().unwrap();
+                assert_eq!(excluded.len(), 1);
+                assert_eq!(excluded[0].path, Path::new("link"));
+                assert_eq!(
+                    excluded[0].scan_error,
+                    matches!(case, "missing" | "trashed" | "file_denied"),
+                    "{case}"
+                );
+            }
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+}
+#[test]
+fn shortcut_uses_current_target_metadata_and_never_writes_through_alias() {
+    let address = Address::parse("gdrive:/a@b.org/files|shortcuts").unwrap();
+    assert!(address.shortcuts && address.phrase().ends_with("|shortcuts"));
+    let alias =
+        json!({"incompleteSearch":false,"files":[{"id":"alias","name":"link","mimeType":SHORTCUT,
+        "shortcutDetails":{"targetId":"file_1","targetMimeType":FOLDER}}]})
+        .to_string();
+    let target = page()["files"][0].to_string();
+    let (mut d, server) = fixture(vec![
+        ("GET /drive/v3/files?", alias.clone()),
+        ("GET /drive/v3/files?", alias.clone()),
+        ("/files/file_1?", target.clone()),
+        ("GET /drive/v3/files?", alias),
+        ("/files/file_1?", target),
+        ("alt=media", "hello".into()),
+    ]);
+    let p = Progress::default();
+    assert!(d.list("/", &p).unwrap()[0].1.is_none());
+    d.targets = Some(Default::default());
+    let result = d.list("/", &p).unwrap();
+    assert_eq!(result[0].0, "link");
+    assert_eq!(result[0].1.as_ref().unwrap().size, 5);
+    let mut data = String::new();
+    d.open("/link").unwrap().read_to_string(&mut data).unwrap();
+    assert_eq!(data, "hello");
+    assert!(d.remove("/link", false, None).is_err());
+    assert!(d.rename("/link", "/new").is_err());
+    assert!(d.mkdir("/new").is_err());
+    server.join().unwrap();
+}
+#[test]
+fn shared_shortcut_key_is_scoped_to_target_across_reconnect_download_and_copy() {
+    let alias = json!({"incompleteSearch":false,"files":[{"id":"alias","name":"link",
+        "mimeType":SHORTCUT,"shortcutDetails":{"targetId":"file_1","targetResourceKey":"Key_a-1"}}]});
+    let original = page()["files"][0].clone();
+    let (mut first, initial) = fixture(vec![("targetResourceKey", alias.to_string())]);
+    let source = Remote::new(parse("a@example.org|shortcuts").unwrap());
+    first.targets = Some(source.shortcuts.clone());
+    let p = Progress::default();
+    let entries = first.list_entries("/", &p, true).unwrap();
+    let deferred = entries[0].1.as_ref().unwrap();
+    assert_eq!(deferred.link_target(), Some("file_1"));
+    assert!(!serde_json::to_string(deferred).unwrap().contains("Key_a-1"));
+    assert!(first.resource_header("file_1").unwrap().is_sensitive());
+    drop(first);
+    initial.join().unwrap();
+
+    let (reader, reads) = fixture(vec![
+        ("/files/file_1? | file_1/Key_a-1", original.to_string()),
+        ("GET /drive/v3/files?", alias.to_string()),
+        ("/files/file_1? | file_1/Key_a-1", original.to_string()),
+        ("alt=media | file_1/Key_a-1", "hello".into()),
+        ("GET /drive/v3/files?", alias.to_string()),
+        ("/files/file_1? | file_1/Key_a-1", original.to_string()),
+    ]);
+    source
+        .idle
+        .lock()
+        .unwrap()
+        .push((Client::Drive(reader), std::time::Instant::now()));
+    let stamp = source.scan_shortcut("file_1", None).unwrap().unwrap();
+    let mut bytes = Vec::new();
+    source
+        .download(Path::new("link"), &mut bytes, 5, &p)
+        .unwrap();
+    assert_eq!(bytes, b"hello");
+    let dest = Remote::new(parse("a@example.org:Team").unwrap());
+    let mut copied = page();
+    copied["files"][0]["id"] = json!("copied");
+    copied["files"][0]["name"] = json!("stage");
+    let (mut writer, writes) = fixture(vec![
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":[]}).to_string(),
+        ),
+        (
+            "POST /drive/v3/files/file_1/copy? | file_1/Key_a-1",
+            json!({"id":"copied"}).to_string(),
+        ),
+        ("GET /drive/v3/files?", copied.to_string()),
+    ]);
+    writer.root = "team".into();
+    dest.idle
+        .lock()
+        .unwrap()
+        .push((Client::Drive(writer), std::time::Instant::now()));
+    let saved = dest
+        .stage_drive_copy(
+            &source,
+            Path::new("link"),
+            Path::new("stage"),
+            &stamp,
+            false,
+            &p,
+        )
+        .unwrap();
+    assert!(!serde_json::to_string(&saved).unwrap().contains("Key_a-1"));
+    reads.join().unwrap();
+    writes.join().unwrap();
+}
+
+#[test]
+fn shortcut_resource_key_changes_and_invalid_values_are_rejected() {
+    let mut state = Followed::default();
+    state.remember("file", Some("Original")).unwrap();
+    for bad in ["", "changed", "a/b", "x,y", "a\r\nb"] {
+        let error = state.remember("file", Some(bad)).unwrap_err();
+        assert!(!error.to_string().contains("Original"));
+    }
+    assert_eq!(state.resources.len(), 1);
+    assert_eq!(state.resources["file"], "file/Original");
+}
+
+#[test]
+fn shortcut_in_shared_drive_lists_another_drive_across_pages() {
+    let alias = json!({"incompleteSearch":false,"files":[{"id":"alias","name":"mount","mimeType":SHORTCUT,
+        "shortcutDetails":{"targetId":"external","targetResourceKey":"FolderKey","targetMimeType":"text/plain"}}]});
+    let target = json!({"id":"external","name":"elsewhere","mimeType":FOLDER});
+    let sub = json!({"incompleteSearch":false,"files":[{"id":"nested","name":"sub","mimeType":FOLDER,"resourceKey":"ChildKey"}]});
+    let (mut drive, worker) = fixture(vec![
+        ("corpora=allDrives", alias.to_string()),
+        ("/files/external? | external/FolderKey", target.to_string()),
+        ("corpora=allDrives | external/FolderKey", sub.to_string()),
+        (
+            "corpora=allDrives | nested/ChildKey",
+            json!({"incompleteSearch":false,"files":[],"nextPageToken":"next"}).to_string(),
+        ),
+        ("pageToken=next | nested/ChildKey", page().to_string()),
+        ("corpora=allDrives", alias.to_string()),
+        ("/files/external? | external/FolderKey", target.to_string()),
+        ("corpora=allDrives | external/FolderKey", sub.to_string()),
+        ("corpora=allDrives | nested/ChildKey", page().to_string()),
+        ("alt=media", "hello".into()),
+        ("corpora=allDrives", alias.to_string()),
+        ("/files/external? | external/FolderKey", target.to_string()),
+        (
+            "/files/external? | external/FolderKey",
+            json!({"id":"external","mimeType":FOLDER,"trashed":false}).to_string(),
+        ),
+    ]);
+    drive.root = "team".into();
+    drive.targets = Some(Default::default());
+    let files = drive.list("/mount/sub", &Progress::default()).unwrap();
+    assert_eq!(files[0].0, "hello.txt");
+    let mut bytes = String::new();
+    drive
+        .open("/mount/sub/hello.txt")
+        .unwrap()
+        .read_to_string(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, "hello");
+    drive
+        .lineage("/mount", PathBuf::new(), &Progress::default())
+        .unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn followed_paths_cannot_disappear_or_change_between_connections() {
+    let alias = json!({"id":"alias","name":"mount","mimeType":SHORTCUT,"shortcutDetails":{"targetId":"external"}});
+    let folder = json!({"id":"folder","name":"data","mimeType":FOLDER});
+    let pins = Targets::default();
+    let (mut d, worker) = fixture(vec![
+        (
+            "corpora=allDrives",
+            json!({"incompleteSearch":false,"files":[alias,folder]}).to_string(),
+        ),
+        (
+            "/files/external?",
+            json!({"id":"external","name":"elsewhere","mimeType":FOLDER}).to_string(),
+        ),
+    ]);
+    d.targets = Some(pins.clone());
+    assert_eq!(d.list("/", &Progress::default()).unwrap().len(), 2);
+    worker.join().unwrap();
+    let mut redirected = alias.clone();
+    redirected["shortcutDetails"]["targetId"] = json!("other");
+    let mut renamed = folder.clone();
+    renamed["id"] = json!("new_folder");
+    let (mut d, worker) = fixture(vec![
+        (
+            "corpora=allDrives",
+            json!({"incompleteSearch":false,"files":[]}).to_string(),
+        ),
+        (
+            "corpora=allDrives",
+            json!({"incompleteSearch":false,"files":[folder]}).to_string(),
+        ),
+        (
+            "corpora=allDrives",
+            json!({"incompleteSearch":false,"files":[redirected]}).to_string(),
+        ),
+        (
+            "corpora=allDrives",
+            json!({"incompleteSearch":false,"files":[renamed]}).to_string(),
+        ),
+    ]);
+    d.targets = Some(pins);
+    assert!(d.stat("/mount").is_err());
+    assert!(d.list("/", &Progress::default()).is_err());
+    assert!(d.stat("/mount").is_err());
+    assert!(d.stat("/data").is_err());
+    worker.join().unwrap();
+}
+
+#[test]
+fn missing_search_status_is_not_an_empty_folder() {
+    let (d, worker) = fixture(vec![("/files?", json!({"files":[]}).to_string())]);
+    assert!(d.list("/", &Progress::default()).is_err());
+    worker.join().unwrap();
+}
+
+#[test]
+fn personal_and_shared_stars_use_folder_id_and_correct_corpus() {
+    for shared in [false, true] {
+        let mut star = json!({"name":"Pictures","id":"photos"});
+        if shared {
+            star["driveId"] = json!("team");
+        }
+        let (mut d, server) = fixture(vec![
+            (
+                "/about",
+                json!({"user":{"emailAddress":"a@b.org"}}).to_string(),
+            ),
+            (
+                "/drives",
+                json!({"drives":[],"nextPageToken":"drivesNext"}).to_string(),
+            ),
+            (
+                "pageToken=drivesNext",
+                json!({"drives":[{"name":"Team","id":"team"}]}).to_string(),
+            ),
+            (
+                "starred",
+                json!({"files":[],"incompleteSearch":false,"nextPageToken":"starsNext"})
+                    .to_string(),
+            ),
+            (
+                "pageToken=starsNext",
+                json!({"files":[star],"incompleteSearch":false}).to_string(),
+            ),
+            (
+                if shared { "driveId=team" } else { "photos" },
+                page().to_string(),
+            ),
+        ]);
+        d.authorize("a@b.org:Pictures").unwrap();
+        assert_eq!(d.directory("/").unwrap(), "photos");
+        assert_eq!(d.drive_id.as_deref(), shared.then_some("team"));
+        assert_eq!(d.list("/", &Progress::default()).unwrap()[0].0, "hello.txt");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn ambiguous_and_incomplete_locations_cannot_be_selected() {
+    for page in [
+        json!({"files":[{"name":"Team","id":"star"}],"incompleteSearch":false}),
+        json!({"files":[],"incompleteSearch":true}),
+        json!({"files":[]}),
+    ] {
+        let (d, server) = fixture(vec![
+            (
+                "/drives",
+                json!({"drives":[{"name":"Team","id":"team"}]}).to_string(),
+            ),
+            ("starred", page.to_string()),
+        ]);
+        assert!(d.location("Team").is_err());
+        server.join().unwrap();
+    }
+    let (d,server) = fixture(vec![
+        ("/drives",json!({"drives":[]}).to_string()),
+        ("starred",json!({"incompleteSearch":false,"files":[{"name":"Team","id":"a"}],"nextPageToken":"more"}).to_string()),
+        ("pageToken=more",json!({"incompleteSearch":false,"files":[{"name":"Team","id":"b"}]}).to_string()),
+    ]);
+    assert!(d.location("Team").is_err());
+    server.join().unwrap();
+}
+
+#[test]
+fn star_aliases_detect_nested_roots_and_missing_destinations() {
+    let parent = json!({"id":"top","mimeType":FOLDER,"trashed":false}).to_string();
+    let child =
+        json!({"id":"star","parents":["top"],"mimeType":FOLDER,"trashed":false}).to_string();
+    let (mut d, server) = fixture(vec![
+        ("/files/root?", parent.clone()),
+        ("/files/star?", child.clone()),
+        ("/files/top?", parent.clone()),
+        ("/files/star?", child.clone()),
+        ("/files/top?", parent.clone()),
+        ("/files/star?", child.clone()),
+        ("/files/top?", parent.clone()),
+        ("/files/star?", child.clone()),
+        ("/files/top?", parent),
+        ("/files/star?", child),
+        (
+            "/files/top?",
+            json!({"id":"top","mimeType":FOLDER,"trashed":false,"parents":["star"]}).to_string(),
+        ),
+    ]);
+    let p = Progress::default();
+    let drive = d.lineage("/", PathBuf::new(), &p).unwrap();
+    d.root = "star".into();
+    let star = d.lineage("/", PathBuf::new(), &p).unwrap();
+    let missing = d.lineage("/", "new".into(), &p).unwrap();
+    let nested = d.lineage("/", "new/sub".into(), &p).unwrap();
+    let sibling = d.lineage("/", "new-backup".into(), &p).unwrap();
+    assert!(drive.overlaps(&star) && star.overlaps(&drive));
+    assert!(drive.overlaps(&missing) && star.overlaps(&missing));
+    assert!(missing.overlaps(&nested) && !missing.overlaps(&sibling));
+    assert!(d.lineage("/", PathBuf::new(), &p).is_err());
+    server.join().unwrap();
+}
+
+#[test]
+fn reconnect_rejects_a_retargeted_star_before_listing() {
+    let remote = Remote::new(parse("a@b.org:Photos").unwrap());
+    for id in ["first", "second"] {
+        let (mut drive, worker) = fixture(vec![]);
+        drive.root = id.into();
+        remote
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(drive), std::time::Instant::now()));
+        let result = remote.with(|_| Ok(()));
+        assert_eq!(result.is_ok(), id == "first");
+        remote.idle.lock().unwrap().clear();
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn account_shared_drive_pagination_and_download() {
+    let (mut d, server) = fixture(vec![
+        (
+            "/about",
+            json!({"user":{"emailAddress":"a@b.org"}}).to_string(),
+        ),
+        (
+            "/drives",
+            json!({"drives":[{"id":"team","name":"Team"}]}).to_string(),
+        ),
+        (
+            "starred",
+            json!({"incompleteSearch":false,"files":[]}).to_string(),
+        ),
+        (
+            "driveId=team",
+            json!({"incompleteSearch":false,"files":[],"nextPageToken":"next"}).to_string(),
+        ),
+        ("pageToken=next", page().to_string()),
+        ("GET /drive/v3/files?", page().to_string()),
+        ("/files/file_1?", "hello".into()),
+    ]);
+    d.authorize("a@b.org:Team").unwrap();
+    let list = d.list("/", &Progress::default()).unwrap();
+    assert_eq!(list[0].1.as_ref().unwrap().size, 5);
+    let mut out = String::new();
+    d.open("/hello.txt")
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert_eq!(out, "hello");
+    server.join().unwrap();
+}
+#[test]
+fn upload_stream_and_time() {
+    let stamp = remote_stamp(false, 5, SystemTime::now());
+    let date =
+        DateTime::<Utc>::from(stamp.modified).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let (d, server) = fixture(vec![
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":[]}).to_string(),
+        ),
+        (
+            "POST /upload/drive/v3/files?",
+            json!({"id":"file_1","size":"5","modifiedTime":date}).to_string(),
+        ),
+    ]);
+    let p = Progress::default();
+    d.upload("/hello.txt", &mut &b"hello"[..], &stamp, &p, &p.bytes)
+        .unwrap();
+    assert_eq!(p.bytes.load(Relaxed), 5);
+    server.join().unwrap();
+}
+
+#[test]
+fn folder_cache_reuses_ids_and_invalidates_on_mutations() {
+    let sub =
+        json!({"incompleteSearch":false,"files":[{"id":"sub_id","name":"sub","mimeType":FOLDER}]})
+            .to_string();
+    let nested = json!({"incompleteSearch":false,"files":[{"id":"nested_id","name":"nested","mimeType":FOLDER}]}).to_string();
+    let empty = json!({"incompleteSearch":false,"files":[]}).to_string();
+    let (d, server) = fixture(vec![
+        ("GET /drive/v3/files?", sub),
+        ("GET /drive/v3/files?", nested.clone()),
+        ("GET /drive/v3/files?", page().to_string()),
+        ("GET /drive/v3/files?", nested),
+        ("GET /drive/v3/files?", empty),
+        ("PATCH /drive/v3/files/nested_id?", "{}".into()),
+    ]);
+    let p = Progress::default();
+    assert_eq!(d.list("/", &p).unwrap().len(), 1);
+    assert_eq!(d.list("/sub", &p).unwrap().len(), 1);
+    assert_eq!(d.stat("/sub/nested/hello.txt").unwrap().unwrap().size, 5);
+    d.remove("/sub/nested", true, None).unwrap();
+    assert_eq!(
+        d.folders.read_ok().get("/sub").map(String::as_str),
+        Some("sub_id")
+    );
+    assert!(!d.folders.read_ok().contains_key("/sub/nested"));
+    server.join().unwrap();
+}
+#[test]
+fn rename_trash_and_delete_by_id() {
+    let (d, server) = fixture(vec![
+        ("GET /drive/v3/files?", page().to_string()),
+        ("GET /drive/v3/files?", json!({"incompleteSearch":false,"files":[]}).to_string()),
+        (
+            "PATCH /drive/v3/files/file_1?",
+            json!({"id":"file_1","name":"new.txt","parents":["real_root"],"modifiedTime":"2026-01-01T12:34:56Z"}).to_string(),
+        ),
+        (
+            "GET /drive/v3/files?",
+            page().to_string().replace("hello.txt", "new.txt"),
+        ),
+        ("GET /drive/v3/files?", page().to_string()),
+        ("PATCH /drive/v3/files/file_1?", "{}".into()),
+        ("GET /drive/v3/files?", page().to_string()),
+        ("DELETE /drive/v3/files/file_1?", "{}".into()),
+    ]);
+    d.rename("/hello.txt", "/new.txt").unwrap();
+    d.remove("/hello.txt", false, Some("hello.txt")).unwrap();
+    d.remove("/hello.txt", false, None).unwrap();
+    server.join().unwrap();
+}
+#[test]
+fn reject_incomplete_ambiguous_or_wrong_account() {
+    let (mut d, server) = fixture(vec![
+        (
+            "/about",
+            json!({"user":{"emailAddress":"a@b.org"}}).to_string(),
+        ),
+        (
+            "/files?",
+            json!({"files":[],"incompleteSearch":true}).to_string(),
+        ),
+        (
+            "/files?",
+            json!({"incompleteSearch":false,"files":page()["files"],"nextPageToken":"next"})
+                .to_string(),
+        ),
+        ("pageToken=next", page().to_string()),
+    ]);
+    assert!(d.authorize("other@b.org").is_err());
+    assert!(d.list("/", &Progress::default()).is_err());
+    assert!(d.stat("/hello.txt").is_err());
+    server.join().unwrap();
+}

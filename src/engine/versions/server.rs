@@ -1,0 +1,277 @@
+//! Remote archives use FreeFileSync's timestamp grammar. A recognized
+//! filename authorizes browsing only. Retention requires a verified receipt.
+use super::*;
+use std::sync::Arc;
+
+const BASE: &str = ".shadowfilesync/versions";
+// Reserved path components never occur in synchronized paths. Keeping
+// timestamped files here disambiguates source folders named "latest" or
+// formatted like a run timestamp. Older unprefixed names remain readable.
+const FILES: &str = ".shadowfilesync/files";
+
+pub(in crate::engine) fn remote_archive(rel: &Path, style: Style, stamp: &str) -> Result<PathBuf> {
+    let base = Path::new(BASE);
+    Ok(match style {
+        Style::Folder => base.join(stamp).join(rel),
+        Style::File => {
+            let name = rel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("文件名无效")?;
+            let ext = name.rfind('.').map_or("", |i| &name[i..]);
+            base.join(FILES)
+                .join(rel.with_file_name(format!("{name} {stamp}{ext}")))
+        }
+        Style::Replace => base.join("latest").join(rel),
+    })
+}
+
+pub(super) fn decode(path: &Path, stamp: &Stamp) -> Option<Saved> {
+    let path = path.strip_prefix(BASE).ok()?;
+    let first = path.components().next()?.as_os_str().to_str()?;
+    let tail: PathBuf = path.components().skip(1).collect();
+    let (rel, time, style) = if !tail.as_os_str().is_empty() && first == "latest" {
+        (
+            tail,
+            DateTime::<Local>::from(stamp.modified),
+            Style::Replace,
+        )
+    } else if let Some(at) = legacy::timestamp(first) {
+        (tail, at, Style::Folder)
+    } else {
+        let path = path.strip_prefix(FILES).unwrap_or(path);
+        let (name, time) = legacy::stamped_name(path.file_name()?.to_str()?)?;
+        (path.with_file_name(name), time, Style::File)
+    };
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        || rel.ancestors().any(filter::internal)
+        || stamp.dir
+        || stamp.link_target().is_some_and(|id| {
+            stamp
+                .hash
+                .is_some_and(|hash| hash != transfer::digest(id.as_bytes()))
+        })
+    {
+        return None;
+    }
+    Some(Saved {
+        metadata: Default::default(),
+        linked_parent: None,
+        rel,
+        time,
+        style,
+        file: stamp.clone(),
+        pid: 0,
+    })
+}
+
+pub(super) fn list(
+    phrase: &str,
+    direct: bool,
+    side: usize,
+    at: crate::paths::Instant,
+    p: &Progress,
+    out: &mut Vec<Version>,
+) -> Result<()> {
+    let mut server = remote::Remote::new(remote::Address::at(phrase, at)?);
+    server.direct = direct && server.address.protocol != remote::Protocol::Ftp;
+    let server = Arc::new(server);
+    let base = Path::new(BASE);
+    if !server.archive_parents(&base.join("entry"))? {
+        return Ok(());
+    }
+    let mut pending = vec![base.to_owned()];
+    while let Some(dir) = pending.pop() {
+        p.check()?;
+        ensure!(dir.components().count() <= 256, "远程历史目录过深");
+        for (name, file) in server.list(&dir, p)? {
+            p.check()?;
+            let Some(file) = file else { continue };
+            let path = dir.join(name);
+            if file.dir {
+                pending.push(path);
+            } else if let Some(saved) = decode(&path, &file) {
+                out.push(Version {
+                    origin: Origin::Remote(server.clone(), path),
+                    saved,
+                    side,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn server_archive_names() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let stamp = Stamp::read(&temp.as_file().metadata().unwrap()).unwrap();
+    let parse = |path: &str| decode(&Path::new(BASE).join(path), &stamp).map(|v| v.rel);
+    for path in [
+        "latest/docs/a.txt",
+        "2024-02-29 101102/docs/a.txt",
+        "docs/a.txt 2024-02-29 101102.txt",
+    ] {
+        assert_eq!(parse(path), Some("docs/a.txt".into()));
+    }
+    for rel in [
+        "latest/a.txt",
+        "2024-02-29 101102/.env",
+        "docs/测试.大 文件",
+    ] {
+        let dest = remote_archive(Path::new(rel), Style::File, "2025-02-28 020304").unwrap();
+        let entry = decode(&dest, &stamp).unwrap();
+        assert_eq!(entry.style, Style::File);
+        assert_eq!(entry.rel, Path::new(rel));
+    }
+    for path in [
+        "latest/../a",
+        "latest/.shadowfilesync/a",
+        "2023-02-29 101102/a",
+        "a 2024-02-29 101102.exe",
+        "latest/sync.ffs_db",
+    ] {
+        assert!(parse(path).is_none(), "{path}");
+    }
+}
+
+impl remote::Remote {
+    pub(in crate::engine) fn archive_parents(&self, path: &Path) -> Result<bool> {
+        let mut dir = PathBuf::new();
+        for component in path.parent().context("无效的远程存档路径")?.components() {
+            dir.push(component);
+            let Some(meta) = self.stat(&dir)? else {
+                return Ok(false);
+            };
+            ensure!(meta.dir, "远程版本目录已被替换");
+        }
+        Ok(true)
+    }
+    pub(in crate::engine) fn retention_index(&self, data: &Path) -> Result<PathBuf> {
+        let id = transfer::key(&(self.address.key(), self.address.uri()))?;
+        Ok(data.join("versions").join(format!("remote-{id}.json")))
+    }
+    pub(super) fn finish_versions(&self, cleanup: &Retention, success: bool) -> Result<()> {
+        let plan = cleanup.plan;
+        let pair = cleanup.pair;
+        let p = cleanup.p;
+        let portable = plan.job.portable_history && plan.pairs[pair].tracked;
+        let rule = plan.job.protection_for(pair);
+        let data = &plan.data;
+        let added = std::mem::take(&mut *self.archived.lock_ok());
+        let trim = success && plan.trim_versions(pair);
+        let portable =
+            portable && rule.deletion == Deletion::Versions && rule.style != Style::Replace;
+        let file = self.retention_index(data)?;
+        let pending = shared::Pending::new(&file);
+        if added.is_empty() && !trim && !(portable && success && pending.exists()?) {
+            return Ok(());
+        }
+        let mut receipts: Vec<(PathBuf, Stamp)> = if apply::metadata(&file)?.is_some() {
+            serde_json::from_reader(std::io::BufReader::new(read_nofollow(&file)?))?
+        } else {
+            Vec::new()
+        };
+        if !added.is_empty() {
+            let paths: std::collections::HashSet<_> = added.iter().map(|(path, _)| path).collect();
+            receipts.retain(|(path, _)| !paths.contains(path));
+            receipts.extend(added);
+            // Preserve committed receipts before any fallible network read.
+            write_json(&file, &receipts)?;
+            if portable {
+                pending.mark()?;
+            }
+        }
+        let mut shared = if portable && success {
+            let (catalog, others) = shared::Catalog::load(self, p)?;
+            let seen = others
+                .iter()
+                .map(|(path, stamp)| (names::key(path), stamp))
+                .collect::<HashMap<_, _>>();
+            for (path, stamp) in &receipts {
+                if let Some(other) = seen.get(&names::key(path)) {
+                    ensure!(
+                        stamp.same_receipt(other),
+                        "本机和共享版本{}不一致：{}",
+                        if stamp.document.is_some() {
+                            "标识"
+                        } else {
+                            "摘要"
+                        },
+                        path.display()
+                    );
+                }
+            }
+            receipts.retain(|(path, _)| !seen.contains_key(&names::key(path)));
+            receipts.extend(others);
+            Some(catalog)
+        } else {
+            None
+        };
+        if let Some(catalog) = &mut shared {
+            catalog.save(&receipts, p)?;
+            pending.clear()?;
+        }
+        if !trim {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        let mut keep = Vec::new();
+        for (path, stamp) in receipts {
+            let Some(entry) = decode(&path, &stamp) else {
+                continue;
+            };
+            if stamp.link.is_some() && !self.direct
+                || stamp.document.is_some() && !self.address.documents
+            {
+                // A later job may have disabled direct link handling.
+                keep.push((path, stamp));
+                continue;
+            }
+            if entry.style == Style::Replace || !stamp.verified_receipt() {
+                continue;
+            }
+            candidates.push((path, entry));
+        }
+        candidates.sort_by_key(|(_, item)| std::cmp::Reverse(item.time));
+        let mut limits = Limits::new(rule, Local::now());
+        let mut dirs = shared::EmptyDirs::default();
+        for (path, item) in candidates {
+            p.check()?;
+            if !self.archive_parents(&path)?
+                || !self.stat(&path)?.is_some_and(|meta| {
+                    meta.same(&item.file) && meta.drive_revision == item.file.drive_revision
+                })
+            {
+                continue;
+            }
+            if limits.excess(&item) {
+                if !cleanup.remote(self, self, &path, &item.file)? {
+                    keep.push((path, item.file));
+                    continue;
+                }
+                let base = Path::new(BASE);
+                let files = base.join(FILES);
+                dirs.removed(
+                    if path.starts_with(&files) {
+                        &files
+                    } else {
+                        base
+                    },
+                    &path,
+                );
+            } else {
+                keep.push((path, item.file));
+            }
+        }
+        if let Some(catalog) = &mut shared {
+            catalog.save(&keep, p)?;
+        }
+        write_json(&file, &keep)?;
+        dirs.prune(shared::Vault::Remote(self), p)
+    }
+}

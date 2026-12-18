@@ -1,0 +1,1787 @@
+#[cfg(any(windows, target_os = "macos"))]
+mod activity;
+mod apply;
+mod copy_to;
+mod decisions;
+#[cfg(windows)]
+mod snapshot;
+pub use decisions::{Decision, FileIssue, IssueKind};
+mod dir_lock;
+pub use copy_to::CopyTo;
+mod ffs_history;
+mod file_id;
+mod filter;
+mod follow;
+mod history;
+mod links;
+mod manual;
+pub(crate) mod remote;
+pub use manual::{EditMode, EditRequest, Edits};
+mod masks;
+mod moves;
+mod names;
+mod native;
+mod parallel;
+mod permissions;
+mod preflight;
+mod retry;
+pub(crate) mod roots;
+mod selection;
+pub use selection::{Selection, SelectionBackup};
+mod timestamp;
+mod transfer;
+pub mod versions;
+pub mod watch;
+use crate::storage::{Policy, Workers};
+use file_id::FileId;
+use transfer::{Digest, fingerprint};
+
+use crate::model::{Compare, Direction, Job, LinkMode, Mode};
+use crate::safety::{MutexExt, open_read_nofollow as read_nofollow};
+use anyhow::{Context, Result, bail, ensure};
+use filter::{Layer, Rules};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File, Metadata},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    time::{Duration, SystemTime},
+};
+
+#[repr(align(128))]
+#[derive(Default)]
+struct CachePad;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Progress {
+    #[cfg(windows)]
+    snapshots: snapshot::Cache,
+    decisions: decisions::Decisions,
+    pub cancel: AtomicBool,
+    paused: AtomicBool,
+    lock_lost: std::sync::Arc<AtomicBool>,
+    held_writers: std::sync::Arc<AtomicU64>,
+    phase: std::sync::atomic::AtomicU8,
+    pub waiting: AtomicU64,
+    pub polling: AtomicBool,
+    pub checking_root: std::sync::Mutex<Option<String>>,
+    pub lock_wait: std::sync::Mutex<Option<String>>,
+    pub offline: std::sync::Mutex<Option<String>>,
+    pub current_path: std::sync::Mutex<Option<String>>,
+    pub retries: AtomicU64,
+    pub skipped_conflicts: AtomicU64,
+    pub difference_count: AtomicU64,
+    pub cleanup_warnings: std::sync::Mutex<Vec<String>>,
+    pub omitted_streams: std::sync::Mutex<Vec<String>>,
+    pub file_errors: std::sync::Mutex<std::collections::BTreeMap<(usize, PathBuf), String>>,
+    _pad_read: CachePad,
+    pub read: AtomicU64,
+    _pad_verified: CachePad,
+    pub verified: AtomicU64,
+    _pad_scanned: CachePad,
+    pub scanned: AtomicU64,
+    _pad_done: CachePad,
+    pub done: AtomicU64,
+    _pad_bytes: CachePad,
+    pub bytes: AtomicU64,
+    _pad_native_bytes: CachePad,
+    pub native_bytes: AtomicU64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum Phase {
+    #[default]
+    Scanning,
+    Preflight,
+    Transferring,
+    Saving,
+    Rechecking,
+}
+
+impl Progress {
+    // A refused cleanup does not undo an acknowledged publication.
+    fn cleanup(&self, path: &Path, result: Result<()>) {
+        if let Err(error) = result {
+            self.cleanup_warnings.lock_ok().push(format!(
+                "已提交，旧副本清理失败，请检查 {}：{error:#}",
+                path.display()
+            ));
+        }
+    }
+    pub fn warning_count(&self) -> u64 {
+        self.skipped_conflicts.load(Relaxed)
+            + self.difference_count.load(Relaxed)
+            + self.omitted_streams.lock_ok().len() as u64
+            + self.cleanup_warnings.lock_ok().len() as u64
+    }
+    pub fn has_warnings(&self, browse_only: bool) -> bool {
+        self.warning_count() > 0 || browse_only
+    }
+    pub fn start_pass(&self) {
+        self.reset_decisions();
+        self.cleanup_warnings.lock_ok().clear();
+        self.omitted_streams.lock_ok().clear();
+        self.file_errors.lock_ok().clear();
+        *self.current_path.lock_ok() = None;
+        self.lock_lost.store(false, Relaxed);
+        for counter in [
+            &self.read,
+            &self.scanned,
+            &self.verified,
+            &self.done,
+            &self.retries,
+            &self.skipped_conflicts,
+            &self.difference_count,
+            &self.bytes,
+            &self.native_bytes,
+        ] {
+            counter.store(0, Relaxed);
+        }
+        self.set_phase(Phase::Scanning);
+    }
+
+    pub(crate) fn set_current(&self, path: &Path) {
+        if let Ok(mut guard) = self.current_path.try_lock() {
+            *guard = Some(path.display().to_string());
+        }
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.phase.store(phase as u8, Relaxed);
+    }
+    pub fn phase(&self) -> Phase {
+        match self.phase.load(Relaxed) {
+            1 => Phase::Preflight,
+            2 => Phase::Transferring,
+            3 => Phase::Saving,
+            4 => Phase::Rechecking,
+            _ => Phase::Scanning,
+        }
+    }
+    pub fn paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+    pub fn toggle_pause(&self) {
+        self.paused.fetch_xor(true, Relaxed);
+    }
+    fn check(&self) -> Result<()> {
+        // Wait only at safe boundaries. A paused job keeps its writer
+        // locks and can be cancelled without having to resume it first.
+        while (self.paused() || self.decisions.asking.load(Relaxed))
+            && !self.cancel.load(Relaxed)
+            && !self.lock_lost.load(Relaxed)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ensure!(
+            !self.lock_lost.load(Relaxed),
+            crate::i18n::tr("写入目录锁丢失或无法续期，已停止同步。请重新比较")
+        );
+        ensure!(!self.cancel.load(Relaxed), crate::i18n::tr("操作已取消"));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum DriveDocument {
+    Document,
+    Spreadsheet,
+    Presentation,
+    Drawing,
+    Form,
+}
+
+// Unlike a move fingerprint, an archive receipt must identify the exact
+// Drive object and the server version returned by the final rename.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DriveRevision {
+    id: String,
+    version: std::num::NonZeroU64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    document: Option<DriveDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drive_revision: Option<Box<DriveRevision>>,
+    pub dir: bool,
+    pub size: u64,
+    #[serde(with = "timestamp")]
+    pub modified: SystemTime,
+    // Local to one side of a pair. An ID is a hint for locating moved
+    // files, never evidence that two files contain the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_id: FileId,
+    hash: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<Box<links::Link>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seconds_only: bool,
+    // FreeFileSync stores a link timestamp, without its target text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    foreign_link: bool,
+    // Imported content baselines have no digest. Keep their comparison
+    // strength even when this entry is excluded from a later run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    compared_content: bool,
+}
+impl Stamp {
+    pub fn document_label(&self) -> Option<&'static str> {
+        Some(match self.document? {
+            DriveDocument::Document => "文档",
+            DriveDocument::Spreadsheet => "表格",
+            DriveDocument::Presentation => "演示文稿",
+            DriveDocument::Drawing => "绘图",
+            DriveDocument::Form => "表单",
+        })
+    }
+    pub fn local_time(&self) -> Option<chrono::DateTime<chrono::Local>> {
+        chrono::DateTime::from_timestamp(timestamp::seconds(self.modified), 0)
+            .map(|t| t.with_timezone(&chrono::Local))
+    }
+    fn read(m: &Metadata) -> Result<Self> {
+        Ok(Self {
+            dir: m.is_dir(),
+            size: if m.is_dir() { 0 } else { m.len() },
+            modified: m.modified()?,
+            file_id: file_id::metadata(m),
+            hash: None,
+            link: None,
+            seconds_only: false,
+            document: None,
+            drive_revision: None,
+            foreign_link: false,
+            compared_content: false,
+        })
+    }
+    fn matches_history(&self, old: &Self) -> bool {
+        if old.foreign_link
+            && let Some(hash) = old.hash
+        {
+            return self
+                .link
+                .as_ref()
+                .is_some_and(|link| link.history_digest() == hash);
+        }
+        // FreeFileSync v11 keeps file IDs, seconds and size but no MIME.
+        // Only infer a missing document type for the same Drive object.
+        // Never relax type checks during publication or on the other side.
+        if self.document.is_some() {
+            if self.file_id.is_none() || self.file_id != old.file_id {
+                return false;
+            }
+            if old.document.is_none() && old.seconds_only && old.hash.is_none() {
+                let mut typed = old.clone();
+                typed.document = self.document;
+                return self.same(&typed);
+            }
+        }
+        self.same(old)
+    }
+    fn same(&self, other: &Self) -> bool {
+        if self.document != other.document {
+            return false;
+        }
+        if self.foreign_link || other.foreign_link {
+            if !(self.link.is_some() || self.foreign_link)
+                || !(other.link.is_some() || other.foreign_link)
+            {
+                return false;
+            }
+        } else if self.link.is_some() || other.link.is_some() {
+            return self.link == other.link;
+        }
+        if self.dir || other.dir {
+            return self.dir == other.dir;
+        }
+        let same_time = if self.seconds_only || other.seconds_only {
+            timestamp::seconds(self.modified) == timestamp::seconds(other.modified)
+        } else {
+            self.modified == other.modified
+        };
+        self.size == other.size
+            && same_time
+            && (self.hash.is_none() || other.hash.is_none() || self.hash == other.hash)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Diff {
+    OnlyLeft,
+    OnlyRight,
+    NewLeft,
+    NewRight,
+    Different,
+    Type,
+    Moved,
+    Rename,
+    Ambiguous,
+    Equal,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Action {
+    ToRight,
+    ToLeft,
+    DeleteLeft,
+    DeleteRight,
+    Skip,
+    Conflict,
+}
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ToRight => "复制到右侧",
+            Self::ToLeft => "复制到左侧",
+            Self::DeleteLeft => "删除左侧",
+            Self::DeleteRight => "删除右侧",
+            Self::Skip => "跳过",
+            Self::Conflict => "冲突",
+        }
+    }
+    pub fn target(self) -> Option<usize> {
+        match self {
+            Self::ToRight | Self::DeleteRight => Some(1),
+            Self::ToLeft | Self::DeleteLeft => Some(0),
+            _ => None,
+        }
+    }
+    pub fn deletes(self) -> bool {
+        matches!(self, Self::DeleteLeft | Self::DeleteRight)
+    }
+}
+
+pub struct Row {
+    pub browse_only: bool,
+    route: follow::Route,
+    pub pair: usize,
+    pub rel: PathBuf,
+    alternate: Option<Box<(usize, PathBuf)>>,
+    previous: Option<Box<Path>>,
+    pub sides: [Option<Stamp>; 2],
+    pub diff: Diff,
+    pub action: Action,
+    pub suggested: Action,
+    pub selected: bool,
+    pub omitted: bool,
+    pub included_by_user: bool,
+    pub can_delete: bool,
+}
+impl Row {
+    pub fn path(&self, side: usize) -> &Path {
+        match self.alternate.as_deref() {
+            Some((s, path)) if *s == side => path,
+            _ => &self.rel,
+        }
+    }
+    pub fn locked(&self) -> bool {
+        matches!(self.diff, Diff::Type | Diff::Ambiguous)
+    }
+    pub fn moves_only(&self) -> bool {
+        matches!(self.diff, Diff::Moved | Diff::Rename)
+    }
+    pub fn label(&self, action: Action) -> &'static str {
+        if self.browse_only && action == Action::Skip {
+            return "单侧浏览";
+        }
+        if action.deletes() && self.follows_leaf(action.target().unwrap()) {
+            return if action == Action::DeleteLeft {
+                "仅删除左侧链接"
+            } else {
+                "仅删除右侧链接"
+            };
+        }
+        match (self.diff, action) {
+            (Diff::Moved, Action::ToRight) => "移动右侧文件",
+            (Diff::Moved, Action::ToLeft) => "移动左侧文件",
+            (Diff::Rename, Action::ToRight) => "更改右侧名称",
+            (Diff::Rename, Action::ToLeft) => "更改左侧名称",
+            (Diff::Ambiguous, Action::Conflict) => "名称冲突，请先处理重名项目",
+            (_, Action::ToRight) if self.changes_name() => "复制并更改右侧名称",
+            (_, Action::ToLeft) if self.changes_name() => "复制并更改左侧名称",
+            _ => action.label(),
+        }
+    }
+    pub fn path_label(&self) -> String {
+        if self.diff == Diff::Moved || self.changes_name() {
+            let Some(side) = self.action.target().or(self.suggested.target()) else {
+                return format!("{} ↔ {}", self.path(0).display(), self.path(1).display());
+            };
+            format!(
+                "{} → {}",
+                self.path(side).display(),
+                self.path(1 - side).display()
+            )
+        } else {
+            self.rel.display().to_string()
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        !self.omitted && self.selected && self.action.target().is_some()
+    }
+    pub fn is_dir(&self) -> bool {
+        self.sides.iter().flatten().any(|s| s.dir)
+    }
+    pub fn choose(&mut self, action: Action) {
+        if self.browse_only
+            || (action.deletes() && !self.can_delete)
+            || (self.locked() && action.target().is_some())
+        {
+            return;
+        }
+        self.selected = action.target().is_some();
+        self.action = action;
+    }
+    pub fn directional(&self, dir: Direction) -> Action {
+        use Action::*;
+        match dir {
+            Direction::Left if self.sides[1].is_some() => ToLeft,
+            Direction::Right if self.sides[0].is_some() => ToRight,
+            Direction::Left => DeleteLeft,
+            Direction::Right => DeleteRight,
+            Direction::Skip => Skip,
+            Direction::Review => Conflict,
+        }
+    }
+    fn content_hash(&self, state: &PairState, side: usize, p: &Progress) -> Result<Digest> {
+        if let Some(remote) = state.server(side) {
+            return remote.download(
+                self.path(side),
+                &mut std::io::sink(),
+                self.sides[side].as_ref().unwrap().size,
+                p,
+            );
+        }
+        let path = self.physical(state, side, false);
+        fingerprint(&path, p, self.policy(state).buffer).with_context(|| path.display().to_string())
+    }
+    fn close_time(&self, job: &Job, l: &Stamp, r: &Stamp) -> bool {
+        // FreeFileSync compares integer UTC seconds, even on volumes with
+        // finer timestamps. Keep full precision for preflight and local jobs.
+        let delta = if job.migration.is_some() || l.seconds_only || r.seconds_only {
+            Duration::from_secs(
+                timestamp::seconds(l.modified).abs_diff(timestamp::seconds(r.modified)),
+            )
+        } else {
+            l.modified
+                .duration_since(r.modified)
+                .unwrap_or_else(|e| e.duration())
+        };
+        let tolerance = Duration::from_secs(job.tolerance.into());
+        let local = &job.pairs[self.pair].local;
+        let (shift, extra) = if let Some(shift) = local.shift_minutes {
+            (shift, &local.additional_shifts)
+        } else {
+            (job.shift_minutes, &job.additional_shifts)
+        };
+        delta <= tolerance
+            || std::iter::once(&shift)
+                .chain(extra)
+                .any(|&v| v > 0 && delta.abs_diff(Duration::from_secs(v as u64 * 60)) <= tolerance)
+    }
+    fn link_time(&self, job: &Job) -> bool {
+        job.migration.is_some() && job.compare_for(self.pair) == Compare::Time
+    }
+    fn compatible(&self, job: &Job, [left, right]: &[Stamp; 2]) -> bool {
+        if left.foreign_link || right.foreign_link {
+            return left.foreign_link
+                && right.foreign_link
+                && ((left.compared_content && right.compared_content)
+                    || (job.compare_for(self.pair) == Compare::Time
+                        && self.close_time(job, left, right)));
+        }
+        if left.link.is_some() || right.link.is_some() {
+            return left.link.is_some()
+                && right.link.is_some()
+                && (left.link == right.link
+                    || (self.link_time(job) && self.close_time(job, left, right)));
+        }
+        if left.dir && right.dir {
+            return true;
+        }
+        let verified = left.compared_content && right.compared_content
+            || left.hash.is_some() && left.hash == right.hash;
+        match job.compare_for(self.pair) {
+            Compare::Size => true,
+            Compare::Time => verified || self.close_time(job, left, right),
+            Compare::Content => verified,
+        }
+    }
+    fn classify(
+        &mut self,
+        job: &Job,
+        before: Option<&[Stamp; 2]>,
+        baseline: bool,
+        latest: SystemTime,
+    ) {
+        use Action::*;
+        use Diff::*;
+        use Direction::{Left, Right};
+        self.diff =
+            match &self.sides {
+                [Some(_), None] => OnlyLeft,
+                [None, Some(_)] => OnlyRight,
+                [Some(l), Some(r)]
+                    if l.dir != r.dir
+                        || l.document != r.document
+                        || l.link.is_some() != r.link.is_some() =>
+                {
+                    Type
+                }
+                [Some(l), Some(r)] if l.link.is_some() && !self.link_time(job) => {
+                    if l.link == r.link { Equal } else { Different }
+                }
+                [Some(l), Some(_)] if l.dir => Equal,
+                [Some(l), Some(r)] => {
+                    let close = self.close_time(job, l, r);
+                    let equal = l.size == r.size
+                        && match job.compare_for(self.pair) {
+                            Compare::Time => close,
+                            Compare::Size => true,
+                            Compare::Content => l.hash == r.hash,
+                        };
+                    if equal {
+                        Equal
+                    } else if close
+                        || job.compare_for(self.pair) != Compare::Time
+                        || [l.modified, r.modified]
+                            .iter()
+                            .any(|t| *t < SystemTime::UNIX_EPOCH || *t > latest)
+                    {
+                        Different
+                    } else if l.modified > r.modified {
+                        NewLeft
+                    } else {
+                        NewRight
+                    }
+                }
+                _ => unreachable!(),
+            };
+        if self.diff == Equal && self.changes_name() {
+            self.diff = Rename;
+        }
+        let action = match (self.diff, job.mode_for(self.pair)) {
+            (Equal, _) => Skip,
+            (Type, _) => Conflict,
+            (_, Mode::Mirror) => self.directional(Right),
+            (_, Mode::Reverse) => self.directional(Left),
+            (d, Mode::Custom) => {
+                let index = if d == Rename { Different } else { d };
+                self.directional(
+                    job.pairs[self.pair].local.custom.unwrap_or(job.custom)[index as usize],
+                )
+            }
+            // A weaker previous comparison cannot authorize changing or
+            // deleting the only surviving copy under a stricter policy.
+            _ if before.is_some_and(|old| !self.compatible(job, old)) => Conflict,
+            (diff, _) => {
+                let rules = job.changes_for(self.pair).unwrap().0;
+                if !baseline {
+                    let dir = match diff {
+                        OnlyLeft => Some(rules[0][0]),
+                        OnlyRight => Some(rules[1][0]),
+                        NewLeft => Some(rules[0][1]),
+                        NewRight => Some(rules[1][1]),
+                        _ if rules[0][1] == rules[1][1] => Some(rules[0][1]),
+                        _ => None,
+                    };
+                    dir.map_or(Conflict, |d| self.directional(d))
+                } else {
+                    let change = |i: usize| match (&self.sides[i], before) {
+                        (None, None) => None,
+                        (None, Some(_)) => Some(rules[i][2]),
+                        (Some(_), None) => Some(rules[i][0]),
+                        (Some(now), Some(old))
+                            if !now.matches_history(&old[i])
+                                || (now.link.is_some()
+                                    && self.link_time(job)
+                                    && !self.close_time(job, now, &old[i]))
+                                || !names::same_leaf(self.path(i), self.old_name()) =>
+                        {
+                            Some(rules[i][1])
+                        }
+                        _ => None,
+                    };
+                    match (change(0), change(1)) {
+                        (Some(a), Some(b)) if a != b => Conflict,
+                        (Some(dir), _) | (_, Some(dir)) => self.directional(dir),
+                        _ => Conflict,
+                    }
+                }
+            }
+        };
+        self.suggested = action;
+        self.choose(action);
+    }
+}
+
+type History = HashMap<PathBuf, [Stamp; 2]>;
+pub(crate) struct PairState {
+    archive_workers: Option<usize>,
+    anchors: [roots::Anchor; 2],
+    pub(crate) roots: [PathBuf; 2],
+    pub(crate) empty_side: Option<usize>,
+    history: History,
+    deferred: History,
+    file: PathBuf,
+    tracked: bool,
+    reversed_history: bool,
+    revision: Option<Digest>,
+    foreign: Option<ffs_history::Source>,
+    policy: Policy,
+}
+impl PairState {
+    fn imported_history(&self) -> bool {
+        self.foreign.as_ref().is_some_and(|db| db.imported)
+    }
+}
+pub struct Excluded {
+    scan_error: bool,
+    pub pair: usize,
+    pub path: PathBuf,
+    pub reason: String,
+    pub can_include: bool,
+}
+impl Excluded {
+    pub fn display_path(&self) -> &Path {
+        if self.path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &self.path
+        }
+    }
+}
+pub struct Plan {
+    vaults: versions::Vaults,
+    external_targets: follow::Targets,
+    // The user-selected target can be below the directory we lock.
+    copy_destination: Option<Box<roots::Anchor>>,
+    limited: bool,
+    pub job: Job,
+    pub rows: Vec<Row>,
+    pub excluded: Vec<Excluded>,
+    pub(crate) pairs: Vec<PairState>,
+    pub(crate) at: crate::paths::Instant,
+    data: PathBuf,
+}
+#[derive(Default, Clone, Copy)]
+pub struct Totals {
+    pub count: usize,
+    pub bytes: u64,
+    pub remove: usize,
+    pub moved: usize,
+    pub replace: usize,
+    pub right: usize,
+    pub left: usize,
+    pub conflicts: usize,
+    pub omitted: usize,
+}
+impl Totals {
+    pub fn calculate(rows: &[Row]) -> Self {
+        let mut sum = Totals::default();
+        for r in rows {
+            if r.omitted {
+                sum.omitted += 1;
+                continue;
+            }
+            if r.action == Action::Conflict {
+                sum.conflicts += 1
+            }
+            if !r.active() {
+                continue;
+            }
+            sum.count += 1;
+            if r.action.deletes() {
+                sum.remove += 1;
+                continue;
+            }
+            let target = r.action.target().unwrap();
+            if target == 0 {
+                sum.left += 1
+            } else {
+                sum.right += 1
+            }
+            if r.moves_only() {
+                sum.moved += 1;
+                continue;
+            }
+            if r.sides[target].is_some() && !r.is_dir() {
+                sum.replace += 1
+            }
+            sum.bytes += r.sides[1 - target].as_ref().unwrap().size;
+        }
+        sum
+    }
+}
+
+impl Plan {
+    // FreeFileSync base/synchronization.cpp::significantDifferenceDetected.
+    // Work with logical operations per pair, including inactive comparison
+    // rows in the denominator. A detected move folds two rows into one here.
+    pub fn difference_warnings(&self) -> Vec<String> {
+        #[derive(Default)]
+        struct Counts {
+            rows: usize,
+            created: [usize; 2],
+            deleted: usize,
+            updated_or_conflicted: bool,
+        }
+        let mut counts: Vec<_> = self.pairs.iter().map(|_| Counts::default()).collect();
+        for row in &self.rows {
+            let c = &mut counts[row.pair];
+            c.rows += 1 + usize::from(row.diff == Diff::Moved);
+            if row.omitted {
+                continue;
+            }
+            if row.action == Action::Conflict {
+                c.updated_or_conflicted = true;
+            }
+            if !row.active() {
+                continue;
+            }
+            let side = row.action.target().unwrap();
+            if row.action.deletes() {
+                c.deleted += 1;
+            } else if row.moves_only() || row.sides[side].is_some() {
+                c.updated_or_conflicted = true;
+            } else {
+                c.created[side] += 1;
+            }
+        }
+        let mut warnings = Vec::new();
+        for (i, c) in counts.into_iter().enumerate() {
+            let created = c.created.iter().sum::<usize>();
+            let changed = created + c.deleted;
+            let initial = c.created.contains(&0) && c.deleted == 0 && !c.updated_or_conflicted;
+            if initial || changed < 10 || changed <= c.rows / 2 {
+                continue;
+            }
+            let [left, right] = &self.pairs[i].roots;
+            warnings.push(crate::i18n::tf(
+                "第 {0} 组差异过大，共 {1} 项，新增 {2} 项，删除 {3} 项。请核对目录  {4} ↔ {5}",
+                &[
+                    &(i + 1),
+                    &c.rows,
+                    &created,
+                    &c.deleted,
+                    &left.display(),
+                    &right.display(),
+                ],
+            ));
+        }
+        warnings
+    }
+
+    pub fn stop_for_difference(&self) -> bool {
+        self.job.stop_on_difference && !self.difference_warnings().is_empty()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data
+    }
+    #[cfg(test)]
+    pub fn protect_restored(&mut self, path: &Path) {
+        self.protect_recovery(&[path.to_owned()]);
+    }
+    pub fn protect_recovery(&mut self, paths: &[PathBuf]) {
+        let protected: std::collections::HashSet<_> =
+            paths.iter().flat_map(|path| path.ancestors()).collect();
+        for row in &mut self.rows {
+            if let Some(t) = row.action.target()
+                && protected.contains(self.pairs[row.pair].roots[t].join(row.path(t)).as_path())
+            {
+                row.selected = false;
+            }
+        }
+    }
+    pub fn imported_history(&self, index: usize) -> bool {
+        self.pairs[index].imported_history()
+    }
+    pub fn policy(&self, index: usize) -> Policy {
+        self.pairs[index].policy
+    }
+}
+
+fn special(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    !(meta.is_dir() || meta.is_file())
+}
+
+struct Scanner<'a> {
+    cache: follow::ScanCache,
+    job: &'a Job,
+    state: &'a PairState,
+    pairs: &'a [PairState],
+    pair: usize,
+    rules: &'a Rules,
+    progress: &'a Progress,
+    latest: SystemTime,
+    index: names::Index<'a>,
+    data: &'a Path,
+    excluded: &'a std::sync::Mutex<Vec<Excluded>>,
+    subset: Option<&'a selection::Subset>,
+}
+#[derive(Default)]
+struct Folder {
+    tag_only: bool,
+    left: PathBuf,
+    right: Option<PathBuf>,
+    exists: [bool; 2],
+    layer: Layer,
+    route: follow::Route,
+}
+
+#[derive(Default)]
+struct FolderScan {
+    rows: Vec<Row>,
+    children: Vec<Folder>,
+    pruned: Option<PathBuf>,
+}
+impl FolderScan {
+    fn prune(path: PathBuf) -> Self {
+        Self {
+            pruned: Some(path),
+            ..Default::default()
+        }
+    }
+}
+
+impl Scanner<'_> {
+    // Bound stack use independently of the folder depth while letting workers
+    // steal child folders immediately without a per-depth barrier.
+    fn walk(&self) -> Result<Vec<Row>> {
+        let rows_chunks: std::sync::Mutex<Vec<Vec<Row>>> = std::sync::Mutex::new(Vec::new());
+        let pruned_set: std::sync::Mutex<std::collections::HashSet<PathBuf>> =
+            std::sync::Mutex::new(std::collections::HashSet::new());
+        let first_error: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+        let failed = AtomicBool::new(false);
+
+        fn spawn_folder<'scope, 'a>(
+            scope: &rayon::Scope<'scope>,
+            scanner: &'scope Scanner<'a>,
+            folder: Folder,
+            rows_chunks: &'scope std::sync::Mutex<Vec<Vec<Row>>>,
+            pruned_set: &'scope std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+            first_error: &'scope std::sync::Mutex<Option<anyhow::Error>>,
+            failed: &'scope AtomicBool,
+        ) {
+            if failed.load(Relaxed) {
+                return;
+            }
+            let scan = match scanner.scan_folder(folder) {
+                Ok(scan) => scan,
+                Err(err) => {
+                    failed.store(true, Relaxed);
+                    let mut slot = first_error.lock_ok();
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    return;
+                }
+            };
+            if let Some(path) = scan.pruned {
+                pruned_set.lock_ok().insert(path);
+                return;
+            }
+            if !scan.rows.is_empty() {
+                rows_chunks.lock_ok().push(scan.rows);
+            }
+            if failed.load(Relaxed) {
+                return;
+            }
+            for child in scan.children {
+                scope.spawn(move |s| {
+                    spawn_folder(
+                        s,
+                        scanner,
+                        child,
+                        rows_chunks,
+                        pruned_set,
+                        first_error,
+                        failed,
+                    );
+                });
+            }
+        }
+
+        let root = Folder {
+            exists: [self.state.exists(0), self.state.exists(1)],
+            ..Default::default()
+        };
+        rayon::scope(|s| {
+            spawn_folder(
+                s,
+                self,
+                root,
+                &rows_chunks,
+                &pruned_set,
+                &first_error,
+                &failed,
+            );
+        });
+        if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+        let mut chunks = rows_chunks.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut rows = if chunks.len() == 1 {
+            chunks.pop().unwrap()
+        } else {
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut merged = Vec::with_capacity(total);
+            for mut chunk in chunks {
+                merged.append(&mut chunk);
+            }
+            merged
+        };
+        let pruned = pruned_set.into_inner().unwrap_or_else(|e| e.into_inner());
+        // The parent already emitted a row for each tagged directory.
+        // A rename would move excluded descendants too, and deleting their
+        // parent would leave a permanent, unfulfillable mirror operation.
+        if !pruned.is_empty()
+            || rows
+                .iter()
+                .any(|row| row.is_dir() && (row.diff == Diff::Rename || row.action.deletes()))
+        {
+            let excluded = self.excluded.lock_ok();
+            let parents: std::collections::HashSet<_> = excluded
+                .iter()
+                .flat_map(|e| e.path.ancestors().skip(1))
+                .collect();
+            rows.retain(|row| {
+                if !row.is_dir() {
+                    return true;
+                }
+                let changes_parent = row.diff == Diff::Rename || row.action.deletes();
+                !(pruned.contains(&row.rel)
+                    || changes_parent && parents.contains(row.rel.as_path()))
+            });
+        }
+        Ok(rows)
+    }
+
+    fn local_stamp(&self, path: &Path, m: &Metadata, mode: LinkMode) -> Result<Option<Stamp>> {
+        if path == self.data
+            || (special(m) && !(mode != LinkMode::Exclude && links::supported(path, m)?))
+        {
+            return Ok(None);
+        }
+        Stamp::read_entry(path, m).map(Some)
+    }
+
+    fn scan_folder(&self, folder: Folder) -> Result<FolderScan> {
+        let rel = [
+            folder.left.as_path(),
+            folder.right.as_deref().unwrap_or(&folder.left),
+        ];
+        let route = folder.route;
+        let exists = folder.exists;
+        let tag_only = folder.tag_only;
+        self.progress.check()?;
+        let mode = self.job.links_for(self.pair);
+        let dirs: [PathBuf; 2] =
+            std::array::from_fn(|i| route.path(&self.state.roots[i], i, rel[i]));
+        let list_side = |i: usize,
+                         on_item: &mut dyn FnMut(std::ffi::OsString, Option<Stamp>),
+                         on_bad: &mut dyn FnMut(std::ffi::OsString, anyhow::Error)|
+         -> Result<()> {
+            let path = &dirs[i];
+            if let Some(remote) = self.state.server(i) {
+                for (name, stamp) in remote.list_for_scan(rel[i], self.progress)? {
+                    if !tag_only || name == filter::CACHE_TAG {
+                        on_item(name.into(), stamp);
+                    }
+                }
+                return Ok(());
+            }
+            let data_name = (self.data.parent() == Some(path.as_path()))
+                .then(|| self.data.file_name())
+                .flatten();
+            #[cfg(windows)]
+            let ids = (self.state.tracked && self.job.detect_moves)
+                .then(|| file_id::directory(path, self.progress))
+                .flatten();
+            #[cfg(any(windows, target_os = "macos"))]
+            let mut listed = std::collections::HashSet::new();
+            for entry in
+                fs::read_dir(path).with_context(|| format!("无法读取 {}", path.display()))?
+            {
+                self.progress.check()?;
+                let entry = entry?;
+                let name = entry.file_name();
+                if tag_only && name != filter::CACHE_TAG {
+                    continue;
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                ensure!(
+                    !name.is_empty() && listed.insert(name.clone()),
+                    "目录返回空名称或重复项目，无法确认目录清单：{}",
+                    path.display()
+                );
+                let stamp = entry.metadata().map_err(anyhow::Error::from).and_then(|m| {
+                    if data_name.is_some_and(|d| d == name.as_os_str()) {
+                        return Ok(None);
+                    }
+                    if !special(&m) {
+                        Stamp::read(&m).map(Some)
+                    } else if mode != LinkMode::Exclude {
+                        let full = path.join(&name);
+                        if links::supported(&full, &m)? {
+                            Stamp::read_entry(&full, &m).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                });
+                match stamp {
+                    Ok(stamp) => {
+                        #[cfg(windows)]
+                        let stamp = stamp.map(|mut s| {
+                            if self.state.tracked
+                                && self.job.detect_moves
+                                && !s.dir
+                                && s.link.is_none()
+                            {
+                                // A share may support ID queries on handles but
+                                // return no ID for some or all directory entries.
+                                s.file_id = ids
+                                    .as_ref()
+                                    .and_then(|v| v.get(&name).copied())
+                                    .or_else(|| file_id::at(&path.join(&name)));
+                            }
+                            s
+                        });
+                        on_item(name, stamp);
+                    }
+                    Err(e) if decisions::io_failure(&e) => on_bad(name, e),
+                    Err(e) => {
+                        return Err(e).with_context(|| path.join(&name).display().to_string());
+                    }
+                }
+            }
+            Ok(())
+        };
+        let parallel_sides = exists == [true, true]
+            && (self.state.policy.parallel_reads(1024 * 1024)
+                || (self.state.remote() && self.state.policy.workers > 1));
+        let Some((mut entries, unreadable)) = self.read_step(rel[0], "读取目录", || {
+            let mut unreadable = Vec::new();
+            let mut entries = names::Entries::default();
+            if parallel_sides {
+                let collect_side = |i: usize| -> Result<_> {
+                    let mut items = Vec::new();
+                    let mut bad = Vec::new();
+                    list_side(
+                        i,
+                        &mut |name, stamp| items.push((name, stamp)),
+                        &mut |name, err| bad.push((i, name, err)),
+                    )?;
+                    Ok((items, bad))
+                };
+                let (left, right) = rayon::join(|| collect_side(0), || collect_side(1));
+                let (l_items, l_bad) = left?;
+                let (r_items, r_bad) = right?;
+                for (name, stamp) in l_items {
+                    entries.add(name, 0, stamp);
+                }
+                for (name, stamp) in r_items {
+                    entries.add(name, 1, stamp);
+                }
+                unreadable.extend(l_bad);
+                unreadable.extend(r_bad);
+            } else {
+                for (i, &present) in exists.iter().enumerate() {
+                    if !present {
+                        continue;
+                    }
+                    list_side(
+                        i,
+                        &mut |name, stamp| entries.add(name, i, stamp),
+                        &mut |name, err| unreadable.push((i, name, err)),
+                    )?;
+                }
+            }
+            Ok((entries, unreadable))
+        })?
+        else {
+            return Ok(FolderScan::default());
+        };
+        // Like afs/native.cpp, distinguish a failed item lookup from an
+        // incomplete directory listing. Never retry using cached DirEntry
+        // metadata or a Windows file ID from the previous enumeration.
+        for (i, name, error) in unreadable {
+            let sub = rel[i].join(&name);
+            let path = dirs[i].join(&name);
+            let mut first = Some(error);
+            let marker = self.rules.check_tags && name == filter::CACHE_TAG;
+            let (item, action) = if marker {
+                (rel[0], "读取 CACHEDIR.TAG 属性")
+            } else {
+                (sub.as_path(), "读取项目属性")
+            };
+            let stamp = self.read_step(item, action, || {
+                if let Some(e) = first.take() {
+                    return Err(e).with_context(|| path.display().to_string());
+                }
+                self.local_stamp(&path, &fs::symlink_metadata(&path)?, mode)
+            })?;
+            match stamp {
+                Some(s) => entries.add(name, i, s),
+                None if marker => return Ok(FolderScan::prune(folder.left)),
+                None => entries.unreadable(name),
+            }
+        }
+        if self.rules.check_tags && self.skip_cache_dir(&dirs, rel, &entries)? {
+            return Ok(FolderScan::prune(folder.left));
+        }
+        if folder.tag_only {
+            return Ok(FolderScan::default());
+        }
+        let layer = self.rules.layer(
+            folder.layer,
+            &dirs,
+            rel,
+            &entries,
+            self.state,
+            self.progress,
+        )?;
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut children = Vec::new();
+        let mut skipped = Vec::new();
+        let mut local_scanned = 0u64;
+        'items: for item in entries.items() {
+            self.progress.check()?;
+            let sub = rel[0].join(&item.name);
+            if self.subset.is_some_and(|only| !only.visits(&sub)) {
+                continue;
+            }
+            let right = (rel[0] != rel[1] || item.right.is_some())
+                .then(|| rel[1].join(item.right.as_ref().unwrap_or(&item.name)));
+            if item.special.contains(&true) {
+                skipped.push(Excluded {
+                    scan_error: false,
+                    pair: self.pair,
+                    path: sub,
+                    reason: "链接、特殊文件或应用数据".into(),
+                    can_include: false,
+                });
+                continue;
+            }
+            let mut sides = item.sides;
+            let reason = |sides: &[Option<Stamp>; 2]| {
+                self.rules
+                    .path_reason(&layer, [&sub, right.as_deref().unwrap_or(&sub)], sides)
+            };
+            let mut excluded = reason(&sides)?;
+            let mut route = route.clone();
+            let follows_drive = |i| self.state.server(i).filter(|r| r.address.shortcuts);
+            if !item.ambiguous
+                && sides.iter().enumerate().any(|(i, side)| {
+                    side.as_ref().is_some_and(|s| s.link.is_some())
+                        && (mode == LinkMode::Follow || follows_drive(i).is_some())
+                })
+            {
+                // Filters may distinguish files and directories. A link which
+                // is excluded as both must never resolve a broken target.
+                let possible_dir = || {
+                    let mut dirs = sides.clone();
+                    for stamp in dirs.iter_mut().flatten().filter(|s| s.link.is_some()) {
+                        stamp.dir = true;
+                    }
+                    reason(&dirs).map(|r| r.is_none_or(|block| block.descend))
+                };
+                if excluded.is_none() || possible_dir()? {
+                    if mode == LinkMode::Follow {
+                        // A failure on the second side must not leave the first
+                        // side resolved without its route on the next attempt.
+                        let mut retry = false;
+                        let Some((next, resolved)) =
+                            self.read_step(&sub, "跟随符号链接", || {
+                                let mut resolved = sides.clone();
+                                let next = self.follow(
+                                    &route,
+                                    [&sub, right.as_deref().unwrap_or(&sub)],
+                                    &mut resolved,
+                                    std::mem::replace(&mut retry, true),
+                                )?;
+                                Ok((next, resolved))
+                            })?
+                        else {
+                            continue;
+                        };
+                        route = next;
+                        sides = resolved;
+                    } else {
+                        for (i, side) in sides.iter_mut().enumerate() {
+                            let Some(target) = side.as_ref().and_then(Stamp::link_target) else {
+                                continue;
+                            };
+                            let Some(remote) = follows_drive(i) else {
+                                continue;
+                            };
+                            let path = if i == 1 {
+                                right.as_deref().unwrap_or(&sub)
+                            } else {
+                                &sub
+                            };
+                            let mut retry = false;
+                            match self.read_step(&sub, "读取 Drive 快捷方式", || {
+                                let check = std::mem::replace(&mut retry, true);
+                                remote.scan_shortcut(target, check.then_some(path))
+                            })? {
+                                None => continue 'items,
+                                Some(None) => {
+                                    skipped.push(Excluded {
+                                        scan_error: false,
+                                        pair: self.pair,
+                                        path: sub,
+                                        reason: "未启用或不支持的 Drive 快捷方式目标".into(),
+                                        can_include: false,
+                                    });
+                                    continue 'items;
+                                }
+                                Some(stamp) => *side = stamp,
+                            }
+                        }
+                    }
+                    excluded = reason(&sides)?;
+                }
+            }
+            if let Some(block) = excluded {
+                // Docker can re-include a child of a directory that is itself
+                // excluded. Never create, rename or delete that directory row.
+                if block.descend && !item.ambiguous && sides.iter().flatten().all(|m| m.dir) {
+                    if self.job.allow_external_links && mode == LinkMode::Follow {
+                        route.collect_external(
+                            &self.cache,
+                            [&sub, right.as_deref().unwrap_or(&sub)],
+                        );
+                    }
+                    children.push(Folder {
+                        tag_only: false,
+                        left: sub.clone(),
+                        right,
+                        exists: sides.each_ref().map(Option::is_some),
+                        route,
+                        layer: layer.clone(),
+                    });
+                }
+                let reason = block.reason;
+                skipped.push(Excluded {
+                    scan_error: false,
+                    pair: self.pair,
+                    path: sub,
+                    reason,
+                    can_include: false,
+                });
+                continue;
+            }
+            if self.job.allow_external_links && mode == LinkMode::Follow {
+                route.collect_external(&self.cache, [&sub, right.as_deref().unwrap_or(&sub)]);
+            }
+            let file = !item.ambiguous && !sides.iter().flatten().any(|m| m.dir);
+            if let Some(reason) = self.rules.limit_reason(&sides)
+                && !(file && self.subset.is_some_and(|only| only.files.contains(&sub)))
+            {
+                skipped.push(Excluded {
+                    scan_error: false,
+                    pair: self.pair,
+                    path: sub,
+                    reason,
+                    can_include: file,
+                });
+                continue;
+            }
+            ensure!(
+                sub.to_str().is_some() && right.as_ref().is_none_or(|p| p.to_str().is_some()),
+                "路径不是有效的 UTF-8：{}",
+                sub.display()
+            );
+            for (i, side) in sides.iter_mut().enumerate() {
+                let Some(stamp) = side.as_ref().filter(|s| s.link.is_some()) else {
+                    continue;
+                };
+                let Some(server) = self
+                    .state
+                    .server(i)
+                    .filter(|s| s.address.protocol == remote::Protocol::Sftp)
+                else {
+                    continue;
+                };
+                let path = if i == 1 {
+                    right.as_deref().unwrap_or(&sub)
+                } else {
+                    &sub
+                };
+                let Some(actual) = self.read_step(path, "读取 SFTP 链接", || {
+                    server.scan_link(path, stamp.modified)
+                })?
+                else {
+                    continue 'items;
+                };
+                *side = Some(actual);
+            }
+            local_scanned += 1;
+            let dirs = sides.each_ref().map(|s| s.as_ref().is_some_and(|m| m.dir));
+            // When a directory faces a file, look only for a cache tag on
+            // the directory side. Never enumerate descendants as sync rows.
+            let type_conflict = dirs.contains(&true) && sides.iter().flatten().any(|s| !s.dir);
+            if !item.ambiguous && dirs.contains(&true) && (!type_conflict || self.rules.check_tags)
+            {
+                children.push(Folder {
+                    tag_only: type_conflict,
+                    left: sub.clone(),
+                    right: right.clone(),
+                    exists: dirs,
+                    route: route.clone(),
+                    layer: layer.clone(),
+                });
+                if !type_conflict
+                    && (!self.rules.allows_dir(&sub)
+                        || right
+                            .as_ref()
+                            .is_some_and(|path| !self.rules.allows_dir(path)))
+                {
+                    continue;
+                }
+            }
+            if self
+                .subset
+                .is_some_and(|only| !file || !only.files.contains(&sub))
+            {
+                continue;
+            }
+            rows.push(Row {
+                browse_only: self.state.empty_side.is_some(),
+                route,
+                pair: self.pair,
+                included_by_user: self.subset.is_some(),
+                rel: sub,
+                alternate: right.map(|path| Box::new((1, path))),
+                previous: None,
+                sides,
+                diff: if item.ambiguous {
+                    Diff::Ambiguous
+                } else {
+                    Diff::Equal
+                },
+                action: Action::Skip,
+                suggested: Action::Skip,
+                selected: false,
+                omitted: false,
+                can_delete: self.state.exists(0) && self.state.exists(1),
+            });
+        }
+        if local_scanned != 0 {
+            self.progress.scanned.fetch_add(local_scanned, Relaxed);
+        }
+        if !skipped.is_empty() {
+            self.excluded.lock_ok().append(&mut skipped);
+        }
+        rows.par_iter_mut().try_for_each(|row| -> Result<()> {
+            self.progress.check()?;
+            if row.diff == Diff::Ambiguous {
+                row.suggested = Action::Conflict;
+                row.choose(Action::Conflict);
+                return Ok(());
+            }
+            if row.browse_only {
+                row.diff = if row.sides[0].is_some() {
+                    Diff::OnlyLeft
+                } else {
+                    Diff::OnlyRight
+                };
+                return Ok(());
+            }
+            let before = self.index.previous(&self.state.history, row)?;
+            let comparable = matches!(&row.sides,[Some(l),Some(r)] if l.size==r.size);
+            if self.job.compare_for(self.pair) == Compare::Content
+                && !row.is_dir()
+                && !row.sides.iter().flatten().any(|v| v.link.is_some())
+                && (comparable || self.state.tracked)
+            {
+                let policy = row.policy(self.state);
+                let compute = |side| row.content_hash(self.state, side, self.progress);
+                let Some(hashes) = self.read_step(&row.rel, "读取文件", || {
+                    let hashes = if self.job.exact_content && comparable {
+                        transfer::exact_row([row, row], self.state, policy, self.progress)?
+                            .map(Some)
+                    } else if let [Some(l), Some(r)] = &row.sides
+                        && policy.parallel_reads(l.size.min(r.size))
+                    {
+                        let (left, right) = rayon::join(|| compute(0), || compute(1));
+                        [Some(left?), Some(right?)]
+                    } else {
+                        let mut values = [None; 2];
+                        for (side, item) in row.sides.iter().enumerate() {
+                            if item.is_some() {
+                                values[side] = Some(compute(side)?);
+                            }
+                        }
+                        values
+                    };
+                    Ok(hashes)
+                })?
+                else {
+                    // Keep the failed entry's metadata until move matching.
+                    // Its readable peer must not become an independent copy.
+                    row.omitted = true;
+                    row.diff = match row.sides {
+                        [Some(_), None] => Diff::OnlyLeft,
+                        [None, Some(_)] => Diff::OnlyRight,
+                        _ => row.diff,
+                    };
+                    return Ok(());
+                };
+                for (side, hash) in row.sides.iter_mut().zip(hashes) {
+                    if let Some(stamp) = side {
+                        stamp.hash = hash;
+                    }
+                }
+            }
+            row.suggest(self.job, self.state, before, self.latest);
+            if row.follows_links() && row.under_unpaired_link() {
+                row.can_delete = false;
+                if row.action.deletes() {
+                    row.suggested = Action::Skip;
+                    row.choose(Action::Skip);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(FolderScan {
+            rows,
+            children,
+            pruned: None,
+        })
+    }
+}
+
+pub fn compare(job: Job, data: &Path, progress: &Progress) -> Result<Plan> {
+    compare_at(job, data, progress, chrono::Local::now())
+}
+pub(crate) fn compare_at(
+    job: Job,
+    data: &Path,
+    progress: &Progress,
+    at: crate::paths::Instant,
+) -> Result<Plan> {
+    #[cfg(any(windows, target_os = "macos"))]
+    let _activity = activity::begin();
+    if progress.phase() == Phase::Saving {
+        progress.scanned.store(0, Relaxed);
+        progress.read.store(0, Relaxed);
+        progress.set_phase(Phase::Rechecking);
+    }
+    if job.retry_count == 0 {
+        return scan(job, data, progress, at);
+    }
+    let scanned = progress.scanned.load(Relaxed);
+    retry::run(&job, progress, || {
+        progress.scanned.store(scanned, Relaxed);
+        scan(job.clone(), data, progress, at)
+    })
+}
+fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -> Result<Plan> {
+    progress.check()?;
+    permissions::supported(job.metadata)?;
+    ensure!(!job.pairs.is_empty(), crate::i18n::tr("请添加文件夹对"));
+    let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
+    let mut pairs = Vec::new();
+    let mut devices = crate::storage::Devices::default();
+    let mut seen: Vec<(PathBuf, bool, roots::Anchor)> = Vec::new();
+    let browse = job.browse_only();
+    ensure!(
+        browse || !job.pairs.iter().any(|pair| pair.empty_side().is_some()),
+        crate::i18n::tr("不能混合单侧浏览和双侧同步，请补全文件夹对或分开比较")
+    );
+    for (index, pair) in job.pairs.iter().enumerate() {
+        let remote = remote::is_remote(&pair.left) || remote::is_remote(&pair.right);
+        if remote {
+            remote::validate_documents([&pair.left, &pair.right], job.compare_for(index))?;
+            ensure!(
+                (job.links_for(index) == LinkMode::Exclude
+                    || job.links_for(index) == LinkMode::Direct
+                        && remote::direct_links([&pair.left, &pair.right]))
+                    && job.metadata == Default::default(),
+                crate::i18n::tr(
+                    "远程任务请关闭权限和扩展属性复制。保留链接支持 SFTP 之间、Unix 本地目录与 SFTP 之间，或两个未跟随快捷方式的 Drive 目录之间"
+                )
+            );
+        }
+    }
+    let local_roots = roots::probe::local(&job, at, progress)?;
+    for (index, pair) in job.pairs.iter().enumerate() {
+        let remote = remote::is_remote(&pair.left) || remote::is_remote(&pair.right);
+        let portable = !browse && job.portable_history && job.changes_for(index).is_some();
+        let mut resolve = |path: &str, source: bool| -> Result<_> {
+            ensure!(
+                !path.trim().is_empty(),
+                crate::i18n::tr("请选择左右两侧文件夹")
+            );
+            let (root, mut anchor) = match local_roots.get(path) {
+                Some(root) => root.clone(),
+                None => roots::Anchor::sync_endpoint(path, at, progress)?,
+            };
+            if job.links_for(index) == LinkMode::Direct
+                && let Some(server) = &mut anchor.server
+            {
+                std::sync::Arc::get_mut(server)
+                    .context(crate::i18n::tr("远程连接已被共用"))?
+                    .direct = true;
+            }
+            ensure!(
+                !root.starts_with(&data),
+                crate::i18n::tf("不可用的目录：{0}", &[&path])
+            );
+            ensure!(
+                !source || root == anchor.path(),
+                crate::i18n::tf("来源目录不存在：{0}", &[&path])
+            );
+            ensure!(
+                !root
+                    .components()
+                    .any(|s| s.as_os_str().eq_ignore_ascii_case(".shadowfilesync")),
+                crate::i18n::tr("不能同步版本存档目录")
+            );
+            for (old, reader, original) in &seen {
+                if *reader && source && !portable && old == &root {
+                    continue;
+                }
+                if roots::overlap(old, &root) || anchor.alias_overlap(&root, original, old) {
+                    bail!(crate::i18n::tf("目录不能相同或相互嵌套：{0}", &[&path]))
+                }
+            }
+            seen.push((root.clone(), source && !portable, anchor.clone()));
+            Ok((root, anchor))
+        };
+        if let Some(empty) = pair.empty_side() {
+            // Both anchors refer to the sole real volume for I/O tuning.
+            // Never resolve a blank path against the working directory.
+            let path = if empty == 0 { &pair.right } else { &pair.left };
+            let (root, anchor) = resolve(path, true)?;
+            let policy = if remote {
+                Policy::for_roots(&root, &root, &pair.local.io)
+            } else {
+                devices.policy(&root, &root, &pair.local.io)
+            };
+            pairs.push(PairState {
+                archive_workers: None,
+                empty_side: Some(empty),
+                roots: [root.clone(), root],
+                anchors: [anchor.clone(), anchor],
+                tracked: false,
+                policy,
+                revision: None,
+                reversed_history: false,
+                foreign: None,
+                history: History::new(),
+                deferred: History::new(),
+                file: PathBuf::new(),
+            });
+            continue;
+        }
+        let mode = job.mode_for(index);
+        let (left, a) = resolve(&pair.left, matches!(mode, Mode::Mirror | Mode::Update))?;
+        let (right, b) = resolve(&pair.right, mode == Mode::Reverse)?;
+        let absent = left != a.path() || right != b.path();
+        ensure!(
+            left == a.path() || right == b.path(),
+            crate::i18n::tr("两侧目录均不存在，请检查路径和设备连接")
+        );
+        ensure!(
+            !absent || !matches!(mode, Mode::Changes | Mode::Custom),
+            crate::i18n::tr("自定义方向需要两侧目录均存在，请检查设备连接")
+        );
+        let roots = [left, right];
+        let anchors = [a, b];
+        let tracked = job.changes_for(index).is_some();
+        let (file, reversed_history) = if tracked {
+            history::location(&data, &roots)?
+        } else {
+            (PathBuf::new(), false)
+        };
+        let mut snapshot = history::Snapshot::default();
+        let revision = if tracked && apply::metadata(&file)?.is_some() {
+            ensure!(
+                !absent,
+                crate::i18n::tr(
+                    "已有同步历史，但其中一侧目录缺失。请检查挂载或手动重新建立目标目录"
+                )
+            );
+            let raw = history::read_file(&file)?;
+            snapshot = history::Snapshot::read(&raw)?;
+            snapshot.orient(reversed_history);
+            Some(transfer::digest(&raw))
+        } else {
+            None
+        };
+        let foreign = if portable
+            || (tracked && !absent && revision.is_none() && job.read_ffs_history)
+        {
+            let (shared, mut source) =
+                ffs_history::load(&roots, &anchors, progress, snapshot.shared, portable).context(
+                    crate::i18n::tr("读取 FreeFileSync 同步历史失败，请检查两侧数据库及历史设置"),
+                )?;
+            ensure!(
+                !snapshot.shared_pending || source.token == snapshot.shared,
+                crate::i18n::tr(
+                    "上次同步有未写回的历史，另一端也更新了数据库。请核对两侧内容及同步方向"
+                )
+            );
+            source.pending = snapshot.shared_pending;
+            if let Some(history) = shared {
+                snapshot.synced = history;
+                snapshot.deferred.clear();
+            }
+            (portable || source.imported).then_some(source)
+        } else {
+            None
+        };
+        let history = snapshot.synced;
+        let deferred = snapshot.deferred;
+        let policy = if remote {
+            Policy::for_roots(&roots[0], &roots[1], &pair.local.io)
+        } else {
+            devices.policy(anchors[0].path(), anchors[1].path(), &pair.local.io)
+        };
+        pairs.push(PairState {
+            archive_workers: None,
+            empty_side: None,
+            policy,
+            anchors,
+            roots,
+            history,
+            deferred,
+            file,
+            tracked,
+            reversed_history,
+            revision,
+            foreign,
+        });
+    }
+    parallel::configure(&job, &mut pairs, &mut devices, at);
+    let mut rows = Vec::new();
+    let mut excluded = Vec::new();
+    let global = Rules::global(&job, at)?;
+    let mut workers = Workers::new(job.background_priority);
+    let mut external_targets = follow::Targets::new();
+    let scans = parallel::run(
+        &job,
+        &pairs,
+        &mut workers,
+        &pairs,
+        |index, state| (index, state.policy),
+        |offset, group| {
+            group
+                .par_iter()
+                .enumerate()
+                .map(|(index, state)| -> Result<_> {
+                    let pair = offset + index;
+                    let mut rules = global.clone();
+                    let excluded = std::sync::Mutex::new(Vec::new());
+                    rules.set_pair(&job, pair, at)?;
+                    let scanner = Scanner {
+                        cache: Default::default(),
+                        job: &job,
+                        state,
+                        pairs: &pairs,
+                        pair,
+                        rules: &rules,
+                        index: names::Index::default(),
+                        progress,
+                        data: &data,
+                        latest: SystemTime::from(at) + Duration::from_secs(365 * 86400),
+                        excluded: &excluded,
+                        subset: None,
+                    };
+                    let mut found = scanner.walk()?;
+                    if !browse {
+                        let incomplete = excluded.lock_ok().iter().any(|e| e.scan_error);
+                        if !incomplete || found.iter().any(|row| row.omitted) {
+                            moves::identify(&mut found, &scanner, incomplete)?;
+                        }
+                    }
+                    let failed: std::collections::HashSet<_> = excluded
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| e.scan_error)
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if !failed.is_empty() {
+                        found.retain(|r| !r.omitted && !failed.contains(&r.rel));
+                    }
+
+                    let targets = scanner.cache.targets.into_inner().unwrap();
+                    Ok((found, excluded.into_inner().unwrap(), targets))
+                })
+                .collect::<Result<Vec<_>>>()
+        },
+    )?;
+    for results in scans {
+        for (mut found, mut omitted, mut targets) in results {
+            rows.append(&mut found);
+            excluded.append(&mut omitted);
+            external_targets.append(&mut targets);
+        }
+    }
+    progress.check()?;
+    // Do the initial sort off the UI thread. Filtering preserves this order.
+    rows.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.rel.cmp(&b.rel)));
+    excluded.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.path.cmp(&b.path)));
+    if !external_targets.is_empty() && job.log.enabled {
+        let dir = crate::run_log::directory(&job, std::slice::from_ref(&job), &data, at)?;
+        ensure!(
+            !external_targets
+                .iter()
+                .any(|(path, &directory)| directory && dir.starts_with(path)),
+            "日志目录不能位于跟随链接的目标目录中：{}",
+            dir.display()
+        );
+    }
+    let mut plan = Plan {
+        vaults: versions::Vaults::inspect(&job, &pairs, at, progress)?,
+        external_targets,
+        copy_destination: None,
+        limited: false,
+        at,
+        job,
+        rows,
+        pairs,
+        excluded,
+        data,
+    };
+    if plan.scan_errors() != 0 {
+        plan.register_errors(progress);
+        for row in &mut plan.rows {
+            row.can_delete = false;
+            if row.action.deletes() || row.moves_only() {
+                row.suggested = Action::Skip;
+                row.choose(Action::Skip);
+            }
+        }
+    }
+    Ok(plan)
+}
+
+#[cfg(test)]
+mod tests;
+
+pub fn validate_filters(filters: &crate::model::Filters) -> Result<()> {
+    Rules::new(filters, SystemTime::now()).map(|_| ())
+}

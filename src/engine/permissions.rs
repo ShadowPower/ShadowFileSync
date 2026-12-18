@@ -1,0 +1,411 @@
+//! Only touch new objects, using their open handles where possible. In
+//! particular do not change an existing destination to make a copy succeed.
+use super::*;
+use crate::model::MetadataOptions;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::compression;
+
+pub(super) fn supported(options: MetadataOptions) -> Result<()> {
+    ensure!(
+        !options.audit || cfg!(windows) && options.permissions,
+        "复制审计规则需在 Windows 上同时启用复制访问权限"
+    );
+    ensure!(
+        !options.xattrs || cfg!(any(windows, target_os = "linux", target_os = "macos")),
+        "当前平台无法复制扩展属性，请在同步设置中关闭此选项"
+    );
+    ensure!(
+        !options.permissions || cfg!(any(windows, target_os = "linux", target_os = "macos")),
+        "当前平台无法复制所有者和访问权限"
+    );
+    Ok(())
+}
+
+// Some mounted volumes report a creation time but cannot set one.
+#[cfg(any(target_os = "macos", windows))]
+fn basic_metadata(source: &Metadata, output: &File) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    use std::os::darwin::fs::FileTimesExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+    #[cfg(windows)]
+    if source.is_dir() {
+        compression(source, output);
+    }
+    if let Ok(time) = source.created() {
+        let _ = output.set_times(fs::FileTimes::new().set_created(time));
+    }
+    #[cfg(windows)]
+    windows::attributes(source, output)?;
+    Ok(())
+}
+
+pub(super) fn copy_with_meta(
+    input: &File,
+    source: &Metadata,
+    output: &File,
+    options: MetadataOptions,
+) -> Result<()> {
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let _ = input;
+    #[cfg(windows)]
+    if options.xattrs {
+        windows::extended(input, output)?;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    basic_metadata(source, output)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if options.permissions {
+        use rustix::fs::{Gid, Uid, fchown};
+        use std::os::unix::fs::MetadataExt;
+        let current = output.metadata()?;
+        let owner = (source.uid() != current.uid()).then(|| Uid::from_raw(source.uid()));
+        let group = (source.gid() != current.gid()).then(|| Gid::from_raw(source.gid()));
+        if owner.is_some() || group.is_some() {
+            fchown(output, owner, group).context("无法保留所有者和组，请检查目标卷和写入权限")?;
+        }
+    }
+    // Changing owner may clear mode bits. Set the mode before restoring
+    // ACLs, since a subsequent chmod can change the access mask.
+    #[cfg(not(windows))]
+    if source.is_file() || options.permissions {
+        output.set_permissions(source.permissions())?;
+    }
+    #[cfg(target_os = "linux")]
+    if options.permissions || options.xattrs {
+        linux::attributes(input, output, options, source.is_dir())?;
+    }
+    #[cfg(target_os = "macos")]
+    if options.permissions || options.xattrs {
+        use std::os::fd::AsRawFd;
+        let flags = if options.permissions {
+            libc::COPYFILE_ACL
+        } else {
+            0
+        } | if options.xattrs {
+            libc::COPYFILE_XATTR
+        } else {
+            0
+        };
+        // SAFETY: Handles remain live. Only requested metadata is copied.
+        let result = unsafe {
+            libc::fcopyfile(
+                input.as_raw_fd(),
+                output.as_raw_fd(),
+                std::ptr::null_mut(),
+                flags,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error()).context("无法保留访问控制列表或扩展属性");
+        }
+    }
+    #[cfg(windows)]
+    if options.permissions {
+        windows::copy(input, output, options.audit)?;
+    }
+    Ok(())
+}
+
+pub(super) fn copy(input: &File, output: &File, options: MetadataOptions) -> Result<()> {
+    let source = input.metadata()?;
+    copy_with_meta(input, &source, output, options)
+}
+
+#[cfg(unix)]
+fn open_directory(path: &Path) -> Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        Ok(File::from(open(path, flags, Mode::empty())?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Ok(File::open(path)?)
+}
+
+#[cfg(windows)]
+fn open_directory(path: &Path) -> Result<File> {
+    windows::open(path, false)
+}
+
+#[cfg(unix)]
+fn open_output_directory(path: &Path) -> Result<File> {
+    open_directory(path)
+}
+
+#[cfg(windows)]
+fn open_output_directory(path: &Path) -> Result<File> {
+    windows::open_writable_directory(path)
+}
+
+// Only newly created directories that we own may temporarily need owner
+// write permission. Keep handles, never follow a replacement at the path.
+// The lock files and shared database must be closed before sealing roots.
+#[derive(Default)]
+pub(super) struct Directories(std::sync::Mutex<Vec<(File, fs::Permissions)>>);
+
+impl Directories {
+    pub(super) fn seal(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        let entries = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        while let Some((handle, mode)) = entries.pop() {
+            if let Err(error) = handle.set_permissions(mode) {
+                result = Err(error).context("无法恢复新建目录的只读权限");
+            }
+        }
+        result
+    }
+}
+
+impl Drop for Directories {
+    fn drop(&mut self) {
+        let _ = self.seal();
+    }
+}
+
+pub(super) fn directory(
+    source: &Path,
+    dst: &Path,
+    options: MetadataOptions,
+    _pending: &Directories,
+) -> Result<()> {
+    #[cfg(windows)]
+    let encrypted = {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ENCRYPTED;
+        source.is_absolute()
+            && fs::metadata(source)?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0
+    };
+    #[cfg(not(windows))]
+    let encrypted = false;
+    if options == MetadataOptions::default() && !encrypted {
+        fs::create_dir(dst)?;
+        #[cfg(any(target_os = "macos", windows))]
+        if source.is_absolute()
+            && let Ok(input) = open_directory(source)
+            && let Ok(meta) = input.metadata()
+            && let Ok(output) = open_output_directory(dst)
+        {
+            let _ = basic_metadata(&meta, &output);
+        }
+        return Ok(());
+    }
+    // A failed ACL/owner copy must not leave a public folder with
+    // unintended inherited permissions. Publish only the finished folder.
+    let staged = tempfile::Builder::new()
+        .prefix(".shadow-")
+        .suffix(".sfs_tmp")
+        .tempdir_in(dst.parent().context("找不到上级目录")?)?;
+    #[cfg(windows)]
+    if encrypted {
+        windows::encrypt_directory(staged.path())?;
+    }
+    let input = open_directory(source)?;
+    let output = open_output_directory(staged.path())?;
+    copy(&input, &output, options)?;
+    #[cfg(windows)]
+    drop(output);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if options.permissions {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = output.metadata()?;
+        if meta.mode() & 0o200 == 0 && meta.uid() == unsafe { libc::geteuid() } {
+            output.set_permissions(fs::Permissions::from_mode(meta.mode() | 0o200))?;
+            _pending
+                .0
+                .lock()
+                .unwrap()
+                .push((output, meta.permissions()));
+        }
+    }
+    moves::rename(staged.path(), dst)?;
+    let _ = staged.keep();
+    Ok(())
+}
+
+pub(super) fn link(source: &Path, dst: &Path, options: MetadataOptions) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if options.xattrs {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(source.as_os_str().as_bytes())?;
+        let to = CString::new(dst.as_os_str().as_bytes())?;
+        ensure!(
+            fs::symlink_metadata(source)?.is_symlink() && fs::symlink_metadata(dst)?.is_symlink(),
+            "符号链接已改变"
+        );
+        // Copy extended attributes directly on the symlink using XATTR_NOFOLLOW
+        // so both live and dangling symlinks preserve attributes without touching referents.
+        let list_len = unsafe {
+            libc::listxattr(from.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW)
+        };
+        if list_len < 0 {
+            return Err(std::io::Error::last_os_error()).context("无法读取符号链接的扩展属性列表");
+        }
+        if list_len > 0 {
+            let mut names = vec![0u8; list_len as usize];
+            let got = unsafe {
+                libc::listxattr(
+                    from.as_ptr(),
+                    names.as_mut_ptr().cast(),
+                    names.len(),
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+            if got < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("无法读取符号链接的扩展属性列表");
+            }
+            for raw_name in names[..got as usize]
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+            {
+                let cname = CString::new(raw_name)?;
+                let val_len = unsafe {
+                    libc::getxattr(
+                        from.as_ptr(),
+                        cname.as_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        libc::XATTR_NOFOLLOW,
+                    )
+                };
+                if val_len < 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("无法读取符号链接的扩展属性");
+                }
+                let mut val = vec![0u8; val_len as usize];
+                if val_len > 0 {
+                    let read = unsafe {
+                        libc::getxattr(
+                            from.as_ptr(),
+                            cname.as_ptr(),
+                            val.as_mut_ptr().cast(),
+                            val.len(),
+                            0,
+                            libc::XATTR_NOFOLLOW,
+                        )
+                    };
+                    if read < 0 {
+                        return Err(std::io::Error::last_os_error())
+                            .context("无法读取符号链接的扩展属性");
+                    }
+                    val.truncate(read as usize);
+                }
+                if unsafe {
+                    libc::setxattr(
+                        to.as_ptr(),
+                        cname.as_ptr(),
+                        val.as_ptr().cast(),
+                        val.len(),
+                        0,
+                        libc::XATTR_NOFOLLOW,
+                    )
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error())
+                        .context("无法保留符号链接的扩展属性");
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if options.xattrs {
+        windows::extended(&windows::open(source, true)?, &windows::open(dst, true)?)?;
+    }
+    if !options.permissions {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, lchown};
+        let src = fs::symlink_metadata(source)?;
+        let current = fs::symlink_metadata(dst)?;
+        ensure!(src.is_symlink() && current.is_symlink(), "符号链接已改变");
+        if src.uid() != current.uid() || src.gid() != current.gid() {
+            lchown(dst, Some(src.uid()), Some(src.gid()))
+                .context("无法保留符号链接的所有者和组")?;
+        }
+    }
+    #[cfg(windows)]
+    windows::copy(
+        &windows::open(source, true)?,
+        &windows::open(dst, true)?,
+        options.audit,
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use rustix::{
+        fs::{
+            XattrFlags, fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fremovexattr,
+            fsetxattr,
+        },
+        io::Errno,
+    };
+
+    fn size(result: rustix::io::Result<usize>) -> Result<Option<usize>> {
+        match result {
+            Ok(n) => Ok(Some(n)),
+            Err(Errno::NODATA | Errno::NOTSUP) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn attribute(input: &File, output: &File, name: &[u8], acl: bool) -> Result<()> {
+        let Some(n) = size(fgetxattr_query(input, name))? else {
+            ensure!(acl, "读取期间扩展属性已改变");
+            // A newly created file can inherit extra entries from the
+            // destination directory even when the source has no ACL.
+            if size(fgetxattr_query(output, name))?.is_some() {
+                fremovexattr(output, name)?;
+            }
+            return Ok(());
+        };
+        let mut value = vec![0u8; n.max(1)];
+        ensure!(
+            fgetxattr(input, name, &mut value[..])? == n,
+            "读取期间扩展属性长度已改变"
+        );
+        fsetxattr(output, name, &value[..n], XattrFlags::empty())?;
+        Ok(())
+    }
+
+    pub(super) fn attributes(
+        input: &File,
+        output: &File,
+        options: MetadataOptions,
+        dir: bool,
+    ) -> Result<()> {
+        if options.permissions {
+            attribute(input, output, b"system.posix_acl_access", true)
+                .context("无法复制访问控制列表")?;
+            if dir {
+                attribute(input, output, b"system.posix_acl_default", true)
+                    .context("无法复制目录默认访问控制列表")?;
+            }
+        }
+        if options.xattrs
+            && let Some(n) = size(flistxattr_query(input))?
+            && n != 0
+        {
+            let mut names = vec![0; n];
+            ensure!(
+                flistxattr(input, &mut names[..])? == n,
+                "读取期间扩展属性列表已改变"
+            );
+            for name in names.split(|b| *b == 0).filter(|s| s.starts_with(b"user.")) {
+                attribute(input, output, name, false).with_context(|| {
+                    format!("无法复制扩展属性 {}", String::from_utf8_lossy(name))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}

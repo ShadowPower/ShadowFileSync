@@ -1,0 +1,12 @@
+[package]
+name = "cpui-icons"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[build-dependencies]
+lucide-static-svg = "=1.77.0"
+resvg = { version = "0.45", default-features = false }
+kurbo = "0.11"

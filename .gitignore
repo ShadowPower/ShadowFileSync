@@ -1,0 +1,155 @@
+# ==============================================================================
+# Rust / Cargo
+# ==============================================================================
+/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Coverage & profiling artifacts
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+lcov.info
+cobertura.xml
+/tarpaulin-report.*
+
+# Note: Cargo.lock is intentionally tracked because this is a binary crate.
+
+# ==============================================================================
+# Packaging & Release Artifacts (Linux / macOS / Windows)
+# ==============================================================================
+/dist/
+*.AppImage
+*.AppDir/
+*.tar.gz
+*.zip
+*.dmg
+*.pkg
+*.app/
+*.iconset/
+*.icns
+*.exe
+*.msi
+*.msix
+*.msixbundle
+*.appinstaller
+*.sha256
+SHA256SUMS.txt
+
+# ==============================================================================
+# Python (Test, Benchmark & Packaging Scripts)
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ==============================================================================
+# ShadowFileSync & FreeFileSync Local Runtime Artifacts
+# ==============================================================================
+.shadowfilesync/
+sync.ffs_db
+.sync.ffs_db
+sync.ffs_lock
+.sync.ffs_lock
+*.ffs_tmp
+*.ffs_gui
+*.ffs_batch
+*.ffs_real
+GlobalSettings.xml
+/data/
+/LastRuns/
+
+# ==============================================================================
+# Secrets, OAuth Clients, Keys & Signing Certificates
+# ==============================================================================
+.env
+.env.*
+!.env.example
+client_secret*.json
+google_client*.json
+*credentials*.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.crt
+*.jks
+*.keystore
+
+# ==============================================================================
+# Logs, Core Dumps & Temporary Files
+# ==============================================================================
+*.log
+/logs/
+/Logs/
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+\#*#
+.\#*
+core
+core.*
+vgcore.*
+
+# ==============================================================================
+# Operating System Files
+# ==============================================================================
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.DocumentRevisions-V100
+.fseventsd
+.TemporaryItems
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# Linux
+.directory
+.Trash-*
+.nfs*
+
+# ==============================================================================
+# Editors & IDEs
+# ==============================================================================
+.vscode/
+.idea/
+*.iml
+*.ipr
+*.iws
+.fleet/
+.zed/
+*.sublime-workspace
+*.sublime-project
+.clangd
+.cache/
+compile_commands.json
+.ccls-cache/
+tags
+TAGS

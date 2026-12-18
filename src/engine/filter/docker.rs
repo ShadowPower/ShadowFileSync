@@ -1,0 +1,160 @@
+//! Docker/Moby ignorefile.ReadAll and MatchesOrParentMatches. The context
+//! root anchors even single-component rules. A trailing slash is discarded.
+use super::ignore_file::Decision;
+use super::javascript::push_escaped;
+use anyhow::{Context, Result, ensure};
+use regex::RegexSet;
+
+pub(super) struct Rules {
+    patterns: RegexSet,
+    lines: Vec<Line>,
+    includes: Vec<(usize, String)>,
+}
+struct Line {
+    raw: String,
+    include: bool,
+}
+
+impl Rules {
+    pub fn compile(text: &str) -> Result<Self> {
+        let mut lines = Vec::new();
+        let mut patterns = Vec::new();
+        let mut includes = Vec::new();
+        for (i, raw) in text.lines().enumerate() {
+            if raw.starts_with('#') || raw.trim().is_empty() {
+                continue;
+            }
+            let trimmed = raw.trim();
+            let include = trimmed.starts_with('!');
+            let pattern = trimmed.strip_prefix('!').unwrap_or(trimmed).trim();
+            ensure!(!pattern.is_empty(), "第 {} 行的 ! 后缺少路径", i + 1);
+            let path = clean(pattern);
+            if path.is_empty() {
+                continue;
+            }
+            let glob = compile(&path).with_context(|| format!("第 {} 行 {raw}", i + 1))?;
+            // Matching a parent directory counts as matching the candidate.
+            patterns.push(format!(r"(?s)\A{glob}(?:/.*)?\z"));
+            if include {
+                let prefix = path.split(['*', '?', '[', '\\']).next().unwrap().to_owned();
+                includes.push((lines.len(), prefix));
+            }
+            lines.push(Line {
+                raw: raw.to_owned(),
+                include,
+            });
+        }
+        Ok(Self {
+            patterns: RegexSet::new(patterns)?,
+            lines,
+            includes,
+        })
+    }
+
+    pub fn decision(&self, path: &str, dir: bool) -> Decision<'_> {
+        if self.lines.is_empty() {
+            return Decision::None;
+        }
+        let Some(last) = self.patterns.matches(path).into_iter().next_back() else {
+            return Decision::None;
+        };
+        let line = &self.lines[last];
+        if line.include {
+            return Decision::Include;
+        }
+        if dir && !self.includes.is_empty() {
+            let start = self.includes.partition_point(|(idx, _)| *idx <= last);
+            if self.includes[start..]
+                .iter()
+                .any(|(_, prefix)| prefix.starts_with(path) || path.starts_with(prefix.as_str()))
+            {
+                return Decision::Descend(&line.raw);
+            }
+        }
+        Decision::Exclude(line.raw.as_str().into())
+    }
+}
+
+fn clean(pattern: &str) -> String {
+    #[cfg(windows)]
+    let normalized = pattern.replace('\\', "/");
+    #[cfg(windows)]
+    let pattern = normalized.as_str();
+    let mut parts = Vec::new();
+    for part in pattern.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            ".." if pattern.starts_with('/') => {}
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn compile(path: &str) -> Result<String> {
+    // Moby treats a leading ** followed by a literal as a suffix test.
+    if let Some(suffix) = path.strip_prefix("**")
+        && !suffix.starts_with('/')
+        && !suffix.contains(['*', '?', '[', '\\'])
+    {
+        return Ok(format!(".*{}", regex::escape(suffix)));
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                chars.next_if_eq(&'/');
+                if chars.peek().is_none() {
+                    out.push_str(".*");
+                } else {
+                    out.push_str("(?:.*/)?");
+                }
+            }
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            '\\' => push_escaped(&mut out, chars.next().context("结尾缺少转义字符")?),
+            '[' => {
+                out.push('[');
+                if chars.next_if_eq(&'^').is_some() {
+                    out.push('^');
+                }
+                let mut count = 0;
+                loop {
+                    let ch = chars.next().context("字符组缺少 ]")?;
+                    if ch == ']' {
+                        break;
+                    }
+                    if ch == '[' && chars.next_if_eq(&':').is_some() {
+                        let mut name = String::new();
+                        for c in chars.by_ref() {
+                            if c == ':' {
+                                break;
+                            }
+                            ensure!(c.is_ascii_alphabetic(), "字符组名称无效");
+                            name.push(c);
+                        }
+                        ensure!(chars.next() == Some(']'), "字符组缺少 ]");
+                        out.push_str("[:");
+                        out.push_str(&name);
+                        out.push_str(":]");
+                    } else if ch == '\\' {
+                        push_escaped(&mut out, chars.next().context("字符组转义不完整")?);
+                    } else if ch == '-' {
+                        out.push('-');
+                    } else {
+                        push_escaped(&mut out, ch);
+                    }
+                    count += 1;
+                }
+                ensure!(count > 0, "字符组不能为空");
+                out.push(']');
+            }
+            _ => push_escaped(&mut out, c),
+        }
+    }
+    Ok(out)
+}

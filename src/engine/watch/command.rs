@@ -1,0 +1,171 @@
+//! RealTimeSync/tray_menu.cpp expands macros immediately before each call.
+//! Leave event values in the child environment: inserting filenames into a
+//! shell script would reinterpret quotes, substitutions and metacharacters.
+use super::*;
+
+#[cfg(unix)]
+fn event_variables(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    let mut quote = None;
+    let mut in_comment = false;
+    let mut word_start = true;
+    let mut chars = script.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if in_comment {
+            out.push(c);
+            if c == '\n' {
+                in_comment = false;
+                word_start = true;
+            }
+            continue;
+        }
+        if quote.is_none() && word_start && c == '#' {
+            in_comment = true;
+            out.push(c);
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            word_start = false;
+            out.push(c);
+            if let Some((_, next)) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() {
+                quote = Some(c);
+            }
+        }
+        if c == '%' {
+            let rest = &script[at + 1..];
+            if let Some((name, _)) = rest.split_once('%')
+                && matches!(name, "change_path" | "change_action")
+            {
+                // Expand inside double quotes, even if the RTS placeholder
+                // itself occurs in an unquoted or single-quoted argument.
+                let surround = match quote {
+                    Some('"') => "",
+                    Some('\'') => "'\"",
+                    _ => "\"",
+                };
+                out.push_str(surround);
+                out.push_str("${");
+                out.push_str(name);
+                out.push('}');
+                out.extend(surround.chars().rev());
+                chars.nth(name.len());
+                word_start = false;
+                continue;
+            }
+        }
+        word_start = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('));
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn event_variables(script: &str) -> String {
+    // cmd expands %change_path% before parsing metacharacters. Surround
+    // unquoted paths so e.g. an ampersand in a filename stays in one arg.
+    let mut quoted = false;
+    let mut chars = script.char_indices();
+    let mut out = String::with_capacity(script.len());
+    while let Some((at, c)) = chars.next() {
+        if c == '^' && !quoted {
+            out.push(c);
+            if let Some((_, next)) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        const PATH: &str = "%change_path%";
+        if !quoted
+            && script[at..]
+                .get(..PATH.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(PATH))
+        {
+            out.push_str(r#""%change_path%""#);
+            chars.nth(PATH.len() - 2);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+#[test]
+fn cmd_preserves_existing_quotes_and_wraps_unquoted_event_paths() {
+    assert_eq!(
+        event_variables(r#"tool %change_path% "%change_path%" %change_action%"#),
+        r#"tool "%change_path%" "%change_path%" %change_action%"#
+    );
+}
+
+fn prepare(line: &str) -> Result<std::process::Command> {
+    let line = crate::paths::expand_macros(line, chrono::Local::now(), false)?;
+    #[cfg(unix)]
+    let mut command = {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(event_variables(&line));
+        cmd
+    };
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/D", "/V:OFF", "/S", "/C"])
+            .raw_arg(format!("\"{}\"", event_variables(&line)));
+        cmd
+    };
+    crate::safety::scrub_sfs_env(&mut command);
+    command.stdin(std::process::Stdio::null());
+    Ok(command)
+}
+
+pub(super) fn execute(line: &str, path: &Path, action: &str, p: &Progress) -> Result<()> {
+    let mut child = prepare(line)?
+        .env("change_path", path)
+        .env("change_action", action)
+        .spawn()
+        .context("无法启动监视命令")?;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "监视命令返回 {status}");
+            p.done.fetch_add(1, Relaxed);
+            return Ok(());
+        }
+        if let Err(e) = p.check() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn event_names_are_opaque_across_shell_quoting_styles() {
+    let path = "资料 $HOME & 'single' \"double\" `date`";
+    let output = prepare(
+        r#"printf '%s\n' "%change_path%" '%change_path%' %change_path% %change_action% %year%"#,
+    )
+    .unwrap()
+    .env("change_path", path)
+    .env("change_action", "Update")
+    .output()
+    .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let rows: Vec<_> = text.lines().collect();
+    assert_eq!(&rows[..4], [path, path, path, "Update"]);
+    assert!(rows[4].parse::<u16>().is_ok());
+}

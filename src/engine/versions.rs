@@ -1,0 +1,1230 @@
+//! Portable jobs can share verified receipts. Never infer ownership
+//! from a filename in a (possibly shared) backup directory.
+mod bridge;
+mod legacy;
+mod retention;
+mod server;
+mod shared;
+mod vault;
+use super::apply::{check_parents, leaf_metadata, validate};
+use super::*;
+use crate::model::{Deletion, Protection, Style, write_json};
+use chrono::{DateTime, Local};
+pub use legacy::legacy_versions;
+use retention::Retention;
+pub(super) use server::remote_archive;
+use std::path::Component;
+use std::sync::Mutex;
+pub(super) use vault::Vaults;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Saved {
+    #[serde(default)]
+    metadata: crate::model::MetadataOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_parent: Option<PathBuf>,
+    rel: PathBuf,
+    file: Stamp,
+    time: DateTime<Local>,
+    style: Style,
+    pid: u32,
+}
+impl Saved {
+    fn archived(&self) -> Result<PathBuf> {
+        ensure!(!self.rel.as_os_str().is_empty() && self.rel.components().all(|c| matches!(c, Component::Normal(s) if !s.eq_ignore_ascii_case(".shadowfilesync"))), "历史版本索引含无效路径");
+        let tag = format!(
+            "{}-{}",
+            self.time.to_utc().format("%Y%m%d-%H%M%S-%f"),
+            self.pid
+        );
+        Ok(match self.style {
+            Style::Folder => PathBuf::from(tag).join(&self.rel),
+            Style::Replace => Path::new("latest").join(&self.rel),
+            Style::File => {
+                let mut name = self.rel.file_name().unwrap().to_owned();
+                name.push(format!(" {tag}"));
+                if let Some(ext) = self.rel.extension() {
+                    name.push(".");
+                    name.push(ext);
+                }
+                Path::new("files").join(self.rel.with_file_name(name))
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Location {
+    root: PathBuf,
+    base: PathBuf,
+    prefix: PathBuf,
+    index: PathBuf,
+}
+
+fn store_index(data: &Path, root: &Path, base: &Path, bridge: bool) -> Result<PathBuf> {
+    let key = transfer::key(&(root, base))?;
+    let prefix = if bridge { "bridge-" } else { "" };
+    Ok(data.join("versions").join(format!("{prefix}{key}.json")))
+}
+
+impl Location {
+    fn open(
+        root: &Path,
+        config: &Protection,
+        data: &Path,
+        at: crate::paths::Instant,
+    ) -> Result<Self> {
+        config.validate()?;
+        let root = root.canonicalize()?;
+        let mut prefix = PathBuf::from(".shadowfilesync");
+        let base = if config.folder.is_empty() {
+            root.clone()
+        } else {
+            let resolved = crate::paths::resolve(&config.folder, at)?;
+            ensure!(resolved.is_absolute(), "版本目录需使用绝对路径");
+            let base = resolved
+                .canonicalize()
+                .context("无法打开版本目录，请选择现有目录")?;
+            ensure!(
+                base.is_dir() && !base.starts_with(&root) && !base.starts_with(data),
+                "版本目录不能位于同步目录或应用数据目录内"
+            );
+            let id = transfer::key(&root)?;
+            prefix.push(&id[..24]);
+            base
+        };
+        prefix.push("versions");
+        let index = store_index(data, &root, &base, false)?;
+        Ok(Self {
+            root,
+            base,
+            prefix,
+            index,
+        })
+    }
+    fn load(&self) -> Result<Vec<Saved>> {
+        if apply::metadata(&self.index)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let items: Vec<Saved> =
+            serde_json::from_reader(std::io::BufReader::new(read_nofollow(&self.index)?))
+                .context("无法读取历史版本索引")?;
+        for item in &items {
+            item.archived()?;
+        }
+        Ok(items)
+    }
+    fn rel(&self, entry: &Saved) -> Result<PathBuf> {
+        Ok(self.prefix.join(entry.archived()?))
+    }
+    fn valid(&self, item: &Saved) -> Result<bool> {
+        let rel = self.rel(item)?;
+        if !check_parents(&self.base, &rel, false)? {
+            return Ok(false);
+        }
+        let path = self.base.join(rel);
+        let Some(m) = leaf_metadata(&path, item.file.link.is_some())? else {
+            return Ok(false);
+        };
+        Ok(Stamp::read_entry(&path, &m)?.same(&item.file))
+    }
+}
+
+pub(super) enum Removal {
+    Moved(PathBuf),
+    Copied,
+    Discarded,
+}
+
+pub(super) struct Store {
+    metadata: crate::model::MetadataOptions,
+    loc: Location,
+    rule: Protection,
+    time: DateTime<Local>,
+    policy: Policy,
+    added: Mutex<Vec<Saved>>,
+    latest: HashMap<PathBuf, Stamp>,
+    portable: bool,
+}
+
+fn has_limits(rule: &Protection) -> bool {
+    rule.style != Style::Replace && (rule.days != 0 || rule.max_count != 0)
+}
+
+impl Plan {
+    // synchronization.cpp inserts a versionLimitFolder only inside
+    // getCUD(folderPairStat) > 0. Native jobs also support idle cleanup.
+    pub(super) fn trim_versions(&self, pair: usize) -> bool {
+        let rule = self.job.protection_for(pair);
+        if self.limited || rule.deletion != Deletion::Versions || !has_limits(rule) {
+            return false;
+        }
+        if self.job.migration.is_none() {
+            return true;
+        }
+        let start = self.rows.partition_point(|r| r.pair < pair);
+        self.rows[start..]
+            .iter()
+            .take_while(|r| r.pair == pair)
+            .any(Row::active)
+    }
+}
+
+// FreeFileSync versioning.cpp measures age from local midnight in
+// 24-hour intervals, including across daylight saving transitions.
+// Feed only existing, registered versions, newest first, per source path.
+struct Limits<'a> {
+    rule: &'a Protection,
+    cutoff: Option<i64>,
+    counts: HashMap<PathBuf, u32>,
+}
+
+impl<'a> Limits<'a> {
+    fn new<T: chrono::TimeZone>(rule: &'a Protection, now: DateTime<T>) -> Self {
+        let cutoff = if rule.days == 0 {
+            None
+        } else {
+            let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN);
+            now.timezone()
+                .from_local_datetime(&midnight)
+                .earliest()
+                .map(|t| t.timestamp() - i64::from(rule.days) * 86_400)
+        };
+        Self {
+            rule,
+            cutoff,
+            counts: HashMap::new(),
+        }
+    }
+
+    fn excess(&mut self, item: &Saved) -> bool {
+        let count = self.counts.entry(item.rel.clone()).or_default();
+        *count += 1;
+        (self.rule.max_count > 0 && *count > self.rule.max_count)
+            || (*count > self.rule.min_count
+                && self.cutoff.is_some_and(|cut| item.time.timestamp() < cut))
+    }
+}
+
+#[test]
+fn version_cutoff_is_inclusive_and_uses_elapsed_days_across_clock_changes() {
+    let mut rule = Protection {
+        days: 1,
+        min_count: 1,
+        max_count: 2,
+        ..Default::default()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut item = Saved {
+        rel: "a".into(),
+        file: Stamp::read(&file.as_file().metadata().unwrap()).unwrap(),
+        metadata: Default::default(),
+        linked_parent: None,
+        style: Style::Folder,
+        time: Local::now(),
+        pid: 0,
+    };
+    let parse = |s| DateTime::parse_from_rfc3339(s).unwrap();
+    for (today, boundary) in [
+        ("2026-03-09T12:00:00-04:00", "2026-03-07T23:00:00-05:00"),
+        ("2026-11-02T12:00:00-05:00", "2026-11-01T01:00:00-04:00"),
+    ] {
+        let mut limits = Limits::new(&rule, parse(today));
+        item.time = parse(boundary).with_timezone(&Local);
+        item.rel = "a".into();
+        assert!(!limits.excess(&item));
+        assert!(!limits.excess(&item));
+        assert!(limits.excess(&item));
+        item.rel = "b".into();
+        item.time -= chrono::Duration::seconds(1);
+        assert!(!limits.excess(&item));
+        assert!(limits.excess(&item));
+    }
+    rule.days = u32::MAX;
+    assert!(!Limits::new(&rule, Local::now()).excess(&item));
+}
+
+// A side with no pending writes can still own expired versions. Include
+// it in the ordered writer set only if it has a local index to process.
+pub(super) fn existing_retention_root(plan: &Plan, pair: usize, side: usize) -> Result<bool> {
+    let rule = plan.job.protection_for(pair);
+    let state = &plan.pairs[pair];
+    if !plan.trim_versions(pair)
+        || !rule.folder.is_empty()
+        || !state.exists(side)
+        || state.server(side).is_some()
+    {
+        return Ok(false);
+    }
+    let loc = Location::open(&state.roots[side], rule, &plan.data, plan.at)?;
+    Ok(apply::metadata(&loc.index)?.is_some())
+}
+
+impl Store {
+    pub fn base(&self) -> &Path {
+        &self.loc.base
+    }
+    pub fn new(plan: &Plan, pair: usize, side: usize, time: DateTime<Local>) -> Result<Self> {
+        let root = &plan.pairs[pair].roots[side];
+        let rule = plan.job.protection_for(pair).clone();
+        let loc = Location::open(root, &rule, &plan.data, plan.at)?;
+        if !rule.folder.is_empty() {
+            for other in plan
+                .pairs
+                .iter()
+                .flat_map(|p| &p.roots)
+                .chain(plan.external_targets.keys())
+            {
+                ensure!(
+                    !loc.base.starts_with(other) && !other.starts_with(loc.base.join(&loc.prefix)),
+                    "自定义版本目录与同步任务重叠"
+                );
+            }
+        }
+        let mut latest = HashMap::new();
+        if rule.style == Style::Replace {
+            for entry in loc.load()? {
+                if entry.style == Style::Replace {
+                    latest.insert(entry.rel, entry.file);
+                }
+            }
+        }
+        let policy = if rule.folder.is_empty() {
+            plan.policy(pair)
+        } else {
+            Policy::for_roots(root, &loc.base, &Default::default())
+        };
+        Ok(Self {
+            metadata: plan.job.metadata,
+            loc,
+            rule,
+            time,
+            policy,
+            added: Mutex::default(),
+            latest,
+            portable: plan.job.portable_history
+                && plan.pairs[pair].tracked
+                && plan.job.protection_for(pair).style != Style::Replace,
+        })
+    }
+
+    pub fn archive(
+        &self,
+        rel: &Path,
+        source: (&Path, &Path),
+        linked_parent: Option<&Path>,
+        stamp: &Stamp,
+        p: &Progress,
+    ) -> Result<Removal> {
+        let mut saved = Saved {
+            metadata: self.metadata,
+            linked_parent: linked_parent.map(Path::to_owned),
+            rel: rel.to_owned(),
+            file: stamp.clone(),
+            style: self.rule.style,
+            time: self.time,
+            pid: std::process::id(),
+        };
+        let backup = self.loc.rel(&saved)?;
+        check_parents(&self.loc.base, &backup, true)?;
+        let dst = self.loc.base.join(&backup);
+        let src = source.0.join(source.1);
+        if self.portable && linked_parent.is_none() && saved.file.hash.is_none() {
+            saved.file.hash = Some(match stamp.link_target() {
+                Some(text) => transfer::digest(text.as_bytes()),
+                None => fingerprint(&src, p, self.policy.buffer)?,
+            });
+            validate(
+                source.0,
+                source.1,
+                Some(stamp),
+                p,
+                false,
+                self.policy.buffer,
+            )?;
+        }
+        let old = if saved.style == Style::Replace {
+            self.latest.get(rel)
+        } else {
+            None
+        };
+        let old = if leaf_metadata(&dst, old.is_some_and(|f| f.link.is_some()))?.is_some() {
+            ensure!(
+                old.is_some(),
+                "存档位置存在未经登记的文件：{}",
+                dst.display()
+            );
+            validate(&self.loc.base, &backup, old, p, true, self.policy.buffer)?;
+            old
+        } else {
+            None
+        };
+        p.check()?;
+        let removal = match links::publish_entry(&src, &dst, old, p) {
+            Ok(()) => Removal::Moved(dst),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::CrossesDevices) =>
+            {
+                if let Some(link) = &stamp.link {
+                    let tmp = link.stage(&dst, stamp.modified)?;
+                    permissions::link(&src, &tmp.path, self.metadata)?;
+                    saved.file.modified = tmp.modified;
+                    validate(
+                        source.0,
+                        source.1,
+                        Some(stamp),
+                        p,
+                        false,
+                        self.policy.buffer,
+                    )?;
+                    if old.is_some() {
+                        validate(&self.loc.base, &backup, old, p, false, self.policy.buffer)?;
+                    }
+                    tmp.check(link)?;
+                    tmp.publish(&dst, old, p)?;
+                } else {
+                    let mut tmp = transfer::stage(&dst)?;
+                    let options = transfer::Options {
+                        verify: true,
+                        flush: true,
+                        metadata: self.metadata,
+                    };
+                    transfer::copy(&src, &mut tmp, stamp, self.policy, options, p)?;
+                    validate(
+                        source.0,
+                        source.1,
+                        Some(stamp),
+                        p,
+                        false,
+                        self.policy.buffer,
+                    )?;
+                    let tmp = apply::Staged::capture_copy(tmp, stamp.modified)?;
+                    saved.file.modified = tmp.time;
+
+                    if old.is_some()
+                        && leaf_metadata(&dst, old.is_some_and(|f| f.link.is_some()))?.is_some()
+                    {
+                        validate(&self.loc.base, &backup, old, p, true, self.policy.buffer)?;
+                        tmp.publish(&dst, true)?;
+                    } else {
+                        tmp.publish(&dst, false)?;
+                    }
+                }
+                // Keep the live entry intact until an atomic replacement
+                // succeeds. A cross-device rename cannot restore it on error.
+                Removal::Copied
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("无法保留历史版本：{}", dst.display()));
+            }
+        };
+        self.added.lock_ok().push(saved);
+        Ok(removal)
+    }
+
+    fn finish(self, success: bool, cleanup: &Retention, writers: &dir_lock::Writers) -> Result<()> {
+        let p = cleanup.p;
+        let new = self.added.into_inner().unwrap();
+        let trim = success && cleanup.plan.trim_versions(cleanup.pair);
+        let pending = shared::Pending::new(&self.loc.index);
+        if new.is_empty() && !trim && !(success && self.portable && pending.exists()?) {
+            return Ok(());
+        }
+        let mut all = self.loc.load()?;
+        if self.rule.style == Style::Replace {
+            let updated: std::collections::HashSet<_> = new.iter().map(|r| &r.rel).collect();
+            all.retain(|e| e.style != Style::Replace || !updated.contains(&e.rel));
+        }
+        if !new.is_empty() {
+            all.extend(new);
+            write_json(&self.loc.index, &all)?;
+            if self.portable {
+                pending.mark()?;
+            }
+        }
+        // Share new timestamped receipts before limits are configured.
+        // Another installation may enable retention on a later clean run.
+        if !success || (!trim && !self.portable) {
+            return Ok(());
+        }
+        let local_len = all.len();
+        let mut catalog = if self.portable {
+            // A mounted root can also be accessed as a remote URI. Keep
+            // local naming separate from the remote FFS-style ledger.
+            let path = self.loc.prefix.with_file_name("retention-native-v1.json");
+            Some(shared::Catalog::merge_native(
+                shared::Vault::Local(&self.loc.base, writers),
+                path,
+                &mut all,
+                p,
+            )?)
+        } else {
+            None
+        };
+        if catalog.is_some() {
+            pending.clear()?;
+        }
+        if !trim {
+            return Ok(());
+        }
+        all.sort_unstable_by_key(|v| std::cmp::Reverse(v.time));
+        let mut limits = Limits::new(&self.rule, Local::now());
+        let mut keep = Vec::new();
+        let mut changed = false;
+        let mut dirs = shared::EmptyDirs::default();
+        for item in all {
+            p.check()?;
+            if item.style == Style::Replace {
+                keep.push(item);
+                continue;
+            }
+            if !self.loc.valid(&item)? {
+                changed = true;
+                continue;
+            }
+            if limits.excess(&item) {
+                let backup = self.loc.rel(&item)?;
+                if !cleanup.local(
+                    &self.loc.base,
+                    &backup,
+                    &item.file,
+                    writers,
+                    self.policy.buffer,
+                )? {
+                    keep.push(item);
+                    continue;
+                }
+                dirs.removed(&self.loc.prefix, &backup);
+                changed = true;
+            } else {
+                keep.push(item)
+            }
+        }
+        if let Some(catalog) = &mut catalog {
+            catalog.save_native(&keep, p)?;
+        }
+        if changed || local_len != keep.len() {
+            write_json(&self.loc.index, &keep)?;
+        }
+        dirs.prune(shared::Vault::Local(&self.loc.base, writers), p)
+    }
+}
+
+pub(super) struct Archives {
+    stores: HashMap<(usize, usize), Store>,
+    bridges: HashMap<(usize, usize), bridge::Bridge>,
+    guards: HashMap<PathBuf, bridge::Guard>,
+}
+impl Archives {
+    pub fn prepare(
+        plan: &Plan,
+        actions: &[&Row],
+        skipped: &std::collections::HashSet<usize>,
+        parents: &mut remote::CreatedParents,
+        p: &Progress,
+    ) -> Result<Self> {
+        let mut bridges = HashMap::new();
+        let mut guards = HashMap::new();
+        let mut stores = HashMap::new();
+        let unused = plan
+            .vaults
+            .prepare(plan, actions, skipped, &mut guards, parents, p)?;
+        let now = Local::now();
+        let bases = plan.vaults.bases();
+        for i in 0..plan.pairs.len() {
+            if skipped.contains(&i) || unused.contains(&i) {
+                continue;
+            }
+            let rule = plan.job.protection_for(i);
+            rule.validate()?;
+            if rule.deletion != Deletion::Versions {
+                continue;
+            }
+            for side in 0..2 {
+                if !plan.pairs[i].exists(side)
+                    || (rule.folder.is_empty() && plan.pairs[i].server(side).is_some())
+                {
+                    continue;
+                }
+                let bridge = !rule.folder.is_empty()
+                    && (plan.pairs[i].server(side).is_some() || remote::is_remote(&rule.folder));
+                let retry_registration = || -> Result<bool> {
+                    let state = &plan.pairs[i];
+                    if plan.limited
+                        || !plan.job.portable_history
+                        || !state.tracked
+                        || rule.style == Style::Replace
+                        || !state.exists(1 - side)
+                    {
+                        return Ok(false);
+                    }
+                    let root = &state.roots[side];
+                    let base = bases.get(&i).copied().unwrap_or(root);
+                    shared::Pending::new(&store_index(&plan.data, root, base, bridge)?).exists()
+                };
+                if plan.trim_versions(i)
+                    || actions
+                        .iter()
+                        .any(|r| r.pair == i && vault::archives(r, side))
+                    || retry_registration()?
+                {
+                    if bridge {
+                        let b = bridge::Bridge::open(
+                            &plan.job,
+                            (i, side),
+                            &plan.data,
+                            plan.at,
+                            now,
+                            None,
+                            p,
+                        )?;
+                        for path in plan.external_targets.keys() {
+                            ensure!(!roots::overlap(path, b.root()), "版本目录与链接目标重叠");
+                        }
+                        for row in actions.iter().filter(|r| {
+                            r.pair == i
+                                && r.action.target() == Some(side)
+                                && !r.moves_only()
+                                && r.sides[side].is_some()
+                        }) {
+                            ensure!(
+                                !row.follows_links()
+                                    && (row.entry_stamp(side).link.is_none() || b.supports_links()),
+                                "仅支持直接链接存档，两端需同为 Drive、同为 SFTP 或为 Unix 本地与 SFTP"
+                            );
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            guards.entry(b.root().to_owned())
+                        {
+                            entry.insert(b.lock(p)?);
+                        }
+                        bridges.insert((i, side), b);
+                    } else {
+                        let store = Store::new(plan, i, side, now)?;
+                        if plan.job.lock_directories
+                            && !rule.folder.is_empty()
+                            && let std::collections::hash_map::Entry::Vacant(entry) =
+                                guards.entry(store.loc.base.clone())
+                        {
+                            entry.insert(bridge::Guard::Local(dir_lock::Writers::hold(
+                                [&store.loc.base],
+                                p,
+                            )?));
+                        }
+                        stores.insert((i, side), store);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            stores,
+            bridges,
+            guards,
+        })
+    }
+    pub fn verify(&self) -> Result<()> {
+        for guard in self.guards.values() {
+            guard.verify()?;
+        }
+        Ok(())
+    }
+    pub fn external(&self, row: &Row) -> bool {
+        self.bridges
+            .contains_key(&(row.pair, row.action.target().unwrap()))
+    }
+    pub fn local_base(&self, i: usize, t: usize) -> Option<&Path> {
+        self.stores
+            .get(&(i, t))
+            .map(Store::base)
+            .or_else(|| self.bridges.get(&(i, t))?.local_base())
+    }
+    pub fn backup(&self, plan: &Plan, row: &Row, p: &Progress) -> Result<()> {
+        let t = row.action.target().unwrap();
+        let bridge = &self.bridges[&(row.pair, t)];
+        if let Some(server) = plan.pairs[row.pair].server(t) {
+            server.check_writer()?;
+        }
+        bridge.archive(
+            row.path(t),
+            row.sides[t].as_ref().unwrap(),
+            &self.guards[bridge.root()],
+            p,
+        )?;
+        plan.validate(row, p, true)
+    }
+    pub fn finish(
+        self,
+        success: bool,
+        p: &Progress,
+        plan: &Plan,
+        workers: &mut Workers,
+        writers: &dir_lock::Writers,
+        remote: std::collections::HashSet<(usize, usize)>,
+    ) -> Result<()> {
+        let Some(&(first, _)) = self
+            .stores
+            .keys()
+            .chain(self.bridges.keys())
+            .chain(&remote)
+            .next()
+        else {
+            return Ok(());
+        };
+        let mut policy = plan.policy(first);
+        // Registration must still run for every store after a peer fails.
+        // Never let retention and index writes race inside a shared vault.
+        enum Catalog {
+            Local(usize, Store),
+            Cross(usize, bridge::Bridge),
+            Remote(usize, usize),
+        }
+        let mut groups = HashMap::<PathBuf, Vec<_>>::new();
+        for ((pair, _), store) in self.stores {
+            groups
+                .entry(store.base().to_owned())
+                .or_default()
+                .push(Catalog::Local(pair, store));
+        }
+        for ((pair, _), bridge) in self.bridges {
+            groups
+                .entry(bridge.root().to_owned())
+                .or_default()
+                .push(Catalog::Cross(pair, bridge));
+        }
+        for (pair, side) in remote {
+            groups
+                .entry(plan.pairs[pair].roots[side].clone())
+                .or_default()
+                .push(Catalog::Remote(pair, side));
+        }
+        impl Catalog {
+            fn pair(&self) -> usize {
+                match self {
+                    Self::Local(i, _) | Self::Cross(i, _) | Self::Remote(i, _) => *i,
+                }
+            }
+        }
+        let mut devices = crate::storage::Devices::default();
+        let single = groups.len() == 1;
+        let roots = groups
+            .into_iter()
+            .map(|(base, items)| {
+                let key = if single {
+                    None
+                } else {
+                    match &items[0] {
+                        Catalog::Local(..) => devices.scheduling_key(&base),
+                        Catalog::Cross(_, b) => b.device_key(&mut devices),
+                        Catalog::Remote(pair, side) => {
+                            parallel::key(&plan.pairs[*pair].anchors[*side], &mut devices)
+                        }
+                    }
+                };
+                let limit = items
+                    .iter()
+                    .map(|item| {
+                        let i = item.pair();
+                        let n = plan.policy(i).workers;
+                        plan.pairs[i].archive_workers.map_or(n, |cap| n.min(cap))
+                    })
+                    .min()
+                    .unwrap();
+                (key, limit, items)
+            })
+            .collect();
+        let lanes = parallel::catalog_lanes(roots);
+        policy.workers = lanes.len().min(32);
+        let finish = |group: Vec<Catalog>| {
+            let mut errors = vec![];
+            for item in group {
+                let pair = item.pair();
+                let result = match item {
+                    Catalog::Local(pair, store) => {
+                        let guard = match self.guards.get(store.base()) {
+                            Some(bridge::Guard::Local(local)) => local,
+                            _ => writers,
+                        };
+                        store.finish(success, &Retention { plan, pair, p }, guard)
+                    }
+                    Catalog::Remote(pair, side) => plan.pairs[pair]
+                        .server(side)
+                        .unwrap()
+                        .finish_versions(&Retention { plan, pair, p }, success),
+                    Catalog::Cross(pair, b) => {
+                        let guard = &self.guards[b.root()];
+                        b.finish(guard, success, &Retention { plan, pair, p })
+                    }
+                };
+                if let Err(error) = result {
+                    errors.push((pair, error));
+                }
+            }
+            errors
+        };
+        let mut errors = if policy.workers > 1
+            && let Ok(pool) = workers.for_policy(policy)
+        {
+            pool.install(|| {
+                lanes
+                    .into_par_iter()
+                    .flat_map_iter(finish)
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            lanes.into_iter().flat_map(finish).collect()
+        };
+        errors.sort_by_key(|(pair, _)| *pair);
+        apply::finish_errors(
+            errors
+                .into_iter()
+                .map(|(pair, error)| error.context(format!("第 {} 组版本目录", pair + 1))),
+        )?;
+        if success && p.decisions.failed.load(Relaxed) {
+            let errors = p.file_errors.lock_ok();
+            let detail = errors
+                .values()
+                .next()
+                .map(String::as_str)
+                .unwrap_or_default();
+            bail!("部分过期版本未清理，已保留相关记录。{detail}");
+        }
+        Ok(())
+    }
+    pub fn remove(&self, plan: &Plan, row: &Row, p: &Progress) -> Result<Removal> {
+        let side = row.action.target().unwrap();
+        let entry = row.action.deletes();
+        let source = row.location(&plan.pairs[row.pair].roots[side], side, entry);
+        let path = source.0.join(source.1);
+        let stamp = if entry {
+            row.entry_stamp(side)
+        } else {
+            row.sides[side].as_ref().unwrap()
+        };
+        match plan.job.protection_for(row.pair).deletion {
+            Deletion::Versions => {
+                let store = &self.stores[&(row.pair, side)];
+                let removal =
+                    store.archive(row.path(side), source, row.link_ancestor(side), stamp, p)?;
+                if matches!(removal, Removal::Copied) {
+                    if let Some(guard) = self.guards.get(store.base()) {
+                        guard.verify()?;
+                    }
+                    plan.pairs[row.pair].anchors[side].verify_local()?;
+                    validate(
+                        source.0,
+                        source.1,
+                        Some(stamp),
+                        p,
+                        true,
+                        store.policy.buffer,
+                    )?;
+                    if entry {
+                        stamp.unlink(&path)?;
+                    }
+                }
+                return Ok(removal);
+            }
+            Deletion::Recycle => trash::delete(&path)
+                .with_context(|| format!("无法移至系统回收站：{}", path.display()))?,
+            Deletion::Permanent => stamp
+                .unlink(&path)
+                .with_context(|| format!("无法删除：{}", path.display()))?,
+        }
+        Ok(Removal::Discarded)
+    }
+
+    pub fn rollback(&self, plan: &Plan, row: &Row, old: &Path, dst: &Path) -> Result<()> {
+        let side = row.action.target().unwrap();
+        let state = &plan.pairs[row.pair];
+        let store = &self.stores[&(row.pair, side)];
+        if let Some(guard) = self.guards.get(store.base()) {
+            guard.verify()?;
+        }
+        state.anchors[side].verify_local()?;
+        let rel = row.path(side);
+        let stamp = store
+            .added
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item.rel == rel)
+            .context("找不到待回滚的版本记录")?
+            .file
+            .clone();
+        // Rollback remains possible after the user cancels. Validate the
+        // backup and both parent chains, then restore without overwriting.
+        let progress = Progress::default();
+        validate(
+            store.base(),
+            old.strip_prefix(store.base())?,
+            Some(&stamp),
+            &progress,
+            true,
+            store.policy.buffer,
+        )?;
+        let (root, path) = row.location(&state.roots[side], side, false);
+        ensure!(
+            check_parents(root, path, false)? && root.join(path) == dst,
+            "回滚位置已改变"
+        );
+        moves::rename(old, dst)?;
+        store.added.lock_ok().retain(|item| item.rel != rel);
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Origin {
+    Bridge(std::sync::Arc<bridge::Bridge>, PathBuf),
+    Local(std::sync::Arc<Location>, Option<legacy::Source>),
+    Remote(std::sync::Arc<remote::Remote>, PathBuf),
+}
+#[derive(Clone)]
+pub struct Version {
+    origin: Origin,
+    saved: Saved,
+    pub side: usize,
+}
+impl Version {
+    pub fn name(&self) -> &Path {
+        &self.saved.rel
+    }
+    pub fn size(&self) -> u64 {
+        self.saved.file.size
+    }
+    pub fn kind(&self) -> Option<&'static str> {
+        if self.saved.file.dir {
+            Some("空目录")
+        } else if self.saved.file.link.is_some() {
+            Some("符号链接")
+        } else {
+            self.saved.file.document_label()
+        }
+    }
+    pub fn time(&self) -> String {
+        self.saved.time.format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+    pub fn directory(&self) -> Option<PathBuf> {
+        if let Origin::Bridge(b, path) = &self.origin {
+            return b.local_base()?.join(path).parent().map(Path::to_owned);
+        }
+        let Origin::Local(loc, legacy) = &self.origin else {
+            return None;
+        };
+        let rel = match legacy {
+            Some(source) => source.rel.clone(),
+            None => loc.rel(&self.saved).ok()?,
+        };
+        Some(loc.base.join(rel).parent()?.to_owned())
+    }
+    /// A folder is scoped to the same archive, side and run. Replacement
+    /// archives have no common run timestamp, only one entry per path.
+    pub fn folder_group(&self, all: &[Self]) -> Vec<Self> {
+        let Some(parent) = self.name().parent() else {
+            return vec![self.clone()];
+        };
+        all.iter()
+            .filter(|other| {
+                self.side == other.side
+                    && other.name().starts_with(parent)
+                    && self.saved.style == other.saved.style
+                    && (self.saved.style == Style::Replace
+                        || (self.saved.time == other.saved.time
+                            && self.saved.pid == other.saved.pid))
+                    && self.same_store(other)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn same_store(&self, other: &Self) -> bool {
+        match (&self.origin, &other.origin) {
+            (Origin::Bridge(a, _), Origin::Bridge(b, _)) => std::sync::Arc::ptr_eq(a, b),
+            (Origin::Remote(a, _), Origin::Remote(b, _)) => std::sync::Arc::ptr_eq(a, b),
+            (Origin::Local(a, _), Origin::Local(b, _)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn restore(&self, data: &Path, p: &Progress) -> Result<PathBuf> {
+        Ok(Self::restore_group(std::slice::from_ref(self), data, p)?.remove(0))
+    }
+
+    pub fn restore_batch(items: &[Self], data: &Path, p: &Progress) -> Result<Vec<PathBuf>> {
+        ensure!(!items.is_empty(), "没有选择版本");
+        let mut batches: Vec<Vec<Self>> = Vec::new();
+        for item in items {
+            if let Some(batch) = batches.iter_mut().find(|b| {
+                b[0].same_store(item) && b.iter().all(|existing| existing.name() != item.name())
+            }) {
+                batch.push(item.clone());
+            } else {
+                batches.push(vec![item.clone()]);
+            }
+        }
+        let mut restored = Vec::with_capacity(items.len());
+        for batch in &batches {
+            p.check()?;
+            restored.extend(Self::restore_group(batch, data, p)?);
+        }
+        Ok(restored)
+    }
+
+    pub fn restore_group(items: &[Self], data: &Path, p: &Progress) -> Result<Vec<PathBuf>> {
+        let first = items.first().context("没有选择版本")?;
+        let mut seen = std::collections::HashSet::new();
+        for item in items {
+            p.check()?;
+            ensure!(
+                first.same_store(item) && seen.insert(item.name()),
+                "恢复来源或目标路径冲突"
+            );
+            permissions::supported(item.saved.metadata)?;
+        }
+        let _lock = apply::local_lock(data)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let _activity = activity::begin();
+        let mut paths = Vec::with_capacity(items.len());
+        let mut run = |item: &Self, result: Result<PathBuf>| -> Result<()> {
+            paths.push(result.with_context(|| {
+                format!(
+                    "已恢复 {} 项，恢复失败：{}",
+                    paths.len(),
+                    item.name().display()
+                )
+            })?);
+            p.done.fetch_add(1, Relaxed);
+            Ok(())
+        };
+        match &first.origin {
+            Origin::Bridge(b, _) => {
+                let guard = b.restore_lock(p)?;
+                for item in items {
+                    p.check()?;
+                    let Origin::Bridge(_, path) = &item.origin else {
+                        unreachable!()
+                    };
+                    run(item, b.restore(&item.saved, path, &guard, p))?;
+                }
+            }
+            Origin::Remote(server, _) => {
+                server.wait_root(p)?;
+                let _lease = remote::Lease::hold(server.clone(), p)?;
+                for item in items {
+                    p.check()?;
+                    let Origin::Remote(_, path) = &item.origin else {
+                        unreachable!()
+                    };
+                    run(
+                        item,
+                        server.restore_version(path, &item.saved.file, item.name(), p),
+                    )?;
+                }
+            }
+            Origin::Local(loc, _) => {
+                let writer = dir_lock::Writers::hold([&loc.root], p)?;
+                let policy = Policy::for_roots(&loc.base, &loc.root, &Default::default());
+                for item in items {
+                    p.check()?;
+                    writer.verify()?;
+                    run(item, item.restore_local(&writer, policy, p))?;
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn restore_local(
+        &self,
+        writer: &dir_lock::Writers,
+        policy: Policy,
+        p: &Progress,
+    ) -> Result<PathBuf> {
+        let Origin::Local(loc, legacy) = &self.origin else {
+            unreachable!()
+        };
+        let rel = match legacy {
+            Some(source) => source.rel.clone(),
+            None => loc.rel(&self.saved)?,
+        };
+        if let Some(source) = legacy {
+            check_parents(&loc.base, &rel, false)?;
+            source.verify(loc, &self.saved)?;
+        }
+        let src = loc.base.join(&rel);
+        validate(
+            &loc.base,
+            &rel,
+            Some(&self.saved.file),
+            p,
+            true,
+            policy.buffer,
+        )?;
+        // Restoring through a directory link could now reach a different
+        // volume. Place this recovery in a sibling folder inside the root.
+        let recovered;
+        let output = if let Some(prefix) = &self.saved.linked_parent {
+            let suffix = self.saved.rel.strip_prefix(prefix)?;
+            ensure!(
+                !suffix.as_os_str().is_empty()
+                    && prefix
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_))),
+                "历史中的链接路径无效"
+            );
+            let mut name = prefix.file_name().context("历史缺少链接名称")?.to_owned();
+            name.push(format!(
+                " (恢复 {})",
+                Local::now().format("%Y%m%d-%H%M%S-%f")
+            ));
+            let folder = prefix.with_file_name(name);
+            check_parents(&loc.root, &folder, true)?;
+            fs::create_dir(loc.root.join(&folder))?;
+            recovered = folder.join(suffix);
+            &recovered
+        } else {
+            &self.saved.rel
+        };
+        check_parents(&loc.root, output, true)?;
+        let mut target = loc.root.join(output);
+        if leaf_metadata(&target, true)?.is_some() {
+            let mut name = target
+                .file_stem()
+                .or_else(|| target.file_name())
+                .context("恢复目标缺少文件名")?
+                .to_owned();
+            name.push(format!(
+                " (恢复 {})",
+                Local::now().format("%Y%m%d-%H%M%S-%f")
+            ));
+            if let Some(ext) = target.extension() {
+                name.push(".");
+                name.push(ext)
+            }
+            target.set_file_name(name);
+        }
+        if self.saved.file.dir {
+            legacy
+                .as_ref()
+                .context("缺少空目录来源")?
+                .verify(loc, &self.saved)?;
+            p.check()?;
+            writer.verify()?;
+            fs::create_dir(&target)?;
+            return Ok(target);
+        }
+        if let Some(link) = &self.saved.file.link {
+            let tmp = link.stage(&target, self.saved.file.modified)?;
+            permissions::link(&src, &tmp.path, self.saved.metadata)?;
+            validate(
+                &loc.base,
+                &rel,
+                Some(&self.saved.file),
+                p,
+                false,
+                policy.buffer,
+            )?;
+            check_parents(&loc.root, output, false)?;
+            writer.verify()?;
+            tmp.check(link)?;
+            tmp.publish(&target, None, p)?;
+            return Ok(target);
+        }
+        let mut tmp = transfer::stage(&target)?;
+        let options = transfer::Options {
+            verify: true,
+            flush: true,
+            metadata: self.saved.metadata,
+        };
+        transfer::copy(&src, &mut tmp, &self.saved.file, policy, options, p)?;
+        validate(
+            &loc.base,
+            &rel,
+            Some(&self.saved.file),
+            p,
+            false,
+            policy.buffer,
+        )?;
+        check_parents(&loc.root, output, false)?;
+        writer.verify()?;
+        if let Some(source) = legacy {
+            source.verify(loc, &self.saved)?;
+        }
+        let tmp = apply::Staged::capture_copy(tmp, self.saved.file.modified)?;
+        tmp.publish(&target, false)?;
+        Ok(target)
+    }
+}
+#[cfg(test)]
+pub fn list(job: &Job, pair: usize, data: &Path) -> Result<Vec<Version>> {
+    list_with_progress(job, pair, data, &Progress::default())
+}
+pub fn list_with_progress(
+    job: &Job,
+    pair: usize,
+    data: &Path,
+    p: &Progress,
+) -> Result<Vec<Version>> {
+    let paths = &job.pairs[pair];
+    let at = Local::now();
+    let mut versions = Vec::new();
+    for (side, path) in [&paths.left, &paths.right].into_iter().enumerate() {
+        p.check()?;
+        if path.is_empty() {
+            continue;
+        }
+        let folder = &job.protection_for(pair).folder;
+        if !folder.is_empty() && (remote::is_remote(folder) || remote::is_remote(path)) {
+            std::sync::Arc::new(bridge::Bridge::open(
+                job,
+                (pair, side),
+                data,
+                at,
+                at,
+                None,
+                p,
+            )?)
+            .list(side, p, &mut versions, None)?;
+            continue;
+        }
+        if remote::is_remote(path) {
+            server::list(
+                path,
+                job.links_for(pair) == LinkMode::Direct,
+                side,
+                at,
+                p,
+                &mut versions,
+            )?;
+            continue;
+        }
+        let loc = std::sync::Arc::new(Location::open(
+            &crate::paths::resolve(path, at)?,
+            job.protection_for(pair),
+            data,
+            at,
+        )?);
+        let mut known = std::collections::HashSet::new();
+        for saved in loc.load()? {
+            p.check()?;
+            known.insert(loc.rel(&saved)?);
+            if loc.valid(&saved)? {
+                versions.push(Version {
+                    origin: Origin::Local(loc.clone(), None),
+                    saved,
+                    side,
+                })
+            }
+        }
+        legacy::discover(&loc, side, job.links_for(pair), &known, p, &mut versions)?;
+    }
+    versions.sort_unstable_by(|a, b| {
+        b.saved
+            .time
+            .cmp(&a.saved.time)
+            .then_with(|| a.name().cmp(b.name()))
+    });
+    Ok(versions)
+}

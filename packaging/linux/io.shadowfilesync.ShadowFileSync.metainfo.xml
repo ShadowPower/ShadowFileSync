@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.shadowfilesync.ShadowFileSync</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>ShadowFileSync</name>
+  <summary>Compare folders and review changes before syncing</summary>
+  <summary xml:lang="zh_CN">比较文件夹差异，清晰可控地同步文件</summary>
+  <description>
+    <p>
+      ShadowFileSync is a native desktop directory comparison and synchronization
+      tool built with Rust and CPUI. It supports local folders, network mounts,
+      FTP/FTPS, SFTP, Google Drive, versioning, and FreeFileSync task migration.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.shadowfilesync.ShadowFileSync.desktop</launchable>
+  <provides>
+    <binary>shadowfilesync</binary>
+  </provides>
+  <categories>
+    <category>Utility</category>
+    <category>FileTools</category>
+  </categories>
+</component>

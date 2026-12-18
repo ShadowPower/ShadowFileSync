@@ -1,0 +1,250 @@
+//! Fallback when native recursive watches exhaust the OS quota. Keep only
+//! a fingerprint of the trigger set, never a second copy of the file index.
+//! The fingerprint schedules a normal comparison. It cannot authorize writes.
+use super::*;
+use twox_hash::XxHash3_128;
+
+const MAX_TRACKED_PATHS: usize = 8192;
+
+#[derive(Default)]
+struct Snapshot {
+    count: usize,
+    sum: u128,
+    tracked: Option<std::collections::HashMap<PathBuf, u128>>,
+}
+
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.sum == other.sum
+    }
+}
+impl Eq for Snapshot {}
+
+impl Snapshot {
+    fn new() -> Self {
+        Self {
+            count: 0,
+            sum: 0,
+            tracked: Some(std::collections::HashMap::new()),
+        }
+    }
+
+    fn diff(&self, prev: &Self, fallback_root: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+        if self == prev {
+            return None;
+        }
+        if let (Some(curr), Some(old)) = (&self.tracked, &prev.tracked) {
+            for (path, hash) in curr {
+                match old.get(path) {
+                    None => return Some((path.clone(), "Create")),
+                    Some(prev_hash) if prev_hash != hash => return Some((path.clone(), "Update")),
+                    _ => (),
+                }
+            }
+            for path in old.keys() {
+                if !curr.contains_key(path) {
+                    return Some((path.clone(), "Delete"));
+                }
+            }
+        }
+        fallback_root.map(|root| (root.to_path_buf(), "Update"))
+    }
+
+    fn record(&mut self, path: &Path, meta: &Metadata) -> Result<()> {
+        let mut h = XxHash3_128::default();
+        let name = path.as_os_str().as_encoded_bytes();
+        h.write(&name.len().to_le_bytes());
+        h.write(name);
+        h.write(&[
+            meta.is_dir() as u8,
+            meta.is_symlink() as u8,
+            meta.permissions().readonly() as u8,
+        ]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            h.write(&meta.dev().to_le_bytes());
+            h.write(&meta.ino().to_le_bytes());
+            h.write(&meta.mode().to_le_bytes());
+            if !meta.is_dir() {
+                h.write(&meta.ctime().to_le_bytes());
+                h.write(&meta.ctime_nsec().to_le_bytes());
+            }
+        }
+        // Internal lock and history writes also change the containing
+        // folder's time. Hash its entries instead of its modification time.
+        if !meta.is_dir() {
+            h.write(&meta.len().to_le_bytes());
+            let time = meta.modified()?.duration_since(SystemTime::UNIX_EPOCH);
+            h.write(&[time.is_err() as u8]);
+            h.write(
+                &time
+                    .unwrap_or_else(|e| e.duration())
+                    .as_nanos()
+                    .to_le_bytes(),
+            );
+        }
+        let digest = h.finish_128();
+        self.count += 1;
+        // read_dir does not guarantee an order.
+        self.sum = self.sum.wrapping_add(digest);
+        if let Some(map) = &mut self.tracked {
+            if map.len() >= MAX_TRACKED_PATHS {
+                self.tracked = None;
+            } else {
+                map.insert(path.to_path_buf(), digest);
+            }
+        }
+        Ok(())
+    }
+
+    fn scan(paths: &Paths, data: &Path, p: &Progress) -> Result<Self> {
+        let mut snapshot = Self::new();
+        let mut pending: Vec<_> = paths.roots.iter().cloned().collect();
+        while let Some(dir) = pending.pop() {
+            p.check()?;
+            if dir.starts_with(data) {
+                continue;
+            }
+            let Some(meta) = entry(&dir)? else { continue };
+            if !meta.is_dir() || special(&meta) {
+                continue;
+            }
+            let entries = match fs::read_dir(&dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result.with_context(|| format!("无法轮询目录 {}", dir.display()))?,
+            };
+            for e in entries {
+                p.check()?;
+                let path = e?.path();
+                if path.starts_with(data) || filter::internal(&path) {
+                    continue;
+                }
+                let Some(meta) = entry(&path)? else { continue };
+                snapshot.record(&path, &meta)?;
+                if meta.is_dir() && !special(&meta) {
+                    pending.push(path);
+                }
+            }
+        }
+        // Follow mode subscribes to individual external files, not their siblings.
+        for path in &paths.files {
+            p.check()?;
+            if !path.starts_with(data)
+                && !filter::internal(path)
+                && let Some(meta) = entry(path)?
+            {
+                snapshot.record(path, &meta)?;
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+fn entry(path: &Path) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("无法轮询 {}", path.display())),
+    }
+}
+
+pub(super) struct Poll {
+    paths: Paths,
+    snapshot: Snapshot,
+    next: Instant,
+}
+
+impl Poll {
+    pub fn new(paths: Paths, data: &Path, p: &Progress) -> Result<Self> {
+        let snapshot = Snapshot::scan(&paths, data, p)?;
+        Ok(Self {
+            paths,
+            snapshot,
+            next: Instant::now(),
+        })
+    }
+
+    pub fn changed(
+        &mut self,
+        data: &Path,
+        p: &Progress,
+        timeout: Duration,
+    ) -> Result<Option<(PathBuf, &'static str)>> {
+        std::thread::sleep(timeout.min(self.next.saturating_duration_since(Instant::now())));
+        // At the end of a quiet interval take a fresh sample before allowing
+        // sync. For a large tree, reserve idle time between scans.
+        let now = Instant::now();
+        if now < self.next && !timeout.is_zero() {
+            return Ok(None);
+        }
+        p.check()?;
+        let current = Snapshot::scan(&self.paths, data, p)?;
+        self.next = Instant::now() + Duration::from_secs(1).max(now.elapsed() * 2);
+        let event = current.diff(
+            &self.snapshot,
+            self.paths.roots.first().map(PathBuf::as_path),
+        );
+        self.snapshot = current;
+        Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn trigger_snapshot_tracks_sizes_earlier_times_and_deletions_but_skips_internal_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("trigger");
+        let data = root.join("profile");
+        let other = tmp.path().join("external");
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let external = other.join("track");
+        fs::write(&external, "first").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, root.join("alias")).unwrap();
+        let p = Progress::default();
+        let mut poll = Poll::new(
+            Paths {
+                roots: [root.clone()].into(),
+                files: [external.clone()].into(),
+            },
+            &data,
+            &p,
+        )
+        .unwrap();
+        let mut changed = || poll.changed(&data, &p, Duration::ZERO).unwrap().is_some();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("tasks.json"), "{}").unwrap();
+        fs::create_dir_all(root.join("folder/.shadowfilesync")).unwrap();
+        fs::write(root.join("folder/.shadowfilesync/internal"), "internal").unwrap();
+        fs::write(root.join("folder/sync.ffs_lock"), "lock").unwrap();
+        fs::write(other.join("sibling"), "unrelated").unwrap();
+        assert!(!changed());
+        fs::write(external, "second version").unwrap();
+        assert!(changed());
+        let item = root.join("folder/a");
+        fs::write(&item, "one").unwrap();
+        assert!(changed());
+        let time = fs::metadata(&item).unwrap().modified().unwrap();
+        let file = File::options().write(true).open(&item).unwrap();
+        file.set_len(4).unwrap();
+        file.set_modified(time).unwrap();
+        assert!(changed());
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        assert!(changed());
+        drop(file);
+        fs::rename(&item, root.join("folder/b")).unwrap();
+        assert!(changed());
+        fs::remove_file(root.join("folder/b")).unwrap();
+        assert!(changed());
+        assert!(!changed());
+        p.cancel.store(true, Relaxed);
+        assert!(poll.changed(&data, &p, Duration::ZERO).is_err());
+    }
+}

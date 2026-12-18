@@ -1,0 +1,123 @@
+//! Post-sync commands are local desktop preferences or explicit CLI flags.
+//! They never travel with a portable Job or become active on task import.
+use crate::{
+    engine::Progress,
+    model::{PostSync, When},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    process::{Command, Stdio},
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
+};
+
+impl PostSync {
+    pub fn validate(&self) -> Result<()> {
+        if self.enabled {
+            crate::external::post_arguments(&self.command)?;
+        }
+        self.validate_mail()
+    }
+    pub fn finish(&self, name: &str, p: &Progress, sync: Result<()>) -> Result<()> {
+        self.finish_mode(name, p, sync, false)
+    }
+    pub fn finish_blocking(&self, name: &str, p: &Progress, sync: Result<()>) -> Result<()> {
+        self.finish_mode(name, p, sync, true)
+    }
+    fn finish_mode(&self, name: &str, p: &Progress, sync: Result<()>, wait: bool) -> Result<()> {
+        let notification = self.notify(name, p, sync.is_ok());
+        let sync = self.finish_command(name, p, sync, wait);
+        match (sync, notification) {
+            (sync, Ok(())) => sync,
+            (Ok(()), Err(err)) => Err(err).context("同步已完成，邮件通知失败"),
+            (Err(sync), Err(err)) => Err(sync).context(format!("邮件通知也失败了，{err:#}")),
+        }
+    }
+    fn finish_command(&self, name: &str, p: &Progress, sync: Result<()>, wait: bool) -> Result<()> {
+        if !self.enabled
+            || p.cancel.load(Relaxed)
+            || !matches!(
+                (self.when, sync.is_ok()),
+                (When::Completion, _) | (When::Success, true) | (When::Errors, false)
+            )
+        {
+            return sync;
+        }
+        let result = self.run(name, sync.is_ok(), wait);
+        match (sync, result) {
+            (sync, Ok(())) => sync,
+            (Ok(()), Err(error)) => Err(error).context("文件同步已完成，但同步后命令失败"),
+            (Err(sync), Err(error)) => Err(sync).context(format!("同步后命令也失败了，{error:#}")),
+        }
+    }
+    fn run(&self, name: &str, success: bool, wait: bool) -> Result<()> {
+        let args = crate::external::post_arguments(&self.command)?;
+        let mut command = Command::new(&args[0]);
+        crate::safety::scrub_sfs_env(&mut command);
+        command
+            .args(&args[1..])
+            .env("SFS_JOB_NAME", name)
+            .env("SFS_SYNC_RESULT", if success { "success" } else { "error" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        if wait {
+            let output = command
+                .stderr(Stdio::piped())
+                .output()
+                .context("无法启动指定程序")?;
+            if !output.status.success() {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                if detail.is_empty() {
+                    anyhow::bail!("程序返回 {}", output.status);
+                }
+                anyhow::bail!("程序返回 {}：{detail}", output.status);
+            }
+            return Ok(());
+        }
+        let mut child = command
+            .stderr(Stdio::null())
+            .spawn()
+            .context("无法启动指定程序")?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                ensure!(status.success(), "程序返回 {status}");
+                return Ok(());
+            }
+            if start.elapsed() >= Duration::from_millis(250) {
+                let cmd_name = args[0].to_string_lossy().into_owned();
+                std::thread::Builder::new()
+                    .name("post-sync".into())
+                    .spawn(move || {
+                        if let Ok(status) = child.wait()
+                            && !status.success()
+                        {
+                            eprintln!("同步后命令 {cmd_name} 退出异常：{status}");
+                        }
+                    })?;
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancelled_and_unmatched_runs_do_not_start_the_command() {
+        let p = Progress::default();
+        let mut post = PostSync {
+            enabled: true,
+            command: "nonexistent-shadowfilesync-test-program".into(),
+            when: When::Errors,
+            ..Default::default()
+        };
+        assert!(post.finish("test", &p, Ok(())).is_ok());
+        post.when = When::Success;
+        assert!(post.finish("test", &p, Ok(())).is_err());
+        p.cancel.store(true, Relaxed);
+        assert!(post.finish("test", &p, Ok(())).is_ok());
+    }
+}

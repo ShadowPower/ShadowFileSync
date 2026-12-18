@@ -1,0 +1,212 @@
+//! Shared safety utilities: poison-tolerant mutex helpers, bounded file reads,
+//! symlink-safe local opens, parent-directory fsync, and child-process env scrubbing.
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    ffi::OsStr,
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Mutex, MutexGuard},
+};
+
+pub const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_LEDGER_BYTES: u64 = 32 * 1024 * 1024;
+
+pub trait MutexExt<T> {
+    fn lock_ok(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> MutexExt<T> for Mutex<T> {
+    fn lock_ok(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Open a local file without following a trailing symlink where the OS supports it.
+pub fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "拒绝通过重解析点打开文件",
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "目标不是普通文件",
+        ));
+    }
+    Ok(file)
+}
+
+pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    open_nofollow(path, &mut opts)
+}
+
+/// Read at most `max_bytes` from an already-opened handle.
+pub fn read_file_limited(file: File, max_bytes: u64, label: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法读取 {}", label.display()))?;
+    ensure!(
+        bytes.len() as u64 <= max_bytes,
+        "文件超过大小上限（{max_bytes} 字节）：{}",
+        label.display()
+    );
+    Ok(bytes)
+}
+
+/// Open a regular file (following symlinks for user-chosen configs, rejecting special/huge files)
+/// and read at most `max_bytes`.
+pub fn read_limited(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // A FIFO blocks in open(), before we can check the handle's type.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("无法打开 {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("无法读取文件信息 {}", path.display()))?;
+    ensure!(meta.is_file(), "目标不是普通文件：{}", path.display());
+    read_file_limited(file, max_bytes, path)
+}
+
+pub fn read_to_string_limited(path: &Path, max_bytes: u64) -> Result<String> {
+    let bytes = read_limited(path, max_bytes)?;
+    String::from_utf8(bytes).with_context(|| format!("文件不是有效的 UTF-8：{}", path.display()))
+}
+
+/// Best-effort fsync on the parent directory after an atomic file rename on Unix.
+pub fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Strip every `SFS_*` environment variable (case-insensitive) from a child process.
+pub fn scrub_sfs_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let lower = key.to_string_lossy().to_ascii_lowercase();
+        if lower.starts_with("sfs_") {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// Launch a file or URL with the OS default handler after scrubbing all `SFS_*` secrets.
+pub fn open_detached_clean(target: impl AsRef<OsStr>) -> Result<()> {
+    let mut commands = open::commands(target.as_ref());
+    if commands.is_empty() {
+        bail!("找不到系统默认打开程序");
+    }
+    let mut last_error = None;
+    for mut cmd in commands.drain(..) {
+        scrub_sfs_env(&mut cmd);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(_) => return Ok(()),
+            Err(err) => last_error = Some(err),
+        }
+    }
+    Err(last_error.unwrap()).context("无法启动系统默认程序")
+}
+
+/// True if `path` is a Windows UNC share or device namespace path (which can trigger SMB/NTLM).
+pub fn is_windows_unc_or_device(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if cfg!(windows) {
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return true;
+        }
+        if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+            use std::path::Prefix;
+            return matches!(
+                prefix.kind(),
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+            );
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn read_limited_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.json");
+        fs::write(&file, vec![b'a'; 2048]).unwrap();
+        assert!(read_limited(&file, 1024).is_err());
+        assert_eq!(read_limited(&file, 2048).unwrap().len(), 2048);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_reject_pipes_and_only_config_reads_follow_links() {
+        use std::ffi::CString;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let c_pipe = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o400) }, 0);
+        assert!(read_limited(&pipe, 10).is_err());
+        assert!(open_read_nofollow(&pipe).is_err());
+        let link = dir.path().join("link");
+        let target = dir.path().join("config");
+        fs::write(&target, b"{}").unwrap();
+        symlink(target, &link).unwrap();
+        assert!(open_read_nofollow(&link).is_err());
+        assert_eq!(read_limited(&link, 10).unwrap(), b"{}");
+    }
+
+    #[test]
+    fn mutex_ext_recovers_after_poison() {
+        let mutex = std::sync::Arc::new(Mutex::new(42u32));
+        let poisoned = mutex.clone();
+        let _ = std::thread::spawn(move || {
+            let mut guard = poisoned.lock().unwrap();
+            *guard = 99;
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(*mutex.lock_ok(), 99);
+    }
+}

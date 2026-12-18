@@ -1,0 +1,456 @@
+//! A single bounded thread-local buffer for hashing, copying and verification.
+use super::*;
+use std::{cell::RefCell, io::Seek};
+use twox_hash::XxHash3_128;
+#[cfg(windows)]
+mod efs;
+#[cfg(windows)]
+mod streams;
+
+// Distinguish source locks from errors on the temporary destination. The
+// latter must never trigger a snapshot, even if Windows reports code 32.
+#[derive(Debug)]
+pub(super) struct SourceRead;
+impl std::fmt::Display for SourceRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("读取源文件失败")
+    }
+}
+pub(super) type Digest = [u8; 16];
+
+pub(super) fn digest(bytes: &[u8]) -> Digest {
+    XxHash3_128::oneshot(bytes).to_le_bytes()
+}
+
+pub(super) fn key(value: &impl Serialize) -> Result<String> {
+    Ok(format!(
+        "{:032x}",
+        XxHash3_128::oneshot(&serde_json::to_vec(value)?)
+    ))
+}
+
+thread_local! {
+    static SCRATCH:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};
+}
+
+fn open_input(path: &Path) -> std::io::Result<File> {
+    let mut opts = File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+        };
+        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path)?;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "拒绝通过重解析点打开文件",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(windows))]
+    crate::safety::open_nofollow(path, &mut opts)
+}
+pub(super) fn fingerprint(path: &Path, p: &Progress, buffer: usize) -> Result<Digest> {
+    let mut input = open_input(path).context(SourceRead)?;
+    let len = input.metadata()?.len();
+    Ok(stream(&mut input, None, p, buffer, true, len)?.unwrap())
+}
+
+/// Compare a same-sized pair and record its fingerprints in the same pass.
+/// A shared prefix only needs one hasher. Fork it at the first different
+/// block so future two-way comparisons still have a digest for each side.
+pub(super) fn exact_pair(
+    paths: [PathBuf; 2],
+    size: u64,
+    policy: Policy,
+    p: &Progress,
+) -> Result<[Digest; 2]> {
+    p.check()?;
+    let [a, b] = paths
+        .each_ref()
+        .map(|path| open_input(path).with_context(|| path.display().to_string()));
+    let result = exact_streams(&mut a?, &mut b?, size, policy, p);
+    result.with_context(|| {
+        format!(
+            "逐字节比较失败：{} 与 {}",
+            paths[0].display(),
+            paths[1].display()
+        )
+    })
+}
+
+pub(super) fn exact_row(
+    rows: [&Row; 2],
+    state: &PairState,
+    policy: Policy,
+    p: &Progress,
+) -> Result<[Digest; 2]> {
+    let size = rows[0].sides[0].as_ref().unwrap().size;
+    if state.server(0).is_none() && state.server(1).is_none() {
+        return exact_pair(
+            std::array::from_fn(|side| rows[side].physical(state, side, false)),
+            size,
+            policy,
+            p,
+        );
+    }
+    let read = |side: usize, f: &mut dyn FnMut(&mut (dyn Read + Send)) -> Result<[Digest; 2]>| {
+        if let Some(server) = state.server(side) {
+            server.read_stream(rows[side].path(side), f)
+        } else {
+            f(&mut open_input(&rows[side].physical(state, side, false))?)
+        }
+    };
+    read(0, &mut |a| {
+        read(1, &mut |b| exact_streams(a, b, size, policy, p))
+    })
+    .with_context(|| format!("逐字节比较失败：{}", rows[0].path(0).display()))
+}
+
+fn exact_streams<A: Read + Send + ?Sized, B: Read + Send + ?Sized>(
+    a: &mut A,
+    b: &mut B,
+    size: u64,
+    policy: Policy,
+    p: &Progress,
+) -> Result<[Digest; 2]> {
+    let parallel = policy.parallel_reads(size);
+    let block = size.min((policy.buffer / 2) as u64).max(1) as usize;
+    // A worker waiting on join can run another comparison. Release the
+    // thread-local borrow before joining, including on a single CPU.
+    let mut scratch = SCRATCH.take();
+    if scratch.len() < 2 * block {
+        scratch.resize(2 * block, 0);
+    }
+    let result = (|| -> Result<[Digest; 2]> {
+        let (l, r) = scratch[..2 * block].split_at_mut(block);
+        let mut left = XxHash3_128::new();
+        let mut right = None;
+        let mut remaining = size;
+        while remaining > 0 {
+            p.check()?;
+            let n = remaining.min(block as u64) as usize;
+            let (l, r) = (&mut l[..n], &mut r[..n]);
+            if parallel {
+                let (x, y) = rayon::join(|| a.read_exact(l), || b.read_exact(r));
+                x?;
+                y?;
+            } else {
+                a.read_exact(l)?;
+                b.read_exact(r)?;
+            }
+            p.read.fetch_add(2 * n as u64, Relaxed);
+            if right.is_none() && l != r {
+                right = Some(left.clone());
+            }
+            left.write(l);
+            if let Some(hash) = &mut right {
+                hash.write(r);
+            }
+            remaining -= n as u64;
+        }
+        ensure!(
+            a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0,
+            "逐字节比较时文件长度改变"
+        );
+        let first = left.finish_128().to_le_bytes();
+        let second = if let Some(other) = right {
+            let second = other.finish_128().to_le_bytes();
+            ensure!(first != second, "内容不同但摘要相同，已停止比较");
+            second
+        } else {
+            first
+        };
+        Ok([first, second])
+    })();
+    SCRATCH.set(scratch);
+    result
+}
+
+// Read back the staged data before publishing it. Exact comparison also
+// detects a mismatched length, including an unexpected trailing byte.
+pub(super) fn verify_bytes(
+    source: &mut File,
+    copy: &mut File,
+    p: &Progress,
+    capacity: usize,
+) -> Result<()> {
+    source.rewind()?;
+    copy.rewind()?;
+    let len = source.metadata()?.len();
+    ensure!(copy.metadata()?.len() == len, "写入后校验失败，长度不一致");
+    let chunk = (capacity / 2)
+        .min(len.min(usize::MAX as u64) as usize)
+        .max(4096);
+    SCRATCH.with_borrow_mut(|scratch| -> Result<()> {
+        if scratch.len() < 2 * chunk {
+            scratch.resize(2 * chunk, 0);
+        }
+        let (left, right) = scratch[..2 * chunk].split_at_mut(chunk);
+        let mut offset = 0;
+        while offset < len {
+            p.check()?;
+            let count = (len - offset).min(chunk as u64) as usize;
+            source.read_exact(&mut left[..count]).context(SourceRead)?;
+            copy.read_exact(&mut right[..count])?;
+            ensure!(
+                left[..count] == right[..count],
+                "写入后校验失败，偏移 {offset} 字节处的数据块不同"
+            );
+            offset += count as u64;
+            p.verified.fetch_add(count as u64, Relaxed);
+        }
+        ensure!(
+            source.read(&mut [0]).context(SourceRead)? == 0 && copy.read(&mut [0])? == 0,
+            "校验时文件长度改变"
+        );
+        Ok(())
+    })
+}
+
+pub(super) fn stage(target: &Path) -> Result<tempfile::NamedTempFile> {
+    let dir = target.parent().context("缺少目标目录")?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".shadow-").suffix(".sfs_tmp");
+    #[cfg(windows)]
+    {
+        // tempfile's Windows persist resets ALL attributes to NORMAL to
+        // clear TEMPORARY. Create ordinary files for attribute-safe rename.
+        Ok(builder.make_in(dir, |path| {
+            File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+        })?)
+    }
+    #[cfg(not(windows))]
+    Ok(builder.tempfile_in(dir)?)
+}
+
+pub(super) struct Options {
+    pub verify: bool,
+    pub flush: bool,
+    pub metadata: crate::model::MetadataOptions,
+}
+
+pub(super) struct CopyOutput {
+    pub meta: Metadata,
+    pub omitted: Vec<std::ffi::OsString>,
+}
+
+pub(super) fn copy(
+    src: &Path,
+    tmp: &mut tempfile::NamedTempFile,
+    stamp: &Stamp,
+    policy: Policy,
+    options: Options,
+    p: &Progress,
+) -> Result<Vec<std::ffi::OsString>> {
+    copy_staged(src, tmp, stamp, policy, options, false, p).map(|out| out.omitted)
+}
+
+pub(super) fn copy_staged(
+    src: &Path,
+    tmp: &mut tempfile::NamedTempFile,
+    stamp: &Stamp,
+    policy: Policy,
+    options: Options,
+    verify_source: bool,
+    p: &Progress,
+) -> Result<CopyOutput> {
+    let mut input = open_input(src).context(SourceRead)?;
+    let input_meta = input.metadata().context(SourceRead)?;
+    if verify_source {
+        ensure!(
+            !special(&input_meta) && Stamp::read(&input_meta)?.same(stamp),
+            "比较后路径已改变，请重新比较：{}",
+            src.display()
+        );
+    }
+    #[cfg(windows)]
+    streams::ensure_encryption(&input, tmp)?;
+    #[cfg(windows)]
+    if options.metadata.permissions {
+        efs::copy_users(src, &input, tmp)?;
+    }
+    let output = tmp.as_file_mut();
+    #[cfg(target_os = "macos")]
+    if stamp.size >= 8 * 1024 * 1024 {
+        use std::os::fd::AsRawFd;
+        // F_NOCACHE is a per-handle hint. Unsupported mounts can ignore it.
+        for file in [&input, &*output] {
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+            }
+        }
+    }
+    let minimum = 128 * 1024;
+    #[cfg(target_os = "linux")]
+    let minimum = if policy.reflink { 4096 } else { minimum };
+    #[cfg(windows)]
+    permissions::compression(&input_meta, output);
+    #[cfg(windows)]
+    let sparse = streams::enable_sparse(&input, output)?;
+    #[cfg(not(windows))]
+    let sparse = false;
+    let native = if !sparse && policy.native && stamp.hash.is_none() && stamp.size >= minimum {
+        native::copy(&mut input, output, stamp.size, policy, p)?
+    } else {
+        0
+    };
+    let hash = if native != 0 && native == stamp.size {
+        None
+    } else {
+        #[cfg(windows)]
+        let mut holes;
+        #[cfg(windows)]
+        let sink: &mut dyn Write = if sparse {
+            holes = streams::Sparse(output);
+            &mut holes
+        } else {
+            output
+        };
+        #[cfg(not(windows))]
+        let sink = &mut *output;
+        stream(
+            &mut input,
+            Some(sink),
+            p,
+            policy.buffer,
+            stamp.hash.is_some(),
+            stamp.size - native,
+        )?
+    };
+    p.check()?;
+    ensure!(hash == stamp.hash, "源文件内容已改变");
+    if sparse {
+        // Seeking across a trailing hole does not extend the logical EOF.
+        output.set_len(stamp.size)?;
+    }
+    #[cfg(windows)]
+    ensure!(
+        output.metadata()?.len() == stamp.size,
+        "写入字节数与预览不一致"
+    );
+    #[cfg(windows)]
+    let omitted = streams::copy(src, &input, tmp, &options, p, policy.buffer)?;
+    #[cfg(not(windows))]
+    let omitted = Vec::new();
+    #[cfg(windows)]
+    let output = tmp.as_file_mut();
+    // Some Windows implementations reset DOS flags when setting time.
+    // Apply attributes last, including read-only, before sealing the file.
+    #[cfg(windows)]
+    output.set_modified(stamp.modified)?;
+    permissions::copy_with_meta(&input, &input_meta, output, options.metadata)?;
+    #[cfg(not(windows))]
+    output.set_modified(stamp.modified)?;
+    if options.flush || options.verify {
+        output.sync_all()?;
+    }
+    let meta = output.metadata()?;
+    ensure!(meta.len() == stamp.size, "写入字节数与预览不一致");
+    if options.verify {
+        verify_bytes(&mut input, output, p, policy.buffer)?;
+    }
+    Ok(CopyOutput { meta, omitted })
+}
+
+fn stream(
+    input: &mut File,
+    mut out: Option<&mut dyn Write>,
+    p: &Progress,
+    capacity: usize,
+    hash: bool,
+    size: u64,
+) -> Result<Option<Digest>> {
+    let length = (size.min(capacity as u64) as usize).max(8192);
+    #[cfg(target_os = "linux")]
+    if size >= 8 * 1024 * 1024 {
+        let _ = rustix::fs::fadvise(&*input, 0, None, rustix::fs::Advice::Sequential);
+    }
+    SCRATCH.with_borrow_mut(|scratch| -> Result<Option<Digest>> {
+        if scratch.len() < length {
+            scratch.resize(length, 0)
+        }
+        let buf = &mut scratch[..length];
+        // For a small file a single complete buffer can use XXH3's
+        // one-shot SIMD implementation without a streaming state.
+        if size <= length as u64 {
+            p.check()?;
+            let bytes = &mut buf[..size as usize];
+            input.read_exact(bytes).context(SourceRead)?;
+            ensure!(
+                input.read(&mut [0]).context(SourceRead)? == 0,
+                "读取时文件长度改变"
+            );
+            if let Some(file) = out {
+                file.write_all(bytes)?;
+                p.bytes.fetch_add(size, Relaxed);
+            }
+            if hash {
+                p.read.fetch_add(size, Relaxed);
+            }
+            return Ok(hash.then(|| digest(bytes)));
+        }
+        let mut fast = hash.then(XxHash3_128::new);
+        let mut remaining = size;
+        loop {
+            p.check()?;
+            let n = match input.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                n => n.context(SourceRead)?,
+            };
+            if n == 0 {
+                ensure!(remaining == 0, "读取时文件缩短");
+                break;
+            }
+            remaining = remaining.checked_sub(n as u64).context("读取时文件增长")?;
+            let bytes = &buf[..n];
+            if let Some(h) = &mut fast {
+                p.read.fetch_add(n as u64, Relaxed);
+                h.write(bytes)
+            }
+            if let Some(file) = &mut out {
+                file.write_all(bytes)?;
+                p.bytes.fetch_add(n as u64, Relaxed);
+            }
+        }
+        Ok(fast.map(|h| h.finish_128().to_le_bytes()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn buffered_tail_after_partial_kernel_copy() {
+        let bytes = (0..131103).map(|n| (n % 251) as u8).collect::<Vec<_>>();
+        let mut input = tempfile::tempfile().unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        input.write_all(&bytes).unwrap();
+        let offset = 131072;
+        output.write_all(&bytes[..offset]).unwrap();
+        input.seek(std::io::SeekFrom::Start(offset as u64)).unwrap();
+        let p = Progress::default();
+        stream(
+            &mut input,
+            Some(&mut output),
+            &p,
+            65536,
+            false,
+            (bytes.len() - offset) as u64,
+        )
+        .unwrap();
+        assert_eq!(p.bytes.load(Relaxed), 31);
+        verify_bytes(&mut input, &mut output, &p, 65536).unwrap();
+    }
+}

@@ -1,0 +1,263 @@
+//! Preflight applies only to the confirmed selection. Space is estimated
+//! independently for each volume, including temporary files and archives.
+use super::*;
+use crate::model::Deletion;
+
+// Final non-blocking check. Waiting and stale takeover happen in dir_lock.
+pub(super) fn check_ffs_lock(root: &Path) -> Result<()> {
+    check_other_locks(root, false)
+}
+
+pub(super) fn check_other_locks(root: &Path, owns_standard: bool) -> Result<()> {
+    for name in ["sync.ffs_lock", ".sync.ffs_lock"]
+        .into_iter()
+        .skip(usize::from(owns_standard))
+    {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("无法检查目录锁：{}", path.display())),
+            Ok(_) => bail!(
+                "发现 FreeFileSync 目录锁，请等待原任务完成后重新比较：{}",
+                path.display()
+            ),
+        }
+    }
+    Ok(())
+}
+pub(super) fn writer(root: &Path) -> Result<crate::lock::Exclusive> {
+    check_ffs_lock(root)?;
+    let rel = Path::new(".shadowfilesync/writer.lock");
+    apply::check_parents(root, rel, true)?;
+    let path = root.join(rel);
+    apply::metadata(&path)?;
+    let mut opts = File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    let handle = crate::safety::open_nofollow(&path, &mut opts)
+        .with_context(|| format!("无法创建同步锁 {}", path.display()))?;
+    crate::lock::Exclusive::acquire(handle)
+        .with_context(|| format!("另一同步进程正在写入 {}", root.display()))
+}
+
+pub(super) fn acquire(
+    plan: &Plan,
+    actions: &[&Row],
+    skipped: &std::collections::HashSet<usize>,
+    p: &Progress,
+) -> Result<dir_lock::Writers> {
+    let mut roots = std::collections::BTreeSet::new();
+    for r in actions {
+        let side = r.action.target().unwrap();
+        if plan.pairs[r.pair].server(side).is_none() {
+            roots.insert(&plan.pairs[r.pair].roots[side]);
+        }
+    }
+    if plan.job.portable_history {
+        for (i, state) in plan.pairs.iter().enumerate() {
+            if skipped.contains(&i) {
+                continue;
+            }
+            let active = plan.wants_root(i);
+            if state.tracked && (active || !plan.limited && state.exists(0) && state.exists(1)) {
+                roots.extend(state.roots.iter().filter(|r| !remote::is_path(r)));
+            }
+        }
+    }
+    for (i, state) in plan.pairs.iter().enumerate() {
+        if skipped.contains(&i) {
+            continue;
+        }
+        for (side, root) in state.roots.iter().enumerate() {
+            if !roots.contains(root) && versions::existing_retention_root(plan, i, side)? {
+                roots.insert(root);
+            }
+        }
+    }
+    for &root in &roots {
+        ensure!(
+            plan.copy_destination.is_some()
+                || plan
+                    .pairs
+                    .iter()
+                    .filter(|pair| pair.roots.contains(root))
+                    .count()
+                    == 1,
+            "不能向多组共用的源目录写入，请检查手动指定的同步方向：{}",
+            root.display()
+        );
+    }
+    let mut targets = roots
+        .into_iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    for row in actions {
+        let side = row.action.target().unwrap();
+        if let Some(root) = row.external_root(side, row.action.deletes() || row.moves_only()) {
+            targets.insert(root.to_owned());
+        }
+    }
+    if !plan.job.lock_directories {
+        return Ok(dir_lock::Writers::default());
+    }
+    dir_lock::Writers::hold(&targets, p)
+}
+
+#[derive(Default)]
+struct Budget {
+    new: u64,
+    // The old data of a permanent replacement can only be reclaimed once
+    // its temporary file has been completely written.
+    largest: Vec<u64>,
+    peak_batch: u64,
+}
+impl Budget {
+    fn reserve(&mut self, size: u64, replace: u64, lanes: usize) {
+        self.new = self.new.saturating_add(size.saturating_sub(replace));
+        let lanes = lanes.max(1);
+        let hold = size.min(replace);
+        if hold > 0
+            && (self.largest.len() < lanes || self.largest.last().is_some_and(|&min| hold > min))
+        {
+            self.largest.push(hold);
+            self.largest.sort_unstable_by(|a, b| b.cmp(a));
+            self.largest.truncate(lanes);
+        }
+    }
+    fn bytes(&self) -> u64 {
+        let ordinary = self.largest.iter().copied().fold(0u64, u64::saturating_add);
+        self.new.saturating_add(ordinary.max(self.peak_batch))
+    }
+}
+
+pub(super) fn check_space(
+    plan: &Plan,
+    actions: &[&Row],
+    archives: &versions::Archives,
+) -> Result<()> {
+    let mut demands: HashMap<String, (u64, u64, PathBuf)> = HashMap::new();
+    let mut pending: HashMap<(usize, usize, &Path), (Budget, u64)> = HashMap::new();
+    for row in actions {
+        if row.is_dir() || row.moves_only() {
+            continue;
+        }
+        let t = row.action.target().unwrap();
+        if plan.pairs[row.pair].server(t).is_some() {
+            if let Some(base) = archives.local_base(row.pair, t)
+                && let Some(old) = &row.sides[t]
+            {
+                let (_, size) = pending.entry((row.pair, t, base)).or_default();
+                *size = size.saturating_add(old.size);
+            }
+            continue;
+        }
+        let target = row
+            .volume_root(t, row.action.deletes())
+            .unwrap_or(&plan.pairs[row.pair].roots[t]);
+        let (budget, archived) = pending.entry((row.pair, t, target)).or_default();
+        let rule = plan.job.protection_for(row.pair);
+        let old = if row.action.deletes() {
+            row.entry_stamp(t).size
+        } else {
+            row.sides[t].as_ref().map_or(0, |s| s.size)
+        };
+        if rule.deletion == Deletion::Versions
+            && (!rule.folder.is_empty() || target != plan.pairs[row.pair].roots[t])
+        {
+            *archived = archived.saturating_add(old);
+        }
+        if !row.action.deletes() {
+            let reclaim = if rule.deletion == Deletion::Permanent {
+                old
+            } else {
+                0
+            };
+            budget.reserve(
+                row.sides[1 - t].as_ref().unwrap().size,
+                reclaim,
+                plan.transfer_policy(row).workers,
+            );
+        }
+    }
+    // The action list is already sorted in execution order. Each Linux
+    // batch keeps all old targets until every temporary file is flushed.
+    let files = &actions[actions
+        .partition_point(|r| r.is_dir() && !r.action.deletes() && !r.moves_only())
+        ..actions.partition_point(|r| !r.action.deletes() && !(r.is_dir() && r.moves_only()))];
+    for group in files.chunk_by(|a, b| a.pair == b.pair && plan.can_batch(a) == plan.can_batch(b)) {
+        let pair = group[0].pair;
+        if group.len() < apply::BATCH_MIN
+            || !plan.can_batch(group[0])
+            || plan.job.protection_for(pair).deletion != Deletion::Permanent
+        {
+            continue;
+        }
+        for batch in apply::batches(group) {
+            let mut holds = [0u64; 2];
+            for row in batch {
+                let t = row.action.target().unwrap();
+                if let Some(old) = &row.sides[t] {
+                    holds[t] = holds[t]
+                        .saturating_add(old.size.min(row.sides[1 - t].as_ref().unwrap().size));
+                }
+            }
+            for (side, hold) in holds.into_iter().enumerate() {
+                if let Some((budget, _)) =
+                    pending.get_mut(&(pair, side, plan.pairs[pair].roots[side].as_path()))
+                {
+                    budget.peak_batch = budget.peak_batch.max(hold);
+                }
+            }
+        }
+    }
+    let mut add = |id: String, free: u64, size: u64, path: &Path| {
+        let (total, available, _) = demands
+            .entry(id)
+            .or_insert_with(|| (0, free, path.to_owned()));
+        *total = total.saturating_add(size);
+        *available = free.min(*available);
+    };
+    for ((i, t, target), (budget, archive_size)) in pending {
+        let local = plan.pairs[i]
+            .server(t)
+            .is_none()
+            .then(|| crate::storage::capacity(target))
+            .flatten();
+        if archive_size > 0
+            && let Some(dst) = archives.local_base(i, t)
+            && let Some(archive) = crate::storage::capacity(dst)
+            && local
+                .as_ref()
+                .is_none_or(|volume| !volume.same_mount(&archive))
+        {
+            add(archive.volume, archive.free, archive_size, dst);
+        }
+        if let Some(volume) = local {
+            add(volume.volume, volume.free, budget.bytes(), target);
+        }
+    }
+    for (needed, free, root) in demands.into_values() {
+        ensure!(
+            needed <= free,
+            "空间不足，{} 所在卷预计需要 {:.1} MiB，当前可用 {:.1} MiB",
+            root.display(),
+            needed as f64 / 1048576.,
+            free as f64 / 1048576.
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn disk_estimate_includes_concurrent_staging_and_net_growth() {
+        let mut budget = Budget::default();
+        for (size, old) in [(12, 10), (32, 50), (8, 8), (100, 0)] {
+            budget.reserve(size, old, 2);
+        }
+        assert_eq!(budget.bytes(), 144);
+        budget.peak_batch = 50;
+        assert_eq!(budget.bytes(), 152);
+    }
+}

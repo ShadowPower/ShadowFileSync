@@ -1,0 +1,153 @@
+//! A deferred comparison has never been synchronized. It can recover the
+//! original first-run suggestion for an unchanged pair, but must never be
+//! used to infer a deletion, a move or a one-sided modification.
+use super::*;
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Snapshot {
+    pub synced: History,
+    #[serde(default)]
+    pub shared: Option<Digest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_pending: bool,
+    pub deferred: History,
+}
+
+// The directory pair identifies a baseline independent of its display order.
+// Keep the on-disk orientation for compatibility with existing installations.
+pub(super) fn location(data: &Path, roots: &[PathBuf; 2]) -> Result<(PathBuf, bool)> {
+    let db = data.join("state");
+    let normal = db.join(format!("{}.json", transfer::key(roots)?));
+    let reverse = db.join(format!("{}.json", transfer::key(&[&roots[1], &roots[0]])?));
+    if apply::metadata(&reverse)?.is_none() {
+        return Ok((normal, false));
+    }
+    ensure!(
+        apply::metadata(&normal)?.is_none(),
+        "同一对目录存在两个方向的同步历史，无法确认最新基准。请备份并核对以下文件，保留一份后重新比较。\n{}\n{}",
+        normal.display(),
+        reverse.display()
+    );
+    Ok((reverse, true))
+}
+
+pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_nofollow(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+impl Snapshot {
+    pub fn orient(&mut self, reversed: bool) {
+        if reversed {
+            for sides in self.synced.values_mut().chain(self.deferred.values_mut()) {
+                sides.swap(0, 1);
+            }
+        }
+    }
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        // Keep the existing flat format for the common case.
+        if let Ok(synced) = serde_json::from_slice::<History>(bytes) {
+            return Ok(Self {
+                synced,
+                shared: None,
+                shared_pending: false,
+                deferred: History::new(),
+            });
+        }
+        let result: Self = serde_json::from_slice(bytes).context("无法读取同步历史")?;
+        ensure!(
+            result
+                .deferred
+                .keys()
+                .all(|path| !result.synced.contains_key(path)),
+            "待处理记录与同步历史重叠"
+        );
+        Ok(result)
+    }
+    pub fn save(&self, file: &Path) -> Result<()> {
+        if self.deferred.is_empty() && self.shared.is_none() && !self.shared_pending {
+            crate::model::write_json(file, &self.synced)
+        } else {
+            crate::model::write_json(file, self)
+        }
+        .context("保存同步历史失败")
+    }
+    pub fn preserve(&mut self, row: &Row, state: &PairState, allow_defer: bool) {
+        let old = row.old_name();
+        if let Some(previous) = state.history.get(old) {
+            self.synced.insert(old.to_owned(), previous.clone());
+        } else if let Some(previous) = state.deferred.get(old) {
+            self.deferred.insert(old.to_owned(), previous.clone());
+        } else if allow_defer
+            && state.revision.is_none()
+            && !state.imported_history()
+            && matches!(row.diff, Diff::NewLeft | Diff::NewRight)
+            && row.suggested.target().is_some()
+            && !row.changes_name()
+        {
+            self.deferred
+                .insert(row.rel.clone(), row.sides.clone().map(Option::unwrap));
+        }
+    }
+}
+
+fn eq_ignoring_file_id(a: &Stamp, b: &Stamp) -> bool {
+    let Stamp {
+        document,
+        drive_revision,
+        dir,
+        size,
+        modified,
+        file_id: _,
+        hash,
+        link,
+        seconds_only,
+        foreign_link,
+        compared_content,
+    } = a;
+    *document == b.document
+        && *drive_revision == b.drive_revision
+        && *dir == b.dir
+        && *size == b.size
+        && *modified == b.modified
+        && *hash == b.hash
+        && *link == b.link
+        && *seconds_only == b.seconds_only
+        && *foreign_link == b.foreign_link
+        && *compared_content == b.compared_content
+}
+
+impl Row {
+    pub(super) fn suggest(
+        &mut self,
+        job: &Job,
+        pair: &PairState,
+        before: Option<&[Stamp; 2]>,
+        latest: SystemTime,
+    ) {
+        let pending = if before.is_none() && !pair.deferred.is_empty() {
+            pair.deferred.get(&self.rel)
+        } else {
+            None
+        };
+        let unchanged = pending.is_some_and(|pending| {
+            !self.changes_name()
+                && (0..2).all(|i| {
+                    self.sides[i]
+                        .as_ref()
+                        .is_some_and(|now| eq_ignoring_file_id(now, &pending[i]))
+                })
+        });
+        self.classify(
+            job,
+            before,
+            !unchanged && (pair.revision.is_some() || pair.imported_history()),
+            latest,
+        );
+        if pending.is_some() && !unchanged && self.diff != Diff::Equal {
+            self.suggested = Action::Conflict;
+            self.choose(Action::Conflict);
+        }
+    }
+}

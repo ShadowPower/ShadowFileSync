@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to ShadowFileSync will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Dual-licensed under `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- CLI flags: `--task <NAME>`, `--list-tasks`, `--tolerance`, `--shift-minutes`, `--export-csv`, `--quiet`, `--dry-run`, `--continue-jobs`.
+- Configuration schema versioning (`schema_version`) and length-tolerant array serialization for `Settings` and `Job`.
+- Keyboard row navigation (`Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown` with `Shift` range selection) and ARIA labels in the main comparison table.
+- Google Drive resumable uploads (`uploadType=resumable`) for files larger than 5 MiB and unified 403/429 rate-limit classification with `Retry-After` and jittered exponential backoff.
+- Root Windows resource build script (`build.rs`) embedding the 256×256 `.ico` and `VERSIONINFO`, Linux AppStream metadata, and GitHub Actions release workflow.
+
+### Fixed
+- Prevented Windows panic when following symlinks pointing to another volume root.
+- Hardened child process spawning to scrub all `SFS_*` environment variables (including `SFS_GOOGLE_CLIENT_FILE`) and removed bare Windows executable names from power actions in favor of Win32 `SetSuspendState` and `System32\shutdown.exe`.
+- Enforced bounded reads on all JSON/XML/config files, rejected Windows UNC paths in imported sound/report settings, and blocked `..` traversal in `~` home-path expansion.
+- Unified warning semantics across CLI exit codes, JSON/HTML reports, desktop run summaries, and email notifications.
+- Pooled independent SFTP sessions up to `chan=N` instead of serializing channels over one `ssh2::Session` mutex, sorted multi-root remote lock acquisition, and narrowed local `sync.lock` around remote waits.
+- Fixed OAuth loopback listener aborting on stray TCP connections, tray restoring window on normal Command Watch events, blocking UI-thread exports/saves/keyring calls, and MSIX missing `LICENSE-LUCIDE`.

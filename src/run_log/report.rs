@@ -1,0 +1,205 @@
+use super::*;
+use crate::{
+    engine::{self, Plan, Progress, Totals},
+    safety::MutexExt,
+};
+use serde_json::{Value, json};
+use std::{collections::HashSet, sync::atomic::Ordering::Relaxed, time::Instant};
+
+pub struct Report {
+    started: paths::Instant,
+    start: Instant,
+    pub values: Value,
+    pub total: Totals,
+    pub file: Option<Output>,
+    apply: bool,
+}
+
+impl Report {
+    pub fn new(apply: bool) -> Self {
+        Self {
+            started: Local::now(),
+            start: Instant::now(),
+            values: json!({}),
+            total: Totals::default(),
+            file: None,
+            apply,
+        }
+    }
+
+    pub fn prepare(&mut self, job: &Job, data: &Path, at: paths::Instant) -> Result<()> {
+        if job.log.enabled {
+            self.file = Some(Output::create(job, data, at, self.started)?);
+        }
+        Ok(())
+    }
+
+    pub fn compared(&mut self, plan: &Plan, show_excluded: bool, differences: &[String]) {
+        let report = &mut self.values;
+        let job = &plan.job;
+        report["browseOnly"] = json!(job.browse_only());
+        report["comparedItems"] = json!(plan.rows.len());
+        report["excludedItems"] = json!(plan.excluded.len());
+        report["differenceWarnings"] = json!(differences);
+        report["externalWriteDirectories"] = json!(plan.external_writes());
+        report["foldersToCreate"] = json!(
+            plan.new_roots()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+        );
+        report["versionFoldersToCreate"] = json!(
+            plan.new_vaults()
+                .map(|path| path.to_string_lossy())
+                .collect::<Vec<_>>()
+        );
+        report["pairs"] = json!(
+                    (0..plan.pairs.len())
+                        .map(|i| json!({
+                            "roots":([0,1].map(|side| (plan.pairs[i].empty_side != Some(side))
+                                .then(||plan.pairs[i].roots[side].to_string_lossy()))),
+                            "io":plan.policy(i).summary(),
+                            "compare":job.compare_for(i),
+                            "links":job.links_for(i),
+                            "exactContent":job.compare_for(i)==crate::model::Compare::Content && job.exact_content,
+                            "importedHistory":plan.imported_history(i),
+                            "portableHistory":job.portable_history && plan.pairs[i].empty_side.is_none() && job.changes_for(i).is_some(),
+                        }))
+                        .collect::<Vec<_>>()
+                );
+        if show_excluded {
+            report["excluded"] = json!(
+                        plan.excluded
+                            .iter()
+                            .map(|entry| json!({
+                                "pair":entry.pair+1,"path":entry.display_path().to_string_lossy(),"reason":entry.reason
+                            }))
+                            .collect::<Vec<_>>()
+                    );
+        }
+    }
+
+    pub fn items(&mut self, plan: &Plan, completed: &HashSet<(usize, &Path)>) {
+        let report = &mut self.values;
+        report["items"] = serde_json::Value::Array(plan.rows.iter()
+                    .filter(|r|r.diff != engine::Diff::Equal)
+                    .map(|r| {
+                        let status = if r.action == engine::Action::Conflict {
+                            "conflict"
+                        } else if !r.active() {
+                            "skipped"
+                        } else if !self.apply {
+                            "planned"
+                        } else if completed.contains(&(r.pair, r.rel.as_path())) {
+                            "completed"
+                        } else {
+                            "notCompleted"
+                        };
+                        let side = |i: usize| r.sides[i].as_ref().map(|s|json!({
+                            "path":r.path(i).to_string_lossy(),"bytes":s.size,
+                            "kind":if s.dir {"directory"} else if s.link_target().is_some() {"link"} else {"file"}
+                        }));
+                        json!({"pair":r.pair+1,"left":side(0),"right":side(1),
+                           "followedPaths":[r.followed_path(0), r.followed_path(1)],
+                           "difference":r.diff,"action":r.action,"operation":r.label(r.action),"status":status})
+                    }).collect());
+    }
+
+    pub fn finish(&mut self, job: &Job, p: &Progress, result: &Result<()>) -> Result<()> {
+        let report = &mut self.values;
+        let total = self.total;
+        let retries = p.retries.load(Relaxed);
+        let started = self.started;
+        let start = self.start;
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        let streams = p.omitted_streams.lock_ok();
+        let cleanup = p.cleanup_warnings.lock_ok();
+        let differences = report["differenceWarnings"].as_array().map_or(0, Vec::len);
+        let status = if result.is_err() && p.cancel.load(Relaxed) {
+            "cancelled"
+        } else if result.is_err() {
+            "error"
+        } else if differences > 0
+            || total.conflicts > 0
+            || job.browse_only()
+            || !cleanup.is_empty()
+            || !streams.is_empty()
+        {
+            "warning"
+        } else {
+            "success"
+        };
+        let failures = p.file_errors.lock_ok();
+        let file_errors: Vec<_> = failures
+            .iter()
+            .map(|((pair, path), error)| json!({"pair":pair+1, "path":path, "error":error}))
+            .collect();
+        let mut fields = json!({
+            "job":job.name, "timeToleranceSec":job.tolerance, "verify":job.verify, "backgroundPriority":job.background_priority, "copyLocked":job.copy_locked,
+            "copyPermissions":job.metadata.permissions, "copyAudit":job.metadata.audit, "copyXattrs":job.metadata.xattrs,
+            "stopOnDifference":job.stop_on_difference,"continueOnError":job.continue_on_error,"skipConflicts":job.skip_conflicts,"preview":!self.apply, "syncResult":status,
+            "startTime":started.to_rfc3339(), "totalTimeSec":start.elapsed().as_secs_f64(),
+            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "fileErrors":file_errors, "warnings":differences + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len(), "cleanupWarnings":*cleanup, "omittedStreams":*streams,
+            "totalItems":total.count, "totalBytes":total.bytes,
+            "processedItems":p.done.load(Relaxed), "processedBytes":p.bytes.load(Relaxed),
+            "verifiedBytes":p.verified.load(Relaxed),"hashBytes":p.read.load(Relaxed),
+            "nativeBytes":p.native_bytes.load(Relaxed), "retryCount":retries,
+            "conflicts":total.conflicts,"plannedDeletes":total.remove,"plannedReplacements":total.replace,
+            "plannedMoves":total.moved,"logFile":self.file.as_ref().map(|out|out.path.to_string_lossy()),
+        });
+        report
+            .as_object_mut()
+            .unwrap()
+            .append(fields.as_object_mut().unwrap());
+
+        drop(failures);
+        if let Some(out) = self.file.take()
+            && let Err(e) = out.save(report)
+        {
+            report["syncResult"] = json!("error");
+            report["errors"] = json!(report["errors"].as_u64().unwrap_or_default() + 1);
+            let message = format!("日志处理出错，已提交的操作仍然有效。{e:#}");
+            report["logError"] = json!(message);
+            if result.is_ok() {
+                anyhow::bail!("{message}");
+            }
+            eprintln!("{message}");
+        }
+        Ok(())
+    }
+}
+
+// Called from desktop workers, never from the render thread.
+pub fn apply_desktop(
+    plan: &Plan,
+    p: &Progress,
+    published: &mut Option<PathBuf>,
+    post: &crate::model::PostSync,
+    automatic: bool,
+) -> Result<()> {
+    let finish = |result: Result<()>| {
+        if automatic && result.is_ok() && p.done.load(Relaxed) == 0 {
+            result
+        } else {
+            post.finish(&plan.job.name, p, result)
+        }
+    };
+    let differences = plan.difference_warnings();
+    p.difference_count.store(differences.len() as u64, Relaxed);
+    *published = None;
+    if !plan.job.log.enabled {
+        return finish(plan.apply(p).map(|_| ()));
+    }
+    let mut report = Report::new(true);
+    report.prepare(&plan.job, plan.data_dir(), plan.at)?;
+    report.total = Totals::calculate(&plan.rows);
+    report.compared(plan, false, &differences);
+    let mut done = HashSet::new();
+    let result = plan.apply_recorded(p, Some(&mut done)).map(|_| ());
+    let result = finish(result);
+    report.items(plan, &done);
+    let finished = report.finish(&plan.job, p, &result);
+    // A failed sync can still produce a useful error report.
+    *published = report.values["logFile"].as_str().map(PathBuf::from);
+    finished?;
+    result
+}

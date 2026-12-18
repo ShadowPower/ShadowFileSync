@@ -1,0 +1,1534 @@
+//! Remote file systems. Session pools live only for a comparison
+//! and its confirmed run. A failed control connection is never reused.
+use super::*;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use std::{
+    collections::HashSet,
+    io::BufRead,
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
+    sync::{LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
+
+pub(super) trait RwLockExt<T> {
+    fn read_ok(&self) -> RwLockReadGuard<'_, T>;
+    fn write_ok(&self) -> RwLockWriteGuard<'_, T>;
+}
+impl<T> RwLockExt<T> for RwLock<T> {
+    fn read_ok(&self) -> RwLockReadGuard<'_, T> {
+        self.read().unwrap_or_else(|e| e.into_inner())
+    }
+    fn write_ok(&self) -> RwLockWriteGuard<'_, T> {
+        self.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+use suppaftp::{NativeTlsFtpStream as Ftp, Status, types::FileType};
+
+mod creation;
+mod lease;
+pub(super) use creation::{CreatedParents, RootCreation};
+mod write;
+pub(super) use lease::Lease;
+pub(super) use write::random_name as temporary_name;
+
+mod drive;
+pub mod mtp;
+pub(super) use drive::DrivePath;
+#[cfg(test)]
+pub(super) use drive::tests::{workspace_entry, workspace_server};
+mod oauth;
+pub(crate) use oauth::Grant;
+mod sftp;
+enum Client {
+    Ftp(Box<Ftp>),
+    Sftp(sftp::Channel),
+    Drive(drive::Drive),
+    Mtp(mtp::Mtp),
+}
+#[derive(Default, PartialEq, Eq, Copy, Clone, Debug)]
+pub enum Protocol {
+    #[default]
+    Ftp,
+    Sftp,
+    Drive,
+    Mtp,
+}
+fn scheme(text: &str) -> Option<(Protocol, usize)> {
+    [
+        (Protocol::Ftp, "ftp://"),
+        (Protocol::Sftp, "sftp://"),
+        (Protocol::Drive, "gdrive:"),
+        (Protocol::Mtp, "mtp:"),
+    ]
+    .into_iter()
+    .find(|(_, prefix)| {
+        text.trim_start()
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
+    .map(|(kind, prefix)| (kind, prefix.len()))
+}
+pub(crate) fn direct_links(paths: [&str; 2]) -> bool {
+    // Unix and SFTP both store the UTF-8 target text. Windows also
+    // needs a directory flag, while Drive shortcuts reference object IDs.
+    if !paths.iter().any(|path| is_remote(path)) {
+        return false;
+    }
+    let mut protocol = None;
+    paths
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .all(|path| {
+            if !is_remote(path) {
+                return cfg!(unix) && *protocol.get_or_insert(Protocol::Sftp) == Protocol::Sftp;
+            }
+            Address::parse(path).is_ok_and(|a| {
+                !a.shortcuts
+                    && !matches!(a.protocol, Protocol::Ftp | Protocol::Mtp)
+                    && *protocol.get_or_insert(a.protocol) == a.protocol
+            })
+        })
+}
+pub(super) fn validate_documents(paths: [&str; 2], comparison: Compare) -> Result<()> {
+    let mut count = 0;
+    let mut account = None;
+    for path in paths {
+        if matches!(scheme(path), Some((Protocol::Drive, _))) {
+            let addr = Address::parse(path)?;
+            if addr.documents {
+                let email = addr.user.split(':').next().unwrap();
+                ensure!(
+                    account.get_or_insert_with(|| email.to_owned()) == email,
+                    "同步 Google 在线文档需要使用同一账号"
+                );
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    ensure!(
+        count == 2 || paths.contains(&""),
+        "同步 Google 在线文档需要两侧都启用在线文档"
+    );
+    ensure!(
+        paths.contains(&"") || comparison == Compare::Time,
+        "Google 在线文档无法按内容或仅按大小比较，请使用时间与大小"
+    );
+    Ok(())
+}
+
+pub fn is_remote(text: &str) -> bool {
+    scheme(text).is_some()
+}
+pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some((kind, start)) = scheme(text) else {
+        return text.into();
+    };
+    let mut parts = text.trim_start().split('|');
+    let base = parts.next().unwrap();
+    let auth = base[start..].split(['/', '\\']).next().unwrap();
+    let login = (!matches!(kind, Protocol::Drive | Protocol::Mtp))
+        .then_some(auth)
+        .and_then(|auth| auth.rsplit_once('@'))
+        .and_then(|(u, _)| u.split_once(':').map(|(user, _)| (user, u.len())));
+    if login.is_none()
+        && !parts
+            .clone()
+            .any(|v| v.trim_start().to_ascii_lowercase().starts_with("pass64="))
+    {
+        return text.into();
+    }
+    let mut result = if let Some((user, len)) = login {
+        format!("{}{user}{}", &base[..start], &base[start + len..])
+    } else {
+        base.to_owned()
+    };
+    for part in parts {
+        if !part
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("pass64=")
+        {
+            result.push('|');
+            result.push_str(part);
+        }
+    }
+    result.into()
+}
+pub fn is_path(path: &Path) -> bool {
+    path.to_str().is_some_and(is_remote)
+}
+
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+pub enum Auth {
+    #[default]
+    Password,
+    Key,
+    Agent,
+}
+
+#[derive(Clone)]
+pub struct Address {
+    pub protocol: Protocol,
+    pub auth: Auth,
+    pub key_file: String,
+    pub compress: bool,
+    pub shortcuts: bool,
+    pub documents: bool,
+    pub channels: Option<u32>,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub folder: String,
+    pub tls: bool,
+    pub timeout: u32,
+}
+impl Default for Address {
+    fn default() -> Self {
+        Self {
+            protocol: Protocol::Ftp,
+            auth: Auth::Password,
+            key_file: String::new(),
+            compress: false,
+            shortcuts: false,
+            documents: false,
+            channels: None,
+            host: String::new(),
+            port: 21,
+            user: "anonymous".into(),
+            folder: "/".into(),
+            tls: true,
+            timeout: 15,
+        }
+    }
+}
+fn clean(text: &str) -> bool {
+    !text.chars().any(char::is_control)
+}
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && clean(name)
+        && !name.contains(['/', '\\'])
+        && !matches!(name, "." | "..")
+        && Path::new(name).file_name() == Some(std::ffi::OsStr::new(name))
+        && (!cfg!(windows) || (!name.contains(':') && !name.ends_with([' ', '.'])))
+}
+impl Address {
+    // Resolve only calendar macros in the folder. Preserve escaped account
+    // names and connection options, and never send environment values.
+    pub(in crate::engine) fn at(text: &str, at: crate::paths::Instant) -> Result<Self> {
+        let mut address = Self::parse(text)?;
+        address.expand_folder(at)?;
+        Ok(address)
+    }
+    fn expand_folder(&mut self, at: crate::paths::Instant) -> Result<()> {
+        if self.folder.contains('%') {
+            let folder = crate::paths::expand_macros(&self.folder, at, false)?;
+            ensure!(
+                !folder.contains('|')
+                    && folder.matches('/').count() == self.folder.matches('/').count()
+                    && folder.trim_start_matches('/').split('/').all(valid_name),
+                "远程目录变量展开后无效"
+            );
+            self.folder = folder;
+        }
+        Ok(())
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let (protocol, start) = scheme(text).context("远程地址格式错误")?;
+        ensure!(clean(text), "远程地址包含控制字符");
+        if protocol == Protocol::Drive {
+            return drive::parse(&text.trim()[start..]);
+        }
+        if protocol == Protocol::Mtp {
+            let mut parts = text.trim()[start..].split('|');
+            let raw_loc = parts.next().unwrap_or("");
+            let body = raw_loc.replace('\\', "/");
+            let trimmed = body.trim_start_matches('/');
+            let mut segs = trimmed.split('/');
+            let device = segs.next().unwrap_or("").trim();
+            let storage = segs.next().unwrap_or("").trim();
+            ensure!(!device.is_empty(), "请指定 MTP 设备名称");
+            let rest: Vec<&str> = segs.filter(|s| !s.is_empty()).collect();
+            ensure!(
+                rest.iter().all(|s| valid_name(s)),
+                "MTP 远程路径不能越过目录边界"
+            );
+            let folder = if rest.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}", rest.join("/"))
+            };
+            let mut addr = Self {
+                protocol: Protocol::Mtp,
+                host: device.to_owned(),
+                user: storage.to_owned(),
+                folder,
+                tls: false,
+                ..Self::default()
+            };
+            for option in parts {
+                if let Some(value) = option.strip_prefix("timeout=") {
+                    addr.timeout = value.parse().context("超时时间格式错误")?;
+                    ensure!((1..=600).contains(&addr.timeout), "超时时间超出范围");
+                } else if !option.is_empty() {
+                    bail!("不支持的 MTP 连接选项：{option}");
+                }
+            }
+            return Ok(addr);
+        }
+        let mut parts = text.trim()[start..].split('|');
+        let location = parts.next().unwrap();
+        let (authority, folder) = location.split_once('/').unwrap_or((location, ""));
+        ensure!(
+            protocol != Protocol::Sftp || authority.contains('@'),
+            "请指定 SFTP 用户名"
+        );
+        let (user, server) = authority
+            .rsplit_once('@')
+            .unwrap_or(("anonymous", authority));
+        ensure!(
+            !user.contains([':', '@']) && !user.is_empty(),
+            "请在远程连接设置中输入密码，不要写入路径"
+        );
+        let mut addr = Self {
+            protocol,
+            port: if protocol == Protocol::Sftp { 22 } else { 21 },
+            tls: false,
+            user: user
+                .replace("%40", "@")
+                .replace("%3A", ":")
+                .replace("%3a", ":")
+                .replace("%25", "%"),
+            ..Self::default()
+        };
+        if let Some(ip) = server.strip_prefix('[') {
+            let (ip, port) = ip.split_once(']').context("IPv6 地址缺少右括号")?;
+            addr.host = ip.parse::<std::net::Ipv6Addr>()?.to_string();
+            if !port.is_empty() {
+                addr.port = port
+                    .strip_prefix(':')
+                    .context("远程端口格式错误")?
+                    .parse()?;
+            }
+        } else if let Ok(ip) = server.parse::<std::net::Ipv6Addr>() {
+            addr.host = ip.to_string();
+        } else if let Some((host, port)) = server.split_once(':') {
+            addr.host = host.to_ascii_lowercase();
+            addr.port = port.parse().context("远程端口格式错误")?;
+        } else {
+            addr.host = server.to_ascii_lowercase();
+        }
+        ensure!(
+            !addr.host.is_empty()
+                && !addr.host.contains([' ', '\\', '%', '#', '?'])
+                && addr.port != 0,
+            "请检查远程主机和端口"
+        );
+        let folder = folder.trim_matches('/');
+        ensure!(
+            folder.is_empty() || folder.split('/').all(valid_name),
+            "远程路径不能越过目录边界"
+        );
+        addr.folder = format!("/{folder}");
+        for opt in parts {
+            match opt.trim() {
+                "ssl" if protocol == Protocol::Ftp => addr.tls = true,
+                "pwprompt" | "" => (),
+                "zlib" if protocol == Protocol::Sftp => addr.compress = true,
+                "agent" if protocol == Protocol::Sftp && addr.auth == Auth::Password => {
+                    addr.auth = Auth::Agent
+                }
+                opt if protocol == Protocol::Sftp
+                    && opt.starts_with("keyfile=")
+                    && addr.auth == Auth::Password =>
+                {
+                    addr.auth = Auth::Key;
+                    addr.key_file = opt[8..].to_owned();
+                    ensure!(!addr.key_file.is_empty(), "请选择 SFTP 密钥文件");
+                }
+                opt if protocol == Protocol::Sftp && opt.starts_with("chan=") => {
+                    let n = opt[5..].parse::<u32>()?;
+                    ensure!(n > 0, "SFTP 通道数无效");
+                    addr.channels = Some(n);
+                }
+                opt if protocol == Protocol::Sftp
+                    && (opt.starts_with("con=") || opt.starts_with("cpc=")) =>
+                {
+                    opt.split_once('=').unwrap().1.parse::<u32>()?;
+                }
+                opt if opt.starts_with("timeout=") => {
+                    addr.timeout = opt[8..].parse()?;
+                    ensure!(
+                        (1..=600).contains(&addr.timeout),
+                        "远程超时应为 1 至 600 秒"
+                    );
+                }
+                _ => bail!("远程路径含不支持的选项，密码请通过连接设置单独输入"),
+            }
+        }
+        Ok(addr)
+    }
+    pub fn account(&self) -> String {
+        if self.protocol == Protocol::Drive {
+            return self.user.clone();
+        }
+        if self.protocol == Protocol::Mtp {
+            return if self.user.is_empty() {
+                self.host.clone()
+            } else {
+                format!("{}/{}", self.host, self.user)
+            };
+        }
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!(
+            "{}@{host}:{}",
+            self.user
+                .replace('%', "%25")
+                .replace('@', "%40")
+                .replace(':', "%3A"),
+            self.port
+        )
+    }
+    pub fn uri(&self) -> String {
+        if self.protocol == Protocol::Mtp {
+            // Preserve the empty storage slot (`mtp:/<device>//<path>`) when
+            // `user` is blank and `folder` is non-root so round-trip parsing
+            // never misinterprets the first folder segment as a storage name.
+            return if self.user.is_empty() {
+                if self.folder == "/" {
+                    format!("mtp:/{}/", self.host)
+                } else {
+                    format!("mtp:/{}/{}", self.host, self.folder)
+                }
+            } else {
+                format!("mtp:/{}/{}{}", self.host, self.user, self.folder)
+            };
+        }
+        let prefix = match self.protocol {
+            Protocol::Ftp => "ftp://",
+            Protocol::Sftp => "sftp://",
+            Protocol::Drive => "gdrive:/",
+            Protocol::Mtp => "mtp:/",
+        };
+        format!("{prefix}{}{}", self.account(), self.folder)
+    }
+    pub fn phrase(&self) -> String {
+        let mut s = self.uri();
+        if self.tls {
+            s.push_str("|ssl");
+        }
+        if self.shortcuts {
+            s.push_str("|shortcuts");
+        }
+        if self.documents {
+            s.push_str("|documents");
+        }
+        if self.timeout != 15 {
+            s.push_str(&format!("|timeout={}", self.timeout));
+        }
+        if self.protocol == Protocol::Sftp {
+            if let Some(n) = self.channels {
+                s.push_str(&format!("|chan={n}"));
+            }
+            if self.compress {
+                s.push_str("|zlib");
+            }
+            match self.auth {
+                Auth::Key => s.push_str(&format!("|keyfile={}", self.key_file)),
+                Auth::Agent => s.push_str("|agent"),
+                Auth::Password => (),
+            }
+        }
+        if !matches!(self.protocol, Protocol::Drive | Protocol::Mtp)
+            && self.auth != Auth::Agent
+            && !self.anonymous()
+        {
+            s.push_str("|pwprompt");
+        }
+        s
+    }
+    fn anonymous(&self) -> bool {
+        self.protocol == Protocol::Mtp
+            || (self.protocol == Protocol::Ftp && self.user == "anonymous")
+    }
+    pub fn key(&self) -> String {
+        if self.protocol == Protocol::Drive {
+            return format!("gdrive:{}", self.account());
+        }
+        if self.protocol == Protocol::Mtp {
+            return format!("mtp:{}", self.account());
+        }
+        if self.protocol == Protocol::Sftp {
+            let mut key = format!("sftp://{}", self.account());
+            match self.auth {
+                Auth::Password => (),
+                Auth::Agent => key.push_str("|agent"),
+                Auth::Key => key.push_str(&format!("|keyfile={}", self.key_file)),
+            }
+            return key;
+        }
+        format!("{}|{}", self.account(), self.tls)
+    }
+}
+
+const REMOTE_KEYRING_SERVICE: &str = "shadowfilesync-remote";
+
+fn parse_multi_account_json(raw: &str, key: &str) -> Option<String> {
+    serde_json::from_str::<HashMap<String, String>>(raw)
+        .ok()
+        .and_then(|map| map.get(key).cloned())
+}
+
+fn env_multi_account_secret(key: &str, auth: Auth) -> Option<String> {
+    if let Ok(raw) = std::env::var("SFS_REMOTE_ACCOUNTS")
+        && let Some(secret) = parse_multi_account_json(&raw, key)
+        && (auth != Auth::Password || !secret.is_empty())
+    {
+        return Some(secret);
+    }
+    for i in 1..=16 {
+        let acct_var = format!("SFS_FTP_ACCOUNT_{i}");
+        if std::env::var(&acct_var).is_ok_and(|v| v == key) {
+            let pw_var = format!("SFS_FTP_PASSWORD_{i}");
+            if let Ok(secret) = std::env::var(&pw_var) {
+                if auth != Auth::Password || !secret.is_empty() {
+                    return Some(secret);
+                }
+            } else if auth != Auth::Password {
+                return Some(String::new());
+            }
+        }
+    }
+    None
+}
+
+static KEYRING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+
+fn keyring_entry(key: &str) -> Option<keyring::Entry> {
+    if std::env::var_os("SFS_IGNORE_KEYRING").is_some() {
+        return None;
+    }
+    keyring::Entry::new(REMOTE_KEYRING_SERVICE, key).ok()
+}
+
+impl Address {
+    pub fn save_secret_to_keyring(&self, secret: &str) -> Result<()> {
+        if matches!(self.protocol, Protocol::Drive | Protocol::Mtp) {
+            return Ok(());
+        }
+        let _guard = KEYRING_LOCK.lock_ok();
+        let entry = keyring::Entry::new(REMOTE_KEYRING_SERVICE, &self.key())
+            .context("无法访问系统凭据库")?;
+        if secret.is_empty() && self.auth == Auth::Password {
+            let _ = entry.delete_credential();
+            return Ok(());
+        }
+        entry
+            .set_password(secret)
+            .context("保存远程凭据到系统凭据库失败")
+    }
+
+    fn load_secret_from_keyring(&self) -> Option<String> {
+        if matches!(self.protocol, Protocol::Drive | Protocol::Mtp) {
+            return None;
+        }
+        let _guard = KEYRING_LOCK.lock_ok();
+        let entry = keyring_entry(&self.key())?;
+        let secret = entry.get_password().ok()?;
+        if secret.is_empty() && self.auth == Auth::Password {
+            return None;
+        }
+        SECRETS
+            .lock_ok()
+            .insert(self.key(), Credential::Text(secret.clone()));
+        Some(secret)
+    }
+
+    pub fn remember(&self, password: String) {
+        let mut secrets = SECRETS.lock_ok();
+        if password.is_empty() && self.auth == Auth::Password {
+            secrets.remove(&self.key());
+        } else {
+            secrets.insert(self.key(), Credential::Text(password));
+        }
+    }
+    pub fn forget_memory(&self) {
+        let mut secrets = SECRETS.lock_ok();
+        secrets.remove(&self.key());
+        if self.protocol == Protocol::Drive {
+            secrets.remove(&format!("oauth:{}", self.oauth_key()));
+            secrets.remove(&format!("oauth:{}", self.key()));
+        }
+    }
+    pub fn forget_persisted(&self) -> Result<()> {
+        let _guard = KEYRING_LOCK.lock_ok();
+        if self.protocol != Protocol::Drive
+            && let Some(entry) = keyring_entry(&self.key())
+        {
+            let _ = entry.delete_credential();
+        }
+        self.clear_google()
+    }
+    pub fn needs_password(&self) -> bool {
+        let key = self.key();
+        !self.anonymous()
+            && !self.cached()
+            && !(std::env::var("SFS_FTP_ACCOUNT").is_ok_and(|v| v == key)
+                && (self.auth != Auth::Password || std::env::var_os("SFS_FTP_PASSWORD").is_some()))
+            && env_multi_account_secret(&key, self.auth).is_none()
+            && !self.restore_google().unwrap_or(false)
+            && self.load_secret_from_keyring().is_none()
+    }
+    fn cached(&self) -> bool {
+        self.credential().is_some()
+    }
+    fn credential(&self) -> Option<Credential> {
+        let secrets = SECRETS.lock_ok();
+        let key = self.key();
+        // OAuth consent covers a Google account. Manual access tokens stay
+        // scoped to the specific location for which they were supplied.
+        secrets
+            .get(&key)
+            .or_else(|| {
+                if self.protocol != Protocol::Drive {
+                    return None;
+                }
+                secrets
+                    .get(&format!("oauth:{}", self.oauth_key()))
+                    .or_else(|| secrets.get(&format!("oauth:{key}")))
+            })
+            .cloned()
+    }
+    fn password(&self) -> Result<String> {
+        let saved = self.credential();
+        if let Some(p) = saved {
+            return match p {
+                Credential::Text(text) => Ok(text),
+                Credential::Google(grant) => grant.lock_ok().access(),
+            };
+        }
+        if self.anonymous() {
+            return Ok("anonymous@".into());
+        }
+        let key = self.key();
+        if std::env::var("SFS_FTP_ACCOUNT").is_ok_and(|v| v == key) {
+            if self.auth != Auth::Password && std::env::var_os("SFS_FTP_PASSWORD").is_none() {
+                return Ok(String::new());
+            }
+            return std::env::var("SFS_FTP_PASSWORD").context("未设置 SFS_FTP_PASSWORD");
+        }
+        if let Some(secret) = env_multi_account_secret(&key, self.auth) {
+            return Ok(secret);
+        }
+        if self.restore_google()? {
+            let saved = self.credential();
+            if let Some(Credential::Google(grant)) = saved {
+                return grant.lock_ok().access();
+            }
+        }
+        if let Some(secret) = self.load_secret_from_keyring() {
+            return Ok(secret);
+        }
+        bail!(
+            "请核准远程凭据，命令行请指定 SFS_FTP_ACCOUNT={} 和所需的 SFS_FTP_PASSWORD（或多账号 SFS_REMOTE_ACCOUNTS）",
+            key
+        )
+    }
+    fn connect(&self) -> Result<Client> {
+        self.connect_with(self.password()?)
+    }
+    pub fn browse(mut self, password: String) -> Result<Vec<String>> {
+        self.expand_folder(chrono::Local::now())?;
+        let ftp = if password.is_empty() && (!self.needs_password() || self.auth == Auth::Password)
+        {
+            self.connect()?
+        } else {
+            self.connect_with(password)?
+        };
+        let server = Remote::new(self);
+        server.idle.lock_ok().push((ftp, std::time::Instant::now()));
+        let mut folders = server
+            .list(Path::new(""), &Progress::default())?
+            .into_iter()
+            .filter_map(|(name, s)| {
+                (s.is_some_and(|v| v.dir) && !filter::internal(Path::new(&name))).then_some(name)
+            })
+            .collect::<Vec<_>>();
+        folders.sort_unstable();
+        Ok(folders)
+    }
+    fn connect_with(&self, password: String) -> Result<Client> {
+        ensure!(clean(&password), "密码含无效控制字符");
+        let timeout = Duration::from_secs(self.timeout.into());
+        if self.protocol == Protocol::Drive {
+            return Ok(Client::Drive(drive::Drive::connect(
+                self, password, timeout,
+            )?));
+        }
+        if self.protocol == Protocol::Mtp {
+            return Ok(Client::Mtp(mtp::Mtp::connect(self)?));
+        }
+        let socket = (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .find_map(|a| socket(a, timeout).ok())
+            .context("无法连接远程服务器，请检查地址和端口")?;
+        if self.protocol == Protocol::Sftp {
+            return Ok(Client::Sftp(sftp::connect(self, socket, password)?));
+        }
+        let peer = socket.peer_addr()?;
+        let mut ftp = Ftp::connect_with_stream(socket)?;
+        if self.tls {
+            let tls = suppaftp::native_tls::TlsConnector::new()?;
+            ftp = ftp
+                .into_secure(suppaftp::NativeTlsConnector::from(tls), &self.host)
+                .context("FTPS 连接或证书验证失败")?;
+        }
+        let mut ftp =
+            ftp.passive_stream_builder(move |addr| socket_data(peer, addr.port(), timeout));
+        ftp.set_passive_nat_workaround(true);
+        if peer.is_ipv6() {
+            ftp.set_mode(suppaftp::Mode::ExtendedPassive);
+        }
+        ftp.login(&self.user, &password)
+            .map_err(|_| anyhow::anyhow!("FTP 登录失败，请检查用户和密码"))?;
+        ftp.transfer_type(FileType::Binary)?;
+        Ok(Client::Ftp(Box::new(ftp)))
+    }
+}
+
+#[derive(Clone)]
+enum Credential {
+    Text(String),
+    Google(std::sync::Arc<Mutex<Grant>>),
+}
+static SECRETS: LazyLock<Mutex<HashMap<String, Credential>>> = LazyLock::new(Default::default);
+
+fn socket(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(stream)
+}
+fn socket_data(
+    mut peer: SocketAddr,
+    port: u16,
+    timeout: Duration,
+) -> suppaftp::FtpResult<TcpStream> {
+    peer.set_port(port);
+    socket(peer, timeout).map_err(suppaftp::FtpError::ConnectionError)
+}
+
+enum DriveAuth {
+    Google {
+        grant: std::sync::Arc<Mutex<Grant>>,
+        token: String,
+        header: ureq::http::HeaderValue,
+        checked: std::time::Instant,
+    },
+    Static(ureq::http::HeaderValue),
+    Unmanaged,
+}
+
+pub(crate) struct Remote {
+    pub(super) address: Address,
+    pub(super) archived: Mutex<Vec<(PathBuf, Stamp)>>,
+    idle: Mutex<Vec<(Client, std::time::Instant)>>,
+    traversal: (Mutex<usize>, std::sync::Condvar),
+    lease: RwLock<Option<String>>,
+    pub(super) lock_disabled: AtomicBool,
+    pub(super) direct: bool,
+    shortcuts: drive::Targets,
+    drive_stages: drive::Stages,
+    drive_location: std::sync::OnceLock<(String, Option<String>)>,
+    drive_http: std::sync::OnceLock<ureq::Agent>,
+    drive_folders: drive::FolderCache,
+    drive_auth: RwLock<Option<DriveAuth>>,
+    pub(super) verified_dirs: RwLock<HashSet<PathBuf>>,
+    pub(super) sftp_symlink_first: std::sync::Arc<std::sync::OnceLock<bool>>,
+}
+impl Remote {
+    pub fn new(address: Address) -> Self {
+        Self {
+            address,
+            archived: Default::default(),
+            idle: Default::default(),
+            traversal: (Mutex::new(0), std::sync::Condvar::new()),
+            lease: Default::default(),
+            lock_disabled: AtomicBool::new(false),
+            direct: false,
+            shortcuts: Default::default(),
+            drive_stages: Default::default(),
+            drive_location: Default::default(),
+            drive_http: Default::default(),
+            drive_folders: Default::default(),
+            drive_auth: Default::default(),
+            verified_dirs: Default::default(),
+            sftp_symlink_first: Default::default(),
+        }
+    }
+    fn connect_drive_auth(&self) -> Result<ureq::http::HeaderValue> {
+        {
+            let guard = self.drive_auth.read_ok();
+            match guard.as_ref() {
+                Some(DriveAuth::Google {
+                    header, checked, ..
+                }) if checked.elapsed() < Duration::from_secs(30) => {
+                    return Ok(header.clone());
+                }
+                Some(DriveAuth::Static(header)) => {
+                    return Ok(header.clone());
+                }
+                _ => (),
+            }
+        }
+        let mut guard = self.drive_auth.write_ok();
+        match guard.as_mut() {
+            Some(DriveAuth::Google {
+                grant,
+                token,
+                header,
+                checked,
+            }) => {
+                if checked.elapsed() < Duration::from_secs(30) {
+                    return Ok(header.clone());
+                }
+                let next = grant.lock_ok().access()?;
+                if next != *token {
+                    ensure!(clean(&next), "密码含无效控制字符");
+                    *header = drive::bearer_header(&next)?;
+                    *token = next;
+                }
+                *checked = std::time::Instant::now();
+                return Ok(header.clone());
+            }
+            Some(DriveAuth::Static(header)) => return Ok(header.clone()),
+            Some(DriveAuth::Unmanaged) | None => (),
+        }
+        if let Some(Credential::Google(grant)) = self.address.credential() {
+            let token = grant.lock_ok().access()?;
+            ensure!(clean(&token), "密码含无效控制字符");
+            let header = drive::bearer_header(&token)?;
+            *guard = Some(DriveAuth::Google {
+                grant,
+                token,
+                header: header.clone(),
+                checked: std::time::Instant::now(),
+            });
+            return Ok(header);
+        }
+        let token = self.address.password()?;
+        ensure!(clean(&token), "密码含无效控制字符");
+        let header = drive::bearer_header(&token)?;
+        if let Some(Credential::Google(grant)) = self.address.credential() {
+            *guard = Some(DriveAuth::Google {
+                grant,
+                token,
+                header: header.clone(),
+                checked: std::time::Instant::now(),
+            });
+        } else {
+            *guard = Some(DriveAuth::Static(header.clone()));
+        }
+        Ok(header)
+    }
+    fn refresh_drive_auth(&self, d: &mut drive::Drive) -> Result<()> {
+        {
+            let guard = self.drive_auth.read_ok();
+            match guard.as_ref() {
+                Some(DriveAuth::Google {
+                    header, checked, ..
+                }) if checked.elapsed() < Duration::from_secs(30) => {
+                    d.set_auth(header.clone());
+                    return Ok(());
+                }
+                Some(DriveAuth::Static(header)) => {
+                    d.set_auth(header.clone());
+                    return Ok(());
+                }
+                Some(DriveAuth::Unmanaged) => return Ok(()),
+                _ => (),
+            }
+        }
+        let mut guard = self.drive_auth.write_ok();
+        match guard.as_mut() {
+            Some(DriveAuth::Google {
+                grant,
+                token,
+                header,
+                checked,
+            }) => {
+                if checked.elapsed() >= Duration::from_secs(30) {
+                    let next = grant.lock_ok().access()?;
+                    if next != *token {
+                        *header = drive::bearer_header(&next)?;
+                        *token = next;
+                    }
+                    *checked = std::time::Instant::now();
+                }
+                d.set_auth(header.clone());
+                return Ok(());
+            }
+            Some(DriveAuth::Static(header)) => {
+                d.set_auth(header.clone());
+                return Ok(());
+            }
+            Some(DriveAuth::Unmanaged) => return Ok(()),
+            None => (),
+        }
+        if let Some(Credential::Google(grant)) = self.address.credential() {
+            let token = grant.lock_ok().access()?;
+            let header = drive::bearer_header(&token)?;
+            d.set_auth(header.clone());
+            *guard = Some(DriveAuth::Google {
+                grant,
+                token,
+                header,
+                checked: std::time::Instant::now(),
+            });
+        } else {
+            *guard = Some(DriveAuth::Unmanaged);
+        }
+        Ok(())
+    }
+    fn connect_client(&self) -> Result<Client> {
+        if self.address.protocol == Protocol::Drive {
+            let auth = self.connect_drive_auth()?;
+            let timeout = Duration::from_secs(self.address.timeout.into());
+            let http = self
+                .drive_http
+                .get_or_init(|| drive::make_agent(timeout))
+                .clone();
+            let client = drive::Drive::connect_pooled(
+                &self.address,
+                auth,
+                http,
+                self.drive_location.get(),
+                self.drive_folders.clone(),
+            )?;
+            return Ok(Client::Drive(client));
+        }
+        self.address.connect()
+    }
+    fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        self.with_client(false, f)
+    }
+    fn with_client<T>(&self, listing: bool, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        // Pool independent SFTP sessions up to `chan=N` so parallel workers do not
+        // serialize on a single ssh2::Session mutex, and never hold a mutex across connect().
+        struct TraversalPermit<'a>(&'a (Mutex<usize>, std::sync::Condvar));
+        impl Drop for TraversalPermit<'_> {
+            fn drop(&mut self) {
+                let mut active = self.0.0.lock_ok();
+                *active = active.saturating_sub(1);
+                self.0.1.notify_one();
+            }
+        }
+        let limit = if self.address.protocol == Protocol::Mtp {
+            1
+        } else {
+            self.address.channels.unwrap_or(1) as usize
+        };
+        let _permit = if self.address.protocol == Protocol::Mtp
+            || (listing && self.address.protocol == Protocol::Sftp)
+        {
+            let mut active = self.traversal.0.lock_ok();
+            while *active >= limit {
+                active = self
+                    .traversal
+                    .1
+                    .wait(active)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            *active += 1;
+            Some(TraversalPermit(&self.traversal))
+        } else {
+            None
+        };
+        let cached = {
+            let mut idle = self.idle.lock_ok();
+            idle.retain(|(_, at)| at.elapsed() < Duration::from_secs(20));
+            idle.pop()
+        };
+        let mut client = if let Some((client, _)) = cached {
+            client
+        } else {
+            self.connect_client()?
+        };
+        if let Client::Drive(d) = &mut client {
+            let location = self
+                .drive_location
+                .get_or_init(|| (d.root.clone(), d.drive_id.clone()));
+            ensure!(
+                location.0 == d.root && location.1 == d.drive_id,
+                "Drive 位置已改变，请重新比较"
+            );
+            d.direct = self.direct;
+            d.documents = self.address.documents;
+            d.stages = self.drive_stages.clone();
+            d.folders = self.drive_folders.clone();
+            if self.address.shortcuts {
+                d.targets = Some(self.shortcuts.clone());
+            }
+            self.refresh_drive_auth(d)?;
+        }
+        let result = f(&mut client)?;
+        self.idle
+            .lock_ok()
+            .push((client, std::time::Instant::now()));
+        Ok(result)
+    }
+    fn path(&self, rel: &Path) -> Result<String> {
+        let mut out = self.address.folder.clone();
+        for part in rel.components() {
+            let std::path::Component::Normal(name) = part else {
+                bail!("远程相对路径无效")
+            };
+            let name = name.to_str().context("远程文件名不是 UTF-8")?;
+            ensure!(
+                valid_name(name)
+                    && (self.address.protocol != Protocol::Drive || !name.contains('|')),
+                "远程文件名无效"
+            );
+            if !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(name);
+        }
+        Ok(out)
+    }
+    pub(in crate::engine) fn list_for_scan(
+        &self,
+        rel: &Path,
+        p: &Progress,
+    ) -> Result<Vec<(String, Option<Stamp>)>> {
+        if !(self.address.shortcuts || self.direct && self.address.protocol == Protocol::Sftp) {
+            return self.list(rel, p);
+        }
+        let path = self.path(rel)?;
+        self.with_client(true, |client| match client {
+            Client::Sftp(c) => sftp::list(c, &path, sftp::LinkListing::Deferred, p),
+            Client::Drive(d) => d.list_entries(&path, p, true),
+            Client::Ftp(_) | Client::Mtp(_) => bail!("此协议不支持保留链接"),
+        })
+    }
+
+    pub fn list(&self, rel: &Path, p: &Progress) -> Result<Vec<(String, Option<Stamp>)>> {
+        let path = self.path(rel)?;
+        self.with_client(true, |ftp| {
+            let ftp = match ftp {
+                Client::Ftp(c) => c,
+                Client::Sftp(c) => {
+                    let links = if self.direct {
+                        sftp::LinkListing::Direct
+                    } else {
+                        sftp::LinkListing::Exclude
+                    };
+                    return sftp::list(c, &path, links, p);
+                }
+                Client::Drive(c) => return c.list(&path, p),
+                Client::Mtp(c) => return c.list(&path, p),
+            };
+            let (_, stream) = ftp
+                .custom_data_command(
+                    format!("MLSD {path}"),
+                    &[Status::AboutToSend, Status::AlreadyOpen],
+                )
+                .with_context(|| format!("无法列出 FTP 目录 {path}，服务器需支持 MLSD"))?;
+            let mut stream = std::io::BufReader::with_capacity(64 * 1024, stream);
+            let mut entries = Vec::new();
+            let mut line = String::new();
+            loop {
+                p.check()?;
+                line.clear();
+                if (&mut stream).take(65537).read_line(&mut line)? == 0 {
+                    break;
+                }
+                ensure!(
+                    line.ends_with('\n') && line.len() <= 65536,
+                    "FTP 目录清单不完整"
+                );
+                if let Some(item) = parse_line(line.trim_end_matches(['\n', '\r']))? {
+                    entries.push(item);
+                }
+            }
+            ftp.close_data_connection(stream)?;
+            Ok(entries)
+        })
+    }
+    pub fn download(
+        &self,
+        rel: &Path,
+        dst: &mut impl Write,
+        limit: u64,
+        p: &Progress,
+    ) -> Result<Digest> {
+        self.read_stream(rel, |stream| {
+            let (size, hash) = pump(stream, dst, limit, p, &p.read)?;
+            ensure!(size == limit, "远程文件大小与预览不一致，请重新比较");
+            Ok(hash)
+        })
+    }
+    pub(super) fn read_marker_prefix(
+        &self,
+        folder: &Path,
+        name: &str,
+        size: u64,
+        prefix: &mut [u8],
+        p: &Progress,
+    ) -> Result<()> {
+        p.check()?;
+        if self.address.protocol == Protocol::Drive {
+            let path = self.path(folder)?;
+            return self.with(|client| {
+                let Client::Drive(drive) = client else {
+                    unreachable!()
+                };
+                drive.open_marker(&path, name, p)?.read_exact(prefix)?;
+                Ok(())
+            });
+        }
+        let file = folder.join(name);
+        // FTP must finish RETR before reusing the control connection. For
+        // oversized markers discard a dedicated connection after the prefix.
+        const MAX_POOLED: u64 = 64 * 1024;
+        let ftp = self.address.protocol == Protocol::Ftp;
+        if ftp && size > MAX_POOLED {
+            let Client::Ftp(mut client) = self.address.connect()? else {
+                unreachable!()
+            };
+            client
+                .retr_as_stream(self.path(&file)?)?
+                .read_exact(prefix)?;
+            return Ok(());
+        }
+        self.read_stream(&file, |stream| {
+            stream.read_exact(prefix)?;
+            if ftp {
+                let tail = std::io::copy(&mut stream.take(MAX_POOLED + 1), &mut std::io::sink())?;
+                ensure!(tail + prefix.len() as u64 == size, "远程标记文件大小已改变");
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn read_stream<T>(
+        &self,
+        rel: &Path,
+        f: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
+    ) -> Result<T> {
+        self.read_stream_with_progress(rel, &Progress::default(), f)
+    }
+
+    pub(super) fn read_stream_with_progress<T>(
+        &self,
+        rel: &Path,
+        p: &Progress,
+        f: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
+    ) -> Result<T> {
+        let path = self.path(rel)?;
+        if self.address.protocol == Protocol::Mtp {
+            // Release the single MTP transport permit before invoking `f`, so
+            // callbacks like `restore_version` can upload back to the same MTP
+            // remote without deadlocking on `self.traversal`.
+            let mut file = self.with(|c| {
+                let Client::Mtp(m) = c else {
+                    bail!("MTP 客户端类型不匹配");
+                };
+                m.open(&path, p)
+            })?;
+            return f(&mut file);
+        }
+        self.with(|ftp| {
+            let ftp = match ftp {
+                Client::Ftp(c) => c,
+                Client::Sftp(c) => {
+                    ensure!(
+                        sftp::stat(c, &path, false)?.is_some_and(|v| !v.dir),
+                        "SFTP 来源不是普通文件"
+                    );
+                    return f(&mut c.open(Path::new(&path))?);
+                }
+                Client::Drive(c) => return f(&mut c.open(&path)?),
+                Client::Mtp(_) => unreachable!(),
+            };
+            let mut stream = ftp
+                .retr_as_stream(&path)
+                .with_context(|| format!("无法下载 {path}"))?;
+            let value = f(&mut stream)?;
+            ftp.finalize_retr_stream(stream)?;
+            Ok(value)
+        })
+    }
+}
+
+thread_local! {
+    static PUMP_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pump(
+    input: &mut (impl Read + ?Sized),
+    output: &mut impl Write,
+    limit: u64,
+    p: &Progress,
+    counter: &AtomicU64,
+) -> Result<(u64, Digest)> {
+    let want = limit.clamp(1, 256 * 1024) as usize;
+    PUMP_BUF.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let mut fallback = Vec::new();
+        let storage: &mut Vec<u8> = match borrowed.as_deref_mut() {
+            Some(v) => v,
+            None => &mut fallback,
+        };
+        if storage.len() < want {
+            storage.resize(want, 0);
+        }
+        let buf = &mut storage[..want];
+        let mut total = 0u64;
+        let mut hash = twox_hash::XxHash3_128::new();
+        loop {
+            p.check()?;
+            let n = input.read(buf).context(transfer::SourceRead)?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            ensure!(total <= limit, "传输中文件长度改变");
+            output.write_all(&buf[..n])?;
+            hash.write(&buf[..n]);
+            counter.fetch_add(n as u64, Relaxed);
+        }
+        Ok((total, hash.finish_128().to_le_bytes()))
+    })
+}
+
+// afs/ftp.cpp unique and afs/gdrive.cpp getGdriveFilePrint use zen::hashBinaryString<uint64_t>.
+// Its FNV-1a step consumes a zero-padded machine word, not a single byte.
+pub(super) fn remote_fingerprint(id: &str) -> FileId {
+    let mut hash = 14695981039346656037u64;
+    for block in id.as_bytes().chunks(8) {
+        let mut word = [0u8; 8];
+        word[..block.len()].copy_from_slice(block);
+        hash = (hash ^ u64::from_le_bytes(word)).wrapping_mul(1099511628211);
+    }
+    std::num::NonZeroU64::new(hash)
+}
+#[test]
+fn remote_ids_match_reference_binary_string_hash() {
+    // Values from the 14.13 zen/string_tools.h implementation on x86_64.
+    for (id, want) in [
+        ("file_1", 15827752730531213273u64),
+        ("12345678", 5328416202895131900),
+        ("1a-F83_d3bZ45-9_8", 3182603270958431231),
+        ("1234567890123456", 5836981346934500031),
+    ] {
+        assert_eq!(remote_fingerprint(id).unwrap().get(), want);
+    }
+}
+
+fn parse_line(line: &str) -> Result<Option<(String, Option<Stamp>)>> {
+    let (facts, name) = line.split_once(' ').context("FTP 清单缺少文件名")?;
+    let mut kind: Option<&str> = None;
+    let mut modified = None;
+    let mut size = None;
+    let mut id = None;
+    for pair in facts.split(';').filter(|v| !v.is_empty()) {
+        let (k, v) = pair.split_once('=').context("FTP 属性格式错误")?;
+        if k.eq_ignore_ascii_case("type") {
+            kind = Some(v);
+        } else if k.eq_ignore_ascii_case("size") {
+            size = Some(v.parse::<u64>()?);
+        } else if k.eq_ignore_ascii_case("unique") {
+            if !v.is_empty() {
+                ensure!(id.is_none(), "FTP 返回重复的 unique 属性");
+                id = remote_fingerprint(v);
+            }
+        } else if k.eq_ignore_ascii_case("modify") {
+            modified = Some(
+                NaiveDateTime::parse_from_str(v, "%Y%m%d%H%M%S%.f")?
+                    .and_utc()
+                    .into(),
+            );
+        }
+    }
+    let kind = kind.context("FTP 清单缺少类型")?;
+    if kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir") {
+        return Ok(None);
+    }
+    ensure!(valid_name(name), "FTP 返回无效文件名");
+    let dir = kind.eq_ignore_ascii_case("dir");
+    if !dir && !kind.eq_ignore_ascii_case("file") {
+        return Ok(Some((name.into(), None)));
+    }
+    let mut stamp = remote_stamp(
+        dir,
+        if dir {
+            0
+        } else {
+            size.context("FTP 清单缺少文件大小")?
+        },
+        if dir {
+            modified.unwrap_or(SystemTime::UNIX_EPOCH)
+        } else {
+            modified.context("FTP 清单缺少修改时间")?
+        },
+    );
+    // RFC 3659 only promises stability over one control connection.
+    // Use it as a move candidate, never as proof of a completed operation.
+    if !dir {
+        stamp.file_id = id;
+    }
+    Ok(Some((name.into(), Some(stamp))))
+}
+
+pub(super) fn remote_stamp(dir: bool, size: u64, modified: SystemTime) -> Stamp {
+    Stamp {
+        dir,
+        size,
+        modified,
+        file_id: None,
+        hash: None,
+        link: None,
+        seconds_only: true,
+        document: None,
+        drive_revision: None,
+        foreign_link: false,
+        compared_content: false,
+    }
+}
+
+/// Keep the verified endpoint from the comparison. The display URI alone
+/// omits connection options such as TLS and must never be used to reconnect.
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    server: std::sync::Arc<Remote>,
+    rel: PathBuf,
+    stamp: Stamp,
+    copy_root: Option<std::sync::Arc<same_file::Handle>>,
+}
+impl Snapshot {
+    pub fn capture(pair: &PairState, row: &Row, side: usize) -> Option<Self> {
+        Some(Self {
+            server: pair.anchors[side].server.clone()?,
+            rel: row.path(side).to_owned(),
+            stamp: row.sides[side].clone()?,
+            copy_root: None,
+        })
+    }
+    #[cfg(test)]
+    pub fn download(&self, dir: &Path, p: &Progress) -> Result<PathBuf> {
+        self.clone().download_copy(dir, p)
+    }
+    pub fn download_copy(&mut self, dir: &Path, p: &Progress) -> Result<PathBuf> {
+        ensure!(
+            self.stamp.document.is_none(),
+            "Google 在线文档不能下载为普通文件，请使用同账号 Drive 云端复制"
+        );
+        ensure!(
+            !self.stamp.dir && self.stamp.link.is_none(),
+            "请用 Ctrl+T 复制远程目录，或选择文件打开"
+        );
+        self.server
+            .validate(&self.rel, Some(&self.stamp), false, p)?;
+        let dir = dir.canonicalize()?;
+        self.copy_root = Some(std::sync::Arc::new(same_file::Handle::from_path(&dir)?));
+        let path = dir.join(self.rel.file_name().context("缺少文件名")?);
+        let mut f = File::create_new(&path)?;
+        let digest = self
+            .server
+            .download(&self.rel, &mut f, self.stamp.size, p)?;
+        ensure!(
+            self.stamp.hash.is_none_or(|h| h == digest),
+            "远程文件内容已变化"
+        );
+        self.server
+            .validate(&self.rel, Some(&self.stamp), false, p)?;
+        self.stamp.hash = Some(digest);
+        Ok(path)
+    }
+}
+
+// A missing remote directory has no handle to lock. Lock its nearest
+// existing parent and recheck the missing boundary against a listing:
+// FTP status 550 alone can also indicate permission denied.
+pub(super) fn destination(
+    mut address: remote::Address,
+    p: &Progress,
+) -> Result<(Address, PathBuf)> {
+    let requested = std::mem::replace(&mut address.folder, "/".into());
+    let server = remote::Remote::new(address.clone());
+    let path = Path::new(requested.trim_start_matches('/'));
+    let mut parent = PathBuf::new();
+    for component in path.iter() {
+        p.check()?;
+        let next = parent.join(component);
+        if let Some(item) = server.stat(&next)? {
+            ensure!(item.dir, "目标的上级路径不是目录：{}", next.display());
+            parent = next;
+        } else {
+            let key = names::key(Path::new(component));
+            ensure!(
+                !server
+                    .list(&parent, p)?
+                    .iter()
+                    .any(|(name, _)| names::key(Path::new(name)) == key),
+                "远程目录不可访问或存在同名项目"
+            );
+            break;
+        }
+    }
+    address.folder = format!(
+        "/{}",
+        parent
+            .iter()
+            .map(|part| part.to_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    Ok((address, path.strip_prefix(parent)?.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_dates_do_not_change_account_or_expand_environment() {
+        use chrono::TimeZone;
+        let at = chrono::Local
+            .with_ymd_and_hms(2024, 12, 31, 23, 59, 59)
+            .unwrap();
+        for phrase in [
+            "ftp://user%40name@host/%Date%/%Time%/%HOME%|ssl",
+            "sftp://user@host/%Date%/%Time%/%HOME%|agent",
+            "gdrive:/user@example.com/%Date%/%Time%/%HOME%",
+        ] {
+            let raw = Address::parse(phrase).unwrap();
+            let address = Address::at(phrase, at).unwrap();
+            assert_eq!(address.folder, "/2024-12-31/235959/%HOME%");
+            assert_eq!(address.key(), raw.key());
+            assert_eq!(raw.folder, "/%Date%/%Time%/%HOME%");
+        }
+    }
+    #[test]
+    fn direct_links_require_compatible_target_representations() {
+        let sftp = "sftp://user@host/path";
+        let drive = "gdrive:user@example.org/path";
+        assert!(direct_links([sftp, sftp]));
+        assert!(direct_links([drive, drive]));
+        assert_eq!(direct_links([sftp, "/local"]), cfg!(unix));
+        assert_eq!(direct_links(["/local", sftp]), cfg!(unix));
+        assert!(!direct_links([drive, "/local"]));
+        assert!(!direct_links([drive, sftp]));
+        assert!(!direct_links(["/local", "ftp://host/path"]));
+    }
+
+    #[test]
+    fn ftp_address_and_listing_boundaries() {
+        let a = Address::parse("ftp://alice%40example.org@[::1]:2121/照片|ssl|timeout=42").unwrap();
+        assert_eq!(a.user, "alice@example.org");
+        let encoded = Address::parse("ftp://u%3a%2540%40name@host/").unwrap();
+        assert_eq!(encoded.user, "u:%40@name");
+        assert_eq!(encoded.account(), "u%3A%2540%40name@host:21");
+        assert_eq!(
+            a.phrase(),
+            "ftp://alice%40example.org@[::1]:2121/照片|ssl|timeout=42|pwprompt"
+        );
+        for invalid in [
+            "ftp://host/../tmp",
+            "ftp://host/foo\r\n",
+            "ftp://host|timeout=0",
+            "ftp://host|unknown",
+            "ftp://host/a\\b",
+            "ftp://host:0",
+            "ftp://x:y@host/",
+            "ftp://host|pass64=abc",
+        ] {
+            assert!(Address::parse(invalid).is_err(), "{invalid}");
+        }
+        for bad in [
+            "type=file;size=1; no-date",
+            "type=dir; ../alias",
+            "type=dir; ..",
+            "type=dir; /root",
+            "size=1; unknown",
+        ] {
+            assert!(parse_line(bad).is_err());
+        }
+        assert!(parse_line("type=pdir; ..").unwrap().is_none());
+    }
+
+    #[test]
+    fn folder_json_never_stores_ftp_password_options() {
+        let pair = crate::model::Pair {
+            left: "ftp://user:test-only@host/path|ssl|pass64=test-only".into(),
+            right: "ftp://other/folder@home|pass64=test-only".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&pair).unwrap();
+        assert!(!json.contains("test-only"));
+        let parsed:crate::model::Pair=serde_json::from_str(r#"{"left":"ftp://user:test-only@host/path|ssl","right":"ftp://other/folder@home|pass64=test-only"}"#).unwrap();
+        assert_eq!(parsed.left, "ftp://user@host/path|ssl");
+        assert_eq!(parsed.right, "ftp://other/folder@home");
+    }
+
+    #[test]
+    fn multi_account_json_matches_exact_key_only() {
+        let json = r#"{"sftp://alice@host1:22":"pw1","ftp://bob@host2:21|true":"pw2"}"#;
+        assert_eq!(
+            parse_multi_account_json(json, "sftp://alice@host1:22").as_deref(),
+            Some("pw1")
+        );
+        assert_eq!(
+            parse_multi_account_json(json, "ftp://bob@host2:21|true").as_deref(),
+            Some("pw2")
+        );
+        assert_eq!(
+            parse_multi_account_json(json, "ftp://bob@host2:21|false"),
+            None
+        );
+        assert_eq!(
+            parse_multi_account_json("not-json", "sftp://alice@host1:22"),
+            None
+        );
+    }
+
+    #[test]
+    fn mtp_address_parses_ffs_and_posix_variants() {
+        let a = Address::parse(r"mtp:\Pixel 8\Internal shared storage\DCIM\Camera").unwrap();
+        assert_eq!(a.protocol, Protocol::Mtp);
+        assert_eq!(a.host, "Pixel 8");
+        assert_eq!(a.user, "Internal shared storage");
+        assert_eq!(a.folder, "/DCIM/Camera");
+        assert!(a.anonymous());
+        assert!(!a.needs_password());
+        assert_eq!(
+            a.phrase(),
+            "mtp:/Pixel 8/Internal shared storage/DCIM/Camera"
+        );
+        let b = Address::parse(&a.phrase()).unwrap();
+        assert_eq!(b.host, a.host);
+        assert_eq!(b.user, a.user);
+        assert_eq!(b.folder, a.folder);
+        // Empty storage with non-root folder & non-default timeout must round-trip losslessly
+        let c = Address::parse("mtp:/Pixel 8//DCIM/Camera|timeout=30").unwrap();
+        assert_eq!(c.host, "Pixel 8");
+        assert_eq!(c.user, "");
+        assert_eq!(c.folder, "/DCIM/Camera");
+        assert_eq!(c.timeout, 30);
+        assert_eq!(c.phrase(), "mtp:/Pixel 8//DCIM/Camera|timeout=30");
+        let c2 = Address::parse(&c.phrase()).unwrap();
+        assert_eq!(c2.host, c.host);
+        assert_eq!(c2.user, c.user);
+        assert_eq!(c2.folder, c.folder);
+        assert_eq!(c2.timeout, c.timeout);
+        assert!(Address::parse("mtp:/Pixel 8/Storage/../escape").is_err());
+    }
+}

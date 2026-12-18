@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-freefilesync-gui">
+    <comment>FreeFileSync configuration</comment>
+    <comment xml:lang="zh_CN">FreeFileSync 界面任务</comment>
+    <sub-class-of type="application/xml"/>
+    <glob pattern="*.ffs_gui"/>
+  </mime-type>
+  <mime-type type="application/x-freefilesync-batch">
+    <comment>FreeFileSync batch configuration</comment>
+    <comment xml:lang="zh_CN">FreeFileSync 批处理任务</comment>
+    <sub-class-of type="application/xml"/>
+    <glob pattern="*.ffs_batch"/>
+  </mime-type>
+  <mime-type type="application/x-freefilesync-real">
+    <comment>RealTimeSync configuration</comment>
+    <comment xml:lang="zh_CN">RealTimeSync 监视任务</comment>
+    <sub-class-of type="application/xml"/>
+    <glob pattern="*.ffs_real"/>
+  </mime-type>
+</mime-info>

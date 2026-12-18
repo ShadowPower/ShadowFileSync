@@ -1,0 +1,395 @@
+//! Only a foreground desktop comparison or sync opts into questions. Workers serialize
+//! prompts and wait at normal cancellation points while the UI remains live.
+use super::*;
+use std::collections::HashSet;
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::Ordering::{Acquire, Release},
+    mpsc,
+};
+
+#[derive(Clone, Copy)]
+pub enum Decision {
+    Retry,
+    Skip,
+    SkipAll,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IssueKind {
+    Other,
+    CreateVersionFolder,
+}
+
+pub struct FileIssue {
+    pub pair: usize,
+    pub path: PathBuf,
+    pub action: &'static str,
+    pub kind: IssueKind,
+    pub scanning: bool,
+    pub retryable: bool,
+    pub reason: String,
+    response: mpsc::Sender<Decision>,
+}
+
+impl FileIssue {
+    pub fn answer(&self, decision: Decision) {
+        let _ = self.response.send(decision);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Decisions {
+    enabled: AtomicBool,
+    pub asking: AtomicBool,
+    pub failed: AtomicBool,
+    skip_all: AtomicBool,
+    has_skipped_dirs: AtomicBool,
+    has_external_file_errors: AtomicBool,
+    skipped_files: RwLock<HashMap<usize, HashSet<PathBuf>>>,
+    // A failed mkdir must never be recreated by implicit parent creation.
+    skipped_dirs: RwLock<HashMap<usize, HashSet<String>>>,
+    serial: Mutex<()>,
+    current: Mutex<Option<Arc<FileIssue>>>,
+}
+
+impl Progress {
+    pub(super) fn can_prompt(&self) -> bool {
+        self.decisions.enabled.load(Relaxed)
+    }
+
+    pub fn enable_questions(&self) {
+        self.decisions.enabled.store(true, Relaxed);
+    }
+
+    pub fn file_issue(&self) -> Option<Arc<FileIssue>> {
+        if !self.decisions.asking.load(Acquire) {
+            return None;
+        }
+        self.decisions.current.lock_ok().clone()
+    }
+
+    pub(super) fn reset_decisions(&self) {
+        self.decisions.failed.store(false, Release);
+        self.decisions.skip_all.store(false, Relaxed);
+        self.decisions.has_skipped_dirs.store(false, Release);
+        self.decisions
+            .has_external_file_errors
+            .store(false, Release);
+        self.decisions
+            .skipped_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.decisions
+            .skipped_dirs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn ask(
+        &self,
+        pair: usize,
+        path: &Path,
+        action: &'static str,
+        kind: IssueKind,
+        error: &anyhow::Error,
+        retryable: bool,
+    ) -> Result<Decision> {
+        struct AskingGuard<'a>(&'a Decisions);
+        impl Drop for AskingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.current.lock_ok().take();
+                self.0.asking.store(false, Release);
+            }
+        }
+        let d = &self.decisions;
+        let _guard = d.serial.lock_ok();
+        self.check()?;
+        if d.skip_all.load(Relaxed) {
+            return Ok(Decision::Skip);
+        }
+        let (response, receiver) = mpsc::channel();
+        let issue = FileIssue {
+            pair,
+            path: path.to_owned(),
+            action,
+            kind,
+            retryable,
+            scanning: matches!(self.phase(), Phase::Scanning | Phase::Rechecking),
+            reason: format!("{error:#}"),
+            response,
+        };
+        d.asking.store(true, Release);
+        let _asking = AskingGuard(d);
+        *d.current.lock_ok() = Some(Arc::new(issue));
+        let choice = loop {
+            if self.cancel.load(Relaxed) || self.lock_lost.load(Relaxed) {
+                break Decision::Cancel;
+            }
+            match receiver.recv_timeout(Duration::from_millis(80)) {
+                Ok(choice) => break choice,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(_) => break Decision::Cancel,
+            }
+        };
+        match choice {
+            Decision::SkipAll => d.skip_all.store(true, Relaxed),
+            Decision::Cancel if !self.lock_lost.load(Relaxed) => self.cancel.store(true, Relaxed),
+            _ => (),
+        }
+        drop(_asking);
+        self.check()?;
+        Ok(choice)
+    }
+}
+
+impl Row {
+    // Only the unpublished stage of a direct link is replayable. Directory
+    // creates are independent of siblings, but gate the entire subtree.
+    pub(super) fn independent_copy(&self) -> bool {
+        !self.follows_links()
+            && !self.action.deletes()
+            && !self.moves_only()
+            && !self.changes_name()
+    }
+}
+
+impl Progress {
+    pub(super) fn skipped_copy(&self, row: &Row) -> bool {
+        if !self.decisions.failed.load(Acquire) {
+            return false;
+        }
+        {
+            let files = self
+                .decisions
+                .skipped_files
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if files
+                .get(&row.pair)
+                .is_some_and(|set| set.contains(&row.rel))
+            {
+                return true;
+            }
+        }
+        if self.decisions.has_external_file_errors.load(Acquire)
+            && self
+                .file_errors
+                .lock_ok()
+                .contains_key(&(row.pair, row.rel.clone()))
+        {
+            return true;
+        }
+        if self.decisions.has_skipped_dirs.load(Acquire) {
+            let norm = names::key(&row.rel);
+            let dirs = self
+                .decisions
+                .skipped_dirs
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(set) = dirs.get(&row.pair) {
+                return set.contains("")
+                    || norm
+                        .match_indices(std::path::MAIN_SEPARATOR)
+                        .any(|(i, _)| set.contains(&norm[..i]));
+            }
+        }
+        false
+    }
+}
+
+impl Plan {
+    pub(super) fn retry_or_skip(
+        &self,
+        p: &Progress,
+        pair: usize,
+        path: &Path,
+        action: &'static str,
+        error: anyhow::Error,
+        retryable: bool,
+    ) -> Result<bool> {
+        self.retry_or_skip_kind(p, pair, path, action, IssueKind::Other, error, retryable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn retry_or_skip_kind(
+        &self,
+        p: &Progress,
+        pair: usize,
+        path: &Path,
+        action: &'static str,
+        kind: IssueKind,
+        error: anyhow::Error,
+        retryable: bool,
+    ) -> Result<bool> {
+        if p.cancel.load(Relaxed) || p.lock_lost.load(Relaxed) {
+            return Err(error);
+        }
+        if !self.job.continue_on_error {
+            if !p.can_prompt() {
+                return Err(error);
+            }
+            match p.ask(pair, path, action, kind, &error, retryable)? {
+                Decision::Cancel => return Err(error),
+                Decision::Retry if !retryable => return Err(error),
+                Decision::Retry => {
+                    p.retries.fetch_add(1, Relaxed);
+                    return Ok(true);
+                }
+                Decision::Skip | Decision::SkipAll => (),
+            }
+        }
+        p.file_errors
+            .lock_ok()
+            .insert((pair, path.to_owned()), format!("{error:#}"));
+        p.decisions
+            .skipped_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(pair)
+            .or_default()
+            .insert(path.to_owned());
+        if kind == IssueKind::CreateVersionFolder {
+            p.decisions.has_external_file_errors.store(true, Release);
+        }
+        p.decisions.failed.store(true, Release);
+        Ok(false)
+    }
+
+    // Never replay a publication. Each mkdir attempt checks both endpoints
+    // again, so a directory that appeared in the meantime is not adopted.
+    pub(super) fn file_step<T>(
+        &self,
+        row: &Row,
+        p: &Progress,
+        mut attempt: impl FnMut(bool) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if p.skipped_copy(row)
+            || (p.phase() == Phase::Transferring
+                && p.decisions.failed.load(Relaxed)
+                && !row.independent_copy())
+        {
+            return Ok(None);
+        }
+        let mut retry = false;
+        loop {
+            p.check()?;
+            let error = match attempt(retry) {
+                Ok(t) => return Ok(Some(t)),
+                Err(e) => e,
+            };
+            if !row.independent_copy() {
+                return Err(error);
+            }
+            if self.retry_or_skip(p, row.pair, &row.rel, row.label(row.action), error, true)? {
+                retry = true;
+                continue;
+            }
+            if row.is_dir() {
+                p.decisions
+                    .skipped_dirs
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(row.pair)
+                    .or_default()
+                    .insert(names::key(&row.rel));
+                p.decisions.has_skipped_dirs.store(true, Release);
+            }
+            return Ok(None);
+        }
+    }
+}
+
+pub(super) fn io_failure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some()
+        || error.downcast_ref::<ssh2::Error>().is_some()
+        || error.downcast_ref::<suppaftp::FtpError>().is_some()
+        || error
+            .downcast_ref::<retry::DrivePermissionDenied>()
+            .is_some()
+        || error.downcast_ref::<retry::RateLimited>().is_some()
+        || retry::drive_io_failure(error)
+}
+
+// Failed enumeration is never an empty directory. Discard the partially
+// built list on both sides, even if only one endpoint failed.
+impl Scanner<'_> {
+    pub(super) fn read_step<T>(
+        &self,
+        path: &Path,
+        action: &'static str,
+        mut read: impl FnMut() -> Result<T>,
+    ) -> Result<Option<T>> {
+        let p = self.progress;
+        let interactive = p.can_prompt();
+        if path.as_os_str().is_empty()
+            || self.subset.is_some()
+            || !(self.job.continue_on_error || interactive)
+        {
+            return read().map(Some);
+        }
+        loop {
+            let error = match retry::run(self.job, p, &mut read) {
+                Ok(result) => return Ok(Some(result)),
+                Err(e) => e,
+            };
+            p.check()?;
+            // Configuration, link traversal and integrity failures must
+            // still abort. Only read I/O errors can be independently skipped.
+            if !io_failure(&error) {
+                return Err(error);
+            }
+            if !self.job.continue_on_error {
+                match p.ask(self.pair, path, action, IssueKind::Other, &error, true)? {
+                    Decision::Retry => {
+                        p.retries.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    Decision::Cancel => return Err(error),
+                    _ => (),
+                }
+            }
+            self.excluded.lock_ok().push(Excluded {
+                pair: self.pair,
+                path: path.to_owned(),
+                can_include: false,
+                scan_error: true,
+                reason: crate::i18n::tf(
+                    "{0}失败：{1}",
+                    &[&crate::i18n::tr(action), &format_args!("{error:#}")],
+                ),
+            });
+            return Ok(None);
+        }
+    }
+}
+impl Plan {
+    pub fn scan_errors(&self) -> usize {
+        self.excluded.iter().filter(|item| item.scan_error).count()
+    }
+    pub(super) fn register_errors(&self, p: &Progress) {
+        let mut any = false;
+        let mut errors = p.file_errors.lock_ok();
+        let mut skipped = p
+            .decisions
+            .skipped_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for item in self.excluded.iter().filter(|item| item.scan_error) {
+            errors.insert((item.pair, item.path.clone()), item.reason.clone());
+            skipped
+                .entry(item.pair)
+                .or_default()
+                .insert(item.path.clone());
+            any = true;
+        }
+        drop(skipped);
+        drop(errors);
+        if any {
+            p.decisions.failed.store(true, Release);
+        }
+    }
+}

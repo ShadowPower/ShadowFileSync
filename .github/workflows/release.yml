@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux-x86_64
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            name: linux-aarch64
+            arch: aarch64
+          - os: windows-latest
+            name: windows-x64
+            arch: x64
+          - os: windows-11-arm
+            name: windows-arm64
+            arch: arm64
+          - os: macos-15-intel
+            name: macos-x86_64
+            arch: x86_64
+          - os: macos-latest
+            name: macos-arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build Linux AppImage
+        if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libssl-dev libdbus-1-dev desktop-file-utils shared-mime-info
+          bash scripts/package_appimage.sh
+
+      - name: Build macOS DMG
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          OPENSSL_DIR="$(brew --prefix openssl@3 2>/dev/null || true)"
+          if [[ -z "$OPENSSL_DIR" || ! -f "$OPENSSL_DIR/lib/libssl.a" ]]; then
+            brew install openssl@3
+            OPENSSL_DIR="$(brew --prefix openssl@3)"
+          fi
+          export OPENSSL_DIR
+          bash scripts/package_macos.sh
+
+      - name: Setup Python on Windows
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build Windows ZIP and installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $arch = '${{ matrix.arch }}'
+
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\$arch\rc.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$rc) {
+            $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          if ($rc) {
+            $env:PATH = "$($rc.DirectoryName);$env:PATH"
+          }
+
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          python scripts/package_windows.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          function Find-Iscc {
+            foreach ($candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $candidate) { return $candidate }
+            }
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+
+          $iscc = Find-Iscc
+          if (!$iscc) {
+            if (Get-Command choco -ErrorAction SilentlyContinue) {
+              choco install innosetup -y --no-progress
+            } else {
+              winget install --id JRSoftware.InnoSetup --exact --silent --accept-package-agreements --accept-source-agreements
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = Find-Iscc
+          }
+          if (!$iscc) { throw "Inno Setup 6 (ISCC.exe) not found" }
+
+          $version = ((& .\target\release\shadowfilesync.exe --version) -split ' ')[1]
+          & $iscc "/DAppVersion=$version" "/DAppArch=$arch" packaging\windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = Get-ChildItem "target/dist/*windows-$arch.exe" | Select-Object -First 1
+          if (!$exe) { throw "Installer not found for windows-$arch" }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path ($exe.FullName + ".sha256") -Value "$hash  $($exe.Name)" -Encoding Ascii
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: target/dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd dist
+          LC_ALL=C sort *.sha256 > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

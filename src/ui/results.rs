@@ -1,0 +1,2512 @@
+mod columns;
+mod exclusions;
+use super::*;
+use crate::engine::{EditMode, Row, Selection};
+use cpui::{Align, Shortcut};
+pub(super) use exclusions::Exclusions;
+
+const SEARCH_DEBOUNCE_ROWS: usize = 4_096;
+const SEARCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
+
+fn contains_ignore_case(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_ascii {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        let n_len = n.len();
+        if n_len > h.len() {
+            return false;
+        }
+        let first = n[0].to_ascii_lowercase();
+        let tail = &n[1..];
+        if first.is_ascii_lowercase() {
+            for i in 0..=h.len() - n_len {
+                if (h[i] | 0x20) == first && h[i + 1..i + n_len].eq_ignore_ascii_case(tail) {
+                    return true;
+                }
+            }
+        } else {
+            for i in 0..=h.len() - n_len {
+                if h[i] == first && h[i + 1..i + n_len].eq_ignore_ascii_case(tail) {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+struct ByteSize(u64);
+impl std::fmt::Display for ByteSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0;
+        let mut size = n as f64;
+        for unit in ["B", "KB", "MB", "GB", "TB"] {
+            if size < 1024. || unit == "TB" {
+                return if unit == "B" {
+                    write!(f, "{n} B")
+                } else {
+                    write!(f, "{size:.1} {unit}")
+                };
+            }
+            size /= 1024.;
+        }
+        unreachable!()
+    }
+}
+
+pub(super) struct ScopeConfirmation {
+    previous: engine::SelectionBackup,
+    hidden: usize,
+    pub visible_only: bool,
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    pub totals: Totals,
+    resizing: Option<columns::Resizing>,
+    column_edit: Option<columns::Edit>,
+    pub(super) differences: std::cell::OnceCell<Vec<String>>,
+    pub(super) external_dirs: std::cell::OnceCell<Vec<String>>,
+    pub(super) marked: std::collections::HashSet<usize>,
+    marked_sides: std::collections::HashMap<usize, usize>,
+    pub(super) builder: rules::Builder,
+    pub(super) editor: manual::Editor,
+    pub(super) external: external::Dialog,
+    pub(super) copy_to: copy_to::Dialog,
+    anchor: Option<usize>,
+    side: usize,
+    menu_side: usize,
+    jump: Option<usize>,
+    pub overview: overview::Overview,
+    pub dock: Option<overview::Overview>,
+    pub scope: Option<overview::Scope>,
+    query: String,
+    search_dirty_at: Option<Instant>,
+    category: usize,
+    category_mask: u8,
+    properties_row: Option<usize>,
+    pub actions: bool,
+    indices: Vec<usize>,
+    counts: [usize; 6],
+    selected: usize,
+    selectable: usize,
+    has_alt_left: Option<bool>,
+    sorted_as: Option<(usize, bool, PathFormat)>,
+    pub(super) prefs: ViewPrefs,
+    pub(super) scoped: Option<ScopeConfirmation>,
+}
+impl View {
+    pub fn clear_marked(&mut self) {
+        self.marked.clear();
+        self.marked_sides.clear();
+        self.anchor = None;
+    }
+
+    fn mark(&mut self, i: usize, shift: bool, command: bool) {
+        let id = self.indices[i];
+        if !command {
+            self.marked.clear();
+            self.marked_sides.clear();
+        }
+        if shift && let Some(start) = self.anchor {
+            let slice = &self.indices[i.min(start)..=i.max(start)];
+            self.marked.reserve(slice.len());
+            self.marked_sides.reserve(slice.len());
+            for &index in slice {
+                self.marked.insert(index);
+                self.marked_sides.insert(index, self.side);
+            }
+        } else {
+            if self.marked.insert(id) {
+                self.marked_sides.insert(id, self.side);
+            } else {
+                self.marked.remove(&id);
+                self.marked_sides.remove(&id);
+            }
+            self.anchor = Some(i);
+        }
+    }
+
+    fn next_match(&mut self, previous: bool) -> Option<usize> {
+        let n = self.indices.len();
+        if n == 0 {
+            return None;
+        }
+        let i = match (self.anchor, previous) {
+            (Some(i), true) => (i + n - 1) % n,
+            (Some(i), false) => (i + 1) % n,
+            (None, true) => n - 1,
+            (None, false) => 0,
+        };
+        self.mark(i, false, false);
+        Some(i)
+    }
+
+    fn external_apps(&mut self, ui: &mut Ui<'_>, plan: &Plan) {
+        let mut sources = crate::external::Sources::new();
+        let items = self
+            .indices
+            .iter()
+            .filter(|id| self.marked.contains(id))
+            .map(|&id| {
+                let row = &plan.rows[id];
+                let pair = &plan.pairs[row.pair];
+                let preferred = self.marked_sides.get(&id).copied().unwrap_or(self.side);
+                let first = if row.sides[preferred].is_some() {
+                    preferred
+                } else {
+                    1 - preferred
+                };
+                [first, 1 - first].map(|side| {
+                    if pair.empty_side == Some(side) {
+                        PathBuf::new()
+                    } else {
+                        let path = pair.roots[side].join(row.path(side));
+                        if let Some(source) = engine::remote::Snapshot::capture(pair, row, side) {
+                            sources.insert(path.clone(), source);
+                        }
+                        path
+                    }
+                })
+            })
+            .collect();
+        self.external.open(ui, items, sources);
+    }
+
+    fn edit_files(&mut self, ui: &mut Ui<'_>, plan: &Plan, mode: EditMode, confirm_delete: bool) {
+        let ids = self
+            .indices
+            .iter()
+            .filter(|id| self.marked.contains(id))
+            .copied()
+            .collect();
+        self.editor.open(
+            ui,
+            plan,
+            ids,
+            mode,
+            self.side,
+            &self.marked_sides,
+            confirm_delete,
+        );
+    }
+
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        plan: &mut Plan,
+        keys: bool,
+        confirm_delete: bool,
+    ) -> bool {
+        if keys && !self.marked.is_empty() && ui.action(Cmd::OpenWith) {
+            self.external_apps(ui, plan);
+        }
+        if keys && ui.action(Cmd::All) {
+            self.marked
+                .reserve(self.indices.len().saturating_sub(self.marked.len()));
+            self.marked.extend(&self.indices);
+        }
+        if self.marked.is_empty() {
+            return false;
+        }
+        let t = ui.theme();
+        let mut change = None;
+        let mut filter = None;
+        let browse = plan.job.browse_only();
+        let mut scoped = !browse && keys && ui.action(Cmd::Selected);
+        if keys {
+            if ui.action(Cmd::Rename) {
+                self.edit_files(ui, plan, EditMode::Rename, confirm_delete);
+            } else if ui.action(Cmd::Recycle) || ui.action(Cmd::Remove) {
+                self.edit_files(
+                    ui,
+                    plan,
+                    if ui.action(Cmd::Remove) {
+                        EditMode::Remove
+                    } else {
+                        EditMode::Recycle
+                    },
+                    confirm_delete,
+                );
+            }
+            for (key, dir) in [
+                (Cmd::Left, Direction::Left),
+                (Cmd::Right, Direction::Right),
+                (Cmd::Skip, Direction::Skip),
+                (Cmd::SkipAlt, Direction::Skip),
+            ] {
+                if !browse && ui.action(key) {
+                    change = Some(Some(dir));
+                }
+            }
+            if ui.action(Cmd::Exclude) {
+                filter = Some(if self.marked.iter().all(|&i| plan.rows[i].omitted) {
+                    Selection::Include
+                } else {
+                    Selection::Exclude
+                });
+            }
+            if ui.action(Cmd::Copy) {
+                let text = self
+                    .indices
+                    .iter()
+                    .filter(|i| self.marked.contains(i))
+                    .map(|&i| plan.rows[i].path_label())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                ui.copy_text(text);
+            }
+        }
+        line(ui);
+        ui.row()
+            .w_fill()
+            .px(11)
+            .h(42)
+            .bg(t.accent.alpha(0.055))
+            .gap(6)
+            .children(|ui| {
+                ui.text(tf("选中 {0} 行", &[&self.marked.len()]))
+                    .text_color(t.accent)
+                    .text_size(13)
+                    .font_medium();
+                if ui.button(tr("全选可见行")).small().ghost().clicked() {
+                    self.marked
+                        .reserve(self.indices.len().saturating_sub(self.marked.len()));
+                    self.marked.extend(&self.indices);
+                }
+                ui.spacer();
+                let tip = Cmd::Selected.hint(ui, "确认所选范围的勾选操作");
+                if !browse
+                    && ui
+                        .button(tr("同步所选"))
+                        .small()
+                        .outline()
+                        .icon(I::Sync)
+                        .tooltip(tip)
+                        .clicked()
+                {
+                    scoped = true;
+                }
+                let compact = ui.window_size().0 < 1100.;
+                let tip = Cmd::CopyTo.hint(ui, "复制到其他文件夹");
+                if ui
+                    .button(tr("复制到"))
+                    .icon(I::Copy)
+                    .small()
+                    .outline()
+                    .when(compact, |button| button.icon_only())
+                    .tooltip(tip)
+                    .clicked()
+                    || (keys && ui.action(Cmd::CopyTo))
+                {
+                    self.copy_to
+                        .open(ui, plan, &self.marked, &self.marked_sides, self.side);
+                }
+                let more = ui
+                    .button(tr("文件操作"))
+                    .small()
+                    .outline()
+                    .icon(I::Edit)
+                    .icon_only()
+                    .tooltip(tr("打开方式、重命名或删除"))
+                    .response();
+                ui.dropdown_menu(&more).children(|ui| {
+                    if ui
+                        .menu_item(Cmd::OpenWith.hint(ui, "打开方式"))
+                        .icon(I::ExternalLink)
+                        .clicked()
+                    {
+                        self.external_apps(ui, plan);
+                    }
+                    if let Some(mode) = edit_menu(ui) {
+                        self.edit_files(ui, plan, mode, confirm_delete);
+                    }
+                });
+                let menu = ui
+                    .button(tr("过滤"))
+                    .small()
+                    .icon(I::Filter)
+                    .icon_end(I::ChevronDown)
+                    .outline()
+                    .response();
+                ui.dropdown_menu(&menu).children(|ui| {
+                    for (mode, name) in [
+                        (Selection::Exclude, tr("临时排除所选项")),
+                        (Selection::Include, tr("恢复所选项")),
+                        (Selection::Only, tr("仅保留所选范围")),
+                        (Selection::Extension, tr("排除同组相同扩展名")),
+                    ] {
+                        if ui.menu_item(name).clicked() {
+                            filter = Some(mode);
+                        }
+                    }
+                    ui.menu_separator();
+                    if ui
+                        .menu_item(tr("添加到任务过滤规则"))
+                        .icon(I::Plus)
+                        .clicked()
+                    {
+                        self.builder.open(ui, plan, &self.marked);
+                    }
+                });
+                for (icon, label, tip, dir) in [
+                    (
+                        I::ArrowLeft,
+                        tr("向左"),
+                        tr("同步到左侧（若右侧无此文件将删除左侧）"),
+                        Some(Direction::Left),
+                    ),
+                    (
+                        I::Minus,
+                        tr("跳过"),
+                        tr("跳过所选项目"),
+                        Some(Direction::Skip),
+                    ),
+                    (
+                        I::ArrowRight,
+                        tr("向右"),
+                        tr("同步到右侧（若左侧无此文件将删除右侧）"),
+                        Some(Direction::Right),
+                    ),
+                    (I::Undo, tr("恢复建议"), tr("恢复默认同步建议"), None),
+                ] {
+                    if browse {
+                        break;
+                    }
+                    if ui
+                        .button(label)
+                        .icon(icon)
+                        .small()
+                        .outline()
+                        .when(compact, |button| button.icon_only())
+                        .tooltip(tip)
+                        .clicked()
+                    {
+                        change = Some(dir);
+                    }
+                }
+                if icon_btn(ui, I::Close, "取消选中  Esc").clicked()
+                    || (keys && ui.key_pressed(Key::Escape))
+                {
+                    self.clear_marked()
+                }
+            });
+        if scoped && !self.marked.is_empty() {
+            self.confirm_scope(ui, plan, false);
+            return false;
+        }
+        if let Some(mode) = filter {
+            self.apply_filter(plan, mode);
+            return false;
+        }
+        if let Some(dir) = change {
+            let mut deletes = 0;
+            for &id in &self.marked {
+                let r = &mut plan.rows[id];
+                if r.omitted
+                    || r.diff == Diff::Equal
+                    || (r.locked() && matches!(dir, Some(Direction::Left | Direction::Right)))
+                {
+                    continue;
+                }
+                let action = dir.map_or(r.suggested, |dir| r.directional(dir));
+                r.choose(action);
+                deletes += usize::from(action.deletes() && r.can_delete);
+            }
+            if deletes > 0 {
+                ui.toast(tf("已设为删除 {0} 项，同步前请留意", &[&deletes]));
+            }
+            self.clear_marked();
+            return true;
+        }
+        false
+    }
+
+    fn apply_filter(&mut self, plan: &mut Plan, mode: Selection) {
+        plan.filter_selection(&self.marked, mode);
+        let marked = std::mem::take(&mut self.marked);
+        let mut sides = std::mem::take(&mut self.marked_sides);
+        self.refresh(plan);
+        self.marked
+            .extend(self.indices.iter().filter(|i| marked.contains(i)));
+        sides.retain(|id, _| self.marked.contains(id));
+        self.marked_sides = sides;
+    }
+
+    fn confirm_scope(&mut self, ui: &mut Ui<'_>, plan: &mut Plan, visible_only: bool) {
+        if self.scoped.is_some() {
+            return;
+        }
+        let previous = if visible_only {
+            plan.restrict_visible(&self.indices)
+        } else {
+            plan.restrict_to(&self.marked)
+        };
+        let total = Totals::calculate(&plan.rows);
+        if total.count == 0 {
+            plan.restore_selection(previous);
+            ui.toast(tr("所选范围内没有可执行的同步操作"));
+        } else {
+            let visible = self
+                .indices
+                .iter()
+                .filter(|&&i| plan.rows[i].active())
+                .count();
+            self.external_dirs.take();
+            self.differences.take();
+            self.scoped = Some(ScopeConfirmation {
+                previous,
+                visible_only,
+                hidden: total.count - visible,
+            });
+            self.totals = total;
+            ui.open_dialog("confirm");
+        }
+    }
+
+    pub fn cancel_scoped(&mut self, plan: &mut Plan) {
+        if let Some(scope) = self.scoped.take() {
+            plan.restore_selection(scope.previous);
+            self.external_dirs.take();
+            self.differences.take();
+            self.totals = Totals::calculate(&plan.rows);
+        }
+    }
+
+    fn matches_category(&self, c: usize) -> bool {
+        if self.category_mask != 0 {
+            c < 8 && (self.category_mask & (1u8 << c)) != 0
+        } else {
+            self.category == 0 || self.category == c
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.actions = !self.actions;
+        self.category = 0;
+        self.category_mask = 0;
+    }
+    pub fn open_overview(&mut self, ui: &mut Ui<'_>, plan: &Plan) {
+        self.overview = self.build_tree(plan);
+        ui.open_dialog("overview");
+    }
+    pub fn build_tree(&self, plan: &Plan) -> overview::Overview {
+        let (query, query_ascii) = self.search_query();
+        let rows = plan.rows.iter().filter(|r| {
+            self.category_for(r, &query, query_ascii)
+                .is_some_and(|c| self.matches_category(c))
+        });
+        overview::Overview::new(rows, self.prefs.tree, self.scope.as_ref())
+    }
+
+    fn search_query(&self) -> (String, bool) {
+        let q = if self.prefs.case_sensitive {
+            self.query.trim().to_owned()
+        } else {
+            self.query.trim().to_lowercase()
+        };
+        let ascii = q.is_ascii();
+        (q, ascii)
+    }
+
+    fn category_for(&self, r: &Row, query: &str, query_ascii: bool) -> Option<usize> {
+        if !r.browse_only && self.prefs.hidden[self.prefs.category(self.actions, r)] {
+            return None;
+        }
+        if !query.is_empty() {
+            let matches_path = |path: &Path| {
+                let name = path.to_string_lossy();
+                if self.prefs.case_sensitive {
+                    name.contains(query)
+                } else {
+                    contains_ignore_case(&name, query, query_ascii)
+                }
+            };
+            let p0 = r.path(0);
+            let p1 = r.path(1);
+            if !matches_path(p0)
+                && (std::ptr::eq(p0.as_os_str(), p1.as_os_str()) || p0 == p1 || !matches_path(p1))
+            {
+                return None;
+            }
+        }
+        let category = if r.browse_only {
+            if r.omitted {
+                5
+            } else if r.locked() {
+                4
+            } else if (0..2).any(|i| {
+                r.follows_leaf(i)
+                    || r.sides[i]
+                        .as_ref()
+                        .is_some_and(|s| s.link_target().is_some())
+            }) {
+                3
+            } else if r.is_dir() {
+                2
+            } else {
+                1
+            }
+        } else if r.omitted && self.actions {
+            5
+        } else if self.actions {
+            match r.action {
+                Action::Conflict => 4,
+                _ if !r.active() => 5,
+                Action::ToRight => 1,
+                Action::ToLeft => 2,
+                _ => 3,
+            }
+        } else if r.action == Action::Conflict && !r.omitted {
+            4
+        } else {
+            match r.diff {
+                Diff::OnlyLeft => 1,
+                Diff::OnlyRight => 2,
+                Diff::Equal => 5,
+                _ => 3,
+            }
+        };
+        Some(category)
+    }
+
+    pub fn hidden_actions(&self) -> usize {
+        self.scoped.as_ref().map_or_else(
+            || self.totals.count.saturating_sub(self.selected),
+            |s| s.hidden,
+        )
+    }
+
+    fn sort_key(&self) -> (usize, bool, PathFormat) {
+        let side = usize::from(matches!(self.prefs.sort, 4..=6 | 8));
+        let path = if matches!(self.prefs.sort, 0 | 4) {
+            self.prefs.columns[side].path
+        } else {
+            PathFormat::Relative
+        };
+        (self.prefs.sort, self.prefs.desc, path)
+    }
+
+    pub fn refresh(&mut self, plan: &Plan) {
+        self.external_dirs.take();
+        self.differences.take();
+        self.totals = Totals::calculate(&plan.rows);
+        self.has_alt_left = None;
+        self.refilter(plan);
+    }
+
+    pub fn refilter(&mut self, plan: &Plan) {
+        self.dock = None;
+        self.search_dirty_at = None;
+        self.clear_marked();
+        self.indices.clear();
+        self.counts = [0; 6];
+        self.selected = 0;
+        self.selectable = 0;
+        let (query, query_ascii) = self.search_query();
+        let compute_alt = self.has_alt_left.is_none();
+        let mut has_alt_left = false;
+        for (i, r) in plan.rows.iter().enumerate() {
+            if compute_alt {
+                has_alt_left |= r.path(0) != r.rel;
+            }
+            if self.scope.as_ref().is_some_and(|scope| !scope.contains(r)) {
+                continue;
+            }
+            let Some(category) = self.category_for(r, &query, query_ascii) else {
+                continue;
+            };
+            self.counts[0] += 1;
+            self.counts[category] += 1;
+            let visible = if self.category_mask != 0 {
+                (self.category_mask & (1u8 << category)) != 0
+            } else {
+                self.category == 0 || self.category == category
+            };
+            if visible {
+                self.indices.push(i);
+                self.selected += r.active() as usize;
+                self.selectable += (!r.omitted && r.action.target().is_some()) as usize;
+            }
+        }
+        if compute_alt {
+            self.has_alt_left = Some(has_alt_left);
+        }
+        self.sorted_as = None;
+        self.sort_indices(plan, true);
+    }
+
+    pub fn resort(&mut self, plan: &Plan) {
+        self.anchor = None;
+        let key = self.sort_key();
+        if self.sorted_as == Some(key) {
+            return;
+        }
+        if self.sorted_as == Some((key.0, !key.1, key.2)) {
+            self.indices.reverse();
+            self.sorted_as = Some(key);
+            return;
+        }
+        self.sort_indices(plan, false);
+    }
+
+    fn sort_indices(&mut self, plan: &Plan, index_ordered: bool) {
+        let key = self.sort_key();
+        let has_alt_left = self
+            .has_alt_left
+            .unwrap_or_else(|| plan.rows.iter().any(|r| r.path(0) != r.rel));
+        if self.prefs.sort == 0
+            && self.prefs.columns[0].path == PathFormat::Relative
+            && !has_alt_left
+        {
+            if !index_ordered {
+                self.indices.sort_unstable();
+            }
+            if self.prefs.desc {
+                self.indices.reverse();
+            }
+            self.sorted_as = Some(key);
+            return;
+        }
+        self.indices.sort_unstable_by(|a, b| {
+            let (l, r) = (&plan.rows[*a], &plan.rows[*b]);
+            let side = usize::from(matches!(self.prefs.sort, 4..=6 | 8));
+            let m = |row: &Row| row.sides[side].as_ref().map(|s| s.modified);
+            let size = |row: &Row| row.sides[side].as_ref().map(|s| s.size);
+            let order = match self.prefs.sort {
+                1 | 5 => size(l).cmp(&size(r)),
+                2 | 6 => m(l).cmp(&m(r)),
+                3 => l.action.cmp(&r.action),
+                7 | 8 => l.path(side).extension().cmp(&r.path(side).extension()),
+                _ => match self.prefs.columns[side].path {
+                    PathFormat::Item => l.path(side).file_name().cmp(&r.path(side).file_name()),
+                    PathFormat::Full => {
+                        plan.pairs[l.pair].roots[side].cmp(&plan.pairs[r.pair].roots[side])
+                    }
+                    PathFormat::Relative => l.pair.cmp(&r.pair),
+                },
+            }
+            .then_with(|| l.path(side).cmp(r.path(side)))
+            .then_with(|| a.cmp(b));
+            if self.prefs.desc {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        self.sorted_as = Some(key);
+    }
+
+    fn update_row(
+        &mut self,
+        plan: &mut Plan,
+        pos: usize,
+        index: usize,
+        old_selected: bool,
+        old_action: Action,
+    ) {
+        if self.search_dirty_at.is_some() {
+            self.refresh(plan);
+            return;
+        }
+        let r = &mut plan.rows[index];
+        let new_selected = r.selected;
+        let new_action = r.action;
+        if old_selected == new_selected && old_action == new_action {
+            return;
+        }
+        self.external_dirs.take();
+        self.differences.take();
+        self.clear_marked();
+
+        let (query, query_ascii) = self.search_query();
+
+        let new_totals = Totals::calculate(std::slice::from_ref(&*r));
+        let new_active = r.active();
+        let new_selectable = !r.omitted && r.action.target().is_some();
+        let new_cat = self.category_for(&*r, &query, query_ascii);
+        let (new_write, new_changes) = overview::Overview::row_write_changes(&*r);
+
+        r.selected = old_selected;
+        r.action = old_action;
+        let old_totals = Totals::calculate(std::slice::from_ref(&*r));
+        let old_active = r.active();
+        let old_selectable = !r.omitted && r.action.target().is_some();
+        let old_cat = self.category_for(&*r, &query, query_ascii);
+        let (old_write, old_changes) = overview::Overview::row_write_changes(&*r);
+
+        r.selected = new_selected;
+        r.action = new_action;
+
+        self.totals.count = self.totals.count.saturating_sub(old_totals.count) + new_totals.count;
+        self.totals.bytes = self.totals.bytes.saturating_sub(old_totals.bytes) + new_totals.bytes;
+        self.totals.remove =
+            self.totals.remove.saturating_sub(old_totals.remove) + new_totals.remove;
+        self.totals.moved = self.totals.moved.saturating_sub(old_totals.moved) + new_totals.moved;
+        self.totals.replace =
+            self.totals.replace.saturating_sub(old_totals.replace) + new_totals.replace;
+        self.totals.right = self.totals.right.saturating_sub(old_totals.right) + new_totals.right;
+        self.totals.left = self.totals.left.saturating_sub(old_totals.left) + new_totals.left;
+        self.totals.conflicts =
+            self.totals.conflicts.saturating_sub(old_totals.conflicts) + new_totals.conflicts;
+        self.totals.omitted =
+            self.totals.omitted.saturating_sub(old_totals.omitted) + new_totals.omitted;
+
+        let Some(oc) = old_cat else {
+            self.refresh(plan);
+            return;
+        };
+        let stays_visible = new_cat.is_some_and(|nc| self.matches_category(nc));
+        match new_cat {
+            Some(nc) if nc != oc => {
+                self.counts[oc] = self.counts[oc].saturating_sub(1);
+                self.counts[nc] += 1;
+            }
+            None => {
+                self.counts[0] = self.counts[0].saturating_sub(1);
+                self.counts[oc] = self.counts[oc].saturating_sub(1);
+            }
+            _ => {}
+        }
+
+        if stays_visible {
+            self.selected =
+                self.selected.saturating_sub(usize::from(old_active)) + usize::from(new_active);
+            self.selectable = self.selectable.saturating_sub(usize::from(old_selectable))
+                + usize::from(new_selectable);
+            if self.dock.as_mut().is_some_and(|dock| {
+                !dock.update_row_write(
+                    &plan.rows[index],
+                    old_write,
+                    old_changes,
+                    new_write,
+                    new_changes,
+                )
+            }) {
+                self.dock = None;
+            }
+            if self.prefs.sort == 3 && old_action != new_action {
+                self.sorted_as = None;
+                self.resort(plan);
+            }
+        } else {
+            self.selected = self.selected.saturating_sub(usize::from(old_active));
+            self.selectable = self.selectable.saturating_sub(usize::from(old_selectable));
+            if self.indices.get(pos) == Some(&index) {
+                self.indices.remove(pos);
+            } else if let Some(p) = self.indices.iter().position(|&id| id == index) {
+                self.indices.remove(p);
+            }
+            self.dock = None;
+        }
+    }
+}
+
+impl Desktop {
+    pub(super) fn result_panel(&mut self, ui: &mut Ui<'_>, keys: bool, dock: f32) {
+        let t = ui.theme();
+        let available = ui.window_size().0 - dock - self.sidebar_width();
+        let compact = available < 935. || (available < 1080. && self.results.counts[0] >= 1000);
+        ui.column()
+            .fill()
+            .bg(t.background)
+            .overflow_hidden()
+            .children(|ui| {
+                if let Some(w) = &mut self.work
+                    && (!w.live || self.plan.is_none())
+                {
+                    w.meter.show(
+                        ui,
+                        &w.progress,
+                        self.results.totals,
+                        w.start,
+                        &self.status,
+                        w.syncing,
+                        &mut self.sync_post_action,
+                        &mut self.sync_auto_close,
+                    );
+                    return;
+                }
+                if self.plan.is_none() {
+                    self.folder_panes(ui);
+                    return;
+                }
+                let mut refresh = false;
+                let mut refilter = false;
+                let mut resort = false;
+                let browse = self.job().browse_only();
+                let mut searching = false;
+                let mut step = false;
+                ui.row()
+                    .w_fill()
+                    .px(7)
+                    .gap(if compact { 2 } else { 5 })
+                    .h(39)
+                    .children(|ui| {
+                        let v = &mut self.results;
+                        let toggle_tip = if browse {
+                            tr("显示设置、排除项和导出").into()
+                        } else {
+                            Cmd::Toggle.hint(ui, "切换差异与操作视图")
+                        };
+                        let toggle = ui
+                            .button(if browse {
+                                tr("浏览")
+                            } else if v.actions {
+                                tr("操作")
+                            } else {
+                                tr("差异")
+                            })
+                            .icon(if browse {
+                                I::FolderOpen
+                            } else if v.actions {
+                                I::List
+                            } else {
+                                I::SplitView
+                            })
+                            .icon_end(I::ChevronDown)
+                            .small()
+                            .ghost()
+                            .tooltip(toggle_tip)
+                            .response();
+                        ui.dropdown_menu(&toggle).children(|ui| {
+                            if !browse {
+                                for (i, name) in [tr("差异视图"), tr("操作视图")].iter().enumerate()
+                                {
+                                    if ui.menu_item(name).checked(v.actions == (i == 1)).clicked()
+                                        && v.actions != (i == 1)
+                                    {
+                                        v.toggle();
+                                        refilter = true;
+                                    }
+                                }
+                                ui.menu_separator();
+                            }
+                            if ui
+                                .menu_item(tr("结果显示与搜索设置"))
+                                .icon(I::Settings)
+                                .disabled(self.plan.is_none() || self.work.is_some())
+                                .clicked()
+                            {
+                                ui.open_dialog("view-options");
+                            }
+                            if let Some(plan) = &self.plan
+                                && ui
+                                    .menu_item(tf("已排除的项目（{0}）", &[&plan.excluded.len()]))
+                                    .icon(I::Filter)
+                                    .disabled(self.work.is_some())
+                                    .clicked()
+                            {
+                                self.exclusions = Default::default();
+                                self.exclusions.rebuild(plan);
+                                ui.open_dialog("excluded");
+                            }
+                            if ui
+                                .menu_item(tr("导出比较结果 CSV"))
+                                .icon(I::Download)
+                                .disabled(self.plan.is_none())
+                                .clicked()
+                            {
+                                ui.show_file_dialog(
+                                    "csv",
+                                    FileDialog::save_file()
+                                        .file_name("comparison.csv")
+                                        .filter("CSV", &["csv"]),
+                                );
+                            }
+                        });
+                        ui.row().w(1).h(17).bg(t.border);
+                        let labels = if browse {
+                            [
+                                tr("全部"),
+                                tr("文件"),
+                                tr("文件夹"),
+                                tr("链接"),
+                                tr("冲突"),
+                                tr("已排除"),
+                            ]
+                        } else if v.actions {
+                            [
+                                tr("全部"),
+                                tr("向右"),
+                                tr("向左"),
+                                tr("删除"),
+                                tr("冲突"),
+                                tr("跳过"),
+                            ]
+                        } else {
+                            [
+                                tr("全部"),
+                                tr("仅左侧"),
+                                tr("仅右侧"),
+                                tr("不同"),
+                                tr("冲突"),
+                                tr("相同"),
+                            ]
+                        };
+                        for (i, label) in labels.iter().enumerate() {
+                            let selected = if i == 0 {
+                                v.category_mask == 0 && v.category == 0
+                            } else if v.category_mask != 0 {
+                                (v.category_mask & (1u8 << i)) != 0
+                            } else {
+                                i == v.category
+                            };
+                            let c = if selected {
+                                t.accent
+                            } else if v.counts[i] == 0 {
+                                t.muted_foreground
+                            } else {
+                                t.foreground
+                            };
+                            let col = [
+                                t.accent,
+                                t.accent,
+                                green(t),
+                                orange(t),
+                                t.danger,
+                                t.muted_foreground,
+                            ][i];
+                            let (_, r) = ui
+                                .row()
+                                .px(if compact { 6 } else { 8 })
+                                .h(26)
+                                .gap(5)
+                                .rounded(4)
+                                .bg(if selected {
+                                    t.accent.alpha(0.11)
+                                } else {
+                                    t.background
+                                })
+                                .hover(|s| {
+                                    s.bg(t.accent.alpha(if selected { 0.15 } else { 0.065 }))
+                                })
+                                .active(|s| s.bg(t.accent.alpha(0.18)))
+                                .children_with_response(|ui| {
+                                    ui.text(label).text_size(13).font_medium().text_color(c);
+                                    if selected || !compact {
+                                        let ink = if selected {
+                                            t.accent
+                                        } else if v.counts[i] > 0 {
+                                            col
+                                        } else {
+                                            t.muted_foreground
+                                        };
+                                        ui.text(v.counts[i])
+                                            .text_size(12)
+                                            .font_medium()
+                                            .text_color(ink);
+                                    }
+                                });
+                            if r.hovered() {
+                                ui.set_cursor(cpui::CursorIcon::Pointer);
+                                ui.tooltip(
+                                    &r,
+                                    if i == 0 {
+                                        tf("显示全部 {0} 项", &[&v.counts[0]])
+                                    } else {
+                                        tf(
+                                            "{0} {1} 项 · 按住 Ctrl 或右键可多选",
+                                            &[&label, &v.counts[i]],
+                                        )
+                                    },
+                                );
+                            }
+                            let multi = r.secondary_clicked()
+                                || (r.clicked() && (ui.input().command || ui.input().shift));
+                            if i == 0 && r.clicked() && !selected {
+                                v.category = 0;
+                                v.category_mask = 0;
+                                refilter = true;
+                            } else if i > 0 && multi {
+                                if v.category_mask == 0 && v.category > 0 {
+                                    v.category_mask = 1u8 << v.category;
+                                }
+                                v.category_mask ^= 1u8 << i;
+                                v.category = 0;
+                                refilter = true;
+                            } else if i > 0 && r.clicked() {
+                                v.category_mask = 0;
+                                v.category = if selected { 0 } else { i };
+                                refilter = true;
+                            }
+                        }
+                        ui.spacer();
+                        let tip = Cmd::Tree.hint(ui, "目录概览");
+                        if let Some(plan) = &self.plan
+                            && self.work.is_none()
+                            && ui
+                                .button(tr("目录"))
+                                .small()
+                                .ghost()
+                                .icon(I::ListTree)
+                                .when(compact, |b| b.icon_only())
+                                .tooltip(tip)
+                                .clicked()
+                        {
+                            v.open_overview(ui, plan);
+                        }
+                        let find_next = keys && (ui.action(Cmd::Next) || ui.action(Cmd::Previous));
+                        let focus = keys
+                            && (ui.action(Cmd::Find) || (find_next && v.query.trim().is_empty()));
+                        let placeholder = if compact {
+                            tr("搜索文件").into()
+                        } else {
+                            Cmd::Find.button(ui, "搜索文件")
+                        };
+                        let search = ui
+                            .text_input(&mut v.query)
+                            .placeholder(placeholder)
+                            .icon(I::Search)
+                            .clearable()
+                            .w(if compact { 141 } else { 176 })
+                            .h(30)
+                            .response();
+                        if search.changed() {
+                            let large = self
+                                .plan
+                                .as_ref()
+                                .is_some_and(|p| p.rows.len() > SEARCH_DEBOUNCE_ROWS);
+                            if large && !v.query.trim().is_empty() {
+                                v.search_dirty_at = Some(Instant::now());
+                            } else {
+                                v.search_dirty_at = None;
+                                refilter = true;
+                            }
+                        }
+                        searching = search.focused() || focus;
+                        if focus {
+                            ui.focus(&search);
+                        }
+                        if !v.query.trim().is_empty()
+                            && (find_next || (keys && ui.key_pressed_on(&search, Key::Enter)))
+                        {
+                            if v.search_dirty_at.take().is_some() {
+                                refilter = true;
+                            }
+                            step = true;
+                            ui.clear_focus();
+                        }
+                        if searching && keys && ui.key_pressed(Key::Escape) {
+                            v.query.clear();
+                            v.search_dirty_at = None;
+                            ui.clear_focus();
+                            refilter = true;
+                        }
+                    });
+                line(ui);
+                let v = &mut self.results;
+                let filtered = !browse && v.prefs.filtered(v.actions);
+                let hidden = v.hidden_actions();
+                if v.scope.is_some() || filtered || hidden > 0 {
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .gap(6)
+                        .h(36)
+                        .bg(t.accent.alpha(0.055))
+                        .children(|ui| {
+                            let label = if let Some(scope) = &v.scope {
+                                ui.icon(I::FolderOpen).size(15).text_color(t.accent);
+                                scope.label()
+                            } else {
+                                ui.icon(I::Filter).size(15).text_color(t.accent);
+                                tf(
+                                    "显示 {0} / {1} 项",
+                                    &[&v.indices.len(), &self.plan.as_ref().unwrap().rows.len()],
+                                )
+                            };
+                            ui.text(&label)
+                                .w_fill()
+                                .truncate()
+                                .tooltip(&label)
+                                .text_size(13);
+                            if hidden > 0 {
+                                ui.text(tf("另有 {0} 项已勾选但被筛选隐藏", &[&hidden]))
+                                    .text_size(12)
+                                    .text_color(orange(t));
+                                if let Some(plan) = &mut self.plan
+                                    && ui
+                                        .button(tr("仅同步可见项"))
+                                        .small()
+                                        .outline()
+                                        .disabled(self.work.is_some() || v.selected == 0)
+                                        .tooltip(tr("仅同步当前列表里显示的勾选项目"))
+                                        .clicked()
+                                {
+                                    v.confirm_scope(ui, plan, true);
+                                }
+                            }
+                            if filtered && ui.button(tr("调整")).small().ghost().clicked() {
+                                ui.open_dialog("view-options");
+                            }
+                            if v.scope.is_some() {
+                                if let Some(plan) = &self.plan
+                                    && ui.button(tr("修改范围")).small().ghost().clicked()
+                                {
+                                    v.open_overview(ui, plan);
+                                }
+                                if ui
+                                    .button(tr("清除范围"))
+                                    .icon(I::Close)
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    v.scope = None;
+                                    refilter = true;
+                                }
+                            } else if ui
+                                .button(tr("清除筛选"))
+                                .icon(I::Close)
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                v.category = 0;
+                                v.category_mask = 0;
+                                v.query.clear();
+                                v.search_dirty_at = None;
+                                v.prefs.hidden.fill(false);
+                                refilter = true;
+                            }
+                        });
+                    line(ui);
+                }
+                if v.totals.omitted > 0
+                    && let Some(plan) = &mut self.plan
+                {
+                    ui.row()
+                        .w_fill()
+                        .px(14)
+                        .h(35)
+                        .gap(7)
+                        .bg(t.accent.alpha(0.055))
+                        .children(|ui| {
+                            ui.icon(I::Filter).size(14).text_color(t.accent);
+                            ui.text(tf("临时排除 {0} 项", &[&v.totals.omitted]))
+                                .text_size(13)
+                                .font_medium()
+                                .text_color(t.accent);
+                            ui.text(tr("重新比较后恢复")).muted().text_size(12);
+                            ui.spacer();
+                            if ui
+                                .button(if v.prefs.hidden[2] {
+                                    tr("显示排除项")
+                                } else {
+                                    tr("隐藏排除项")
+                                })
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                v.prefs.hidden[2] = !v.prefs.hidden[2];
+                                refilter = true;
+                            }
+                            if ui
+                                .button(tr("全部恢复"))
+                                .icon(I::Undo)
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                plan.filter_selection(&v.marked, Selection::Reset);
+                                refresh = true;
+                            }
+                        });
+                    line(ui);
+                }
+                let mut change_all = None;
+                let single = self.plan.as_ref().and_then(|plan| {
+                    let empty = plan.pairs.first()?.empty_side?;
+                    plan.pairs
+                        .iter()
+                        .all(|pair| pair.empty_side == Some(empty))
+                        .then_some(1 - empty)
+                });
+                let width = if single.is_some() {
+                    available - 84.
+                } else {
+                    (available - 122. - action_width() as f32) / 2.
+                };
+                v.resize_columns(ui, width);
+                let layout = TableLayout {
+                    single,
+                    icons: !v.prefs.hide_icons,
+                    columns: v.prefs.columns.map(|c| c.fit(width)),
+                    multiple: self.plan.as_ref().is_some_and(|p| p.pairs.len() > 1),
+                };
+                ui.row()
+                    .w_fill()
+                    .h(29)
+                    .bg(t.muted)
+                    .px(12)
+                    .gap(9)
+                    .children(|ui| {
+                        if single.is_some() {
+                            ui.icon(I::FolderOpen).size(16).text_color(t.accent);
+                            resort |= v.headers(ui, &layout);
+                            return;
+                        }
+                        let mut all = v.selectable != 0 && v.selected == v.selectable;
+                        let partial = !all && v.selected != 0;
+                        if ui
+                            .checkbox(&mut all, "")
+                            .aria_label(tr("选择当前视图中的所有操作"))
+                            .indeterminate(partial)
+                            .disabled(v.selectable == 0 || self.work.is_some())
+                            .tooltip(tr("选择当前视图中的所有操作"))
+                            .changed()
+                        {
+                            change_all = Some(all)
+                        }
+                        resort |= v.headers(ui, &layout);
+                    });
+                line(ui);
+                if let Some(at) = v.search_dirty_at {
+                    let elapsed = at.elapsed();
+                    if elapsed >= SEARCH_DEBOUNCE_DELAY {
+                        v.search_dirty_at = None;
+                        refilter = true;
+                    } else {
+                        ui.request_repaint_after(SEARCH_DEBOUNCE_DELAY - elapsed);
+                    }
+                }
+                if let Some(plan) = &mut self.plan {
+                    if let Some(on) = change_all {
+                        for &i in &v.indices {
+                            let r = &mut plan.rows[i];
+                            if !r.omitted {
+                                r.selected = on && r.action.target().is_some();
+                            }
+                        }
+                        refresh = true
+                    }
+                    if refresh {
+                        v.refresh(plan);
+                    } else if refilter {
+                        v.refilter(plan);
+                    } else if resort {
+                        v.resort(plan);
+                    }
+                    if v.indices.is_empty() {
+                        ui.column().fill().center().gap(9).children(|ui| {
+                            ui.icon(I::Inbox).size(34).text_color(t.muted_foreground);
+                            ui.text(if plan.rows.is_empty() {
+                                tr("没有可比较的项目")
+                            } else {
+                                tr("没有符合条件的文件")
+                            })
+                            .muted();
+                            if plan.rows.is_empty() && !plan.excluded.is_empty() {
+                                if ui
+                                    .button(tf("查看排除项（{0}）", &[&plan.excluded.len()]))
+                                    .icon(I::Filter)
+                                    .clicked()
+                                {
+                                    self.exclusions = Default::default();
+                                    self.exclusions.rebuild(plan);
+                                    ui.open_dialog("excluded");
+                                }
+                            } else if !plan.rows.is_empty()
+                                && ui.button(tr("清除筛选")).icon(I::Close).clicked()
+                            {
+                                v.category = 0;
+                                v.category_mask = 0;
+                                v.query.clear();
+                                v.search_dirty_at = None;
+                                v.prefs.hidden.fill(false);
+                                v.scope = None;
+                                v.refilter(plan);
+                            }
+                        });
+                    } else {
+                        let mut jump = if step {
+                            v.next_match(
+                                ui.action(Cmd::Previous)
+                                    || (!ui.action(Cmd::Next) && ui.input().shift),
+                            )
+                        } else {
+                            v.jump.take()
+                        };
+                        if keys
+                            && !searching
+                            && self.work.is_none()
+                            && !ui.input().command
+                            && !v.indices.is_empty()
+                        {
+                            let len = v.indices.len();
+                            let current = v.anchor.map(|pos| pos.min(len - 1));
+                            let navigate = |key| {
+                                ui.shortcut_pressed(Shortcut::new(key))
+                                    || ui.shortcut_pressed(Shortcut::new(key).shift())
+                            };
+                            let next_pos = if navigate(Key::Down) {
+                                Some(current.map_or(0, |i| (i + 1).min(len - 1)))
+                            } else if navigate(Key::Up) {
+                                Some(current.map_or(len - 1, |i| i.saturating_sub(1)))
+                            } else if navigate(Key::Home) {
+                                Some(0)
+                            } else if navigate(Key::End) {
+                                Some(len - 1)
+                            } else if navigate(Key::PageDown) {
+                                Some(current.map_or(0, |i| (i + 15).min(len - 1)))
+                            } else if navigate(Key::PageUp) {
+                                Some(current.map_or(0, |i| i.saturating_sub(15)))
+                            } else {
+                                None
+                            };
+                            if let Some(pos) = next_pos {
+                                v.mark(pos, ui.input().shift, false);
+                                jump = Some(pos);
+                            }
+                        }
+                        let mut changed = false;
+                        let mut single_change: Option<(usize, usize, bool, Action)> = None;
+                        let mut multi_change = false;
+                        let mut folder_selection = None;
+                        let mut filter = None;
+                        let mut double_clicked_row: Option<(usize, usize)> = None;
+                        let apps_snapshot = self.settings.external_apps.clone();
+                        let default_diff = self.settings.default_diff_app;
+                        if keys
+                            && !searching
+                            && ui.action(Cmd::Properties)
+                            && let Some(&id) = v.marked.iter().next()
+                        {
+                            v.properties_row = Some(id);
+                            ui.open_dialog("file-properties");
+                        }
+                        ui.column()
+                            .fill()
+                            .disabled(self.work.is_some())
+                            .children(|ui| {
+                                let list =
+                                    ui.list(v.indices.len())
+                                        .row_height(28)
+                                        .fill()
+                                        .show(|ui, i| {
+                                            let index = v.indices[i];
+                                            let r = &mut plan.rows[index];
+                                            let old_selected = r.selected;
+                                            let old_action = r.action;
+                                            let hit = show_row(
+                                                ui,
+                                                r,
+                                                &plan.pairs[r.pair].roots,
+                                                &layout,
+                                                i,
+                                                v.marked.contains(&index).then(|| {
+                                                    v.marked_sides
+                                                        .get(&index)
+                                                        .copied()
+                                                        .unwrap_or(v.side)
+                                                }),
+                                                &apps_snapshot,
+                                            );
+                                            if hit.changed {
+                                                changed = true;
+                                                if single_change.is_none() && !multi_change {
+                                                    single_change =
+                                                        Some((i, index, old_selected, old_action));
+                                                } else {
+                                                    multi_change = true;
+                                                }
+                                            }
+                                            if let Some(side) = hit.menu_side {
+                                                v.menu_side = side;
+                                            }
+                                            if let Some(mode) = hit.command {
+                                                filter = Some((index, mode));
+                                            }
+                                            if let Some(side) = hit.double_click {
+                                                double_clicked_row = Some((index, side));
+                                            } else if let Some(side) = hit.pick {
+                                                v.side = side;
+                                                v.mark(i, ui.input().shift, ui.input().command);
+                                            }
+                                            if r.is_dir() && old_selected != r.selected {
+                                                folder_selection =
+                                                    Some((r.pair, r.rel.clone(), r.selected));
+                                            }
+                                        });
+                                if let Some(i) = jump {
+                                    ui.scroll_to_row(&list, i);
+                                }
+                            });
+                        let had_folder = folder_selection.is_some();
+                        if let Some((pair, path, selected)) = folder_selection {
+                            let start = plan.rows.partition_point(|r| r.pair < pair);
+                            let end =
+                                start + plan.rows[start..].partition_point(|r| r.pair == pair);
+                            for r in &mut plan.rows[start..end] {
+                                if !r.omitted
+                                    && r.selected != selected
+                                    && r.action.target().is_some()
+                                {
+                                    let p0 = r.path(0);
+                                    let p1 = r.path(1);
+                                    if p0.starts_with(&path)
+                                        || (!std::ptr::eq(p0.as_os_str(), p1.as_os_str())
+                                            && p1.starts_with(&path))
+                                    {
+                                        r.selected = selected;
+                                    }
+                                }
+                            }
+                        }
+                        let had_filter = filter.is_some();
+                        if let Some((id, mode)) = filter {
+                            if !v.marked.contains(&id) {
+                                v.clear_marked();
+                                v.marked.insert(id);
+                            }
+                            match mode {
+                                RowCommand::External => {
+                                    v.side = v.menu_side;
+                                    v.marked_sides.insert(id, v.side);
+                                    v.external_apps(ui, plan);
+                                }
+                                RowCommand::Filter(mode) => v.apply_filter(plan, mode),
+                                RowCommand::Copy => v.copy_to.open(
+                                    ui,
+                                    plan,
+                                    &v.marked,
+                                    &v.marked_sides,
+                                    v.menu_side,
+                                ),
+                                RowCommand::Edit(mode) => {
+                                    v.side = v.menu_side;
+                                    v.edit_files(ui, plan, mode, self.settings.confirm.delete);
+                                }
+                                RowCommand::PermanentExclude => {
+                                    v.builder.open(ui, plan, &v.marked);
+                                }
+                                RowCommand::Properties => {
+                                    v.properties_row = Some(id);
+                                    ui.open_dialog("file-properties");
+                                }
+                                RowCommand::RunApp(app_idx) => {
+                                    if let Some((_, cmd)) = apps_snapshot.get(app_idx) {
+                                        let r = &plan.rows[id];
+                                        let roots = &plan.pairs[r.pair].roots;
+                                        let side = if r.sides[v.menu_side].is_some() {
+                                            v.menu_side
+                                        } else {
+                                            1 - v.menu_side
+                                        };
+                                        if !engine::remote::is_path(&roots[0])
+                                            && !engine::remote::is_path(&roots[1])
+                                        {
+                                            let p0 = roots[side].join(r.path(side));
+                                            let p1 = if r.sides[1 - side].is_some() {
+                                                roots[1 - side].join(r.path(1 - side))
+                                            } else {
+                                                PathBuf::new()
+                                            };
+                                            match crate::external::prepare(
+                                                Some(cmd.as_str()),
+                                                &[[p0, p1]],
+                                                Default::default(),
+                                                Arc::new(Progress::default()),
+                                            )
+                                            .and_then(|prep| prep.launch(&mut self.external_cache))
+                                            {
+                                                Ok(()) => (),
+                                                Err(e) => {
+                                                    ui.toast(tf(
+                                                        "启动失败：{0}",
+                                                        &[&format_args!("{:#}", e)],
+                                                    ))
+                                                    .danger();
+                                                }
+                                            }
+                                        } else {
+                                            v.side = side;
+                                            v.marked_sides.insert(id, side);
+                                            v.external_apps(ui, plan);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((id, clicked_side)) = double_clicked_row {
+                            let r = &plan.rows[id];
+                            let roots = &plan.pairs[r.pair].roots;
+                            let both_local_files = !r.is_dir()
+                                && r.sides[0].is_some()
+                                && r.sides[1].is_some()
+                                && !engine::remote::is_path(&roots[0])
+                                && !engine::remote::is_path(&roots[1]);
+                            if both_local_files
+                                && let Some(app_idx) = default_diff
+                                && let Some((_, cmd)) = apps_snapshot.get(app_idx)
+                            {
+                                let p0 = roots[0].join(r.path(0));
+                                let p1 = roots[1].join(r.path(1));
+                                if let Err(e) = crate::external::prepare(
+                                    Some(cmd.as_str()),
+                                    &[[p0, p1]],
+                                    Default::default(),
+                                    Arc::new(Progress::default()),
+                                )
+                                .and_then(|prep| prep.launch(&mut self.external_cache))
+                                {
+                                    ui.toast(tf(
+                                        "启动对比工具失败：{0}",
+                                        &[&format_args!("{:#}", e)],
+                                    ))
+                                    .danger();
+                                }
+                            } else {
+                                let side = if r.sides[clicked_side].is_some() {
+                                    clicked_side
+                                } else {
+                                    1 - clicked_side
+                                };
+                                if r.sides[side].is_some() {
+                                    if engine::remote::is_path(&roots[side]) {
+                                        v.clear_marked();
+                                        v.marked.insert(id);
+                                        v.side = side;
+                                        v.marked_sides.insert(id, side);
+                                        v.external_apps(ui, plan);
+                                    } else {
+                                        let target = roots[side].join(r.path(side));
+                                        if let Err(e) = crate::safety::open_detached_clean(&target)
+                                        {
+                                            ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            if !had_folder
+                                && !had_filter
+                                && !multi_change
+                                && let Some((pos, index, old_selected, old_action)) = single_change
+                            {
+                                v.update_row(plan, pos, index, old_selected, old_action);
+                            } else {
+                                v.refresh(plan);
+                            }
+                        }
+                    }
+                    if self.work.is_none()
+                        && v.toolbar(
+                            ui,
+                            plan,
+                            keys && !searching && !step,
+                            self.settings.confirm.delete,
+                        )
+                    {
+                        v.refresh(plan)
+                    }
+                    if let Some(prop_id) = v.properties_row
+                        && let Some(r) = plan.rows.get(prop_id)
+                    {
+                        let roots = &plan.pairs[r.pair].roots;
+                        ui.dialog("file-properties")
+                            .title(tr("文件属性"))
+                            .children(|ui| {
+                                let t = ui.theme();
+                                ui.text(r.rel.display().to_string())
+                                    .font_semibold()
+                                    .w_fill()
+                                    .truncate();
+                                let diff_text = match r.diff {
+                                    Diff::Equal => tr("相同"),
+                                    Diff::OnlyLeft => tr("仅左侧"),
+                                    Diff::OnlyRight => tr("仅右侧"),
+                                    Diff::NewLeft => tr("左侧较新"),
+                                    Diff::NewRight => tr("右侧较新"),
+                                    Diff::Different => tr("内容不同"),
+                                    Diff::Moved => tr("移动"),
+                                    Diff::Rename => tr("更名"),
+                                    Diff::Type => tr("类型冲突"),
+                                    Diff::Ambiguous => tr("名称歧义"),
+                                };
+                                ui.text(tf(
+                                    "差异状态：{0}    当前操作：{1}",
+                                    &[&diff_text, &tr(r.label(r.action))],
+                                ))
+                                .muted()
+                                .text_size(13);
+                                line(ui);
+                                for (side, title) in [(0, tr("左侧")), (1, tr("右侧"))] {
+                                    ui.column()
+                                        .w_fill()
+                                        .p(10)
+                                        .gap(4)
+                                        .rounded(4)
+                                        .bg(t.muted)
+                                        .children(|ui| {
+                                            ui.text(tr(title)).font_semibold().text_size(13);
+                                            if let Some(m) = &r.sides[side] {
+                                                let full = roots[side].join(r.path(side));
+                                                let full_str = full.display().to_string();
+                                                ui.text(&full_str)
+                                                    .text_size(12)
+                                                    .w_fill()
+                                                    .truncate()
+                                                    .tooltip(&full_str);
+                                                let kind = if let Some(target) = m.link_target() {
+                                                    tf("符号链接 → {0}", &[&target])
+                                                } else if m.dir {
+                                                    tr("文件夹").into()
+                                                } else {
+                                                    tf(
+                                                        "文件（{0} · {1} 字节）",
+                                                        &[&ByteSize(m.size), &m.size],
+                                                    )
+                                                };
+                                                ui.text(kind).text_size(12).muted();
+                                                let modified = m
+                                                    .local_time()
+                                                    .map(|t| {
+                                                        t.format("%Y-%m-%d %H:%M:%S").to_string()
+                                                    })
+                                                    .unwrap_or_else(|| tr("时间超出范围").into());
+                                                ui.text(tf("修改时间：{0}", &[&modified]))
+                                                    .text_size(12)
+                                                    .muted();
+                                            } else {
+                                                ui.text(tr("此侧不存在")).muted().text_size(12);
+                                            }
+                                        });
+                                }
+                                ui.row().w_fill().justify_end().children(|ui| {
+                                    if ui.button(tr("关闭")).primary().clicked() {
+                                        ui.close_dialog("file-properties");
+                                    }
+                                });
+                            });
+                    }
+                }
+            });
+        if let Some(edit) = self.results.column_edit.take()
+            && self.work.is_none()
+            && let Some(plan) = &mut self.plan
+        {
+            let scale = self.scale;
+            let mut columns = plan.job.columns_at(scale);
+            edit.apply(self.results.prefs.columns, &mut columns);
+            plan.job.save_columns(scale, columns);
+            self.edit().save_columns(scale, columns);
+            self.changed();
+        }
+    }
+
+    fn folder_panes(&self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pair = &self.job().pairs[self.pair];
+        let filled = [&pair.left, &pair.right].map(|path| !path.trim().is_empty());
+        let hovering = ui.files_hovering();
+        let right = self.drop_right(ui);
+        ui.row().fill().children(|ui| {
+            for (side, ready) in filled.into_iter().enumerate() {
+                let left = side == 0;
+                if !left {
+                    ui.column().w(1).h_fill().bg(t.border);
+                }
+                let color = if left { t.accent } else { green(t) };
+                let target = hovering && left != right;
+                let label = tr(if left {
+                    "选择左侧文件夹"
+                } else {
+                    "选择右侧文件夹"
+                });
+                ui.column()
+                    .fill()
+                    .center()
+                    .gap(9)
+                    .bg(color.alpha(if target { 0.08 } else { 0. }))
+                    .children(|ui| {
+                        ui.icon(if ready { I::Check } else { I::FolderOpen })
+                            .size(30)
+                            .text_color(color);
+                        if target {
+                            ui.text(tr("松开以填入路径")).text_color(color);
+                        } else if !ready && ui.button(label).outline().clicked() {
+                            ui.show_file_dialog(
+                                if left { "left" } else { "right" },
+                                FileDialog::open_folder().title(label),
+                            );
+                        }
+                    });
+            }
+        });
+    }
+}
+
+fn action_width() -> u16 {
+    match crate::i18n::current() {
+        crate::i18n::Resolved::En => 96,
+        crate::i18n::Resolved::Ja => 86,
+        _ => 72,
+    }
+}
+
+fn action_label(r: &Row) -> &'static str {
+    if r.omitted {
+        tr("排除")
+    } else if r.diff == Diff::Equal {
+        tr("相同")
+    } else if r.action == Action::Conflict {
+        tr("冲突")
+    } else if r.browse_only {
+        tr("浏览")
+    } else if !r.active() {
+        tr("跳过")
+    } else if r.moves_only() {
+        if r.diff == Diff::Rename {
+            tr("更名")
+        } else {
+            tr("移动")
+        }
+    } else if r.action.deletes() {
+        if r.action == Action::DeleteLeft {
+            tr("删左")
+        } else {
+            tr("删右")
+        }
+    } else if r
+        .action
+        .target()
+        .is_some_and(|side| r.sides[side].is_some())
+    {
+        tr("更新")
+    } else {
+        tr("新建")
+    }
+}
+
+fn action_look(a: Action, t: Theme) -> (I, Color) {
+    match a {
+        Action::ToRight => (I::ArrowRight, t.accent),
+        Action::ToLeft => (I::ArrowLeft, green(t)),
+        Action::DeleteLeft | Action::DeleteRight => (I::Trash, t.danger),
+        Action::Conflict => (I::Alert, orange(t)),
+        Action::Skip => (I::Minus, t.muted_foreground),
+    }
+}
+
+enum RowCommand {
+    External,
+    RunApp(usize),
+    Filter(Selection),
+    PermanentExclude,
+    Properties,
+    Edit(EditMode),
+    Copy,
+}
+
+fn edit_menu(ui: &mut Ui<'_>) -> Option<EditMode> {
+    if ui
+        .menu_item(Cmd::Rename.hint(ui, "重命名"))
+        .icon(I::Edit)
+        .clicked()
+    {
+        return Some(EditMode::Rename);
+    }
+    if ui
+        .menu_item(Cmd::Recycle.hint(ui, "删除"))
+        .icon(I::Trash)
+        .danger()
+        .clicked()
+    {
+        return Some(EditMode::Recycle);
+    }
+    None
+}
+
+struct RowHit {
+    changed: bool,
+    pick: Option<usize>,
+    double_click: Option<usize>,
+    menu_side: Option<usize>,
+    command: Option<RowCommand>,
+}
+
+struct TableLayout {
+    single: Option<usize>,
+    multiple: bool,
+    icons: bool,
+    columns: [FileColumns; 2],
+}
+
+fn show_row(
+    ui: &mut Ui<'_>,
+    r: &mut Row,
+    roots: &[PathBuf; 2],
+    layout: &TableLayout,
+    i: usize,
+    chosen: Option<usize>,
+    external_apps: &[(String, String)],
+) -> RowHit {
+    let marked = chosen.is_some();
+    let source = chosen.map(|side| {
+        if r.sides[side].is_some() {
+            side
+        } else {
+            1 - side
+        }
+    });
+    let mut divider = None;
+    let mut filter = None;
+    let t = ui.theme();
+    let mut changed = false;
+    let (_, response) = ui
+        .row()
+        .fill()
+        .px(12)
+        .gap(9)
+        .bg(if marked {
+            t.accent.alpha(0.135)
+        } else if i.is_multiple_of(2) {
+            t.background
+        } else {
+            t.muted.alpha(0.58)
+        })
+        .hover(|s| s.bg(t.accent.alpha(if marked { 0.18 } else { 0.07 })))
+        .children_with_response(|ui| {
+            if let Some(side) = layout.single {
+                let (icon, color, label) = if r.omitted {
+                    (I::Filter, t.muted_foreground, tr("本次已排除"))
+                } else if r.locked() {
+                    (I::Alert, orange(t), tr("名称冲突"))
+                } else if marked {
+                    (I::Check, t.accent, tr("已选中"))
+                } else {
+                    (I::Minus, t.border_strong, tr("单击选中"))
+                };
+                ui.icon(icon).size(16).text_color(color).tooltip(label);
+                file_cell(ui, r, &roots[side], side, layout, source == Some(side));
+                return;
+            }
+            let mut active = r.active();
+            if ui
+                .checkbox(&mut active, "")
+                .aria_label(tr("勾选同步此项"))
+                .disabled(r.omitted || r.action.target().is_none())
+                .changed()
+            {
+                r.selected = active;
+                changed = true;
+            }
+            file_cell(ui, r, &roots[0], 0, layout, source == Some(0));
+            let (icon, c) = if r.omitted {
+                (I::Filter, t.muted_foreground)
+            } else if r.diff == Diff::Equal {
+                (I::Check, t.muted_foreground)
+            } else if r.browse_only && !r.locked() {
+                (I::FolderOpen, t.muted_foreground)
+            } else if !r.selected && r.action != Action::Conflict {
+                action_look(Action::Skip, t)
+            } else {
+                action_look(r.action, t)
+            };
+            let (_, trigger) = ui
+                .row()
+                .w(action_width() as f32)
+                .h(22)
+                .px(4)
+                .rounded(3)
+                .bg(c.alpha(if r.diff == Diff::Equal { 0. } else { 0.095 }))
+                .hover(|s| s.bg(c.alpha(if r.diff == Diff::Equal { 0. } else { 0.18 })))
+                .children_with_response(|ui| {
+                    // Equal gutters keep text centered even for rows without a menu.
+                    ui.icon(icon).size(15).text_color(c);
+                    ui.row().w_fill().center().children(|ui| {
+                        ui.text(action_label(r)).text_size(12).text_color(c);
+                    });
+                    ui.row().w(15).center().children(|ui| {
+                        if r.diff != Diff::Equal && !r.omitted && !r.browse_only {
+                            ui.icon(I::ChevronDown).size(11).text_color(c);
+                        }
+                    });
+                });
+            divider = Some(trigger.rect());
+            if r.omitted {
+                if trigger.hovered() {
+                    ui.tooltip(&trigger, tr("已临时排除，点击恢复"));
+                }
+                if trigger.clicked() {
+                    filter = Some(RowCommand::Filter(Selection::Include));
+                }
+            } else if r.browse_only {
+                if trigger.hovered() {
+                    ui.tooltip(&trigger, tr("单侧浏览模式"));
+                }
+            } else if r.diff != Diff::Equal {
+                if trigger.hovered() {
+                    ui.tooltip(
+                        &trigger,
+                        if r.diff == Diff::Type {
+                            tr("文件、目录或链接类型冲突")
+                        } else {
+                            tr(r.label(r.action))
+                        },
+                    );
+                }
+                ui.dropdown_menu(&trigger)
+                    .children(|ui| changed |= row_menu(ui, r));
+            } else if trigger.hovered() {
+                ui.tooltip(&trigger, tr("相同"));
+            }
+            file_cell(ui, r, &roots[1], 1, layout, source == Some(1));
+        });
+    ui.context_menu(&response).children(|ui| {
+        if r.diff != Diff::Equal && !r.omitted && !r.browse_only {
+            changed |= row_menu(ui, r);
+            ui.menu_separator()
+        }
+        if ui
+            .menu_item(if r.omitted {
+                Cmd::Exclude.hint(ui, "恢复临时排除项")
+            } else {
+                Cmd::Exclude.hint(ui, "临时排除")
+            })
+            .icon(I::Filter)
+            .clicked()
+        {
+            filter = Some(RowCommand::Filter(if r.omitted {
+                Selection::Include
+            } else {
+                Selection::Exclude
+            }));
+        }
+        if !r.is_dir()
+            && let Some(ext) = r.rel.extension()
+            && ui
+                .menu_item(tf("本次排除同组 *.{0}", &[&ext.to_string_lossy()]))
+                .clicked()
+        {
+            filter = Some(RowCommand::Filter(Selection::Extension));
+        }
+        if ui
+            .menu_item(tr("永久排除到任务规则…"))
+            .icon(I::Plus)
+            .clicked()
+        {
+            filter = Some(RowCommand::PermanentExclude);
+        }
+        ui.menu_separator();
+        if !r.omitted && r.diff != Diff::Ambiguous {
+            if ui
+                .menu_item(Cmd::CopyTo.hint(ui, "复制到"))
+                .icon(I::Copy)
+                .clicked()
+            {
+                filter = Some(RowCommand::Copy);
+            }
+            if let Some(mode) = edit_menu(ui) {
+                filter = Some(RowCommand::Edit(mode));
+            }
+            ui.menu_separator();
+        }
+        for (side, (label, root)) in [
+            (tr("打开左侧文件"), &roots[0]),
+            (tr("打开右侧文件"), &roots[1]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(m) = &r.sides[side]
+                && !m.dir
+                && !engine::remote::is_path(root)
+                && ui.menu_item(*label).icon(I::FileOpen).clicked()
+            {
+                let path = Path::new(root).join(r.path(side));
+                if let Err(e) = crate::safety::open_detached_clean(&path) {
+                    ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                }
+            }
+        }
+        for (idx, (name, _)) in external_apps.iter().take(6).enumerate() {
+            if ui
+                .menu_item(tf("用 {0} 打开", &[&name]))
+                .icon(I::ExternalLink)
+                .clicked()
+            {
+                filter = Some(RowCommand::RunApp(idx));
+            }
+        }
+        if ui
+            .menu_item(Cmd::OpenWith.hint(ui, "打开方式"))
+            .icon(I::ExternalLink)
+            .clicked()
+        {
+            filter = Some(RowCommand::External);
+        }
+        for (side, (label, root)) in [
+            (tr("打开左侧所在目录"), &roots[0]),
+            (tr("打开右侧所在目录"), &roots[1]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if let Some(m) = &r.sides[side]
+                && !engine::remote::is_path(root)
+                && ui.menu_item(*label).icon(I::FolderOpen).clicked()
+            {
+                let path = Path::new(root).join(r.path(side));
+                let folder = if m.dir {
+                    path.as_path()
+                } else {
+                    path.parent().unwrap_or(path.as_path())
+                };
+                if let Err(e) = crate::safety::open_detached_clean(folder) {
+                    ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                }
+            }
+        }
+        ui.menu_separator();
+        if ui
+            .menu_item(Cmd::Copy.hint(ui, "复制相对路径"))
+            .icon(I::Copy)
+            .clicked()
+        {
+            ui.copy_text(r.rel.display())
+        }
+        for (side, (label, root)) in [
+            (tr("复制左侧完整路径"), &roots[0]),
+            (tr("复制右侧完整路径"), &roots[1]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if r.sides[side].is_some() && ui.menu_item(*label).icon(I::Copy).clicked() {
+                ui.copy_text(Path::new(root).join(r.path(side)).display())
+            }
+        }
+        if ui
+            .menu_item(Cmd::Properties.hint(ui, "文件属性"))
+            .icon(I::Info)
+            .clicked()
+        {
+            filter = Some(RowCommand::Properties);
+        }
+    });
+    // Record the side when the menu opens. The cursor may cross the
+    // divider later when the user picks a command from the popup.
+    let side = layout.single.unwrap_or_else(|| {
+        usize::from(
+            ui.pointer()
+                .zip(divider)
+                .is_some_and(|((x, _), rect)| x > rect.x + rect.w / 2.),
+        )
+    });
+    RowHit {
+        changed,
+        pick: (response.clicked() && !changed && filter.is_none()).then_some(side),
+        double_click: (response.double_clicked() && !changed && filter.is_none()).then_some(side),
+        menu_side: response.secondary_clicked().then_some(side),
+        command: filter,
+    }
+}
+
+fn row_menu(ui: &mut Ui<'_>, r: &mut Row) -> bool {
+    let mut changed = false;
+    if !r.locked() {
+        for dir in [Direction::Right, Direction::Left] {
+            let a = r.directional(dir);
+            if a.deletes() && !r.can_delete {
+                continue;
+            }
+            let icon = action_look(a, ui.theme()).0;
+            if ui
+                .menu_item(tr(r.label(a)))
+                .icon(icon)
+                .checked(a == r.action)
+                .when(a.deletes(), |m| m.danger())
+                .clicked()
+            {
+                r.choose(a);
+                changed = true
+            }
+        }
+    }
+    if ui.menu_item(tr("跳过")).icon(I::Minus).clicked() {
+        r.choose(Action::Skip);
+        changed = true
+    }
+    if ui.menu_item(tr("恢复建议操作")).icon(I::Undo).clicked() {
+        r.choose(r.suggested);
+        changed = true
+    }
+    changed
+}
+
+fn show_file_tooltip(
+    ui: &mut Ui<'_>,
+    resp: &Response,
+    row: &Row,
+    m: &engine::Stamp,
+    side: usize,
+    full: &Path,
+) {
+    if let Some(target) = row.followed_path(side) {
+        ui.tooltip(
+            resp,
+            format_args!("{} → {}", full.display(), target.display()),
+        );
+    } else if let Some(label) = m.document_label() {
+        ui.tooltip(
+            resp,
+            format_args!("Google {} · {}", tr(label), full.display()),
+        );
+    } else if let Some(target) = m.link_target() {
+        ui.tooltip(resp, format_args!("{} → {target}", full.display()));
+    } else {
+        ui.tooltip(resp, full.display());
+    }
+}
+
+fn file_cell(
+    ui: &mut Ui<'_>,
+    row: &Row,
+    root: &Path,
+    side: usize,
+    layout: &TableLayout,
+    chosen: bool,
+) {
+    let t = ui.theme();
+    let col = layout.columns[side];
+    ui.row().w_fill().gap(9).children(|ui| {
+        let Some(m) = &row.sides[side] else {
+            ui.spacer();
+            return;
+        };
+        let relative = row.path(side);
+        let extension = if (!chosen && layout.icons) || col.extension {
+            if m.dir || m.document_label().is_some() {
+                ""
+            } else {
+                relative
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+            }
+        } else {
+            ""
+        };
+        for field in col.visible() {
+            match field {
+                FileField::Name => {
+                    ui.row().w_fill().gap(7).children(|ui| {
+                        if chosen {
+                            ui.icon(I::Check)
+                                .size(15)
+                                .text_color(t.accent)
+                                .tooltip(tr("所选来源"));
+                        } else if layout.icons {
+                            let (icon, color) =
+                                if m.link_target().is_some() || row.follows_leaf(side) {
+                                    (I::ExternalLink, t.accent)
+                                } else if m.dir {
+                                    (I::Folder, orange(t))
+                                } else {
+                                    match extension {
+                                        "svg" | "jpg" | "png" | "webp" => {
+                                            (I::FileImage, Color::hex(0x9576ed))
+                                        }
+                                        "rs" | "ts" | "toml" | "css" | "json" => {
+                                            (I::FileCode, green(t))
+                                        }
+                                        "csv" | "xlsx" => (I::FileData, green(t)),
+                                        _ => (I::FileText, t.accent),
+                                    }
+                                };
+                            ui.icon(icon).size(15).text_color(color);
+                        }
+                        let color = if chosen {
+                            t.accent
+                        } else if row.diff == Diff::Equal || row.omitted {
+                            t.muted_foreground
+                        } else {
+                            t.foreground
+                        };
+                        if col.path == PathFormat::Full {
+                            let full = root.join(relative);
+                            let resp = ui
+                                .text(full.display())
+                                .text_color(color)
+                                .text_size(13)
+                                .w_fill()
+                                .truncate()
+                                .response();
+                            if resp.hovered() {
+                                show_file_tooltip(ui, &resp, row, m, side, &full);
+                            }
+                        } else {
+                            let base = match col.path {
+                                PathFormat::Item => {
+                                    relative.file_name().unwrap_or_default().to_string_lossy()
+                                }
+                                PathFormat::Relative => relative.to_string_lossy(),
+                                PathFormat::Full => unreachable!(),
+                            };
+                            let resp = if layout.multiple {
+                                ui.text(format_args!("[{}] {base}", row.pair + 1))
+                                    .text_color(color)
+                                    .text_size(13)
+                                    .w_fill()
+                                    .truncate()
+                                    .response()
+                            } else {
+                                ui.text(base.as_ref())
+                                    .text_color(color)
+                                    .text_size(13)
+                                    .w_fill()
+                                    .truncate()
+                                    .response()
+                            };
+                            if resp.hovered() {
+                                let full = root.join(relative);
+                                show_file_tooltip(ui, &resp, row, m, side, &full);
+                            }
+                        }
+                    });
+                }
+                FileField::Extension => {
+                    let resp = ui
+                        .text(extension)
+                        .text_size(12)
+                        .w(col.extension_width as f32)
+                        .muted()
+                        .truncate()
+                        .response();
+                    if resp.hovered() {
+                        ui.tooltip(&resp, extension);
+                    }
+                }
+                FileField::Size => {
+                    let text = if let Some(kind) = m.document_label() {
+                        ui.text(tr(kind))
+                    } else if m.link_target().is_some() {
+                        ui.text(tr("链接"))
+                    } else if m.dir {
+                        ui.text("—")
+                    } else {
+                        ui.text(ByteSize(m.size))
+                    };
+                    text.text_size(12)
+                        .w(col.size_width as f32)
+                        .text_align(Align::End)
+                        .muted();
+                }
+                FileField::Date => {
+                    let newer = row.diff == [Diff::NewLeft, Diff::NewRight][side];
+                    let Some(time) = m.local_time() else {
+                        ui.text(tr("时间超限"))
+                            .w(col.date_width as f32)
+                            .text_size(12)
+                            .text_align(Align::End)
+                            .text_color(orange(t));
+                        continue;
+                    };
+                    let resp = ui
+                        .text(time.format(if col.date_width >= 151 {
+                            "%Y-%m-%d  %H:%M:%S"
+                        } else {
+                            "%m-%d  %H:%M"
+                        }))
+                        .w(col.date_width as f32)
+                        .text_size(12)
+                        .text_align(Align::End)
+                        .text_color(if newer { t.accent } else { t.muted_foreground })
+                        .response();
+                    if resp.hovered() {
+                        ui.tooltip(&resp, time.format("%Y-%m-%d %H:%M:%S"));
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn browse_categories_do_not_inherit_comparison_filters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::write(left.join("sub/file"), "text").unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        let plan = engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+        let mut view = View::default();
+        view.prefs.hidden.fill(true);
+        view.refresh(&plan);
+        assert_eq!(view.counts, [2, 1, 1, 0, 0, 0]);
+        view.category = 2;
+        view.refresh(&plan);
+        assert_eq!(view.indices.len(), 1);
+        assert!(plan.rows[view.indices[0]].is_dir());
+    }
+    #[test]
+    fn category_and_search_only_change_visible_rows_and_not_the_write_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        for path in [&left, &right] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(left.join("One.md"), "one").unwrap();
+        fs::write(right.join("two.md"), "two").unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            detect_moves: false,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let plan = engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+        let mut view = View::default();
+        view.prefs.hidden[3] = true;
+        view.refresh(&plan);
+        assert_eq!(view.indices, [1]);
+        assert_eq!(view.totals.count, 2);
+        view.toggle();
+        view.prefs.hidden[13] = true;
+        view.query = "one".into();
+        view.refresh(&plan);
+        assert_eq!(view.indices, [0]);
+        assert_eq!(view.totals.remove, 1);
+        view.prefs.case_sensitive = true;
+        view.refresh(&plan);
+        assert!(view.indices.is_empty());
+        assert_eq!(view.totals.count, 2);
+        assert!(plan.rows.iter().all(Row::active));
+    }
+
+    #[test]
+    fn find_next_and_previous_wrap_and_keep_real_row_ids() {
+        let mut view = View {
+            indices: vec![4, 2, 9],
+            ..Default::default()
+        };
+        assert_eq!(view.next_match(true), Some(2));
+        assert!(view.marked.contains(&9));
+        assert_eq!(view.next_match(false), Some(0));
+        assert_eq!(view.next_match(false), Some(1));
+        assert_eq!(view.marked, std::collections::HashSet::from([2]));
+        view.indices.clear();
+        assert_eq!(view.next_match(true), None);
+    }
+
+    #[test]
+    fn range_selection_tracks_sorted_visible_row_ids() {
+        let mut v = View {
+            indices: vec![8, 12, 3, 6, 4],
+            ..Default::default()
+        };
+        v.mark(3, false, false);
+        v.mark(1, true, false);
+        assert_eq!(v.marked, std::collections::HashSet::from([12, 3, 6]));
+        v.mark(0, false, true);
+        v.mark(2, false, true);
+        assert_eq!(v.marked, std::collections::HashSet::from([8, 12, 6]));
+        v.clear_marked();
+        v.mark(4, true, false);
+        assert_eq!(v.marked, std::collections::HashSet::from([4]));
+    }
+
+    #[test]
+    fn contains_ignore_case_matches_ascii_and_unicode() {
+        assert!(contains_ignore_case("One.md", "one", true));
+        assert!(contains_ignore_case("设计规范.MD", ".md", true));
+        assert!(contains_ignore_case("abc/DEF/123.txt", "def/123", true));
+        assert!(!contains_ignore_case("ab", "abc", true));
+        assert!(!contains_ignore_case("One.md", "two", true));
+        assert!(contains_ignore_case("anything", "", true));
+        assert!(contains_ignore_case("设计规范.md", "规范", false));
+        assert!(contains_ignore_case("Über.txt", "über", false));
+        assert!(!contains_ignore_case("设计规范.md", "日志", false));
+    }
+
+    #[test]
+    fn resort_and_incremental_row_update_match_full_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("b.txt"), "12345").unwrap();
+        fs::write(left.join("a.txt"), "1").unwrap();
+        fs::write(right.join("c.txt"), "123").unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            detect_moves: false,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let mut plan =
+            engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+
+        let mut view = View::default();
+        view.refresh(&plan);
+        view.dock = Some(view.build_tree(&plan));
+
+        // Resort by size ascending then toggle descending via reverse fast path.
+        view.prefs.sort = 1;
+        view.prefs.desc = false;
+        view.resort(&plan);
+        assert!(view.dock.is_some());
+        let mut expected = View {
+            prefs: view.prefs,
+            ..Default::default()
+        };
+        expected.refresh(&plan);
+        assert_eq!(view.indices, expected.indices);
+
+        view.prefs.desc = true;
+        view.resort(&plan);
+        expected.prefs.desc = true;
+        expected.refresh(&plan);
+        assert_eq!(view.indices, expected.indices);
+
+        // Toggle single row selection incrementally and verify full parity.
+        let pos = 0;
+        let idx = view.indices[pos];
+        let old_selected = plan.rows[idx].selected;
+        let old_action = plan.rows[idx].action;
+        plan.rows[idx].selected = !old_selected;
+        view.update_row(&mut plan, pos, idx, old_selected, old_action);
+
+        let mut full = View {
+            prefs: view.prefs,
+            ..Default::default()
+        };
+        full.refresh(&plan);
+        let tuple = |t: Totals| {
+            (
+                t.count,
+                t.bytes,
+                t.remove,
+                t.moved,
+                t.replace,
+                t.right,
+                t.left,
+                t.conflicts,
+                t.omitted,
+            )
+        };
+        assert_eq!(tuple(view.totals), tuple(full.totals));
+        assert_eq!(view.counts, full.counts);
+        assert_eq!(view.selected, full.selected);
+        assert_eq!(view.selectable, full.selectable);
+        assert_eq!(view.indices, full.indices);
+        assert!(view.dock.is_some());
+    }
+}

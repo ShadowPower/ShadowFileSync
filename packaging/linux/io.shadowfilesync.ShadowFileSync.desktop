@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=ShadowFileSync
+GenericName=Folder Synchronization
+GenericName[zh_CN]=文件夹同步
+Comment=Compare folders and review changes before syncing
+Comment[zh_CN]=比较文件夹差异，清晰可控地同步文件
+Keywords=sync;backup;folder;diff;sftp;ftp;drive;
+Keywords[zh_CN]=同步;备份;文件夹;对比;差异;
+Exec=shadowfilesync --edit -- %F
+TryExec=shadowfilesync
+Icon=io.shadowfilesync.ShadowFileSync
+StartupWMClass=io.shadowfilesync.ShadowFileSync
+Terminal=false
+Categories=Utility;FileTools;
+MimeType=application/x-freefilesync-gui;application/x-freefilesync-batch;application/x-freefilesync-real;

@@ -1,0 +1,278 @@
+use super::*;
+
+type Siblings = HashMap<PathBuf, HashMap<String, Option<std::ffi::OsString>>>;
+
+impl Plan {
+    pub(super) fn check_rename_name(
+        &self,
+        item: &EditItem,
+        name: &str,
+        parents: &mut Siblings,
+        p: &Progress,
+    ) -> Result<()> {
+        let path = self.edit_path(item);
+        let parent = path.parent().unwrap();
+        let occupied = match parents.entry(parent.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut siblings = HashMap::new();
+                for leaf in self.edit_children(item, parent, p)? {
+                    siblings
+                        .entry(names::key(Path::new(&leaf)))
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(leaf));
+                }
+                e.insert(siblings)
+            }
+        };
+        let to = names::key(Path::new(name));
+        let source = path.file_name().unwrap();
+        let from = names::key(Path::new(source));
+        // Verify the exact spelling and reject ambiguous names,
+        // including aliases added after the preview and broken links.
+        ensure!(
+            occupied.get(&from).and_then(|s| s.as_deref()) == Some(source),
+            "原名称已改变或出现同名项目：{}",
+            path.display()
+        );
+        if to != from {
+            ensure!(
+                occupied.insert(to, None).is_none(),
+                "目标已存在，无法更名：{}",
+                path.with_file_name(name).display()
+            );
+        }
+        Ok(())
+    }
+
+    fn edit_one(
+        &self,
+        mode: EditMode,
+        item: &EditItem,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+    ) -> Result<bool> {
+        let row = &self.rows[item.id];
+        let side = item.side;
+        let state = &self.pairs[row.pair];
+        let path = self.edit_path(item);
+        let name = item.name.as_deref();
+        let rel = row.path(side);
+        let server = state.server(side);
+        let stamp = row.entry_stamp(side);
+        let mut saved = stamp.clone();
+        self.validate_edit(item, p)?;
+        let replayable = mode != EditMode::Recycle
+            && !row.follows_links()
+            && !stamp.dir
+            && stamp.document.is_none();
+        // Avoid downloading files for an ordinary server-side rename.
+        // Automatic retries require evidence from before the first attempt.
+        if replayable && self.job.retry_count > 0 && saved.hash.is_none() && saved.link.is_none() {
+            saved.hash = Some(retry::run(&self.job, p, || {
+                row.content_hash(state, side, p)
+            })?);
+            self.validate_edit(item, p)?;
+        }
+        // A local file may be replaced by another copy with identical bytes
+        // while the dialog is open. Hold the original identity across waits.
+        let pin = || -> Result<Option<same_file::Handle>> {
+            if server.is_none() && replayable && stamp.link.is_none() {
+                return Ok(Some(same_file::Handle::from_path(&path)?));
+            }
+            Ok(None)
+        };
+        let mut identity = if self.job.retry_count > 0 {
+            pin()?
+        } else {
+            None
+        };
+        let recheck = |saved: &Stamp, identity: &Option<same_file::Handle>| -> Result<()> {
+            p.check()?;
+            if let Some(remote) = server {
+                remote.check_writer()?;
+                remote.check_root(p)?;
+                state.anchors[side].verify_drive(p)?;
+            } else {
+                writers.verify_root(&state.roots[side])?;
+                state.anchors[side].verify_local()?;
+            }
+            if let Some(fresh) = self.recheck_ignores(p)? {
+                fresh.check_visible(row)?;
+            }
+            self.validate_edit(item, p)?;
+            if stamp.hash.is_none()
+                && let Some(hash) = saved.hash
+            {
+                ensure!(
+                    row.content_hash(state, side, p)? == hash,
+                    "原文件内容已改变，请重新比较"
+                );
+                self.validate_edit(item, p)?;
+            }
+            if let Some(original) = identity {
+                ensure!(
+                    &same_file::Handle::from_path(&path)? == original,
+                    "原文件已被替换，请重新比较"
+                );
+            }
+            // Also verify the exact source spelling before repeating a deletion.
+            let leaf = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .context("无法核实原文件名")?;
+            self.check_rename_name(item, name.unwrap_or(leaf), &mut Siblings::new(), p)?;
+            if let Some(remote) = server {
+                remote.check_writer()
+            } else {
+                writers.verify_root(&state.roots[side])
+            }
+        };
+        let perform = |saved: &Stamp| -> Result<()> {
+            p.check()?;
+            if let Some(name) = name {
+                let target = path.with_file_name(name);
+                return self.rename_entry(item, &path, &target, saved);
+            }
+            if let Some(server) = server {
+                let rule = crate::model::Protection {
+                    deletion: if mode == EditMode::Recycle {
+                        crate::model::Deletion::Recycle
+                    } else {
+                        crate::model::Deletion::Permanent
+                    },
+                    ..Default::default()
+                };
+                ensure!(
+                    server.delete(rel, stamp, &rule, self.at, false, p)?,
+                    "目录已不为空"
+                );
+            } else if mode == EditMode::Recycle {
+                if stamp.dir {
+                    ensure!(fs::read_dir(&path)?.next().is_none(), "目录已不为空");
+                }
+                trash::delete(&path)?;
+            } else if stamp.dir {
+                fs::remove_dir(&path)?;
+            } else {
+                stamp.unlink(&path)?;
+            }
+            Ok(())
+        };
+        let mut attempted = false;
+        loop {
+            let mut guarded = || {
+                if attempted {
+                    // Stop immediately on a failed guard, even if the guard
+                    // itself returned a transient IO error.
+                    recheck(&saved, &identity)
+                        .map_err(|e| anyhow::anyhow!("无法安全重试：{e:#}"))?;
+                }
+                attempted = true;
+                perform(&saved)
+            };
+            let result = if replayable {
+                retry::run(&self.job, p, guarded)
+            } else {
+                guarded()
+            };
+            let Err(error) = result else { return Ok(true) };
+            let error = error.context(format!("{}失败：{}", mode.label(), path.display()));
+            p.check()?;
+            if row.follows_links() || (!p.can_prompt() && !self.job.continue_on_error) {
+                return Err(error);
+            }
+            if let Err(reason) = recheck(&saved, &identity) {
+                return Err(error).context(format!("无法确认操作后的文件状态：{reason:#}"));
+            }
+            let can_retry = replayable && !self.job.continue_on_error;
+            if can_retry && identity.is_none() {
+                identity = pin()?;
+            }
+            // With automatic retries off, pin the content across the dialog.
+            let can_retry = can_retry
+                && (saved.hash.is_some() || saved.link.is_some() || {
+                    saved.hash = row.content_hash(state, side, p).ok();
+                    saved.hash.is_some()
+                });
+            if !self.retry_or_skip(p, row.pair, rel, mode.label(), error, can_retry)? {
+                return Ok(false);
+            }
+            recheck(&saved, &identity)?;
+            attempted = false;
+        }
+    }
+
+    fn rename_entry(
+        &self,
+        item: &EditItem,
+        path: &Path,
+        target: &Path,
+        saved: &Stamp,
+    ) -> Result<()> {
+        let row = &self.rows[item.id];
+        if let Some(remote) = self.pairs[row.pair].server(item.side) {
+            let rel = row.path(item.side);
+            let to = rel.with_file_name(target.file_name().unwrap());
+            if saved.hash.is_some() || saved.link.is_some() {
+                return remote.publish_verified(rel, &to, saved, || remote.check_writer());
+            }
+            remote.check_writer()?;
+            remote.rename(rel, &to)
+        } else if names::key(path) == names::key(target) {
+            names::rename_case(path, target)
+        } else {
+            Ok(moves::rename(path, target)?)
+        }
+    }
+
+    pub(super) fn execute_edits(
+        &self,
+        edits: &Edits,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+    ) -> Result<()> {
+        let mut protected = HashSet::new();
+        let mut skipped = 0;
+        for item in &edits.items {
+            p.check()?;
+            let row = &self.rows[item.id];
+            let side = item.side;
+            let rel = row.path(side);
+            if protected.contains(&(row.pair, side, rel)) {
+                skipped += 1;
+                continue;
+            }
+            if self.edit_one(edits.mode, item, writers, p)? {
+                p.done.fetch_add(1, Relaxed);
+            } else {
+                skipped += 1;
+                protected.extend(rel.ancestors().skip(1).map(|dir| (row.pair, side, dir)));
+                writers.verify()?;
+                let state = &self.pairs[row.pair];
+                if let Some(remote) = state.server(side) {
+                    remote.check_root(p)?;
+                    remote.check_writer()?;
+                    state.anchors[side].verify_drive(p)?;
+                } else {
+                    writers.verify_root(&state.roots[side])?;
+                    state.anchors[side].verify_local()?;
+                }
+            }
+        }
+        if skipped > 0 {
+            let errors = p.file_errors.lock_ok();
+            let detail = errors
+                .values()
+                .next()
+                .map(String::as_str)
+                .unwrap_or_default();
+            bail!(
+                "{}完成 {} 项，跳过 {skipped} 项（含上级目录）。{detail}",
+                edits.mode.label(),
+                p.done.load(Relaxed)
+            );
+        }
+        Ok(())
+    }
+}

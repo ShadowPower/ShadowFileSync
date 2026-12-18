@@ -1,0 +1,1282 @@
+mod autosave;
+mod copy_to;
+mod dialogs;
+mod external;
+#[cfg(target_os = "macos")]
+mod finder;
+mod fonts;
+mod help;
+mod history;
+mod import;
+mod logs;
+mod manual;
+mod meter;
+mod monitor;
+mod notifications;
+mod overview;
+mod remote;
+mod results;
+mod rules;
+mod screens;
+mod settings;
+mod shortcuts;
+use settings::Page;
+use shortcuts::Cmd;
+#[cfg(any(windows, target_os = "macos"))]
+mod taskbar;
+mod tasks;
+mod tray;
+mod view_filters;
+mod workspace;
+
+use crate::engine::{self, Action, Diff, Plan, Progress, Totals};
+use crate::i18n::{tf, tr, tr_str};
+use crate::model::*;
+use crate::safety::MutexExt;
+
+use anyhow::Result;
+use cpui::{App, Appearance, Color, FileDialog, IconName as I, Key, Options, Response, Theme, Ui};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering::Relaxed, mpsc},
+    time::{Duration, Instant},
+};
+
+impl ColorMode {
+    fn appearance(self) -> Appearance {
+        match self {
+            Self::System => Appearance::System,
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+        }
+    }
+    fn title(self) -> &'static str {
+        match self {
+            Self::System => tr("跟随系统"),
+            Self::Light => tr("浅色"),
+            Self::Dark => tr("深色"),
+        }
+    }
+}
+fn theme(dark: bool) -> Theme {
+    let mut t = if dark { Theme::dark() } else { Theme::light() }
+        .with_base_color(cpui::BaseColor::Slate)
+        .with_accent(Color::hex(if dark { 0x83b7ff } else { 0x1266ce }))
+        .with_font_size(fonts::body_size())
+        .with_radius(4);
+    t.control_height = 29.;
+    t.control_height_sm = 24.;
+    t.control_height_lg = 32.;
+    if dark {
+        t.background = Color::hex(0x202328);
+        t.border_strong = Color::hex(0x505761);
+        t.secondary = Color::hex(0x303e53);
+        t.secondary_foreground = t.accent;
+        t.surface = t.background;
+        t.muted = Color::hex(0x2b2f35);
+        t.border = Color::hex(0x3c414a);
+        t.muted_foreground = Color::hex(0xadb6c3);
+    } else {
+        t.background = Color::hex(0xffffff);
+        t.surface = t.background;
+        t.foreground = Color::hex(0x232b37);
+        t.muted = Color::hex(0xf3f5f8);
+        t.muted_foreground = Color::hex(0x606d7e);
+        t.border = Color::hex(0xd8dde4);
+        t.border_strong = Color::hex(0xbfc7d2);
+        t.secondary = Color::hex(0xe3efff);
+        t.secondary_foreground = t.accent;
+    }
+    t
+}
+fn policy_summary(p: &crate::storage::Policy) -> String {
+    use crate::storage::Relation;
+    let relation = match p.relation {
+        Relation::Auto => tr("盘关系未知"),
+        Relation::Shared => tr("同盘"),
+        Relation::Separate => tr("跨盘"),
+    };
+    let mode = if p.manual { tr("手动") } else { tr("自动") };
+    let concurrency = tf("{0} {1} 路", &[&mode, &p.workers]);
+    format!(
+        "{} ↔ {}   {relation}   {concurrency}   {} KiB",
+        tr(p.left.label()),
+        tr(p.right.label()),
+        p.buffer / 1024
+    )
+}
+fn green(t: Theme) -> Color {
+    Color::hex(if t.is_dark() { 0x42d8be } else { 0x07816f })
+}
+fn orange(t: Theme) -> Color {
+    Color::hex(if t.is_dark() { 0xffc475 } else { 0xb96409 })
+}
+fn bg(t: Theme) -> Color {
+    Color::hex(if t.is_dark() { 0x26292f } else { 0xeff2f6 })
+}
+fn line(ui: &mut Ui<'_>) {
+    let color = ui.theme().border;
+    ui.row().h(1).w_fill().bg(color);
+}
+// Keep modal geometry stable from the first frame. Only the sheet's
+// transition is disabled, so scrolling and controls retain their motion.
+fn sheet(ui: &mut Ui<'_>, key: &str, title: &str, width: u32, body: impl FnOnce(&mut Ui<'_>)) {
+    if !ui.is_dialog_open(key) {
+        return;
+    }
+    let theme = ui.theme();
+    let mut panel = theme;
+    panel.scrim = Color::hex(0x091934).alpha(if theme.is_dark() { 0.55 } else { 0.28 });
+    panel.motion = 0.;
+    if ui.window_size().1 < 700. {
+        panel.spacing = 5.;
+    }
+    ui.with_theme(panel, |ui| {
+        ui.sheet(key)
+            .title(tr_str(title))
+            .size(width as f32)
+            .children(|ui| {
+                ui.with_theme(theme, body);
+            });
+    });
+}
+
+fn icon_btn(ui: &mut Ui<'_>, icon: I, tip: &str) -> Response {
+    let tip = tr_str(tip);
+    ui.button(tip.as_ref())
+        .small()
+        .ghost()
+        .icon(icon)
+        .icon_only()
+        .tooltip(tip.as_ref())
+        .response()
+}
+fn bytes(n: u64) -> String {
+    let mut size = n as f64;
+    for unit in ["B", "KB", "MB", "GB", "TB"] {
+        if size < 1024. || unit == "TB" {
+            return if unit == "B" {
+                format!("{n} B")
+            } else {
+                format!("{size:.1} {unit}")
+            };
+        }
+        size /= 1024.;
+    }
+    unreachable!()
+}
+
+enum Outcome {
+    CommandStopped(Result<()>),
+    CommandNotice(Option<String>),
+    Compared(Plan, Option<PathBuf>),
+    RunFinished(RunInfo, Option<PathBuf>),
+    Copied(Plan, Result<Totals>, bool),
+    Included(Plan, Result<Vec<usize>>),
+    Edited(Plan, &'static str, Result<()>),
+}
+struct Work {
+    meter: meter::Meter,
+    live: bool,
+    progress: Arc<Progress>,
+    receiver: mpsc::Receiver<Result<Outcome>>,
+    start: Instant,
+    syncing: bool,
+}
+struct Desktop {
+    tray: tray::Controller,
+    #[cfg(any(windows, target_os = "macos"))]
+    indicator: taskbar::Status,
+    deferred: Option<Result<Outcome>>,
+    scale: u16,
+    pending_alert: std::sync::Weak<engine::FileIssue>,
+    latest: crate::run_log::latest::Reader,
+    external_cache: Vec<tempfile::TempDir>,
+    editors: Vec<mpsc::Receiver<Result<usize>>>,
+    editor_close_notice: bool,
+    connection: remote::Editor,
+    monitor_apply: bool,
+    monitor_minimize: bool,
+    sync_post_action: crate::model::PostSyncPower,
+    sync_minimize: bool,
+    sync_auto_close: bool,
+    power_countdown: Option<(crate::model::PostSyncPower, Instant)>,
+    command_watch: monitor::CommandWatch,
+    log_filter: logs::LogFilter,
+    settings: Settings,
+    data: PathBuf,
+    work: Option<Work>,
+    plan: Option<Plan>,
+    results: results::View,
+    exclusions: results::Exclusions,
+    status: String,
+    status_error: bool,
+    error: String,
+    exit_message: String,
+    error_queue: std::collections::VecDeque<String>,
+    quit_after_cancel: bool,
+    exit_error: Option<String>,
+    bg_tasks: Vec<mpsc::Receiver<Result<String>>>,
+    autosave: autosave::Autosave,
+    draft: Job,
+    tab: Page,
+    name: String,
+    editing_task: Option<usize>,
+    report_for: Option<usize>,
+    deleting_task: Option<usize>,
+    deleted_task: Option<(usize, StoredJob)>,
+    task_draft: TaskInfo,
+    task_list: tasks::TaskList,
+    sidebar: bool,
+    show_all_pairs: bool,
+    pair: usize,
+    incoming: import::Incoming,
+    history: history::Browser,
+    smtp_password: String,
+    smtp_test_to: String,
+    app_draft_name: String,
+    app_draft_cmd: String,
+    key_editor: shortcuts::Editor,
+    guide: help::Guide,
+}
+impl Desktop {
+    pub(super) fn request_sync(&mut self, ui: &mut Ui<'_>) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        let s = self.results.totals;
+        let creating = plan.new_roots().next().is_some();
+        let has_diff_warn = !self
+            .results
+            .differences
+            .get_or_init(|| plan.difference_warnings())
+            .is_empty();
+        let has_external = plan.job.allow_external_links
+            && !self
+                .results
+                .external_dirs
+                .get_or_init(|| {
+                    plan.external_writes()
+                        .into_iter()
+                        .map(|p| p.display().to_string())
+                        .collect()
+                })
+                .is_empty();
+        let must_confirm = self.settings.confirm.sync
+            || self.job().any_permanent()
+            || has_diff_warn
+            || has_external
+            || creating
+            || self.results.scoped.is_some()
+            || self.results.hidden_actions() > 0
+            || s.count == 0;
+        if must_confirm {
+            ui.open_dialog("confirm");
+        } else {
+            self.start(true);
+            if self.sync_minimize {
+                self.tray.request = true;
+            }
+        }
+    }
+
+    fn has_job(&self) -> bool {
+        !self.settings.jobs.is_empty()
+    }
+    fn missing_path(&self) -> Option<(usize, bool)> {
+        if self.job().browse_only() {
+            return None;
+        }
+        let pairs = &self.job().pairs;
+        (self.pair..pairs.len()).chain(0..self.pair).find_map(|i| {
+            let pair = &pairs[i];
+            let left = pair.left.trim().is_empty();
+            (left || pair.right.trim().is_empty()).then_some((i, left))
+        })
+    }
+    fn job(&self) -> &Job {
+        // Closed dialog animations can still read the view after the last task is gone.
+        static EMPTY: std::sync::LazyLock<Job> = std::sync::LazyLock::new(Job::default);
+        self.settings
+            .jobs
+            .get(self.settings.selected)
+            .map(|stored| &stored.job)
+            .unwrap_or(&EMPTY)
+    }
+    fn edit(&mut self) -> &mut Job {
+        &mut self.settings.jobs[self.settings.selected].job
+    }
+    fn set_color(&mut self, ui: &mut Ui<'_>, mode: ColorMode) {
+        self.settings.follow_system = mode == ColorMode::System;
+        self.settings.dark = mode == ColorMode::Dark;
+        ui.set_appearance(mode.appearance());
+        self.changed();
+    }
+    fn changed(&mut self) {
+        self.task_list.day = None;
+        self.autosave.changed();
+    }
+    fn save(&mut self) -> Result<()> {
+        self.autosave
+            .flush(&self.settings, &self.data.join("tasks.json"), true)
+    }
+    fn flush_settings(&mut self) -> Result<()> {
+        self.autosave
+            .flush(&self.settings, &self.data.join("tasks.json"), false)
+    }
+    fn spawn_bg(&mut self, task: impl FnOnce() -> Result<String> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        self.bg_tasks.push(rx);
+        let _ = std::thread::Builder::new()
+            .name("ui-io".into())
+            .spawn(move || {
+                let _ = tx.send(task());
+            });
+    }
+    fn reset(&mut self) {
+        self.plan = None;
+        self.results = results::View::default();
+        self.status = "就绪".into();
+        self.status_error = false;
+    }
+    fn log(&mut self, message: String, result: RunResult) {
+        self.status = message.clone();
+        self.status_error = result == RunResult::Error;
+        let rec = Record {
+            time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            job: self.job().name.clone(),
+            message,
+            error: self.status_error,
+            result: Some(result),
+        };
+        self.settings.records.insert(0, rec);
+        self.settings.records.truncate(200);
+        self.changed();
+    }
+    fn fail(&mut self, ui: &mut Ui<'_>, message: String) {
+        notifications::play(&self.settings.sounds[2]);
+        self.log(message.clone(), RunResult::Error);
+        if ui.is_dialog_open("error") && !self.error.is_empty() && self.error != message {
+            self.error_queue.push_back(message);
+        } else {
+            self.error = message;
+            ui.open_dialog("error");
+        }
+    }
+    fn select(&mut self, index: usize) {
+        self.settings.selected = index;
+        self.pair = 0;
+        self.reset();
+        self.changed();
+    }
+    fn insert_job(&mut self, job: Job) {
+        self.settings.jobs.push(StoredJob {
+            job,
+            info: TaskInfo::default(),
+        });
+        self.select(self.settings.jobs.len() - 1);
+    }
+    fn post(&self) -> PostSync {
+        self.settings
+            .jobs
+            .get(self.settings.selected)
+            .map(|stored| stored.info.post.clone())
+            .unwrap_or_default()
+    }
+    fn start(&mut self, syncing: bool) {
+        if !syncing
+            && self.work.is_none()
+            && self.has_job()
+            && let Some((index, editor)) = remote::Editor::prompt(self.job())
+        {
+            self.pair = index;
+            self.connection = editor;
+            return;
+        }
+        self.launch(syncing, None);
+    }
+    fn launch(&mut self, syncing: bool, restore: Option<Vec<engine::versions::Version>>) {
+        if self.work.is_some() || !self.has_job() {
+            return;
+        }
+        let post = self.post();
+        let job = self.job().clone();
+        let data = self.data.clone();
+        let old = self.plan.take().filter(|plan| syncing && plan.job == job);
+        if syncing && old.is_none() {
+            return;
+        }
+        self.status = if restore.is_some() {
+            tr("正在恢复")
+        } else if syncing {
+            tr("正在同步")
+        } else {
+            tr("正在比较")
+        }
+        .into();
+        let progress = Arc::new(Progress::default());
+        let p = progress.clone();
+        let (tx, receiver) = mpsc::sync_channel(1);
+        self.work = Some(Work {
+            meter: Default::default(),
+            live: false,
+            progress,
+            receiver,
+            start: Instant::now(),
+            syncing,
+        });
+        std::thread::spawn(move || {
+            let result = (|| {
+                p.enable_questions();
+                if let Some(plan) = old {
+                    tasks::apply(&plan, &p, false, &tx, &post)?;
+                }
+                let paths = restore
+                    .map(|v| engine::versions::Version::restore_batch(&v, &data, &p))
+                    .transpose()?;
+                let mut plan = engine::compare(job, &data, &p)?;
+                let path = paths.and_then(|paths| {
+                    plan.protect_recovery(&paths);
+                    if paths.is_empty() {
+                        return None;
+                    }
+                    if paths.len() == 1 {
+                        paths.into_iter().next()
+                    } else {
+                        paths[0]
+                            .ancestors()
+                            .find(|parent| paths.iter().all(|path| path.starts_with(parent)))
+                            .map(Path::to_owned)
+                            .or_else(|| Some(paths[0].clone()))
+                    }
+                });
+                Ok(Outcome::Compared(plan, path))
+            })();
+            let _ = tx.send(result);
+        });
+    }
+    fn track_window(&mut self, ui: &mut Ui<'_>) {
+        let scale = (ui.scale_factor() * 100.).round() as u16;
+        let window = &mut self.settings.window;
+        let maximized = ui.window_maximized();
+        if self.scale != scale {
+            let restored = self.scale == 0 && !maximized && screens::restore(ui, window, scale);
+            // cpui applies position and size before maximizing the window.
+            let maximize = self.scale == 0 && window.maximized && !maximized;
+            if maximize {
+                ui.set_window_maximized(true);
+            }
+            self.scale = scale;
+            if let Some(plan) = &self.plan {
+                self.results.prefs.tree = plan.job.tree_at(scale);
+                self.results.prefs.columns = plan.job.columns_at(scale);
+                self.results.refresh(plan);
+            }
+            if restored || maximize {
+                return;
+            }
+            if !maximized && window.sizes.contains_key(&scale) {
+                let [w, h] = window.size(scale);
+                let (width, height) = ui.window_monitor().map_or((w as f32, h as f32), |m| {
+                    (
+                        (w as f32).min(m.work_area.w.max(960.)),
+                        (h as f32).min(m.work_area.h.max(620.)),
+                    )
+                });
+                ui.set_window_size(width, height);
+                return;
+            }
+        }
+        let (w, h) = ui.window_size();
+        let size = [w.round() as u32, h.round() as u32];
+        let resized = !maximized && w >= 960. && h >= 620. && window.size(scale) != size;
+        let position = ui
+            .window_position()
+            .filter(|_| !maximized && w >= 960. && h >= 620.)
+            .map(|(x, y)| [x.round() as i32, y.round() as i32]);
+        let moved = position.is_some_and(|pos| window.positions.get(&scale) != Some(&pos));
+        if resized
+            || moved
+            || window.maximized != maximized
+            || (window.scale != scale && !window.sizes.is_empty())
+        {
+            if !maximized && w >= 960. && h >= 620. {
+                window.sizes.insert(scale, size);
+                if let Some(pos) = position {
+                    window.positions.insert(scale, pos);
+                }
+            }
+            window.scale = scale;
+            window.maximized = maximized;
+            self.changed();
+        }
+    }
+    fn record_run(&mut self, run: RunInfo, report: Option<PathBuf>) {
+        if run.result == RunResult::Success {
+            notifications::play(&self.settings.sounds[1]);
+        }
+        let info = &mut self.settings.jobs[self.settings.selected].info;
+        info.last = Some(run);
+        info.report = report;
+        self.changed();
+    }
+    fn accept_plan(&mut self, w: &Work, plan: Plan, restored: Option<PathBuf>, time: f32) -> bool {
+        let unresolved = if w.live && self.monitor_apply {
+            Totals::calculate(&plan.rows).conflicts
+        } else {
+            0
+        };
+        let conflicts = unresolved > 0 && !plan.job.skip_conflicts;
+        let difference = w.live && self.monitor_apply && plan.stop_for_difference();
+        if conflicts || difference {
+            notifications::play(&self.settings.sounds[2]);
+        } else if !w.live && !w.syncing && restored.is_none() {
+            notifications::play(&self.settings.sounds[0]);
+        }
+        let streams = w.progress.omitted_streams.lock_ok();
+        let cleanup = w.progress.cleanup_warnings.lock_ok();
+        let status = if let Some(warning) = cleanup.first() {
+            warning.clone()
+        } else if !streams.is_empty() {
+            tf(
+                "ReFS 未保留 {0} 个备用数据流，包括 {1}",
+                &[&streams.len(), &streams[0]],
+            )
+        } else if plan.scan_errors() > 0 {
+            tf(
+                "比较未完整完成：{0} 项读取失败（已暂停删除与更名）",
+                &[&plan.scan_errors()],
+            )
+        } else if difference {
+            tr("两侧文件夹差异过大，自动同步已暂停，请检查路径与方向").into()
+        } else if conflicts {
+            tr("检测到文件冲突，自动同步已暂停").into()
+        } else if unresolved > 0 {
+            tf("已跳过 {0} 项冲突，继续监视", &[&unresolved])
+        } else if w.live {
+            tf(
+                "{0}   最近检查 {1}   {2} 项",
+                &[
+                    &if self.monitor_apply {
+                        tr("自动同步中")
+                    } else {
+                        tr("实时监视中")
+                    },
+                    &chrono::Local::now().format("%H:%M:%S"),
+                    &plan.rows.len(),
+                ],
+            )
+        } else if let Some(path) = restored {
+            tf("已恢复至 {0}", &[&path.display()])
+        } else if w.syncing {
+            tf(
+                "同步完成   {0} 项   {1} 秒",
+                &[&w.progress.done.load(Relaxed), &format_args!("{:.2}", time)],
+            )
+        } else {
+            tf(
+                "比较完成   {0} 项   已排除 {1} 项   {2} 秒",
+                &[
+                    &plan.rows.len(),
+                    &plan.excluded.len(),
+                    &format_args!("{:.2}", time),
+                ],
+            )
+        };
+        if !w.live || self.plan.is_none() {
+            if !self.settings.disable_history {
+                for pair in plan.job.pairs.iter().take(20).rev() {
+                    self.settings.folders.remember(0, &pair.left);
+                    self.settings.folders.remember(1, &pair.right);
+                }
+            }
+            self.results = results::View::default();
+            self.results.prefs = plan.job.view;
+            self.results.prefs.tree = plan.job.tree_at(self.scale);
+            self.results.prefs.columns = plan.job.columns_at(self.scale);
+            self.results.actions = plan
+                .job
+                .view
+                .actions
+                .unwrap_or_else(|| plan.job.migration.as_ref().is_some_and(|m| m.action_view));
+        }
+        self.results.refresh(&plan);
+        self.plan = Some(plan);
+        let retries = w.progress.retries.load(Relaxed);
+        let details = if w.syncing {
+            tf(
+                "{0}   传输 {1}   内核复制 {2}   重试 {3} 次",
+                &[
+                    &status,
+                    &bytes(w.progress.bytes.load(Relaxed)),
+                    &bytes(w.progress.native_bytes.load(Relaxed)),
+                    &retries,
+                ],
+            )
+        } else if retries > 0 {
+            tf("{0}   重试 {1} 次", &[&status, &retries])
+        } else {
+            status.clone()
+        };
+        let result = if conflicts
+            || difference
+            || !cleanup.is_empty()
+            || !streams.is_empty()
+            || self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.scan_errors() > 0)
+        {
+            RunResult::Error
+        } else if unresolved > 0 {
+            RunResult::Warning
+        } else {
+            RunResult::Success
+        };
+        self.log(details, result);
+        self.status = status;
+        conflicts || difference
+    }
+    fn poll(&mut self, ui: &mut Ui<'_>) {
+        if let Some(w) = &self.work {
+            if let Some(issue) = w.progress.file_issue()
+                && !self.pending_alert.ptr_eq(&Arc::downgrade(&issue))
+            {
+                notifications::play(&self.settings.sounds[2]);
+                self.pending_alert = Arc::downgrade(&issue);
+            }
+            let Some(result) = self.deferred.take().or_else(|| w.receive()) else {
+                ui.request_repaint_after(Duration::from_millis(if w.live { 180 } else { 70 }));
+                return;
+            };
+            let w = self.work.take().unwrap();
+            let time = w.start.elapsed().as_secs_f32();
+            match result {
+                Ok(Outcome::CommandNotice(error)) => {
+                    if let Some(message) = error {
+                        notifications::play(&self.settings.sounds[2]);
+                        ui.toast(&message).danger();
+                        self.log(message, RunResult::Error);
+                    } else {
+                        self.status = tr("命令监视已恢复，等待目录变动").into();
+                    }
+                    self.work = Some(w);
+                    ui.request_repaint();
+                }
+                Ok(Outcome::CommandStopped(result)) => {
+                    // This watcher is independent of the current sync job.
+                    // Stopping it must not trigger a comparison or post action.
+                    self.reset();
+                    match result {
+                        Err(e) if !w.progress.cancel.load(Relaxed) => {
+                            self.fail(ui, format!("{e:#}"))
+                        }
+                        _ => self.log(
+                            tf(
+                                "已停止命令监视，已执行 {0} 次",
+                                &[&w.progress.done.load(Relaxed)],
+                            ),
+                            RunResult::Success,
+                        ),
+                    }
+                }
+                Ok(Outcome::RunFinished(run, report)) => {
+                    self.record_run(run, report);
+                    self.work = Some(w);
+                    ui.request_repaint();
+                }
+                Ok(Outcome::Included(plan, result)) => {
+                    self.exclusions = Default::default();
+                    match result {
+                        Ok(ids) => {
+                            let count = ids.len();
+                            self.show_included(&plan, ids);
+                            let msg = tf(
+                                "已纳入 {0} 项，请在列表中勾选操作（重新比较可恢复任务过滤）",
+                                &[&count],
+                            );
+                            ui.toast(&msg).success();
+                            self.log(msg, RunResult::Success);
+                        }
+                        Err(_) if w.progress.cancel.load(Relaxed) => {
+                            self.log(tr("已取消纳入").into(), RunResult::Stopped)
+                        }
+                        Err(e) => self.fail(
+                            ui,
+                            tf(
+                                "未纳入所选项目，原计划已保留\n{0}",
+                                &[&format_args!("{:#}", e)],
+                            ),
+                        ),
+                    }
+                    self.plan = Some(plan);
+                }
+                Ok(Outcome::Edited(plan, label, result)) => {
+                    self.results.editor = Default::default();
+                    self.results.scope = None;
+                    self.results.refresh(&plan);
+                    self.plan = Some(plan);
+                    let done = w.progress.done.load(Relaxed);
+                    match result {
+                        Ok(()) => {
+                            let message = tf("{0}完成，共 {1} 项（已重新比较）", &[&label, &done]);
+                            let streams = w.progress.omitted_streams.lock_ok();
+                            if streams.is_empty() {
+                                ui.toast(&message).success();
+                                self.log(message, RunResult::Success);
+                            } else {
+                                let warning = tf(
+                                    "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
+                                    &[&message, &streams.len(), &streams[0]],
+                                );
+                                ui.toast(&warning);
+                                self.log(warning, RunResult::Error);
+                            }
+                        }
+                        Err(e) => self.fail(
+                            ui,
+                            tf(
+                                "{0}未完成，已完成 {1} 项，已重新比较\n{2}",
+                                &[&label, &done, &format_args!("{:#}", e)],
+                            ),
+                        ),
+                    }
+                }
+                Ok(Outcome::Copied(plan, result, refreshed)) => {
+                    if refreshed {
+                        self.results.editor = Default::default();
+                        self.results.scope = None;
+                        self.results.refresh(&plan);
+                    } else {
+                        self.results.totals = Totals::calculate(&plan.rows);
+                    }
+                    self.plan = Some(plan);
+                    match result {
+                        Ok(total) => {
+                            self.settings.copy_to = self
+                                .results
+                                .copy_to
+                                .preferences(self.settings.disable_history);
+                            if !self.settings.disable_history {
+                                self.settings
+                                    .folders
+                                    .remember(2, self.results.copy_to.destination());
+                            }
+                            let mut message = tf(
+                                "复制完成   {0} 项   {1}   {2} 秒",
+                                &[
+                                    &total.count,
+                                    &bytes(total.bytes),
+                                    &format_args!("{:.2}", time),
+                                ],
+                            );
+                            if refreshed {
+                                message.push_str(tr("（已重新比较）"));
+                            }
+                            let streams = w.progress.omitted_streams.lock_ok();
+                            if streams.is_empty() {
+                                ui.toast(&message).success();
+                                self.log(message, RunResult::Success);
+                            } else {
+                                let warning = tf(
+                                    "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
+                                    &[&message, &streams.len(), &streams[0]],
+                                );
+                                ui.toast(&warning);
+                                self.log(warning, RunResult::Error);
+                            }
+                        }
+                        Err(_) if w.progress.cancel.load(Relaxed) => {
+                            self.log(
+                                tf(
+                                    "已取消复制，已完成 {0} 项",
+                                    &[&w.progress.done.load(Relaxed)],
+                                ),
+                                RunResult::Stopped,
+                            );
+                        }
+                        Err(e) => self.fail(
+                            ui,
+                            tf(
+                                "复制未完成，已完成 {0} 项\n{1}",
+                                &[&w.progress.done.load(Relaxed), &format_args!("{:#}", e)],
+                            ),
+                        ),
+                    }
+                }
+                Ok(Outcome::Compared(plan, restored)) => {
+                    if restored.is_some() {
+                        ui.toast(tr("已恢复历史版本")).success();
+                    }
+                    let was_sync = w.syncing && !w.live;
+                    let had_errors = !w.progress.file_errors.lock_ok().is_empty();
+                    let conflicts = self.accept_plan(&w, plan, restored, time);
+                    if w.live && !conflicts {
+                        self.work = Some(w);
+                        ui.request_repaint_after(Duration::from_millis(180));
+                    } else if was_sync {
+                        let post_action = std::mem::take(&mut self.sync_post_action);
+                        let auto_close = std::mem::take(&mut self.sync_auto_close);
+                        self.sync_minimize = false;
+                        if !had_errors && !conflicts {
+                            match post_action {
+                                crate::model::PostSyncPower::Sleep
+                                | crate::model::PostSyncPower::Shutdown => {
+                                    self.power_countdown = Some((post_action, Instant::now()));
+                                    ui.open_dialog("power-countdown");
+                                }
+                                crate::model::PostSyncPower::Exit => {
+                                    ui.request_close();
+                                }
+                                crate::model::PostSyncPower::None if auto_close => {
+                                    ui.request_close();
+                                }
+                                crate::model::PostSyncPower::None => (),
+                            }
+                        }
+                    }
+                }
+                Err(_) if w.live && w.progress.cancel.load(Relaxed) => {
+                    self.reset();
+                    self.log(tr("已停止监视").into(), RunResult::Success);
+                    if w.progress.offline.lock_ok().is_none() {
+                        self.start(false);
+                    }
+                }
+                Err(_) if w.progress.cancel.load(Relaxed) => {
+                    self.sync_post_action = crate::model::PostSyncPower::None;
+                    self.sync_minimize = false;
+                    self.sync_auto_close = false;
+                    self.log(
+                        tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)]),
+                        RunResult::Stopped,
+                    );
+                }
+                Err(e) => {
+                    self.sync_post_action = crate::model::PostSyncPower::None;
+                    self.sync_minimize = false;
+                    self.sync_auto_close = false;
+                    if w.live {
+                        self.reset();
+                    }
+                    self.fail(ui, format!("{e:#}"))
+                }
+            }
+        }
+    }
+    fn poll_bg_tasks(&mut self, ui: &mut Ui<'_>, show_error_dialog: bool) {
+        let mut bg_done = Vec::new();
+        self.bg_tasks.retain(|rx| match rx.try_recv() {
+            Ok(res) => {
+                bg_done.push(res);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        if !self.bg_tasks.is_empty() {
+            ui.request_repaint_after(Duration::from_millis(120));
+        }
+        for res in bg_done {
+            match res {
+                Ok(msg) if !msg.is_empty() => {
+                    ui.toast(&msg).success();
+                    self.log(msg, RunResult::Success);
+                }
+                Ok(_) => (),
+                Err(e) => {
+                    if show_error_dialog {
+                        self.fail(ui, format!("{e:#}"));
+                    } else {
+                        let msg = format!("{e:#}");
+                        ui.toast(&msg).danger();
+                        self.log(msg, RunResult::Error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Work {
+    fn receive(&self) -> Option<Result<Outcome>> {
+        match self.receiver.try_recv() {
+            Ok(r) => Some(r),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err(anyhow::anyhow!(tr("后台线程意外结束")))),
+        }
+    }
+}
+
+impl App for Desktop {
+    fn update(&mut self, app: &mut cpui::AppControl<'_>) {
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
+        self.update_tray(app);
+        #[cfg(target_os = "macos")]
+        self.update_dock();
+        #[cfg(target_os = "macos")]
+        if finder::pending(app) && self.work.is_none() && !self.incoming.show {
+            app.focus_window(cpui::Window::MAIN);
+        }
+    }
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == settings::window() {
+            self.poll_bg_tasks(ui, false);
+            self.settings_window(ui);
+            self.poll_save(ui);
+            return;
+        }
+        let settings_open = ui.is_window_open(settings::window());
+        if self.work.is_none() && self.latest.refresh(&self.data, &mut self.settings) {
+            self.task_list.day = None;
+        }
+        self.poll_bg_tasks(ui, !settings_open);
+        if !ui.is_dialog_open("error")
+            && let Some(next) = self.error_queue.pop_front()
+        {
+            self.error = next;
+            ui.open_dialog("error");
+        }
+        if self.quit_after_cancel && self.work.is_none() {
+            self.quit_after_cancel = false;
+            ui.request_close();
+            return;
+        }
+        if let Some(message) = self.exit_error.take() {
+            self.exit_message = message;
+            ui.open_dialog("exit-unsaved");
+        }
+        if self.work.is_some() || !self.editors.is_empty() || self.editor_close_notice {
+            ui.request_repaint_after(Duration::from_millis(180));
+        } else {
+            ui.request_repaint_after(Duration::from_secs(15));
+        }
+        self.track_window(ui);
+        let had_plan = self.plan.is_some();
+        self.poll(ui);
+        #[cfg(windows)]
+        self.update_taskbar(ui);
+        if !had_plan
+            && self.plan.is_some()
+            && self.results.prefs.tree.docked
+            && (1120.0..1330.0).contains(&ui.window_size().0)
+        {
+            self.sidebar = false;
+        }
+        if let Some(message) = self.tray.error.take() {
+            ui.toast(&message);
+        }
+        if !ui.is_dialog_open("confirm")
+            && let Some(plan) = &mut self.plan
+        {
+            self.results.cancel_scoped(plan);
+        }
+        if std::mem::take(&mut self.incoming.show) {
+            ui.open_dialog(if self.incoming.command && self.incoming.jobs.is_empty() {
+                "watch-command"
+            } else {
+                "import-preview"
+            })
+        }
+        let busy = self.work.is_some();
+        let t = ui.theme();
+        const MODALS: &[&str] = &[
+            "manual",
+            "guide",
+            "about",
+            "view-options",
+            "copy-to",
+            "external",
+            "remote",
+            "append-rules",
+            "export-ffs",
+            "excluded",
+            "overview",
+            "monitor",
+            "watch-command",
+            "versions",
+            "import-preview",
+            "migration",
+            "task",
+            "task-report",
+            "delete",
+            "confirm",
+            "file-properties",
+            "power-countdown",
+            "logs",
+            "error",
+            "exit-unsaved",
+        ];
+        let modal = settings_open || MODALS.iter().any(|k| ui.is_dialog_open(*k));
+        ui.set_toast_position(if modal {
+            cpui::ToastPosition::BottomLeft
+        } else {
+            cpui::ToastPosition::TopCenter
+        });
+        ui.set_action_enabled(tasks::TaskAction::UndoDelete, !busy && !modal);
+        if !busy && !modal {
+            if ui.action(tasks::TaskAction::UndoDelete) {
+                self.undo_delete(ui);
+            }
+            self.file_events(ui);
+            #[cfg(target_os = "macos")]
+            if !self.incoming.show
+                && let Some(request) = finder::take()
+            {
+                self.queue_finder(request);
+            }
+            if self.incoming.show {
+                ui.request_repaint()
+            }
+            if ui.action(Cmd::Import) {
+                Self::choose_tasks(ui);
+            }
+            if ui.action(Cmd::Preferences) {
+                self.preferences(ui);
+            }
+            if self.has_job() && ui.action(Cmd::Save) {
+                match self.save() {
+                    Ok(()) => {
+                        ui.toast(tr("任务已保存")).success();
+                    }
+                    Err(e) => self.fail(ui, tf("任务保存失败：{0}", &[&format_args!("{:#}", e)])),
+                }
+            }
+            if ui.action(Cmd::Tree)
+                && let Some(plan) = &self.plan
+            {
+                self.results.open_overview(ui, plan);
+            }
+            if ui.action(Cmd::Help) {
+                ui.open_dialog("guide");
+            } else if ui.action(Cmd::About) {
+                ui.open_dialog("about");
+            }
+            if ui.action(Cmd::Logs) {
+                ui.open_dialog("logs")
+            }
+            for (key, tab) in settings::SHORTCUTS {
+                if self.has_job() && ui.action(key) {
+                    self.options(ui, tab)
+                }
+            }
+            if self.has_job() && !self.job().browse_only() && ui.action(Cmd::Toggle) {
+                self.results.toggle();
+                if let Some(plan) = &self.plan {
+                    self.results.refresh(plan)
+                }
+            }
+            if self.has_job() && ui.action(Cmd::Compare) {
+                if let Some((i, left)) = self.missing_path() {
+                    self.pair = i;
+                    ui.toast(tf(
+                        "请先选择第 {0} 组的{1}侧文件夹",
+                        &[&(i + 1), &if left { tr("左") } else { tr("右") }],
+                    ))
+                    .warning();
+                } else {
+                    self.start(false)
+                }
+            }
+            if ui.action(Cmd::Sync) && self.plan.is_some() {
+                if self.job().browse_only() {
+                    ui.toast(tr("单侧浏览模式无法同步，请先补全另一侧路径再比较"));
+                } else {
+                    self.request_sync(ui);
+                }
+            }
+            if ui.action(Cmd::New) {
+                self.name_dialog(ui, None)
+            }
+        }
+        ui.row()
+            .fill()
+            .disabled(settings_open)
+            .bg(bg(t))
+            .children(|ui| {
+                if self.sidebar {
+                    self.sidebar(ui);
+                    ui.column().w(1).h_fill().bg(t.border);
+                }
+                ui.column().fill().children(|ui| {
+                    self.header(ui);
+                    if !self.has_job() {
+                        if busy {
+                            ui.column().fill().center().gap(12).children(|ui| {
+                                ui.text("RealTimeSync").font_semibold().text_size(22);
+                                if let Some(w) = &self.work {
+                                    ui.text(tf("已执行 {0} 次", &[&w.progress.done.load(Relaxed)]))
+                                        .muted();
+                                }
+                            });
+                            self.footer(ui);
+                        } else {
+                            self.empty_workspace(ui);
+                        }
+                        return;
+                    }
+                    ui.column().fill().children(|ui| {
+                        let editing_path = ui
+                            .column()
+                            .w_fill()
+                            .disabled(self.work.is_some())
+                            .children(|ui| self.paths(ui, !busy && !modal));
+                        let keys = !busy && !modal && !editing_path;
+                        let room = ui.window_size().0 - self.sidebar_width();
+                        if self.results.prefs.tree.docked
+                            && self.plan.is_some()
+                            && !busy
+                            && room >= 1120.
+                        {
+                            ui.row().fill().children(|ui| {
+                                self.docked_tree(ui);
+                                ui.column().w(1).h_fill().bg(t.border);
+                                self.result_panel(ui, keys, 381.);
+                            });
+                        } else {
+                            self.result_panel(ui, keys, 0.);
+                        }
+                    });
+                    self.footer(ui);
+                });
+            });
+        self.dialogs(ui);
+        self.task_report(ui);
+        self.manual_dialog(ui);
+        self.view_options(ui);
+        self.append_rules_dialog(ui);
+        self.copy_to_dialog(ui);
+        self.external_dialog(ui);
+        self.version_sheet(ui);
+        if !settings_open {
+            self.remote_dialog(ui);
+        }
+        self.guide.show(ui);
+        self.monitor_dialog(ui);
+        self.command_dialog(ui);
+        self.excluded_sheet(ui);
+        self.overview_sheet(ui);
+        self.import_dialogs(ui);
+        if !ui.is_dialog_open("exit-unsaved") {
+            self.poll_save(ui);
+        }
+    }
+    fn close_requested(&mut self, window: cpui::Window) -> bool {
+        if window == settings::window() {
+            self.connection = Default::default();
+            self.smtp_password.clear();
+            return true;
+        }
+        if !self.editors.is_empty() {
+            self.editor_close_notice = true;
+            return false;
+        }
+        if let Some(w) = &self.work {
+            self.quit_after_cancel = true;
+            w.progress.cancel.store(true, Relaxed);
+            return false;
+        }
+        if let Err(e) = self.flush_settings() {
+            self.exit_error = Some(tf("保存失败：{0}", &[&format_args!("{:#}", e)]));
+            return false;
+        }
+        true
+    }
+}
+
+pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Result<()> {
+    crate::i18n::set(crate::i18n::Language::Auto);
+    let settings = Settings::load(&data.join("tasks.json"))?;
+    let appearance = settings.color_mode().appearance();
+    crate::i18n::set(settings.language);
+    crate::post_actions::set_smtp_config(settings.smtp.clone());
+    let [width, height] = settings.window.size(settings.window.scale);
+    let center = settings.window.positions.is_empty();
+    let maximized = settings.window.maximized && center;
+    let mut app = Desktop {
+        tray: Default::default(),
+        #[cfg(any(windows, target_os = "macos"))]
+        indicator: Default::default(),
+        deferred: None,
+        scale: 0,
+        pending_alert: Default::default(),
+        latest: Default::default(),
+        external_cache: Vec::new(),
+        editors: Vec::new(),
+        editor_close_notice: false,
+        connection: Default::default(),
+        monitor_apply: false,
+        monitor_minimize: false,
+        sync_post_action: crate::model::PostSyncPower::None,
+        sync_minimize: false,
+        sync_auto_close: false,
+        power_countdown: None,
+        command_watch: Default::default(),
+        log_filter: Default::default(),
+        settings,
+        data,
+        work: None,
+        plan: None,
+        results: results::View::default(),
+        exclusions: Default::default(),
+        status: "就绪".into(),
+        status_error: false,
+        error: String::new(),
+        exit_message: String::new(),
+        error_queue: Default::default(),
+        quit_after_cancel: false,
+        exit_error: None,
+        bg_tasks: Vec::new(),
+        autosave: Default::default(),
+        draft: Job::default(),
+        tab: Page::Comparison,
+        name: String::new(),
+        editing_task: None,
+        report_for: None,
+        deleting_task: None,
+        deleted_task: None,
+        task_draft: TaskInfo::default(),
+        task_list: tasks::TaskList::default(),
+        sidebar: true,
+        show_all_pairs: false,
+        pair: 0,
+        incoming: Default::default(),
+        history: Default::default(),
+        smtp_password: String::new(),
+        smtp_test_to: String::new(),
+        app_draft_name: String::new(),
+        app_draft_cmd: String::new(),
+        key_editor: Default::default(),
+        guide: Default::default(),
+    };
+    if let Some(path) = history {
+        app.queue_import(&[path]);
+    }
+    if tasks.len() == 1 && tasks[0].migration.is_none() && !app.incoming.show {
+        app.insert_job(tasks.pop().unwrap());
+    } else if !tasks.is_empty() {
+        app.incoming.jobs.extend(tasks);
+        app.incoming.show = true;
+    }
+    let icon = cpui::Bitmap::from_png(include_bytes!("../../assets/shadowfilesync.png"))?;
+    let opts = Options::new("ShadowFileSync")
+        .keymap(shortcuts::keymap(&app.settings.shortcuts))
+        .icon(icon)
+        .app_id("io.shadowfilesync.ShadowFileSync")
+        .fonts(fonts::interface())
+        .size(width as f32, height as f32)
+        .maximized(maximized)
+        .min_size(960, 620)
+        .locale(crate::i18n::locale())
+        .themes(theme(false), theme(true))
+        .appearance(appearance);
+    // cpui centers at show time, after the first frame sets our saved position.
+    let opts = if center { opts.centered() } else { opts };
+    #[cfg(target_os = "macos")]
+    let _finder = finder::install();
+    cpui::run(opts, app).map_err(|e| anyhow::anyhow!("{e}"))
+}

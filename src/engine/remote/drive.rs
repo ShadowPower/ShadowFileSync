@@ -1,0 +1,2072 @@
+//! Google Drive v3. Resolve each path by parent ID, never by the first name
+//! returned. Directory listings may span multiple pages, even when empty.
+use super::*;
+mod locations;
+pub(in crate::engine) use locations::DrivePath;
+use serde_json::json;
+use std::collections::HashSet;
+use ureq::http::HeaderValue;
+
+// Like PathAccessLock in afs/gdrive.cpp, serialize just the destination
+// lookup and mutation. Drive permits duplicate names, including folders.
+// Different accounts can reach the same shared parent by different paths.
+struct DestinationLock((String, String));
+static BUSY: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
+static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
+impl DestinationLock {
+    fn hold(parent: &str, name: &str) -> Self {
+        let key = (parent.to_owned(), name.to_owned());
+        let mut busy = BUSY.lock_ok();
+        while busy.contains(&key) {
+            busy = RELEASED.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        busy.insert(key.clone());
+        Self(key)
+    }
+}
+impl Drop for DestinationLock {
+    fn drop(&mut self) {
+        BUSY.lock_ok().remove(&self.0);
+        RELEASED.notify_all();
+    }
+}
+
+const API: &str = "https://www.googleapis.com/drive/v3";
+const SHORTCUT: &str = "application/vnd.google-apps.shortcut";
+// Keep file IDs across reconnects. A newly created namesake after a
+// failed request is never ours to rename, recycle or permanently delete.
+pub(super) struct Stage {
+    id: String,
+    document_version: Option<String>,
+}
+pub(super) type Stages = std::sync::Arc<Mutex<HashMap<String, Stage>>>;
+fn lock_path(path: &str) -> bool {
+    path.rsplit('/').next() == Some(lease::LOCK)
+}
+
+fn staged_path(path: &str) -> bool {
+    if lock_path(path)
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| lock_path(parent))
+    {
+        return true;
+    }
+    path.rsplit('/')
+        .next()
+        .and_then(|name| name.strip_prefix(".shadow-"))
+        .and_then(|s| s.strip_suffix(".sfs_tmp"))
+        .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// The read-only shortcut view must keep the path seen by the preview
+// even when a pooled connection is discarded. Track directory components
+// as well as aliases: a new parent would otherwise bypass the alias check.
+#[derive(PartialEq, Eq)]
+pub(super) struct Target {
+    id: String,
+    shortcut: Option<String>,
+}
+type FolderTargets = HashMap<String, Target>;
+// Resource keys belong to this read-only view only. Never include them in
+// link text, a path, a serialized stamp, or a request for a different ID.
+#[derive(Default)]
+pub(super) struct Followed {
+    folders: HashMap<String, FolderTargets>,
+    resources: HashMap<String, HeaderValue>,
+}
+pub(super) type Targets = std::sync::Arc<Mutex<Followed>>;
+const RESOURCE_HEADER: &str = "X-Goog-Drive-Resource-Keys";
+
+fn resource_value(id: &str, key: &str) -> Result<HeaderValue> {
+    valid_id(id)?;
+    ensure!(
+        !key.is_empty()
+            && key.len() <= 1024
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "Drive 资源密钥格式无效"
+    );
+    let mut value = HeaderValue::from_str(&format!("{id}/{key}"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+impl Followed {
+    fn remember(&mut self, id: &str, key: Option<&str>) -> Result<()> {
+        let Some(key) = key else { return Ok(()) };
+        let value = resource_value(id, key)?;
+        if let Some(previous) = self.resources.get(id) {
+            ensure!(*previous == value, "Drive 共享资源已改变，请重新比较");
+        } else {
+            self.resources.insert(id.to_owned(), value);
+        }
+        Ok(())
+    }
+}
+const FOLDER: &str = "application/vnd.google-apps.folder";
+
+pub(super) fn parse(input: &str) -> Result<Address> {
+    let normalized = input.replace('\\', "/");
+    let mut parts = normalized.trim_start_matches('/').split('|');
+    let path = parts.next().unwrap();
+    let (account, folder) = path.split_once('/').unwrap_or((path, ""));
+    let (email, drive) = account.split_once(':').unwrap_or((account, ""));
+    ensure!(
+        email
+            .split_once('@')
+            .is_some_and(|(u, d)| !u.is_empty() && !d.is_empty() && !d.contains('@'))
+            && !email.contains(' '),
+        "请指定 Google 账号邮箱"
+    );
+    ensure!(
+        !account.ends_with(':') && (drive.is_empty() || valid_name(drive)),
+        "共享盘或星标文件夹名称无效"
+    );
+    let folder = folder.trim_end_matches('/');
+    ensure!(
+        folder.is_empty() || folder.split('/').all(valid_name),
+        "Google Drive 路径无效"
+    );
+    let mut addr = Address {
+        protocol: Protocol::Drive,
+        tls: false,
+        user: if drive.is_empty() {
+            email.to_ascii_lowercase()
+        } else {
+            format!("{}:{drive}", email.to_ascii_lowercase())
+        },
+        folder: format!("/{folder}"),
+        ..Default::default()
+    };
+    for option in parts {
+        if option == "documents" {
+            addr.documents = true;
+            continue;
+        }
+        if option == "shortcuts" {
+            addr.shortcuts = true;
+            continue;
+        }
+        addr.timeout = option
+            .strip_prefix("timeout=")
+            .context("Google Drive 路径选项无效")?
+            .parse()?;
+        ensure!((1..=600).contains(&addr.timeout), "超时应为 1 至 600 秒");
+    }
+    Ok(addr)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Shortcut {
+    target_id: String,
+    target_resource_key: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry {
+    #[serde(default)]
+    parents: Vec<String>,
+    shortcut_details: Option<Shortcut>,
+    resource_key: Option<String>,
+    trashed: Option<bool>,
+    id: String,
+    name: String,
+    mime_type: String,
+    size: Option<String>,
+    md5_checksum: Option<String>,
+    version: Option<String>,
+    modified_time: Option<DateTime<Utc>>,
+}
+impl Entry {
+    fn stamp(&self, direct: bool, documents: bool) -> Result<Option<Stamp>> {
+        if direct && self.mime_type == SHORTCUT {
+            let target = &self
+                .shortcut_details
+                .as_ref()
+                .context("Drive 快捷方式缺少目标")?
+                .target_id;
+            valid_id(target)?;
+            ensure!(target != &self.id, "Drive 快捷方式不能指向自身");
+            let mut stamp = remote_stamp(
+                false,
+                0,
+                self.modified_time.context("Drive 快捷方式缺少时间")?.into(),
+            );
+            // Different shortcuts can refer to the same file. Compare the
+            // link text across sides, but bind mutations to this alias.
+            stamp.file_id = remote_fingerprint(&self.id);
+            stamp.link = Some(Box::new(links::Link::remote(target.clone())));
+            return Ok(Some(stamp));
+        }
+        let dir = self.mime_type == FOLDER;
+        // Workspace items do not support alt=media. Keep their exact kind
+        // and allow only an explicit, same-account files.copy operation.
+        let document = match self.mime_type.as_str() {
+            "application/vnd.google-apps.document" => Some(DriveDocument::Document),
+            "application/vnd.google-apps.spreadsheet" => Some(DriveDocument::Spreadsheet),
+            "application/vnd.google-apps.presentation" => Some(DriveDocument::Presentation),
+            "application/vnd.google-apps.drawing" => Some(DriveDocument::Drawing),
+            "application/vnd.google-apps.form" => Some(DriveDocument::Form),
+            mime if !dir && mime.starts_with("application/vnd.google-apps.") => return Ok(None),
+            _ => None,
+        };
+        if document.is_some() && !documents {
+            return Ok(None);
+        }
+        let size = if dir || document.is_some() && self.size.is_none() {
+            0
+        } else {
+            self.size.as_ref().context("Drive 文件缺少大小")?.parse()?
+        };
+        let modified = if dir {
+            SystemTime::UNIX_EPOCH
+        } else {
+            self.modified_time.context("Drive 文件缺少时间")?.into()
+        };
+        let mut stamp = remote_stamp(dir, size, modified);
+        stamp.document = document;
+        if document.is_some() {
+            stamp.seconds_only = false;
+            if let Some(version) = &self.version {
+                stamp.drive_revision = Some(Box::new(DriveRevision {
+                    id: self.id.clone(),
+                    version: version.parse().context("Drive 文档版本号无效")?,
+                }));
+            }
+        }
+        stamp.file_id = remote_fingerprint(&self.id);
+        Ok(Some(stamp))
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    files: Vec<Entry>,
+    next_page_token: Option<String>,
+    incomplete_search: bool,
+}
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+    version: Option<String>,
+    #[serde(default)]
+    parents: Vec<String>,
+}
+fn valid_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "Drive 返回无效 ID"
+    );
+    Ok(())
+}
+
+mod http;
+pub(super) use http::bearer_header;
+use http::{
+    classify_response, read_json_limited, read_response, send_body_response, send_json_response,
+};
+
+pub(super) type FolderCache = std::sync::Arc<RwLock<HashMap<String, String>>>;
+
+fn normalize_folder_key(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn cacheable_folder(path: &str) -> bool {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed.split('/').any(|part| {
+        part == lease::LOCK
+            || part
+                .strip_prefix(".shadow-")
+                .and_then(|s| s.strip_suffix(".sfs_tmp"))
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+fn is_not_found(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<ureq::Error>(),
+        Some(ureq::Error::StatusCode(404))
+    )
+}
+
+thread_local! {
+    static RESUMABLE_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn make_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_connect(Some(timeout))
+        .timeout_per_write(Some(timeout))
+        .timeout_recv_response(Some(timeout))
+        .timeout_per_read(Some(timeout))
+        .max_redirects(0)
+        .max_redirects_will_error(true)
+        .build()
+        .new_agent()
+}
+
+const RESUMABLE_THRESHOLD: u64 = 5 * 1024 * 1024;
+const RESUMABLE_CHUNK: usize = 4 * 1024 * 1024;
+
+pub(super) struct Drive {
+    http: ureq::Agent,
+    auth: HeaderValue,
+    pub(super) root: String,
+    pub(super) drive_id: Option<String>,
+    api: String,
+    pub(super) direct: bool,
+    pub(super) documents: bool,
+    pub(super) targets: Option<Targets>,
+    pub(super) stages: Stages,
+    pub(super) folders: FolderCache,
+}
+impl Drive {
+    pub(super) fn set_auth(&mut self, header: HeaderValue) {
+        self.auth = header;
+    }
+    pub(super) fn connect(addr: &Address, token: String, timeout: Duration) -> Result<Self> {
+        Self::connect_pooled(
+            addr,
+            bearer_header(&token)?,
+            make_agent(timeout),
+            None,
+            Default::default(),
+        )
+    }
+    pub(super) fn connect_pooled(
+        addr: &Address,
+        auth: HeaderValue,
+        http: ureq::Agent,
+        known_location: Option<&(String, Option<String>)>,
+        folders: FolderCache,
+    ) -> Result<Self> {
+        let mut client = Self {
+            http,
+            auth,
+            root: known_location
+                .map(|(r, _)| r.clone())
+                .unwrap_or_else(|| "root".into()),
+            drive_id: known_location.and_then(|(_, d)| d.clone()),
+            api: API.into(),
+            direct: false,
+            documents: false,
+            targets: None,
+            stages: Default::default(),
+            folders,
+        };
+        if known_location.is_none() {
+            client.authorize(&addr.user)?;
+        }
+        Ok(client)
+    }
+    fn cache_get(&self, path: &str) -> Option<String> {
+        if self.targets.is_some() || !cacheable_folder(path) {
+            return None;
+        }
+        let cache = self.folders.read_ok();
+        if path.starts_with('/') && !path.ends_with('/') {
+            cache.get(path).cloned()
+        } else {
+            cache.get(&normalize_folder_key(path)).cloned()
+        }
+    }
+    fn cache_insert(&self, path: &str, id: &str) {
+        if self.targets.is_some() || !cacheable_folder(path) {
+            return;
+        }
+        self.folders
+            .write_ok()
+            .insert(normalize_folder_key(path), id.to_owned());
+    }
+    fn cache_invalidate(&self, path: &str) {
+        let trimmed = path.trim_matches('/');
+        let mut cache = self.folders.write_ok();
+        if cache.is_empty() {
+            return;
+        }
+        if trimmed.is_empty() {
+            cache.clear();
+            return;
+        }
+        let key = format!("/{trimmed}");
+        cache.retain(|k, _| {
+            k != &key
+                && !k
+                    .strip_prefix(&key)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+    }
+    fn authorize(&mut self, account: &str) -> Result<()> {
+        let (email, drive) = account.split_once(':').unwrap_or((account, ""));
+        let req = self
+            .http
+            .get(format!("{}/about", self.api))
+            .header("Authorization", self.auth.clone())
+            .query("fields", "user(emailAddress)");
+        let about: serde_json::Value = read_json_limited(read_response(req)?, 1024 * 1024)?;
+        ensure!(
+            about["user"]["emailAddress"]
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case(email)),
+            "Google 授权账号与路径不符"
+        );
+        if drive.is_empty() {
+            return Ok(());
+        }
+        let selected = self.location(drive)?;
+        self.root = selected.id;
+        self.drive_id = selected.drive_id;
+        Ok(())
+    }
+
+    fn resource_header(&self, id: &str) -> Option<HeaderValue> {
+        self.targets.as_ref()?.lock_ok().resources.get(id).cloned()
+    }
+
+    fn resource_get(
+        &self,
+        id: &str,
+        url: String,
+    ) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let req = self
+            .http
+            .get(url)
+            .header("Authorization", self.auth.clone());
+        match self.resource_header(id) {
+            Some(header) => req.header(RESOURCE_HEADER, header),
+            None => req,
+        }
+    }
+
+    fn children(
+        &self,
+        parent: &str,
+        name: Option<&str>,
+        p: Option<&Progress>,
+    ) -> Result<Vec<Entry>> {
+        let mut query = format!("'{parent}' in parents and trashed = false");
+        if let Some(name) = name {
+            query.push_str(&format!(
+                " and name = '{}'",
+                name.replace('\\', "\\\\").replace('\'', "\\'")
+            ))
+        }
+        let mut token = None::<String>;
+        let mut seen = HashSet::new();
+        let mut names = name.is_none().then(HashSet::new);
+        let mut files = Vec::new();
+        loop {
+            if let Some(p) = p {
+                p.check()?;
+            }
+            let mut req = self
+                .resource_get(parent, format!("{}/files", self.api))
+                .query("q", &query)
+                .query("pageSize", "1000")
+                .query(
+                    "fields",
+                    "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,size,md5Checksum,version,modifiedTime,resourceKey,shortcutDetails(targetId,targetResourceKey))",
+                )
+                .query("supportsAllDrives", "true")
+                .query("includeItemsFromAllDrives", "true");
+            // afs/gdrive.cpp::readFolderContent. A folder shortcut may
+            // leave the source drive, including at any ancestor of parent.
+            req = req.query("spaces", "drive");
+            if self.targets.is_some() {
+                req = req.query("corpora", "allDrives");
+            } else if let Some(drive_id) = &self.drive_id {
+                req = req.query("corpora", "drive").query("driveId", drive_id)
+            }
+            if let Some(t) = token {
+                ensure!(seen.insert(t.clone()), "Drive 分页重复");
+                req = req.query("pageToken", t)
+            }
+            let page: Page = read_response(req)?
+                .body_mut()
+                .with_config()
+                .limit(16 * 1024 * 1024)
+                .read_json()?;
+            ensure!(!page.incomplete_search, "Drive 搜索结果不完整");
+            for item in page.files {
+                valid_id(&item.id)?;
+                ensure!(
+                    valid_name(&item.name) && !item.name.contains('|'),
+                    "Drive 文件名无法表示"
+                );
+                if let Some(expected) = name {
+                    ensure!(
+                        expected == item.name && files.is_empty(),
+                        "Drive 目录存在重名或名称不一致：{}",
+                        item.name
+                    );
+                } else {
+                    ensure!(
+                        names.as_mut().unwrap().insert(item.name.clone()),
+                        "Drive 目录存在重名或名称不一致：{}",
+                        item.name
+                    );
+                }
+                files.push(item)
+            }
+            token = page.next_page_token;
+            if token.is_none() {
+                if let Some(pins) = &self.targets
+                    && let Some(known) = pins.lock_ok().folders.get(parent)
+                {
+                    let missing = match name {
+                        Some(n) => known.contains_key(n) && files.is_empty(),
+                        None => known.keys().any(|n| !names.as_ref().unwrap().contains(n)),
+                    };
+                    ensure!(!missing, "Drive 目录或快捷方式已消失，请重新比较");
+                }
+                return Ok(files);
+            }
+        }
+    }
+    fn pin_locked(guard: &mut Followed, parent: &str, item: &Entry) -> Result<Option<String>> {
+        let target = if item.mime_type == SHORTCUT {
+            let id = &item
+                .shortcut_details
+                .as_ref()
+                .context("Drive 快捷方式缺少目标")?
+                .target_id;
+            valid_id(id)?;
+            ensure!(id != parent && *id != item.id, "Drive 快捷方式形成循环");
+            Some(id.clone())
+        } else {
+            None
+        };
+        let known = guard.folders.entry(parent.to_owned()).or_default();
+        if let Some(previous) = known.get(&item.name) {
+            ensure!(
+                item.id == previous.id
+                    && previous.shortcut == target
+                    && (target.is_some() || item.mime_type == FOLDER),
+                "Drive 目录或快捷方式目标已改变，请重新比较"
+            );
+        } else if target.is_some() || item.mime_type == FOLDER {
+            known.insert(
+                item.name.clone(),
+                Target {
+                    id: item.id.clone(),
+                    shortcut: target.clone(),
+                },
+            );
+        }
+        guard.remember(&item.id, item.resource_key.as_deref())?;
+        if let (Some(id), Some(details)) = (&target, &item.shortcut_details) {
+            guard.remember(id, details.target_resource_key.as_deref())?;
+        }
+        Ok(target)
+    }
+    // As in afs/gdrive.cpp, targetMimeType may be stale. Fetch the
+    // actual target and keep the alias name in the comparison tree.
+    fn pin(&self, parent: &str, item: &Entry) -> Result<Option<String>> {
+        let Some(pins) = &self.targets else {
+            return Ok(None);
+        };
+        let mut guard = pins.lock_ok();
+        Self::pin_locked(&mut guard, parent, item)
+    }
+    fn resolve(&self, parent: &str, item: Entry) -> Result<Entry> {
+        let Some(target) = self.pin(parent, &item)? else {
+            return Ok(item);
+        };
+        let mut actual = self.shortcut_target(&target, false)?;
+        actual.name = item.name;
+        Ok(actual)
+    }
+    fn shortcut_target(&self, target: &str, scanning: bool) -> Result<Entry> {
+        valid_id(target)?;
+        let missing = || {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Drive 快捷方式目标不可访问或已删除",
+            )
+        };
+        let request = self
+            .resource_get(target, format!("{}/files/{}", self.api, target))
+            .query("supportsAllDrives", "true")
+            .query(
+                "fields",
+                "id,name,mimeType,size,md5Checksum,version,modifiedTime,trashed",
+            );
+        let actual: Entry = read_response(request)
+            .map_err(|err| match err.downcast_ref::<ureq::Error>() {
+                Some(ureq::Error::StatusCode(404)) if scanning => anyhow::Error::from(missing()),
+                _ => err,
+            })?
+            .body_mut()
+            .with_config()
+            .limit(1024 * 1024)
+            .read_json()?;
+        ensure!(
+            actual.id == target && actual.mime_type != SHORTCUT,
+            "Drive 快捷方式目标无效或已删除"
+        );
+        if scanning && actual.trashed == Some(true) {
+            return Err(missing().into());
+        }
+        ensure!(actual.trashed != Some(true), "Drive 快捷方式目标已删除");
+        Ok(actual)
+    }
+    fn writable(&self) -> Result<()> {
+        ensure!(
+            self.targets.is_none(),
+            "跟随 Drive 快捷方式的连接仅允许读取"
+        );
+        Ok(())
+    }
+    fn resolve_dir_opt(&self, dir: &str, allow_cache: bool) -> Result<Option<(String, bool)>> {
+        let trimmed = dir.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(Some((self.root.clone(), false)));
+        }
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        let mut parent = self.root.clone();
+        let mut start_idx = 0usize;
+        let mut cached_prefix = None::<String>;
+        if allow_cache && self.targets.is_none() {
+            let cache = self.folders.read_ok();
+            if !cache.is_empty() {
+                let mut key = format!("/{trimmed}");
+                for depth in (1..=parts.len()).rev() {
+                    if cacheable_folder(&key)
+                        && let Some(id) = cache.get(&key)
+                    {
+                        parent = id.clone();
+                        start_idx = depth;
+                        cached_prefix = Some(key);
+                        break;
+                    }
+                    if let Some(pos) = key.rfind('/') {
+                        key.truncate(pos);
+                    }
+                }
+            }
+        }
+        if start_idx == parts.len() {
+            return Ok(Some((parent, true)));
+        }
+        let mut cur_path = cached_prefix.clone().unwrap_or_default();
+        let mut seen = HashSet::from([parent.clone()]);
+        let mut new_entries = Vec::new();
+        for &name in &parts[start_idx..] {
+            cur_path.push('/');
+            cur_path.push_str(name);
+            let items = match self.children(&parent, Some(name), None) {
+                Ok(items) => items,
+                Err(err) if cached_prefix.is_some() && is_not_found(&err) => {
+                    self.cache_invalidate(cached_prefix.as_deref().unwrap());
+                    return self.resolve_dir_opt(dir, false);
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(item) = items.into_iter().next() else {
+                return Ok(None);
+            };
+            let item = self.resolve(&parent, item)?;
+            ensure!(seen.insert(item.id.clone()), "Drive 快捷方式形成目录循环");
+            ensure!(item.mime_type == FOLDER, "Drive 父路径不是目录");
+            if self.targets.is_none() && cacheable_folder(&cur_path) {
+                new_entries.push((cur_path.clone(), item.id.clone()));
+            }
+            parent = item.id;
+        }
+        if !new_entries.is_empty() {
+            let mut cache = self.folders.write_ok();
+            for (k, v) in new_entries {
+                cache.insert(k, v);
+            }
+        }
+        Ok(Some((parent, false)))
+    }
+    fn find(&self, path: &str) -> Result<Option<Entry>> {
+        if self.targets.is_some() {
+            let mut parent = self.root.clone();
+            let mut seen = HashSet::from([parent.clone()]);
+            let mut parts = path.trim_matches('/').split('/').peekable();
+            while let Some(name) = parts.next() {
+                let Some(item) = self.children(&parent, Some(name), None)?.pop() else {
+                    return Ok(None);
+                };
+                let item = self.resolve(&parent, item)?;
+                ensure!(seen.insert(item.id.clone()), "Drive 快捷方式形成目录循环");
+                if parts.peek().is_none() {
+                    return Ok(Some(item));
+                }
+                ensure!(item.mime_type == FOLDER, "Drive 父路径不是目录");
+                parent = item.id;
+            }
+            return Ok(None);
+        }
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some((parent_dir, leaf)) = trimmed.rsplit_once('/') {
+            let Some((mut parent_id, from_cache)) = self.resolve_dir_opt(parent_dir, true)? else {
+                return Ok(None);
+            };
+            let items = match self.children(&parent_id, Some(leaf), None) {
+                Ok(items) => items,
+                Err(err) if from_cache && is_not_found(&err) => {
+                    self.cache_invalidate(parent_dir);
+                    let Some((fresh_id, _)) = self.resolve_dir_opt(parent_dir, false)? else {
+                        return Ok(None);
+                    };
+                    parent_id = fresh_id;
+                    self.children(&parent_id, Some(leaf), None)?
+                }
+                Err(err) => return Err(err),
+            };
+            let Some(item) = items.into_iter().next() else {
+                return Ok(None);
+            };
+            ensure!(item.id != parent_id, "Drive 快捷方式形成目录循环");
+            Ok(Some(item))
+        } else {
+            let Some(item) = self.children(&self.root, Some(trimmed), None)?.pop() else {
+                return Ok(None);
+            };
+            ensure!(item.id != self.root, "Drive 快捷方式形成目录循环");
+            Ok(Some(item))
+        }
+    }
+    fn directory_with_origin(&self, path: &str) -> Result<(String, bool)> {
+        if path.is_empty() || path == "/" {
+            return Ok((self.root.clone(), false));
+        }
+        if self.targets.is_some() {
+            let entry = self.find(path)?.context("Drive 目录不存在")?;
+            ensure!(entry.mime_type == FOLDER, "Drive 路径不是目录");
+            return Ok((entry.id, false));
+        }
+        if let Some(id) = self.cache_get(path) {
+            return Ok((id, true));
+        }
+        let trimmed = path.trim_matches('/');
+        if let Some((parent_dir, leaf)) = trimmed.rsplit_once('/') {
+            let (parent_id, from_cache) = self
+                .resolve_dir_opt(parent_dir, true)?
+                .context("Drive 目录不存在")?;
+            let items = match self.children(&parent_id, Some(leaf), None) {
+                Ok(items) => items,
+                Err(err) if from_cache && is_not_found(&err) => {
+                    self.cache_invalidate(parent_dir);
+                    let (fresh_id, _) = self
+                        .resolve_dir_opt(parent_dir, false)?
+                        .context("Drive 目录不存在")?;
+                    self.children(&fresh_id, Some(leaf), None)?
+                }
+                Err(err) => return Err(err),
+            };
+            let item = items.into_iter().next().context("Drive 目录不存在")?;
+            ensure!(item.mime_type == FOLDER, "Drive 路径不是目录");
+            self.cache_insert(path, &item.id);
+            Ok((item.id, false))
+        } else {
+            let item = self
+                .children(&self.root, Some(trimmed), None)?
+                .pop()
+                .context("Drive 目录不存在")?;
+            ensure!(item.mime_type == FOLDER, "Drive 路径不是目录");
+            self.cache_insert(path, &item.id);
+            Ok((item.id, false))
+        }
+    }
+    pub(super) fn directory(&self, path: &str) -> Result<String> {
+        self.directory_with_origin(path).map(|(id, _)| id)
+    }
+    pub(super) fn directory_uncached(&self, path: &str) -> Result<String> {
+        self.cache_invalidate(path);
+        if path.is_empty() || path == "/" {
+            return Ok(self.root.clone());
+        }
+        let trimmed = path.trim_matches('/');
+        if self.targets.is_some() {
+            let entry = self.find(path)?.context("Drive 目录不存在")?;
+            ensure!(entry.mime_type == FOLDER, "Drive 路径不是目录");
+            return Ok(entry.id);
+        }
+        let (parent_id, leaf) = match trimmed.rsplit_once('/') {
+            Some((parent_dir, leaf)) => (
+                self.resolve_dir_opt(parent_dir, false)?
+                    .context("Drive 目录不存在")?
+                    .0,
+                leaf,
+            ),
+            None => (self.root.clone(), trimmed),
+        };
+        let entry = self
+            .children(&parent_id, Some(leaf), None)?
+            .pop()
+            .context("Drive 目录不存在")?;
+        ensure!(entry.mime_type == FOLDER, "Drive 路径不是目录");
+        Ok(entry.id)
+    }
+    fn destination<'a>(&self, path: &'a str) -> Result<(String, &'a str, DestinationLock)> {
+        let (dir, name) = path.rsplit_once('/').context("无效 Drive 目标")?;
+        let (parent, from_cache) = self.directory_with_origin(dir)?;
+        if lock_path(dir) {
+            self.check_stage(dir, &parent)?;
+        }
+        let guard = DestinationLock::hold(&parent, name);
+        let existing = match self.children(&parent, Some(name), None) {
+            Ok(items) => items,
+            Err(err) if from_cache && is_not_found(&err) => {
+                drop(guard);
+                self.cache_invalidate(dir);
+                let parent = self.directory(dir)?;
+                let guard = DestinationLock::hold(&parent, name);
+                ensure!(
+                    self.children(&parent, Some(name), None)?.is_empty(),
+                    "Drive 目标已存在"
+                );
+                return Ok((parent, name, guard));
+            }
+            Err(err) => return Err(err),
+        };
+        ensure!(existing.is_empty(), "Drive 目标已存在");
+        Ok((parent, name, guard))
+    }
+    pub(super) fn list(&self, path: &str, p: &Progress) -> Result<Vec<(String, Option<Stamp>)>> {
+        self.list_entries(path, p, false)
+    }
+    pub(super) fn list_entries(
+        &self,
+        path: &str,
+        p: &Progress,
+        defer: bool,
+    ) -> Result<Vec<(String, Option<Stamp>)>> {
+        let (mut parent, from_cache) = self.directory_with_origin(path)?;
+        let entries = match self.children(&parent, None, Some(p)) {
+            Ok(entries) => entries,
+            Err(err) if from_cache && is_not_found(&err) => {
+                self.cache_invalidate(path);
+                parent = self.directory(path)?;
+                self.children(&parent, None, Some(p))?
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some(pins) = &self.targets {
+            let pinned: Vec<Option<String>> = {
+                let mut guard = pins.lock_ok();
+                entries
+                    .iter()
+                    .map(|e| Self::pin_locked(&mut guard, &parent, e))
+                    .collect::<Result<_>>()?
+            };
+            entries
+                .into_iter()
+                .zip(pinned)
+                .map(|(e, target)| {
+                    p.check()?;
+                    // Like gdrive.cpp onSymlink, filter by alias before reading the target.
+                    if defer && let Some(target) = target {
+                        let mut stamp = remote_stamp(false, 0, SystemTime::UNIX_EPOCH);
+                        stamp.link = Some(Box::new(links::Link::remote(target)));
+                        return Ok((e.name, Some(stamp)));
+                    }
+                    let e = if let Some(target) = target {
+                        let mut actual = self.shortcut_target(&target, false)?;
+                        actual.name = e.name;
+                        actual
+                    } else {
+                        e
+                    };
+                    let stamp = e.stamp(self.direct, self.documents)?;
+                    Ok((e.name, stamp))
+                })
+                .collect()
+        } else {
+            let base = path.trim_matches('/');
+            let mut child_folders = Vec::new();
+            for e in &entries {
+                if e.mime_type == FOLDER {
+                    let child_path = if base.is_empty() {
+                        format!("/{}", e.name)
+                    } else {
+                        format!("/{base}/{}", e.name)
+                    };
+                    if cacheable_folder(&child_path) {
+                        child_folders.push((child_path, e.id.clone()));
+                    }
+                }
+            }
+            if !child_folders.is_empty() {
+                let mut cache = self.folders.write_ok();
+                for (k, v) in child_folders {
+                    cache.insert(k, v);
+                }
+            }
+            entries
+                .into_iter()
+                .map(|e| {
+                    p.check()?;
+                    let stamp = e.stamp(self.direct, self.documents)?;
+                    Ok((e.name, stamp))
+                })
+                .collect()
+        }
+    }
+    pub(super) fn stat(&self, path: &str) -> Result<Option<Stamp>> {
+        if path == "/" {
+            return Ok(Some(remote_stamp(true, 0, SystemTime::UNIX_EPOCH)));
+        }
+        self.find(path)?
+            .map(|e| {
+                e.stamp(self.direct, self.documents)?
+                    .context("不能修改 Google 在线文档或快捷方式")
+            })
+            .transpose()
+    }
+    pub(super) fn open(&self, path: &str) -> Result<impl Read + Send + use<>> {
+        let item = self.find(path)?.context("Drive 文件已不存在")?;
+        self.download(&item)
+    }
+
+    // Folder shortcuts can be part of the configured root. Never resolve
+    // the marker itself, even if it changed after the directory listing.
+    pub(super) fn open_marker(
+        &self,
+        folder: &str,
+        name: &str,
+        p: &Progress,
+    ) -> Result<impl Read + Send + use<>> {
+        let parent = self.directory(folder)?;
+        let item = self
+            .children(&parent, Some(name), Some(p))?
+            .pop()
+            .with_context(|| format!("Drive 标记文件已消失：{name}"))?;
+        ensure!(
+            item.mime_type != SHORTCUT && self.pin(&parent, &item)?.is_none(),
+            "Drive 标记文件不能是快捷方式：{name}"
+        );
+        self.download(&item)
+    }
+
+    fn download(&self, item: &Entry) -> Result<impl Read + Send + use<>> {
+        ensure!(
+            item.stamp(false, false)?.is_some_and(|s| !s.dir),
+            "无法下载此 Drive 项目"
+        );
+        let request = self
+            .resource_get(&item.id, format!("{}/files/{}", self.api, item.id))
+            .query("supportsAllDrives", "true")
+            .query("alt", "media");
+        Ok(read_response(request)?.into_body().into_reader())
+    }
+    fn record_stage(&self, path: &str, id: &str) {
+        self.record_version(path, id, None);
+    }
+    fn record_version(&self, path: &str, id: &str, document_version: Option<String>) {
+        if staged_path(path) {
+            self.stages.lock_ok().insert(
+                path.to_owned(),
+                Stage {
+                    id: id.to_owned(),
+                    document_version,
+                },
+            );
+        }
+    }
+    fn check_stage(&self, path: &str, id: &str) -> Result<()> {
+        if staged_path(path) {
+            ensure!(
+                self.stages
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .is_some_and(|known| known.id == id),
+                "Drive {}标识已改变，已保留同名项目",
+                if path.split('/').any(|part| part == lease::LOCK) {
+                    "写入锁"
+                } else {
+                    "暂存文件"
+                }
+            );
+        }
+        Ok(())
+    }
+
+    // The same Drive object can be edited in place while a failed upload
+    // is being rolled back. Never clean up an unconfirmed document revision.
+    fn check_stage_version(&self, path: &str, item: &Entry, stamp: &Stamp) -> Result<()> {
+        if staged_path(path) {
+            let stages = self.stages.lock_ok();
+            let stage = stages.get(path).context("缺少 Drive 暂存记录")?;
+            ensure!(
+                stage.id == item.id
+                    && match &stage.document_version {
+                        Some(version) =>
+                            stamp.document.is_some() && item.version.as_ref() == Some(version),
+                        None => stamp.document.is_none(),
+                    },
+                "Drive 暂存文档版本已改变，已保留原件"
+            );
+        }
+        Ok(())
+    }
+
+    fn document_tag(&self, item: &Entry, actual: &Stamp, parent: &str) -> Result<String> {
+        let parent_id = if parent == "root" {
+            let [id] = item.parents.as_slice() else {
+                bail!("Drive 未确认根目录标识")
+            };
+            id
+        } else {
+            parent
+        };
+        let (current, tag) = self.checked_entry(&item.id, &item.name, parent_id)?;
+        let now = current.stamp(false, true)?.context("在线文档类型已改变")?;
+        ensure!(
+            now.same(actual) && now.same_receipt(actual),
+            "Google 在线文档已改变"
+        );
+        Ok(tag)
+    }
+
+    fn create(
+        &self,
+        path: &str,
+        mime: &str,
+        shortcut: Option<(&str, SystemTime, Option<HeaderValue>)>,
+        acknowledged: impl FnOnce(&str),
+    ) -> Result<Entry> {
+        self.writable()?;
+        let (parent, name, _guard) = self.destination(path)?;
+        let mut body = json!({"name":name,"parents":[parent],"mimeType":mime});
+        let mut request = self
+            .http
+            .post(format!("{}/files", self.api))
+            .header("Authorization", self.auth.clone());
+        if let Some((target, modified, resource)) = shortcut {
+            if let Some(header) = resource {
+                request = request.header(RESOURCE_HEADER, header);
+            }
+            ensure!(self.direct && target != parent, "Drive 快捷方式目标无效");
+            valid_id(target)?;
+            body["shortcutDetails"] = json!({"targetId":target});
+            body["modifiedTime"] = json!(
+                DateTime::<Utc>::from(modified)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            );
+        }
+        let lock = mime == FOLDER && name == lease::LOCK;
+        let req = request
+            .query("supportsAllDrives", "true")
+            .query("fields", if lock { "id,parents" } else { "id" });
+        let response = match send_json_response(req, body) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_not_found(&err)
+                    && let Some((dir, _)) = path.rsplit_once('/')
+                {
+                    self.cache_invalidate(dir);
+                }
+                return Err(err);
+            }
+        };
+        let file: Id = read_json_limited(response, 1024 * 1024)?;
+        valid_id(&file.id)?;
+        acknowledged(&file.id);
+        self.record_stage(path, &file.id);
+        let verified = self
+            .children(&parent, Some(name), None)
+            .and_then(|mut found| {
+                found
+                    .pop()
+                    .filter(|e| e.id == file.id)
+                    .context("Drive 未确认新项目")
+            });
+        let entry = verified.map_err(|error| {
+            // Drive permits concurrent creates with identical names. Never
+            // resolve a failed lock creation by name to clean it up: another
+            // writer may have won the race. Use only our POST receipt.
+            if lock
+                && let [owner] = file.parents.as_slice()
+                && (parent == "root" || *owner == parent)
+                && let Err(reason) =
+                    valid_id(owner).and_then(|()| self.retire_empty_lock(&file.id, name, owner))
+            {
+                return error.context(format!("Drive 新锁未能安全撤回：{reason:#}"));
+            }
+            error
+        })?;
+        if mime == FOLDER {
+            self.cache_insert(path, &entry.id);
+        }
+        Ok(entry)
+    }
+    fn shortcut(
+        &self,
+        path: &str,
+        target: &str,
+        modified: SystemTime,
+        resource: Option<HeaderValue>,
+    ) -> Result<Stamp> {
+        let created = self.create(path, SHORTCUT, Some((target, modified, resource)), |_| {})?;
+        let saved = created
+            .stamp(true, false)?
+            .context("Drive 未返回新快捷方式")?;
+        ensure!(
+            saved.link_target() == Some(target)
+                && timestamp::seconds(saved.modified) == timestamp::seconds(modified),
+            "Drive 快捷方式目标或时间不一致"
+        );
+        Ok(saved)
+    }
+    pub(super) fn mkdir(&self, path: &str) -> Result<()> {
+        self.mkdir_with_receipt(path, |_| {})
+    }
+    pub(super) fn mkdir_with_receipt(
+        &self,
+        path: &str,
+        acknowledged: impl FnOnce(&str),
+    ) -> Result<()> {
+        self.create(path, FOLDER, None, acknowledged).map(drop)
+    }
+    pub(super) fn remove(&self, path: &str, dir: bool, trash_name: Option<&str>) -> Result<()> {
+        self.remove_bound(path, dir, trash_name, None)
+    }
+    pub(super) fn remove_bound(
+        &self,
+        path: &str,
+        dir: bool,
+        trash_name: Option<&str>,
+        expected: Option<&Stamp>,
+    ) -> Result<()> {
+        self.writable()?;
+        let item = self.find(path)?.context("Drive 项目已不存在")?;
+        self.check_stage(path, &item.id)?;
+        let actual = item
+            .stamp(self.direct, self.documents)?
+            .filter(|s| s.dir == dir)
+            .context("Drive 项目类型已改变")?;
+        self.check_stage_version(path, &item, &actual)?;
+        if let Some(expected) = expected {
+            ensure!(
+                actual.matches_drive(expected),
+                "删除前 Drive 项目已改变，保留原件"
+            );
+        }
+        let tag = if actual.document.is_some() {
+            ensure!(
+                actual.drive_revision.is_some(),
+                "缺少 Drive 文档版本号，已保留原件"
+            );
+            let parent = self.directory(path.rsplit_once('/').context("无效路径")?.0)?;
+            Some(self.document_tag(&item, &actual, &parent)?)
+        } else {
+            None
+        };
+        let url = format!("{}/files/{}", self.api, item.id);
+        if dir {
+            ensure!(
+                self.children(&item.id, None, None)?.is_empty(),
+                "Drive 目录非空"
+            );
+        }
+        if dir || trash_name.is_some() {
+            // Drive DELETE is recursive. Keep directories recoverable if a
+            // second client adds a child between the listing and the update.
+            let mut req = self.http.patch(url);
+            if let Some(tag) = tag {
+                req = req.header("If-Match", tag);
+            }
+            let req = req
+                .header("Authorization", self.auth.clone())
+                .query("supportsAllDrives", "true");
+            if let Err(err) = send_json_response(
+                req,
+                json!({"trashed":true,"name":trash_name.unwrap_or(&item.name)}),
+            ) {
+                if is_not_found(&err) {
+                    if dir {
+                        self.cache_invalidate(path);
+                    } else if let Some((parent_dir, _)) = path.rsplit_once('/') {
+                        self.cache_invalidate(parent_dir);
+                    }
+                }
+                return Err(err);
+            }
+        } else {
+            let mut req = self.http.delete(url);
+            if let Some(tag) = tag {
+                req = req.header("If-Match", tag);
+            }
+            let req = req
+                .header("Authorization", self.auth.clone())
+                .query("supportsAllDrives", "true");
+            if let Err(err) = read_response(req) {
+                if is_not_found(&err)
+                    && let Some((parent_dir, _)) = path.rsplit_once('/')
+                {
+                    self.cache_invalidate(parent_dir);
+                }
+                return Err(err);
+            }
+        }
+        if dir {
+            self.cache_invalidate(path);
+        }
+        self.stages.lock_ok().remove(path);
+        Ok(())
+    }
+    pub(super) fn release_lock(&self, path: &str, token: &str) -> Result<()> {
+        let marker = format!("{path}/{token}");
+        // A failed PATCH response may leave an empty owner folder behind.
+        // remove() checks both the saved POST ID and emptiness on each
+        // attempt, so a replacement owner or a surviving marker stops us.
+        if let Err(error) = self.remove(&marker, true, None)
+            && !retry::drive_io_failure(&error)
+        {
+            return Err(error);
+        }
+        if let Err(error) = self.remove(path, true, None) {
+            if !retry::drive_io_failure(&error) {
+                return Err(error);
+            }
+            self.remove(path, true, None)?;
+        }
+        self.stages.lock_ok().remove(&marker);
+        Ok(())
+    }
+
+    pub(super) fn check_lock(&self, path: &str, token: &str) -> Result<()> {
+        let parent = self.directory(path)?;
+        self.check_stage(path, &parent)?;
+        let children = self.children(&parent, None, None)?;
+        let [marker] = children.as_slice() else {
+            bail!("Drive 写入锁丢失或存在多个写入者");
+        };
+        ensure!(
+            marker.name == token && marker.mime_type == FOLDER,
+            "Drive 锁已被替换"
+        );
+        self.check_stage(&format!("{path}/{token}"), &marker.id)
+    }
+
+    // Pin the owner directory before the conditional heartbeat update.
+    // A later removal by path must not target a new writer's directory.
+    pub(super) fn retire_heartbeat(&self, path: &str, token: &str) -> Result<()> {
+        self.writable()?;
+        let parent = self.directory(path)?;
+        let entries = self.children(&parent, None, None)?;
+        let [entry] = entries.as_slice() else {
+            bail!("Drive 锁已释放或包含未知标识");
+        };
+        ensure!(
+            entry.mime_type == FOLDER && entry.name == token,
+            "Drive 锁已续期或标识类型已改变"
+        );
+        self.retire_empty_lock(&entry.id, token, &parent)?;
+        self.record_stage(path, &parent);
+        Ok(())
+    }
+
+    // Drive has no nonrecursive RMD. Check all child types, then bind
+    // the final update to the same folder, parent, name and strong ETag.
+    fn prune_archive(&self, path: &str, verify: impl FnOnce() -> Result<()>) -> Result<()> {
+        let (folder, name) = path.rsplit_once('/').context("无效的 Drive 存档路径")?;
+        let parent = self.directory(folder)?;
+        let id = self.directory(path)?;
+        if !self.children(&id, None, None)?.is_empty() {
+            return Ok(());
+        }
+        self.conditional_trash(&id, name, &parent, |current| {
+            ensure!(
+                current.mime_type == FOLDER && self.children(&id, None, None)?.is_empty(),
+                "Drive 存档目录已改变"
+            );
+            verify()
+        })?;
+        self.cache_invalidate(path);
+        Ok(())
+    }
+
+    fn retire_empty_lock(&self, id: &str, name: &str, parent: &str) -> Result<()> {
+        self.conditional_trash(id, name, parent, |current| {
+            ensure!(
+                current.mime_type == FOLDER && self.children(id, None, None)?.is_empty(),
+                "Drive 锁已续期或标识目录非空"
+            );
+            Ok(())
+        })
+    }
+
+    // Address by ID and require the GET validator for the final PATCH.
+    // Never fall back to an unconditional delete after a concurrent edit.
+    fn checked_entry(&self, id: &str, name: &str, parent: &str) -> Result<(Entry, String)> {
+        self.writable()?;
+        valid_id(id)?;
+        let url = format!("{}/files/{}", self.api, id);
+        let req = self
+            .http
+            .get(&url)
+            .header("Authorization", self.auth.clone())
+            .query("supportsAllDrives", "true")
+            .query(
+                "fields",
+                "id,name,mimeType,trashed,parents,size,modifiedTime,version",
+            );
+        let response = read_response(req)?;
+        let tag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| {
+                v.len() > 2
+                    && v.starts_with('"')
+                    && v.ends_with('"')
+                    && !v[1..v.len() - 1].contains('"')
+            })
+            .context("Drive 未提供强 ETag，保留原项目")?
+            .to_owned();
+        let current: Entry = read_json_limited(response, 1024 * 1024)?;
+        ensure!(
+            current.trashed == Some(false)
+                && current.id == id
+                && current.name == name
+                && matches!(current.parents.as_slice(), [p] if p == parent),
+            "Drive 项目已改变，取消操作"
+        );
+        Ok((current, tag))
+    }
+    fn conditional_trash(
+        &self,
+        id: &str,
+        name: &str,
+        parent: &str,
+        check: impl FnOnce(&Entry) -> Result<()>,
+    ) -> Result<()> {
+        let (current, tag) = self.checked_entry(id, name, parent)?;
+        let url = format!("{}/files/{}", self.api, id);
+        check(&current)?;
+        let req = self
+            .http
+            .patch(&url)
+            .header("Authorization", self.auth.clone())
+            .header("If-Match", tag)
+            .query("supportsAllDrives", "true")
+            .query("fields", "id,trashed");
+        let result: serde_json::Value = read_json_limited(
+            send_json_response(req, json!({"trashed":true}))
+                .context("Drive 项目已更改或无法移入回收站")?,
+            1024 * 1024,
+        )?;
+        ensure!(
+            result["id"] == id && result["trashed"] == true,
+            "Drive 未确认项目已移入回收站"
+        );
+        Ok(())
+    }
+
+    fn copy_source(&self, path: &str, expected: &Stamp) -> Result<Entry> {
+        let item = self.find(path)?.context("Drive 复制来源不存在")?;
+        let stamp = item
+            .stamp(false, self.documents)?
+            .context("Drive 复制来源不是普通文件")?;
+        ensure!(
+            !stamp.dir && stamp.matches_drive(expected),
+            "Drive 复制来源已改变"
+        );
+        Ok(item)
+    }
+
+    // FreeFileSync gdriveCopyFile: one files.copy request also works across
+    // My Drive and a shared drive accessible to the same authorized account.
+    fn copy_file(
+        &self,
+        source: &Entry,
+        path: &str,
+        resource: Option<HeaderValue>,
+    ) -> Result<Stamp> {
+        self.writable()?;
+        let (parent, name, _guard) = self.destination(path)?;
+        let modified = source.modified_time.context("缺少 Drive 文件时间")?;
+        let mut request = self
+            .http
+            .post(format!("{}/files/{}/copy", self.api, source.id))
+            .header("Authorization", self.auth.clone());
+        if let Some(header) = resource {
+            request = request.header(RESOURCE_HEADER, header);
+        }
+        let req = request
+            .query("supportsAllDrives", "true")
+            .query("fields", "id,version");
+        let reply: Id = read_json_limited(
+            send_json_response(
+                req,
+                json!({"name":name, "parents":[parent],
+                    "modifiedTime":modified.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}),
+            )?,
+            1024 * 1024,
+        )?;
+        valid_id(&reply.id)?;
+        ensure!(reply.id != source.id, "Drive 云端副本与来源标识相同");
+        let document = source
+            .stamp(false, self.documents)?
+            .is_some_and(|s| s.document.is_some());
+        if document {
+            ensure!(reply.version.is_some(), "Drive 未确认副本文档版本号");
+            self.record_version(path, &reply.id, reply.version.clone());
+        } else {
+            self.record_stage(path, &reply.id);
+        }
+        let saved = self
+            .children(&parent, Some(name), None)?
+            .pop()
+            .context("未找到 Drive 云端副本")?;
+        ensure!(
+            saved.id == reply.id
+                && (!document || reply.version == saved.version)
+                && saved.mime_type == source.mime_type
+                && saved.size == source.size
+                && saved.modified_time == Some(modified)
+                && source
+                    .md5_checksum
+                    .as_ref()
+                    .is_none_or(|hash| saved.md5_checksum.as_ref() == Some(hash)),
+            "Drive 云端副本标识、时间、大小或校验和不一致"
+        );
+        saved
+            .stamp(false, self.documents)?
+            .context("Drive 云端副本无效")
+    }
+
+    pub(super) fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        self.rename_bound(src, dst, None).map(|_| ())
+    }
+
+    pub(super) fn rename_bound(
+        &self,
+        src: &str,
+        dst: &str,
+        expected: Option<&Stamp>,
+    ) -> Result<Option<DriveRevision>> {
+        self.writable()?;
+        let item = self.find(src)?.context("Drive 来源不存在")?;
+        self.check_stage(src, &item.id)?;
+        let actual = item
+            .stamp(self.direct, self.documents)?
+            .context("不能移动 Google 在线文档或快捷方式")?;
+        self.check_stage_version(src, &item, &actual)?;
+        if let Some(expected) = expected {
+            ensure!(
+                actual.matches_drive(expected),
+                "改名前 Drive 项目已改变，保留原件"
+            );
+        }
+        let (dst_dir, _) = dst.rsplit_once('/').context("无效 Drive 目标")?;
+        let (src_dir, _) = src.rsplit_once('/').context("无效来源")?;
+        let (parent, name, _guard) = self.destination(dst)?;
+        let old = if src_dir == dst_dir {
+            parent.clone()
+        } else {
+            self.directory(src_dir)?
+        };
+        let mut req = self
+            .http
+            .patch(format!("{}/files/{}", self.api, item.id))
+            .header("Authorization", self.auth.clone())
+            .query("supportsAllDrives", "true");
+        if actual.document.is_some() {
+            ensure!(
+                actual.drive_revision.is_some(),
+                "缺少 Drive 文档版本号，已保留原件"
+            );
+            req = req.header("If-Match", self.document_tag(&item, &actual, &old)?);
+        }
+        if old != parent {
+            req = req.query("addParents", &parent).query("removeParents", old)
+        }
+        // Google can assign a new mtime on rename, including when
+        // publishing the verified stage. Preserve the original explicitly.
+        let mut patch = json!({"name":name});
+        if let Some(time) = item.modified_time {
+            patch["modifiedTime"] =
+                json!(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        }
+        // Record the new stage path only after PATCH succeeds so a failed
+        // request cannot leave a bogus dst -> id entry in self.stages.
+        let req = req.query("fields", "id,name,parents,modifiedTime,version");
+        let response = match send_json_response(req, patch) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_not_found(&err) {
+                    self.cache_invalidate(src_dir);
+                    self.cache_invalidate(dst_dir);
+                }
+                return Err(err);
+            }
+        };
+        let result: serde_json::Value = read_json_limited(response, 1024 * 1024)?;
+        self.record_stage(dst, &item.id);
+        ensure!(
+            result["id"] == item.id
+                && result["name"] == name
+                && result["parents"].as_array().is_some_and(|ps| ps
+                    .iter()
+                    .any(|v| v == &parent || parent == "root" && v.is_string())),
+            "Drive 未确认改名或移动结果"
+        );
+        if let Some(original) = item.modified_time {
+            let modified: DateTime<Utc> = serde_json::from_value(result["modifiedTime"].clone())
+                .context("Drive 未返回改名后的时间")?;
+            ensure!(
+                modified.timestamp_millis() == original.timestamp_millis(),
+                "Drive 改名后修改时间改变"
+            );
+        }
+        if parent == "root" {
+            // The API returns the real My Drive folder ID, not its 'root' alias.
+            ensure!(
+                self.children(&parent, Some(name), None)?
+                    .pop()
+                    .is_some_and(|e| e.id == item.id),
+                "Drive 根目录未确认移动结果"
+            );
+        }
+        if actual.dir {
+            self.cache_invalidate(src);
+            self.cache_invalidate(dst);
+        }
+        self.stages.lock_ok().remove(src);
+        if let Some(before) = actual.drive_revision.as_deref() {
+            let version: std::num::NonZeroU64 = result["version"]
+                .as_str()
+                .context("Drive 未确认存档文档版本")?
+                .parse()?;
+            ensure!(version > before.version, "Drive 未更新存档文档版本");
+            self.record_version(dst, &item.id, Some(version.to_string()));
+            return Ok(Some(DriveRevision {
+                id: item.id,
+                version,
+            }));
+        }
+        Ok(None)
+    }
+    pub(super) fn upload(
+        &self,
+        path: &str,
+        file: &mut dyn Read,
+        stamp: &Stamp,
+        p: &Progress,
+        counter: &AtomicU64,
+    ) -> Result<(u64, Digest)> {
+        p.check()?;
+        let upload = self.api.replace("/drive/v3", "/upload/drive/v3");
+        if stamp.size <= RESUMABLE_THRESHOLD {
+            return self.upload_multipart(&upload, path, file, stamp, p, counter);
+        }
+        let id = self
+            .create(path, "application/octet-stream", None, |_| {})?
+            .id;
+        let hash = self.upload_resumable(&upload, &id, file, stamp.size, p, counter)?;
+        let date = DateTime::<Utc>::from(stamp.modified)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let req = self
+            .http
+            .patch(format!("{}/files/{id}", self.api))
+            .header("Authorization", self.auth.clone())
+            .query("supportsAllDrives", "true");
+        send_json_response(req, json!({"modifiedTime":date}))?;
+        Ok((stamp.size, hash))
+    }
+
+    fn upload_multipart(
+        &self,
+        upload_api: &str,
+        path: &str,
+        file: &mut dyn Read,
+        stamp: &Stamp,
+        p: &Progress,
+        counter: &AtomicU64,
+    ) -> Result<(u64, Digest)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Uploaded {
+            id: String,
+            size: Option<String>,
+            modified_time: Option<DateTime<Utc>>,
+        }
+        self.writable()?;
+        let (parent, name, _guard) = self.destination(path)?;
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).context("无法生成上传分隔符")?;
+        let boundary = format!("sfs_{:032x}", u128::from_le_bytes(rand_bytes));
+        let date = DateTime::<Utc>::from(stamp.modified)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let metadata = serde_json::to_vec(&json!({
+            "name": name,
+            "parents": [parent],
+            "mimeType": "application/octet-stream",
+            "modifiedTime": date,
+        }))?;
+        let mut prefix = Vec::with_capacity(metadata.len() + 192);
+        write!(
+            prefix,
+            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+        )?;
+        prefix.extend_from_slice(&metadata);
+        write!(
+            prefix,
+            "\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )?;
+        let suffix = format!("\r\n--{boundary}--\r\n");
+        let total_len = prefix.len() as u64 + stamp.size + suffix.len() as u64;
+        let mut body = UploadReader {
+            counter,
+            file,
+            p,
+            remaining: stamp.size,
+            hash: twox_hash::XxHash3_128::new(),
+        };
+        let req = self
+            .http
+            .post(format!("{upload_api}/files"))
+            .header("Authorization", self.auth.clone())
+            .header(
+                "Content-Type",
+                format!("multipart/related; boundary={boundary}"),
+            )
+            .header("Content-Length", total_len.to_string())
+            .query("supportsAllDrives", "true")
+            .query("uploadType", "multipart")
+            .query("fields", "id,size,modifiedTime");
+        let response = {
+            let mut stream = std::io::Cursor::new(prefix.as_slice())
+                .chain(&mut body)
+                .chain(std::io::Cursor::new(suffix.as_bytes()));
+            send_body_response(req, ureq::SendBody::from_reader(&mut stream))
+        };
+        let response = match response {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_not_found(&err)
+                    && let Some((dir, _)) = path.rsplit_once('/')
+                {
+                    self.cache_invalidate(dir);
+                }
+                return Err(err);
+            }
+        };
+        let reply: Uploaded = read_json_limited(response, 1024 * 1024)?;
+        valid_id(&reply.id)?;
+        self.record_stage(path, &reply.id);
+        p.check()?;
+        ensure!(
+            body.remaining == 0 && body.file.read(&mut [0])? == 0,
+            "Drive 上传来源已改变"
+        );
+        if let Some(size) = &reply.size {
+            ensure!(
+                size.parse::<u64>()? == stamp.size,
+                "Drive 上传文件大小不一致"
+            );
+        }
+        if let Some(modified) = reply.modified_time {
+            ensure!(
+                timestamp::seconds(modified.into()) == timestamp::seconds(stamp.modified),
+                "Drive 上传修改时间不一致"
+            );
+        }
+        Ok((stamp.size, body.hash.finish_128().to_le_bytes()))
+    }
+
+    fn upload_resumable(
+        &self,
+        upload_api: &str,
+        id: &str,
+        file: &mut dyn Read,
+        total: u64,
+        p: &Progress,
+        counter: &AtomicU64,
+    ) -> Result<Digest> {
+        let init_req = self
+            .http
+            .patch(format!("{upload_api}/files/{id}"))
+            .header("Authorization", self.auth.clone())
+            .header("X-Upload-Content-Type", "application/octet-stream")
+            .header("X-Upload-Content-Length", total.to_string())
+            .query("supportsAllDrives", "true")
+            .query("uploadType", "resumable");
+        let init_resp = send_body_response(init_req, ureq::SendBody::none())?;
+        let session_uri = init_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .context("Drive 未返回可续传上传会话地址")?
+            .to_owned();
+        let mut hasher = twox_hash::XxHash3_128::new();
+        RESUMABLE_BUF.with(|cell| {
+            let mut borrowed = cell.try_borrow_mut().ok();
+            let mut fallback = Vec::new();
+            let buf: &mut Vec<u8> = match borrowed.as_deref_mut() {
+                Some(v) => v,
+                None => &mut fallback,
+            };
+            if buf.len() < RESUMABLE_CHUNK {
+                buf.resize(RESUMABLE_CHUNK, 0);
+            }
+            let mut offset = 0u64;
+            while offset < total {
+                p.check()?;
+                let want = (total - offset).min(RESUMABLE_CHUNK as u64) as usize;
+                let mut filled = 0;
+                while filled < want {
+                    let n = file.read(&mut buf[filled..want])?;
+                    ensure!(n > 0, "Drive 上传来源已改变");
+                    filled += n;
+                }
+                let end = offset + filled as u64 - 1;
+                let range = format!("bytes {offset}-{end}/{total}");
+                let mut attempts = 0;
+                loop {
+                    p.check()?;
+                    let resp = self
+                        .http
+                        .put(&session_uri)
+                        .header("Content-Type", "application/octet-stream")
+                        .header("Content-Range", &range)
+                        .config()
+                        .http_status_as_error(false)
+                        .build()
+                        .send(&buf[..filled])?;
+                    let code = resp.status().as_u16();
+                    if code == 308 || (200..300).contains(&code) {
+                        break;
+                    }
+                    let err = classify_response(resp).unwrap_err();
+                    if attempts < 3 && retry::drive_io_failure(&err) {
+                        attempts += 1;
+                        std::thread::sleep(Duration::from_millis(500 * (1 << attempts)));
+                        continue;
+                    }
+                    return Err(err);
+                }
+                hasher.write(&buf[..filled]);
+                counter.fetch_add(filled as u64, Relaxed);
+                offset += filled as u64;
+            }
+            ensure!(file.read(&mut [0])? == 0, "Drive 上传来源已改变");
+            Ok(hasher.finish_128().to_le_bytes())
+        })
+    }
+}
+
+impl Address {
+    pub(in crate::engine) fn can_archive_documents(&self, source: &Self) -> bool {
+        self.protocol == Protocol::Drive
+            && source.protocol == Protocol::Drive
+            && self.documents
+            && source.documents
+            && !self.shortcuts
+            && self.user.split(':').next() == source.user.split(':').next()
+    }
+}
+
+impl Stamp {
+    pub(super) fn matches_drive(&self, expected: &Self) -> bool {
+        self.same(expected)
+            && self.drive_revision == expected.drive_revision
+            && (expected.file_id.is_none() || self.file_id == expected.file_id)
+    }
+
+    pub(in crate::engine) fn verified_receipt(&self) -> bool {
+        if self.dir || self.foreign_link {
+            return false;
+        }
+        match (&self.document, &self.drive_revision) {
+            (Some(_), Some(rev)) => {
+                self.hash.is_none()
+                    && self.link.is_none()
+                    && !self.seconds_only
+                    && valid_id(&rev.id).is_ok()
+                    && self.file_id.is_some()
+                    && self.file_id == remote_fingerprint(&rev.id)
+            }
+            (None, None) => {
+                self.hash.is_some()
+                    && self
+                        .link_target()
+                        .is_none_or(|text| self.hash == Some(transfer::digest(text.as_bytes())))
+            }
+            _ => false,
+        }
+    }
+    pub(in crate::engine) fn same_receipt(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.document == other.document
+            && self.drive_revision == other.drive_revision
+    }
+}
+
+impl Remote {
+    pub(in crate::engine) fn scan_shortcut(
+        &self,
+        target: &str,
+        recheck: Option<&Path>,
+    ) -> Result<Option<Stamp>> {
+        self.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("非 Drive 快捷方式连接")
+            };
+            if let Some(rel) = recheck {
+                let path = self.path(rel)?;
+                let (dir, name) = path.rsplit_once('/').context("无效的快捷方式路径")?;
+                let parent = d.directory(dir)?;
+                let alias = d
+                    .children(&parent, Some(name), None)?
+                    .pop()
+                    .context("Drive 快捷方式已消失")?;
+                ensure!(
+                    d.pin(&parent, &alias)?.as_deref() == Some(target),
+                    "Drive 快捷方式目标已改变，请重新比较"
+                );
+            }
+            d.shortcut_target(target, true)?.stamp(false, d.documents)
+        })
+    }
+}
+impl Remote {
+    pub(in crate::engine) fn publish_saved(
+        &self,
+        from: &Path,
+        to: &Path,
+        saved: &mut Stamp,
+        verify: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if saved.document.is_none() {
+            return self.publish_verified(from, to, saved, verify);
+        }
+        verify()?;
+        let (src, dst) = (self.path(from)?, self.path(to)?);
+        let revision = self.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("在线文档只能保存到 Drive")
+            };
+            d.rename_bound(&src, &dst, Some(saved))
+        })?;
+        saved.drive_revision = revision.map(Box::new);
+        Ok(())
+    }
+
+    pub(in crate::engine) fn retire_empty_archive(&self, rel: &Path, p: &Progress) -> Result<()> {
+        let path = self.path(rel)?;
+        let res = self.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("存档协议已改变")
+            };
+            d.prune_archive(&path, || {
+                p.check()?;
+                self.check_writer()
+            })
+        });
+        self.invalidate_verified_dir(rel);
+        res
+    }
+
+    pub(in crate::engine) fn retire_document(
+        &self,
+        rel: &Path,
+        saved: &Stamp,
+        p: &Progress,
+    ) -> Result<bool> {
+        let revision = saved
+            .drive_revision
+            .as_ref()
+            .context("缺少 Drive 版本记录")?;
+        ensure!(
+            self.address.documents && saved.verified_receipt(),
+            "Drive 文档版本记录无效"
+        );
+        let path = self.path(rel)?;
+        let (folder, name) = path.rsplit_once('/').context("无效的 Drive 存档路径")?;
+        p.check()?;
+        let result = self.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("在线文档只能存档到 Drive")
+            };
+            let parent = d.directory(folder)?;
+            d.conditional_trash(&revision.id, name, &parent, |current| {
+                let stamp = current.stamp(false, true)?.context("文档类型已改变")?;
+                ensure!(
+                    stamp.same(saved) && stamp.same_receipt(saved),
+                    "Drive 存档文档已被编辑"
+                );
+                p.check()
+            })
+        });
+        if let Err(error) = result {
+            p.check()?;
+            p.cleanup(rel, Err(error));
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub(in crate::engine) fn can_copy_drive(&self, source: &Self) -> bool {
+        self.address.protocol == Protocol::Drive
+            && source.address.protocol == Protocol::Drive
+            && self.address.user.split(':').next() == source.address.user.split(':').next()
+    }
+
+    // Read the shortcut itself, never its referent. The resource key is
+    // requested afresh for restores and is scoped to this one creation.
+    pub(super) fn stage_drive_shortcut(
+        &self,
+        source: &Self,
+        from: &Path,
+        path: &str,
+        stamp: &Stamp,
+    ) -> Result<Stamp> {
+        ensure!(
+            source.direct && self.direct && !source.address.shortcuts && !self.address.shortcuts,
+            "Drive 两侧都需要启用保留链接"
+        );
+        let target = stamp.link_target().context("缺少快捷方式目标")?;
+        let src = source.path(from)?;
+        let resource = source.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("需要 Drive 快捷方式来源")
+            };
+            let alias = d.find(&src)?.context("Drive 快捷方式来源已消失")?;
+            let actual = alias.stamp(true, false)?.context("Drive 快捷方式已改变")?;
+            ensure!(
+                actual.matches_drive(stamp) && actual.modified == stamp.modified,
+                "Drive 快捷方式已改变，请重新比较"
+            );
+            // Other accounts must have their own access to the target.
+            if !self.can_copy_drive(source) {
+                return Ok(None);
+            }
+            alias
+                .shortcut_details
+                .and_then(|link| link.target_resource_key)
+                .map(|key| resource_value(target, &key))
+                .transpose()
+        })?;
+        self.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("需要 Drive 快捷方式目标")
+            };
+            d.shortcut(path, target, stamp.modified, resource)
+        })
+    }
+
+    pub(in crate::engine) fn stage_drive_copy(
+        &self,
+        source: &Self,
+        from: &Path,
+        to: &Path,
+        expected: &Stamp,
+        verify: bool,
+        p: &Progress,
+    ) -> Result<Stamp> {
+        p.check()?;
+        ensure!(self.can_copy_drive(source), "Drive 云端复制需要相同账号");
+        if expected.document.is_some() {
+            ensure!(
+                self.address.documents && source.address.documents,
+                "请在两侧启用 Google 在线文档"
+            );
+            ensure!(
+                !verify && expected.hash.is_none(),
+                "Google 在线文档不支持逐字节写后校验"
+            );
+            ensure!(expected.verified_receipt(), "缺少 Drive 来源文档版本号");
+        }
+        let src = source.path(from)?;
+        let dst = self.path(to)?;
+        let (item, resource) = source.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("需要 Drive 来源")
+            };
+            let item = d.copy_source(&src, expected)?;
+            let resource = d.resource_header(&item.id);
+            Ok((item, resource))
+        })?;
+        let mut saved = match self.with(|client| {
+            let Client::Drive(d) = client else {
+                bail!("需要 Drive 目标")
+            };
+            d.copy_file(&item, &dst, resource)
+        }) {
+            Ok(saved) => saved,
+            Err(err) => {
+                if let Some(parent) = to.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    self.invalidate_verified_dir(parent);
+                }
+                return Err(err);
+            }
+        };
+
+        if verify || expected.hash.is_some() {
+            let digest = match expected.hash {
+                Some(hash) => hash,
+                None => source.download(from, &mut std::io::sink(), expected.size, p)?,
+            };
+            ensure!(
+                self.download(to, &mut std::io::sink(), saved.size, p)? == digest,
+                "Drive 云端副本内容校验失败"
+            );
+            saved.hash = Some(digest);
+            p.verified.fetch_add(saved.size, Relaxed);
+        }
+        Ok(saved)
+    }
+}
+
+struct UploadReader<'a> {
+    counter: &'a AtomicU64,
+    file: &'a mut dyn Read,
+    p: &'a Progress,
+    remaining: u64,
+    hash: twox_hash::XxHash3_128,
+}
+impl Read for UploadReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.p.check().map_err(std::io::Error::other)?;
+        let n = self.remaining.min(buf.len() as u64) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        let n = self.file.read(&mut buf[..n])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= n as u64;
+        self.counter.fetch_add(n as u64, Relaxed);
+        self.hash.write(&buf[..n]);
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

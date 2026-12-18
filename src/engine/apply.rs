@@ -1,0 +1,2158 @@
+mod export;
+use super::*;
+use crate::model::Deletion;
+use std::io::ErrorKind;
+use versions::Archives;
+
+// Capture identity from the open handle, then check the name immediately
+// before publishing. Staged batches may outlive the original handles.
+pub(super) struct Staged {
+    path: tempfile::TempPath,
+    len: u64,
+    pub(super) time: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: same_file::Handle,
+    #[cfg(windows)]
+    omitted: Vec<std::ffi::OsString>,
+}
+#[derive(Debug)]
+struct Published {
+    modified: SystemTime,
+    file_id: FileId,
+}
+impl Staged {
+    pub(super) fn publish(self, target: &Path, replace: bool) -> Result<()> {
+        self.check()?;
+        #[cfg(windows)]
+        {
+            let mut path = self.path;
+            if replace {
+                fs::rename(&path, target)?;
+            } else {
+                moves::rename(&path, target)?;
+            }
+            path.disable_cleanup(true);
+        }
+        #[cfg(not(windows))]
+        if replace {
+            self.path.persist(target)?;
+        } else {
+            self.path.persist_noclobber(target)?;
+        }
+        Ok(())
+    }
+    fn published(&self) -> Published {
+        Published {
+            modified: self.time,
+            #[cfg(unix)]
+            file_id: std::num::NonZeroU64::new(self.identity.1),
+            #[cfg(windows)]
+            file_id: file_id::handle(self.identity.as_file()),
+            #[cfg(not(any(unix, windows)))]
+            file_id: None,
+        }
+    }
+    pub(super) fn capture_copy(
+        file: tempfile::NamedTempFile,
+        _requested: SystemTime,
+    ) -> Result<Self> {
+        // On macOS an SMB flush can drop mtime before we even close the
+        // writer. Preserve the source time through close in that case.
+        #[cfg(target_os = "macos")]
+        if file.as_file().metadata()?.modified()? != _requested
+            && crate::storage::is_smb(file.as_file())?
+        {
+            return Self::capture_with_time(file, Some(_requested));
+        }
+        Self::capture(file)
+    }
+    fn capture_local_copy(
+        file: tempfile::NamedTempFile,
+        meta: Metadata,
+        _requested: SystemTime,
+        check_close_time: bool,
+    ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if meta.modified()? != _requested && crate::storage::is_smb(file.as_file())? {
+            return Self::capture_from_meta(file, meta, Some(_requested), true);
+        }
+        Self::capture_from_meta(file, meta, None, check_close_time)
+    }
+    pub(super) fn capture(file: tempfile::NamedTempFile) -> Result<Self> {
+        Self::capture_with_time(file, None)
+    }
+    fn capture_with_time(
+        file: tempfile::NamedTempFile,
+        requested: Option<SystemTime>,
+    ) -> Result<Self> {
+        let meta = file.as_file().metadata()?;
+        Self::capture_from_meta(file, meta, requested, true)
+    }
+    fn capture_from_meta(
+        file: tempfile::NamedTempFile,
+        meta: Metadata,
+        requested: Option<SystemTime>,
+        check_close_time: bool,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        let identity = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            // Duplicating the writer keeps it open through publication.
+            let reader = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(file.path())?;
+            let handle = same_file::Handle::from_file(reader)?;
+            ensure!(
+                handle == same_file::Handle::from_file(file.as_file().try_clone()?)?,
+                "暂存文件已被替换"
+            );
+            handle
+        };
+        let mut staged = Self {
+            len: meta.len(),
+            time: requested.unwrap_or(meta.modified()?),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+            #[cfg(windows)]
+            identity,
+            #[cfg(windows)]
+            omitted: Vec::new(),
+            path: file.into_temp_path(),
+        };
+        if check_close_time {
+            staged.finish_time(requested.is_some())?;
+        }
+        Ok(staged)
+    }
+
+    // As in FreeFileSync zen/file_access.cpp, Samba can reset mtime when
+    // closing the writer. Repair only on the same object, before publication.
+    fn finish_time(&mut self, smb: bool) -> Result<()> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        if meta.modified()? != self.time {
+            let mut options = File::options();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+                };
+                options
+                    .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = options.open(&self.path)?;
+            self.verify_object(&file.metadata()?)?;
+            #[cfg(windows)]
+            ensure!(
+                same_file::Handle::from_file(file.try_clone()?)? == self.identity,
+                "暂存文件已被替换"
+            );
+            if smb {
+                // Explicit times avoid UTIME_OMIT on SMB drivers. Record
+                // the server's actual precision for the publication check.
+                file.set_times(
+                    fs::FileTimes::new()
+                        .set_accessed(SystemTime::now())
+                        .set_modified(self.time),
+                )?;
+                let actual = file.metadata()?.modified()?;
+                ensure!(
+                    timestamp::seconds(actual) == timestamp::seconds(self.time),
+                    "SMB 服务器未保留文件修改时间"
+                );
+                self.time = actual;
+            } else {
+                file.set_modified(self.time)?;
+            }
+            drop(file);
+            self.check()?;
+        }
+        Ok(())
+    }
+    fn verify_object(&self, meta: &Metadata) -> Result<()> {
+        let valid = meta.is_file() && !special(meta) && self.len == meta.len();
+        #[cfg(unix)]
+        let valid = {
+            use std::os::unix::fs::MetadataExt;
+            valid && (meta.dev(), meta.ino()) == self.identity
+        };
+        ensure!(valid, "暂存文件发生变化，请重新比较");
+        Ok(())
+    }
+    pub(super) fn check(&self) -> Result<()> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        self.verify_object(&meta)?;
+        ensure!(
+            self.time == meta.modified()?,
+            "暂存文件时间发生变化，请重新比较"
+        );
+        #[cfg(windows)]
+        ensure!(
+            same_file::Handle::from_path(&self.path)? == self.identity,
+            "暂存文件已被替换"
+        );
+        Ok(())
+    }
+}
+
+const BATCH_SIZE: usize = 2048;
+const BATCH_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const BATCH_MIN: usize = 16;
+
+// The same iterator must be used by the space estimate and publication.
+// Bound both the number of directory entries and the staged logical bytes.
+pub(super) fn batches<T: std::ops::Deref<Target = Row>>(
+    mut rows: &[T],
+) -> impl Iterator<Item = &[T]> {
+    std::iter::from_fn(move || {
+        if rows.is_empty() {
+            return None;
+        }
+        let mut count = 0;
+        let mut bytes = 0;
+        for row in rows.iter().take(BATCH_SIZE) {
+            let src = 1 - row.action.target().unwrap();
+            let size = row.sides[src].as_ref().unwrap().size;
+            if count != 0 && size > BATCH_BYTES - bytes {
+                break;
+            }
+            count += 1;
+            bytes += size;
+            if bytes >= BATCH_BYTES {
+                break;
+            }
+        }
+        let (chunk, rest) = rows.split_at(count);
+        rows = rest;
+        Some(chunk)
+    })
+}
+
+pub(super) fn metadata(path: &Path) -> Result<Option<Metadata>> {
+    leaf_metadata(path, false)
+}
+pub(super) fn leaf_metadata(path: &Path, allow_link: bool) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            ensure!(
+                !special(&m) || (allow_link && m.is_symlink()),
+                "路径含链接或特殊文件：{}",
+                path.display()
+            );
+            Ok(Some(m))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Validate components before creating anything. Never recurse through a link
+// or remove a directory tree to satisfy an individual preview row.
+pub(super) fn check_parents(root: &Path, rel: &Path, create: bool) -> Result<bool> {
+    ensure!(
+        metadata(root)?.is_some_and(|m| m.is_dir()) && root.canonicalize()? == root,
+        "根目录已改变：{}",
+        root.display()
+    );
+    let mut path = root.to_owned();
+    for part in rel.parent().unwrap().components() {
+        path.push(part);
+        if let Some(m) = metadata(&path)? {
+            ensure!(m.is_dir(), "父目录已改变：{}", path.display());
+        } else if create {
+            match fs::create_dir(&path) {
+                Ok(()) => (),
+                Err(e)
+                    if e.kind() == ErrorKind::AlreadyExists
+                        && metadata(&path)?.is_some_and(|m| m.is_dir()) => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// Phase-scoped parent/root verification cache. Never shared across phases or
+// retries, and never caches errors: any unexpected or invalid component falls
+// back to uncached `check_parents` so error handling and retries stay identical.
+#[derive(Default)]
+struct CheckedParents {
+    by_root: HashMap<PathBuf, HashMap<PathBuf, bool>>,
+}
+
+impl CheckedParents {
+    fn ensure_root(&mut self, root: &Path) -> Option<&mut HashMap<PathBuf, bool>> {
+        if !self.by_root.contains_key(root) {
+            if metadata(root).ok().flatten().is_some_and(|m| m.is_dir())
+                && root.canonicalize().ok().as_deref() == Some(root)
+            {
+                self.by_root.insert(root.to_owned(), HashMap::new());
+            } else {
+                return None;
+            }
+        }
+        self.by_root.get_mut(root)
+    }
+
+    fn record(&mut self, root: &Path, rel: &Path, cache_missing: bool) {
+        let Some(dirs) = self.ensure_root(root) else {
+            return;
+        };
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return;
+        };
+        if dirs.contains_key(parent) {
+            return;
+        }
+        let mut rel_cur = PathBuf::new();
+        let mut full_cur = root.to_owned();
+        for part in parent.components() {
+            rel_cur.push(part);
+            full_cur.push(part);
+            if let Some(&exists) = dirs.get(&rel_cur) {
+                if exists {
+                    continue;
+                }
+                if cache_missing {
+                    dirs.insert(parent.to_owned(), false);
+                }
+                return;
+            }
+            match metadata(&full_cur) {
+                Ok(Some(m)) if m.is_dir() => {
+                    dirs.insert(rel_cur.clone(), true);
+                }
+                Ok(None) => {
+                    if cache_missing {
+                        dirs.insert(rel_cur, false);
+                        dirs.insert(parent.to_owned(), false);
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn mark_existing(&mut self, root: &Path, rel_dir: &Path) {
+        if let Some(dirs) = self.by_root.get_mut(root) {
+            dirs.insert(rel_dir.to_owned(), true);
+        }
+    }
+
+    fn prepare_rows<T: std::ops::Deref<Target = Row>>(pairs: &[PairState], rows: &[T]) -> Self {
+        let mut cache = Self::default();
+        for row in rows {
+            let state = &pairs[row.pair];
+            for side in 0..2 {
+                if state.server(side).is_some() || row.follows_links() {
+                    continue;
+                }
+                cache.record(&state.roots[side], row.path(side), true);
+                if row.diff == Diff::Moved {
+                    cache.record(&state.roots[side], row.path(1 - side), true);
+                }
+            }
+        }
+        cache
+    }
+
+    fn lookup(&self, root: &Path, rel: &Path) -> Option<bool> {
+        let dirs = self.by_root.get(root)?;
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Some(true);
+        };
+        dirs.get(parent).copied()
+    }
+
+    fn check_parents(&self, root: &Path, rel: &Path, create: bool) -> Result<bool> {
+        if let Some(exists) = self.lookup(root, rel)
+            && (exists || !create)
+        {
+            return Ok(exists);
+        }
+        check_parents(root, rel, create)
+    }
+}
+
+pub(super) fn validate(
+    root: &Path,
+    rel: &Path,
+    expected: Option<&Stamp>,
+    progress: &Progress,
+    hash: bool,
+    buffer: usize,
+) -> Result<()> {
+    validate_with_parents(root, rel, expected, progress, hash, buffer, None)
+}
+
+fn validate_with_parents(
+    root: &Path,
+    rel: &Path,
+    expected: Option<&Stamp>,
+    progress: &Progress,
+    hash: bool,
+    buffer: usize,
+    parents: Option<&CheckedParents>,
+) -> Result<()> {
+    progress.check()?;
+    let exists = match parents {
+        Some(cache) => cache.check_parents(root, rel, false)?,
+        None => check_parents(root, rel, false)?,
+    };
+    if !exists {
+        ensure!(
+            expected.is_none(),
+            "比较后路径已改变，请重新比较：{}",
+            root.join(rel).display()
+        );
+        return Ok(());
+    }
+    let path = root.join(rel);
+    let actual = leaf_metadata(&path, expected.is_some_and(|s| s.link.is_some()))?;
+    let same = match (actual, expected) {
+        (None, None) => true,
+        (Some(m), Some(stamp)) => {
+            let mut now = Stamp::read_entry(&path, &m)?;
+            if hash && stamp.hash.is_some() {
+                ensure!(
+                    now.link.is_some() == stamp.link.is_some() && !now.dir,
+                    "路径类型已改变"
+                );
+                now.hash = Some(match now.link_target() {
+                    Some(target) => transfer::digest(target.as_bytes()),
+                    None => fingerprint(&path, progress, buffer)?,
+                });
+                ensure!(
+                    now.hash == stamp.hash,
+                    "比较后文件内容已改变：{}",
+                    path.display()
+                );
+            }
+            now.same(stamp) && (stamp.link.is_none() || now.modified == stamp.modified)
+        }
+        _ => false,
+    };
+    ensure!(same, "比较后路径已改变，请重新比较：{}", path.display());
+    Ok(())
+}
+
+// Independent finalizers must all run, including after a failed transfer.
+// Preserve the original error chain when there is a single failure.
+pub(super) fn finish_errors(errors: impl IntoIterator<Item = anyhow::Error>) -> Result<()> {
+    let mut errors = errors.into_iter();
+    if let Some(first) = errors.next() {
+        let details = errors.map(|e| format!("{e:#}")).collect::<Vec<_>>();
+        if details.is_empty() {
+            return Err(first);
+        }
+        bail!("{first:#}\n{}", details.join("\n"));
+    }
+    Ok(())
+}
+
+fn finalize<T>(outcome: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (outcome, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(other)) => Err(error.context(format!("{other:#}"))),
+    }
+}
+
+pub(super) fn local_lock(data: &Path) -> Result<crate::lock::Exclusive> {
+    fs::create_dir_all(data)?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data.join("sync.lock"))?;
+    crate::lock::Exclusive::acquire(lock).context("另一个同步任务正在执行")
+}
+
+// Each confirmed operation owns a completion slot. Recording the staged
+// metadata at publication avoids a second stat and avoids mistaking a later
+// edit by another program for our own write.
+struct Operation<'a> {
+    row: &'a Row,
+    completed: std::sync::OnceLock<Option<Published>>,
+}
+impl std::ops::Deref for Operation<'_> {
+    type Target = Row;
+    fn deref(&self) -> &Row {
+        self.row
+    }
+}
+impl Operation<'_> {
+    fn finish(&self, p: &Progress, published: Option<Published>) {
+        self.completed
+            .set(published)
+            .expect("operation already recorded");
+        p.set_current(&self.row.rel);
+        p.done.fetch_add(1, Relaxed);
+    }
+}
+
+impl Plan {
+    pub(super) fn validate(&self, row: &Row, p: &Progress, hash: bool) -> Result<()> {
+        self.validate_with_parents(row, p, hash, None)
+    }
+
+    fn validate_side_with_parents(
+        row: &Row,
+        state: &PairState,
+        i: usize,
+        p: &Progress,
+        hash: bool,
+        parents: Option<&CheckedParents>,
+    ) -> Result<()> {
+        if let Some(cache) = parents
+            && state.server(i).is_none()
+            && !row.follows_links()
+        {
+            return validate_with_parents(
+                &state.roots[i],
+                row.path(i),
+                row.sides[i].as_ref(),
+                p,
+                hash,
+                row.policy(state).buffer,
+                Some(cache),
+            );
+        }
+        row.validate_side(state, i, p, hash)
+    }
+
+    fn validate_with_parents(
+        &self,
+        row: &Row,
+        p: &Progress,
+        hash: bool,
+        parents: Option<&CheckedParents>,
+    ) -> Result<()> {
+        p.set_current(&row.rel);
+        let state = &self.pairs[row.pair];
+        if !row.moves_only()
+            && let Some(t) = row.action.target()
+        {
+            if !row.action.deletes()
+                && row.sides[1 - t]
+                    .as_ref()
+                    .is_some_and(|s| s.document.is_some())
+            {
+                ensure!(!self.job.verify, "Google 在线文档不支持逐字节写后校验");
+            }
+            if let Some(doc) = row.sides[t].as_ref().filter(|s| s.document.is_some()) {
+                let rule = self.job.protection_for(row.pair);
+                if rule.deletion == Deletion::Versions {
+                    if !rule.folder.is_empty() {
+                        let vault = remote::Address::at(&rule.folder, self.at)
+                            .context("Google 在线文档需要同账号 Drive 版本目录")?;
+                        ensure!(
+                            state
+                                .server(t)
+                                .is_some_and(|s| vault.can_archive_documents(&s.address)),
+                            "Google 在线文档需要可写且启用在线文档的同账号 Drive 版本目录"
+                        );
+                    }
+                    if !rule.folder.is_empty()
+                        || rule.style != crate::model::Style::Replace
+                            && (rule.days > 0 || rule.max_count > 0)
+                    {
+                        ensure!(
+                            doc.verified_receipt(),
+                            "Drive 未提供在线文档版本号，无法核对存档"
+                        );
+                    }
+                }
+            }
+        }
+        let policy = row.policy(state);
+        let check = |i: usize| -> Result<()> {
+            let root = &state.roots[i];
+            let validation = Self::validate_side_with_parents(row, state, i, p, hash, parents);
+            #[cfg(windows)]
+            let validation = if self.job.copy_locked
+                && hash
+                && state.server(i).is_none()
+                && !row.action.deletes()
+                && !row.moves_only()
+                && row.action.target() == Some(1 - i)
+                && validation.as_ref().is_err_and(snapshot::locked)
+            {
+                Self::validate_side_with_parents(row, state, i, p, false, parents)?;
+                let stamp = row.sides[i].as_ref().context("缺少来源信息")?;
+                let path = snapshot::source(&row.physical(state, i, false), stamp, p)?;
+                ensure!(
+                    stamp.hash == Some(fingerprint(&path, p, policy.buffer)?),
+                    "快照与预览内容不同"
+                );
+                Ok(())
+            } else {
+                validation
+            };
+            validation?;
+            if row.diff == Diff::Moved {
+                if let Some(remote) = state.server(i) {
+                    remote.validate(row.path(1 - i), None, false, p)?;
+                } else {
+                    validate_with_parents(
+                        root,
+                        row.path(1 - i),
+                        None,
+                        p,
+                        false,
+                        policy.buffer,
+                        parents,
+                    )?;
+                    ensure!(
+                        moves::single_link(state, i, row.path(i))?,
+                        "移动前文件链接数量已改变"
+                    );
+                }
+            }
+            Ok(())
+        };
+        if hash
+            && row.sides.iter().all(|side| {
+                side.as_ref()
+                    .is_some_and(|s| s.hash.is_some() && policy.parallel_reads(s.size))
+            })
+        {
+            let (left, right) = rayon::join(|| check(0), || check(1));
+            left?;
+            right?;
+        } else {
+            check(0)?;
+            check(1)?;
+        }
+        if row.diff == Diff::Moved && !state.remote() {
+            ensure!(
+                moves::matching_files(
+                    &state.roots[0].join(row.path(0)),
+                    &state.roots[1].join(row.path(1)),
+                    row.sides[0].as_ref().unwrap(),
+                    row.sides[1].as_ref().unwrap(),
+                )?,
+                "移动前文件标识或权限已改变，请重新比较：{}",
+                row.path_label()
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn recheck_ignores(&self, p: &Progress) -> Result<Option<Plan>> {
+        // An ignore file may itself be excluded, or may have been added after
+        // the preview. Re-evaluate the visible paths before applying any edits.
+        let filters = &self.job.filters;
+        if filters.cache_tag
+            || filters.ignores.contains(&true)
+            || !filters.extra_names.trim().is_empty()
+        {
+            let mut check = self.job.clone();
+            check.compare = Compare::Size;
+            check.detect_moves = false;
+            for pair in &mut check.pairs {
+                pair.local.compare = None
+            }
+            let fresh = compare_at(check, &self.data, p, self.at)?;
+            // Root creation and shared history can write even with no rows.
+            if filters.check_cache_tag() {
+                for i in 0..self.pairs.len() {
+                    ensure!(
+                        !fresh.root_excluded(i) || self.root_excluded(i),
+                        "第 {} 组根目录新增了 CACHEDIR.TAG 标记，请重新比较",
+                        i + 1
+                    );
+                }
+            }
+            return Ok(Some(fresh));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn check_visible(&self, action: &Row) -> Result<()> {
+        for path in std::iter::once(action.rel.as_path()).chain(
+            action
+                .alternate
+                .as_deref()
+                .filter(|_| action.diff == Diff::Moved)
+                .map(|(_, path)| path.as_path()),
+        ) {
+            let found = self.rows.binary_search_by(|r| {
+                r.pair
+                    .cmp(&action.pair)
+                    .then_with(|| r.rel.as_path().cmp(path))
+            });
+            // A manual exception is valid only for size/date limits.
+            // Hard exclusions are always resolved first on both sides.
+            if action.included_by_user
+                && found.is_err()
+                && self
+                    .excluded
+                    .binary_search_by(|e| {
+                        e.pair
+                            .cmp(&action.pair)
+                            .then_with(|| e.path.as_path().cmp(path))
+                    })
+                    .is_ok_and(|i| self.excluded[i].can_include)
+            {
+                continue;
+            }
+            ensure!(
+                found.is_ok_and(|i| {
+                    let current = &self.rows[i];
+                    !current.locked()
+                        && (action.diff == Diff::Moved
+                            || (0..2).all(|side| current.path(side) == action.path(side)))
+                }),
+                "过滤规则或目录已改变，请重新比较：{}",
+                path.display()
+            );
+        }
+
+        Ok(())
+    }
+    pub fn apply(&self, p: &Progress) -> Result<Totals> {
+        self.apply_recorded(p, None)
+    }
+
+    pub fn apply_recorded<'a>(
+        &'a self,
+        p: &Progress,
+        completed: Option<&mut std::collections::HashSet<(usize, &'a Path)>>,
+    ) -> Result<Totals> {
+        p.check()?;
+        ensure!(
+            self.pairs.iter().all(|pair| pair.empty_side.is_none()),
+            "单侧浏览不能同步，请补全左右文件夹后重新比较"
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        let _activity = activity::begin();
+        p.skipped_conflicts.store(
+            self.rows
+                .iter()
+                .filter(|r| !r.omitted && r.action == Action::Conflict)
+                .count() as u64,
+            Relaxed,
+        );
+        self.register_errors(p);
+        p.set_phase(Phase::Preflight);
+        for state in &self.pairs {
+            for side in 0..2 {
+                if state.exists(side) && state.server(side).is_none() {
+                    dir_lock::available(&state.roots[side], p)?;
+                }
+            }
+        }
+        // Wait for remote roots before acquiring the local data lock so other
+        // jobs sharing `self.data` are not blocked while waiting on a remote lock.
+        self.verify_roots(p, true)?;
+        let _lock = local_lock(&self.data)?;
+        let mut pending = permissions::Directories::default();
+        #[cfg(windows)]
+        let _snapshots = p.snapshots.scope();
+        let result = self.apply_locked(p, completed, &mut pending);
+        finalize(result, pending.seal())
+    }
+
+    fn verify_roots(&self, p: &Progress, wait: bool) -> Result<bool> {
+        let mut waited = false;
+        if let Some(destination) = &self.copy_destination {
+            destination.verify_local()?;
+            destination.verify_drive(p)?;
+        }
+        let local_roots = roots::probe::local(&self.job, self.at, p)?;
+        for (state, pair) in self.pairs.iter().zip(&self.job.pairs) {
+            for (i, phrase) in [&pair.left, &pair.right].into_iter().enumerate() {
+                let (root, anchor) = match local_roots.get(phrase) {
+                    Some(found) => found.clone(),
+                    None => roots::Anchor::sync_endpoint(phrase, self.at, p)?,
+                };
+                ensure!(
+                    root == state.roots[i] && state.anchors[i].same(&anchor),
+                    "比较后目录或挂载卷已改变，请重新比较：{phrase}"
+                );
+            }
+            for side in 0..2 {
+                if let Some(remote) = state.server(side) {
+                    if state.exists(side) {
+                        if wait {
+                            waited |= remote.wait_root(p)?;
+                        } else {
+                            remote.check_root(p)?;
+                        }
+                    }
+                } else if state.exists(side) && self.job.lock_directories {
+                    preflight::check_ffs_lock(&state.roots[side])?;
+                }
+            }
+            if let Some(db) = &state.foreign {
+                db.verify(p)?;
+            }
+            if state.tracked {
+                let (file, reversed) = history::location(&self.data, &state.roots)?;
+                ensure!(
+                    file == state.file && reversed == state.reversed_history,
+                    "另一方向的任务更新了同步历史，请重新比较"
+                );
+                let revision = if apply::metadata(&state.file)?.is_some() {
+                    Some(transfer::digest(&history::read_file(&state.file)?))
+                } else {
+                    None
+                };
+                ensure!(
+                    revision == state.revision,
+                    "另一个任务更新了同步历史，请重新比较"
+                );
+            }
+        }
+        Ok(waited)
+    }
+
+    fn apply_locked<'a>(
+        &'a self,
+        p: &Progress,
+        completed: Option<&mut std::collections::HashSet<(usize, &'a Path)>>,
+        pending: &mut permissions::Directories,
+    ) -> Result<Totals> {
+        // Re-verify under `local_lock` without blocking so any change during
+        // earlier waits is caught immediately.
+        self.verify_roots(p, false)?;
+        let mut actions: Vec<_> = self.rows.iter().filter(|r| r.active()).collect();
+        p.check()?;
+        for r in &actions {
+            let state = &self.pairs[r.pair];
+            ensure!(
+                state.exists(0) && state.exists(1) || !r.action.deletes(),
+                "另一侧根目录不存在，不能据此删除文件"
+            );
+        }
+        // Collect and deterministically sort every remote root that needs a
+        // writer lease (actions, portable history, and retention cleanup) so
+        // concurrent jobs acquire remote leases in the same canonical order.
+        let mut remote_locks = Vec::new();
+        let mut export_server = None;
+        let mut locked = std::collections::HashSet::new();
+        let mut pending_remote: std::collections::BTreeMap<String, std::sync::Arc<remote::Remote>> =
+            std::collections::BTreeMap::new();
+        for r in &actions {
+            let state = &self.pairs[r.pair];
+            let t = r.action.target().unwrap();
+            if let Some(server) = &state.anchors[t].server {
+                if !r.is_dir() && r.sides[t].is_some() && !r.moves_only() {
+                    server.check_rule(self.job.protection_for(r.pair))?;
+                }
+                if self.copy_destination.is_some() {
+                    if let Some(previous) = export_server {
+                        ensure!(std::sync::Arc::ptr_eq(previous, server), "复制目标不一致");
+                        continue;
+                    }
+                    export_server = Some(server);
+                }
+                if locked.insert((r.pair, t)) {
+                    ensure!(
+                        self.copy_destination.is_some()
+                            || self
+                                .pairs
+                                .iter()
+                                .filter(|s| s.roots.contains(&state.roots[t]))
+                                .count()
+                                == 1,
+                        "不能写入多组共用的远程来源"
+                    );
+                    if state.exists(t) {
+                        pending_remote.insert(server.address.uri(), server.clone());
+                    }
+                }
+            }
+        }
+        if self.job.portable_history {
+            for (i, state) in self.pairs.iter().enumerate() {
+                if state.foreign.is_some()
+                    && state.tracked
+                    && (self.wants_root(i) || !self.limited && state.exists(0) && state.exists(1))
+                {
+                    for side in 0..2 {
+                        if state.exists(side)
+                            && !locked.contains(&(i, side))
+                            && let Some(server) = &state.anchors[side].server
+                        {
+                            pending_remote.insert(server.address.uri(), server.clone());
+                            locked.insert((i, side));
+                        }
+                    }
+                }
+            }
+        }
+        for (i, state) in self.pairs.iter().enumerate() {
+            if !state.exists(0) || !state.exists(1) {
+                continue;
+            }
+            let rule = self.job.protection_for(i);
+            if !rule.folder.is_empty() || !self.trim_versions(i) {
+                continue;
+            }
+            for side in 0..2 {
+                if let Some(server) = &state.anchors[side].server
+                    && !locked.contains(&(i, side))
+                    && !server.address.shortcuts
+                    && server.retention_index(&self.data)?.try_exists()?
+                    && self
+                        .pairs
+                        .iter()
+                        .filter(|s| s.roots.contains(&state.roots[side]))
+                        .count()
+                        == 1
+                {
+                    pending_remote.insert(server.address.uri(), server.clone());
+                    locked.insert((i, side));
+                }
+            }
+        }
+        for server in pending_remote.into_values() {
+            if self.job.lock_directories {
+                remote_locks.push(remote::Lease::hold(server, p)?);
+            } else {
+                remote_locks.push(remote::Lease::unlocked(server, p));
+            }
+        }
+        self.check_link_writes(&actions, p)?;
+        let created_new_targets = self.new_targets().next().is_some();
+        if self.job.filters.check_cache_tag() && created_new_targets {
+            self.recheck_ignores(p)?;
+        }
+        let mut parents = remote::CreatedParents::default();
+        let skipped = self.create_roots(p, pending, &mut remote_locks, &mut parents)?;
+        if !skipped.is_empty() {
+            actions.retain(|r| !skipped.contains(&r.pair));
+        }
+        let writers = preflight::acquire(self, &actions, &skipped, p)?;
+        if self.job.portable_history {
+            for (i, state) in self.pairs.iter().enumerate() {
+                if !skipped.contains(&i)
+                    && let Some(db) = &state.foreign
+                {
+                    db.verify(p)?;
+                }
+            }
+        }
+        // Check the entire selection before the first write. Create directories
+        // from the top down and remove empty directories from the bottom up.
+        let mut workers = Workers::new(self.job.background_priority);
+        // A failed preflight must prevent publication in every pair.
+        // Interactive checks retain parent-before-child ordering per pair.
+        let groups: Vec<_> = actions.chunk_by(|a, b| a.pair == b.pair).collect();
+        parallel::run(
+            &self.job,
+            &self.pairs,
+            &mut workers,
+            &groups,
+            |_, group| (group[0].pair, self.policy(group[0].pair)),
+            |_, wave| {
+                wave.par_iter().try_for_each(|group| {
+                    let parents = CheckedParents::prepare_rows(&self.pairs, group);
+                    let check = |r: &&Row| {
+                        self.file_step(r, p, |retry| {
+                            let mut first = !retry;
+                            retry::run(&self.job, p, || {
+                                let cache = first.then_some(&parents);
+                                first = false;
+                                self.validate_with_parents(r, p, true, cache)
+                            })
+                        })
+                        .map(|_| ())
+                    };
+                    if !self.job.continue_on_error && !p.can_prompt() {
+                        return group.par_iter().try_for_each(check);
+                    }
+                    for row in group
+                        .iter()
+                        .filter(|r| r.is_dir() && !r.action.deletes() && !r.moves_only())
+                    {
+                        check(row)?;
+                    }
+                    group
+                        .par_iter()
+                        .filter(|r| !r.is_dir() || r.action.deletes() || r.moves_only())
+                        .try_for_each(check)
+                })
+            },
+        )?;
+        actions.sort_by_key(|r| {
+            if r.is_dir() && r.moves_only() {
+                (3, usize::MAX - r.rel.components().count(), 0)
+            } else if r.action.deletes() {
+                (2, usize::MAX - r.rel.components().count(), 0)
+            } else if !r.is_dir() {
+                // Adjacent file names can have radically different sizes.
+                // Collect local small files without fragmenting the I/O pool.
+                (
+                    1,
+                    r.pair,
+                    (self.transfer_policy(r).workers << 1) | usize::from(!self.can_batch(r)),
+                )
+            } else {
+                (0, r.pair, r.rel.components().count())
+            }
+        });
+        let remaining;
+        let visible = if p.decisions.failed.load(Relaxed) {
+            remaining = actions
+                .iter()
+                .copied()
+                .filter(|r| !p.skipped_copy(r))
+                .collect::<Vec<_>>();
+            remaining.as_slice()
+        } else {
+            &actions
+        };
+        retry::run(&self.job, p, || names::check_spelling(self, visible, p))?;
+        // Root creation, writer locks and interactive retries can all wait.
+        // Never authorize file operations with a scan made before that wait.
+        if let Some(fresh) = self.recheck_ignores(p)? {
+            for action in visible {
+                fresh.check_visible(action)?;
+            }
+        }
+        let archives = Archives::prepare(self, visible, &skipped, &mut parents, p)?;
+        // Vault creation can skip replacements after the first preflight.
+        // Keep their operations for history but reserve space only for work
+        // which can still run.
+        let ready;
+        let writes = if p.decisions.failed.load(Relaxed) {
+            ready = visible
+                .iter()
+                .copied()
+                .filter(|r| !p.skipped_copy(r) && r.independent_copy())
+                .collect::<Vec<_>>();
+            ready.as_slice()
+        } else {
+            visible
+        };
+        preflight::check_space(self, writes, &archives)?;
+        let operations: Vec<_> = actions
+            .into_iter()
+            .map(|row| Operation {
+                row,
+                completed: Default::default(),
+            })
+            .collect();
+        writers.verify()?;
+        for lock in &remote_locks {
+            lock.verify()?;
+        }
+        // Locks and interactive retries can leave a long gap after preflight.
+        // Read-only sources are not protected by the destination writer lock.
+        self.verify_operation_roots(&operations, &writers, p, false)?;
+        p.set_phase(Phase::Transferring);
+        let outcome = self
+            .execute(&operations, &archives, &writers, p, pending, &mut workers)
+            .and_then(|totals| {
+                writers.verify()?;
+                for lock in &remote_locks {
+                    lock.verify()?;
+                }
+                Ok(totals)
+            });
+        p.set_phase(Phase::Saving);
+        if let Some(completed) = completed {
+            completed.extend(
+                operations
+                    .iter()
+                    .filter(|op| op.completed.get().is_some())
+                    .map(|op| (op.row.pair, op.row.rel.as_path())),
+            );
+        }
+        let history = self.save_history(&operations, outcome.is_ok(), &writers, p);
+
+        locked.retain(|&(pair, _)| {
+            !skipped.contains(&pair) && self.job.protection_for(pair).folder.is_empty()
+        });
+        let versions = archives
+            .finish(
+                !self.limited && outcome.is_ok() && history.is_ok(),
+                p,
+                self,
+                &mut workers,
+                &writers,
+                locked,
+            )
+            .context("历史版本索引或清理未完成，请检查存档目录");
+        let finalizers = finish_errors([history.err(), versions.err()].into_iter().flatten());
+        finalize(outcome, finalizers)
+    }
+
+    fn save_history(
+        &self,
+        operations: &[Operation<'_>],
+        success: bool,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+    ) -> Result<()> {
+        if !self.job.tracks_history() {
+            return Ok(());
+        }
+
+        let mut next = vec![history::Snapshot::default(); self.pairs.len()];
+        // Temporarily excluded trees must keep their baseline, otherwise
+        // turning the filter off could resurrect a deleted file.
+        for (i, state) in self.pairs.iter().enumerate() {
+            if !state.tracked
+                || self.root_excluded(i)
+                || (state.history.is_empty() && state.deferred.is_empty())
+            {
+                continue;
+            }
+            let hidden: std::collections::HashSet<String> = self
+                .excluded
+                .iter()
+                .filter(|e| e.pair == i)
+                .map(|e| names::key(&e.path))
+                .chain(
+                    self.rows
+                        .iter()
+                        .filter(|r| r.pair == i && r.locked())
+                        .map(|r| names::key(&r.rel)),
+                )
+                .collect();
+            if !hidden.is_empty() {
+                let next = &mut next[i];
+                for (source, dest) in [
+                    (&state.history, &mut next.synced),
+                    (&state.deferred, &mut next.deferred),
+                ] {
+                    for (name, old) in source {
+                        if Path::new(&names::key(name))
+                            .ancestors()
+                            .any(|path| hidden.contains(path.to_str().unwrap()))
+                        {
+                            dest.insert(name.clone(), old.clone());
+                        }
+                    }
+                }
+                // A Docker exception can expose a file below a hidden parent.
+                // Give visible rows the normal history handling below, including
+                // retiring deleted files and moving deferred entries to synced.
+                if !next.synced.is_empty() || !next.deferred.is_empty() {
+                    let start = self.rows.partition_point(|r| r.pair < i);
+                    for row in self.rows[start..].iter().take_while(|r| r.pair == i) {
+                        next.synced.remove(row.old_name());
+                        next.deferred.remove(row.old_name());
+                    }
+                }
+            }
+        }
+        for r in &self.rows {
+            if r.active() || !self.pairs[r.pair].tracked {
+                continue;
+            }
+            if r.diff == Diff::Equal && !r.omitted {
+                next[r.pair]
+                    .synced
+                    .insert(r.rel.clone(), r.sides.clone().map(Option::unwrap));
+            } else if !success
+                || self.limited
+                || r.diff != Diff::Moved
+                || r.old_name() == r.path(0)
+                || r.old_name() == r.path(1)
+            {
+                // A completed full pass retires a missing original after a
+                // skipped dual rename, as in FFS. Keep it on failed or partial
+                // runs so the next preview can still resolve the conflict.
+                next[r.pair].preserve(r, &self.pairs[r.pair], true);
+            }
+        }
+        let mut touched = vec![false; self.pairs.len()];
+        for op in operations {
+            let pair = &self.pairs[op.pair];
+            if !pair.tracked {
+                continue;
+            }
+            let Some(published) = op.completed.get() else {
+                // A skipped non-empty directory or a cancelled/failed action
+                // must not lose its old baseline, even if its peers finished.
+                next[op.pair].preserve(op, pair, false);
+                continue;
+            };
+            touched[op.pair] = true;
+            if op.action.deletes() {
+                continue;
+            }
+            let t = op.action.target().unwrap();
+            let source = op.sides[1 - t].as_ref().unwrap();
+            let mut both = if op.moves_only() {
+                op.sides.clone().map(Option::unwrap)
+            } else {
+                [source.clone(), source.clone()]
+            };
+            if let Some(output) = published {
+                both[t].modified = output.modified;
+                both[t].file_id = output.file_id;
+                both[t].seconds_only = pair.server(t).is_some();
+            }
+            next[op.pair].synced.insert(op.path(1 - t).to_owned(), both);
+        }
+        // A successful directory unlink removes the logical tree in one
+        // operation, including any hidden entries in its old baseline.
+        let mut unlinked = std::collections::HashSet::new();
+        for op in operations {
+            if op.action.deletes()
+                && op.is_dir()
+                && op.completed.get().is_some()
+                && op.follows_leaf(op.action.target().unwrap())
+            {
+                unlinked.insert((op.pair, names::key(op.old_name())));
+            }
+        }
+        let mut errors = Vec::new();
+        for (i, (pair, mut snapshot)) in self.pairs.iter().zip(next).enumerate() {
+            if !pair.tracked
+                || self.root_excluded(i)
+                || ((self.limited || !success) && !touched[i])
+                || ((!pair.exists(0) || !pair.exists(1)) && !self.wants_root(i))
+            {
+                continue;
+            }
+            if !unlinked.is_empty() {
+                for table in [&mut snapshot.synced, &mut snapshot.deferred] {
+                    table.retain(|name, _| {
+                        !name
+                            .ancestors()
+                            .any(|a| unlinked.contains(&(i, names::key(a))))
+                    });
+                }
+            }
+            if self.job.portable_history
+                && let Some(db) = &pair.foreign
+            {
+                snapshot.shared = db.token;
+                let unchanged = !db.pending
+                    && db.token.is_some()
+                    && snapshot.synced.len() == pair.history.len()
+                    && snapshot.synced.iter().all(|(path, now)| {
+                        pair.history
+                            .get(path)
+                            .is_some_and(|old| old == now || old[0].dir && now[0].dir)
+                    });
+                snapshot.shared_pending = !unchanged;
+                if success && !unchanged {
+                    match db.save(&snapshot.synced, self.job.compare_for(i), writers, p) {
+                        Ok(token) => {
+                            snapshot.shared = Some(token);
+                            snapshot.shared_pending = false;
+                        }
+                        Err(e) => {
+                            errors.push(e.context(format!("第 {} 组配对历史写入失败", i + 1)))
+                        }
+                    }
+                }
+            }
+            snapshot.orient(pair.reversed_history);
+            if let Err(error) = snapshot.save(&pair.file) {
+                errors.push(error.context(format!("第 {} 组本机历史写入失败", i + 1)));
+            }
+        }
+        finish_errors(errors)
+    }
+    fn verify_operation_roots(
+        &self,
+        operations: &[Operation<'_>],
+        writers: &dir_lock::Writers,
+        p: &Progress,
+        before_delete: bool,
+    ) -> Result<()> {
+        if !before_delete && let Some(destination) = &self.copy_destination {
+            destination.verify_local()?;
+            destination.verify_drive(p)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for op in operations {
+            if seen.insert(op.pair) {
+                let state = &self.pairs[op.pair];
+                for (side, root) in state.anchors.iter().enumerate() {
+                    p.check()?;
+                    root.verify_local()?;
+                    root.verify_drive(p)?;
+                    if root.server.is_none() {
+                        writers.verify_root(&state.roots[side])?;
+                    }
+                    // FTP MLST can return 550 for an inaccessible root as
+                    // well as a missing item. Require a fresh listing before
+                    // accepting absence as evidence for mirror deletions.
+                    if before_delete && let Some(server) = &root.server {
+                        server.check_root(p)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute(
+        &self,
+        actions: &[Operation<'_>],
+        archives: &Archives,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+        pending: &mut permissions::Directories,
+        workers: &mut Workers,
+    ) -> Result<Totals> {
+        let mut totals = Totals::calculate(&self.rows);
+        let (ordinary, renames) =
+            actions.split_at(actions.partition_point(|r| !(r.is_dir() && r.moves_only())));
+        let (copies, deletes) =
+            ordinary.split_at(ordinary.partition_point(|r| !r.action.deletes()));
+        let (dirs, files) = copies.split_at(copies.partition_point(|r| r.is_dir()));
+        // Keep directory creation ordered inside a pair. In particular, two
+        // paths can have an implicit common parent on a remote server.
+        let groups: Vec<_> = dirs.chunk_by(|a, b| a.pair == b.pair).collect();
+        parallel::run(
+            &self.job,
+            &self.pairs,
+            workers,
+            &groups,
+            |_, group| (group[0].pair, self.policy(group[0].pair)),
+            |_, wave| {
+                wave.par_iter().try_for_each(|group| {
+                    let mut dir_parents = CheckedParents::default();
+                    for row in *group {
+                        let t = row.action.target().unwrap();
+                        let state = &self.pairs[row.pair];
+                        if !row.follows_links() {
+                            for side in 0..2 {
+                                if state.server(side).is_none() {
+                                    dir_parents.record(&state.roots[side], row.path(side), false);
+                                }
+                            }
+                        }
+                        let created = self.file_step(row, p, |retry| {
+                            let mut first = !retry;
+                            retry::run(&self.job, p, || {
+                                let cache = first.then_some(&dir_parents);
+                                first = false;
+                                self.validate_with_parents(row, p, false, cache)?;
+                                // copyToAlternateFolderFrom counts a selected directory
+                                // even when it already exists. Do not change its metadata.
+                                if self.copy_destination.is_some()
+                                    && row.sides[t].as_ref().is_some_and(|s| s.dir)
+                                {
+                                    return Ok(());
+                                }
+                                if let Some(remote) = state.server(t) {
+                                    if let Err(error) = remote.check_writer() {
+                                        p.lock_lost.store(true, Relaxed);
+                                        return Err(error);
+                                    }
+                                    return remote.ensure_dir(row.path(t));
+                                }
+                                let (target, rel) = row.location(&state.roots[t], t, false);
+                                if let Some(cache) = cache
+                                    && !row.follows_links()
+                                {
+                                    cache.check_parents(target, rel, true)?;
+                                } else {
+                                    check_parents(target, rel, true)?;
+                                }
+                                let path = target.join(rel);
+                                let source = row.physical(state, 1 - t, false);
+                                permissions::directory(&source, &path, self.job.metadata, pending)
+                                    .with_context(|| format!("创建目录失败：{}", path.display()))
+                            })
+                        })?;
+                        if created.is_some() {
+                            if !row.follows_links() && state.server(t).is_none() {
+                                dir_parents.mark_existing(&state.roots[t], row.path(t));
+                            }
+                            row.finish(p, None);
+                        }
+                    }
+                    Ok(())
+                })
+            },
+        )?;
+        // Limit concurrent writes, particularly on network mounts. The
+        // directory tree is established before transfers, deletions come last.
+        parallel::run(
+            &self.job,
+            &self.pairs,
+            workers,
+            files,
+            |_, row| (row.pair, self.transfer_policy(row)),
+            |_, wave| {
+                let groups: Vec<_> = wave.chunk_by(|a, b| a.pair == b.pair).collect();
+                groups.into_par_iter().try_for_each(|group| -> Result<()> {
+                    #[cfg(target_os = "linux")]
+                    let group = {
+                        let eligible = group.partition_point(|r| self.can_batch(r));
+                        if eligible >= BATCH_MIN && !p.can_prompt() {
+                            for chunk in batches(&group[..eligible]) {
+                                self.batch(chunk, archives, p)?;
+                            }
+                            &group[eligible..]
+                        } else {
+                            group
+                        }
+                    };
+                    group.par_iter().try_for_each(|row| {
+                        if row.moves_only() {
+                            return self.transfer_move(row, archives, writers, p);
+                        }
+                        let Err(error) = self.transfer_file(row, archives, p) else {
+                            return Ok(());
+                        };
+                        // Do not replay a failed publication. Continue only if
+                        // both original paths are intact and guards still hold.
+                        if !(self.job.continue_on_error || p.can_prompt())
+                            || !row.independent_copy()
+                            || row.completed.get().is_some()
+                        {
+                            return Err(error);
+                        }
+                        p.check()?;
+                        let t = row.action.target().unwrap();
+                        if let Some(server) = self.pairs[row.pair].server(t) {
+                            server.check_writer()?;
+                        }
+                        writers.verify()?;
+                        archives.verify()?;
+                        if let Err(changed) = self.validate(row, p, true) {
+                            return Err(error)
+                                .context(format!("无法确认提交后的文件状态：{changed:#}"));
+                        }
+                        self.retry_or_skip(p, row.pair, &row.rel, "提交或存档", error, false)?;
+                        Ok(())
+                    })
+                })
+            },
+        )?;
+        // Never run mirror purges or parent renames on an incomplete copy.
+        // Returning an error here still records every committed operation.
+        if p.decisions.failed.load(Relaxed) {
+            let errors = p.file_errors.lock_ok();
+            if !errors.is_empty() {
+                let details = errors
+                    .iter()
+                    .take(8)
+                    .map(|((pair, path), why)| {
+                        format!("第 {} 组  {}  {why}", pair + 1, path.display())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                bail!(
+                    "{} 项出错，已提交 {} 项，后续删除和目录更名已停止。\n{details}",
+                    errors.len(),
+                    p.done.load(Relaxed)
+                );
+            }
+        }
+        self.verify_operation_roots(deletes, writers, p, true)?;
+        for row in deletes {
+            match self.delete_one(row, archives, writers, p)? {
+                true => row.finish(p, None),
+                false => {
+                    totals.count -= 1;
+                    totals.remove -= 1;
+                }
+            }
+        }
+        // Descendants keep their original parents through every write and
+        // removal. Rename directories last, from deepest to shallowest.
+        let mut protected = std::collections::HashSet::new();
+        let mut skipped = 0;
+        for row in renames {
+            let t = row.action.target().unwrap();
+            let path = row.path(t);
+            if protected.contains(&(row.pair, t, path)) {
+                skipped += 1;
+                continue;
+            }
+            self.transfer_move(row, archives, writers, p)?;
+            if row.completed.get().is_none() {
+                skipped += 1;
+                protected.extend(path.ancestors().skip(1).map(|dir| (row.pair, t, dir)));
+            }
+        }
+        if skipped > 0 {
+            let errors = p.file_errors.lock_ok();
+            let detail = errors
+                .values()
+                .next()
+                .map(String::as_str)
+                .unwrap_or_default();
+            bail!("已跳过 {skipped} 项目录更名（含上级目录）。{detail}");
+        }
+        p.check()?;
+        Ok(totals)
+    }
+
+    fn delete_one(
+        &self,
+        row: &Row,
+        archives: &Archives,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+    ) -> Result<bool> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let stamp = row.entry_stamp(t);
+        let rule = self.job.protection_for(row.pair);
+        let external = !stamp.dir && archives.external(row);
+        let target = row.physical(state, t, true);
+        self.validate(row, p, true)?;
+
+        // Never replay a move to trash or an archive publication. For a
+        // separate vault only the final unlink can be repeated.
+        let plain =
+            !row.follows_links() && (stamp.dir || external || rule.deletion == Deletion::Permanent);
+        let digest = || {
+            if let Some(remote) = state.server(t) {
+                remote.download(row.path(t), &mut std::io::sink(), stamp.size, p)
+            } else {
+                fingerprint(&target, p, row.policy(state).buffer)
+            }
+        };
+        // Time and size alone cannot exclude a replacement during a retry
+        // delay. Avoid an extra full read unless retries were requested.
+        let extra = if plain
+            && self.job.retry_count > 0
+            && stamp.document.is_none()
+            && !stamp.dir
+            && stamp.link.is_none()
+            && stamp.hash.is_none()
+        {
+            let hash = retry::run(&self.job, p, digest)?;
+            self.validate(row, p, true)?;
+            Some(hash)
+        } else {
+            None
+        };
+        let replay =
+            plain && (stamp.dir || stamp.link.is_some() || stamp.hash.is_some() || extra.is_some());
+        let recheck = |after_failure: bool| -> Result<()> {
+            p.check()?;
+            writers.verify()?;
+            archives.verify()?;
+            // The normal cross-vault path also revalidates after backup.
+            // Relist remote roots only on failure, never per archived item.
+            for (side, anchor) in state.anchors.iter().enumerate() {
+                if let Some(server) = &anchor.server {
+                    if after_failure {
+                        server.check_root(p)?;
+                    }
+                } else {
+                    anchor.verify_local()?;
+                    writers.verify_root(&state.roots[side])?;
+                }
+            }
+            if let Some(server) = state.server(t) {
+                server.check_writer()?;
+            }
+            self.validate(row, p, true)?;
+            if let Some(hash) = extra {
+                ensure!(
+                    digest()? == hash,
+                    "待删除文件内容已改变：{}",
+                    row.rel.display()
+                );
+            }
+            Ok(())
+        };
+        let remove = || -> Result<bool> {
+            if let Some(remote) = state.server(t) {
+                if external {
+                    remote.check_writer()?;
+                    remote.remove_checked(row.path(t), stamp, p)?;
+                } else {
+                    return remote.delete(
+                        row.path(t),
+                        stamp,
+                        rule,
+                        self.at,
+                        self.job.portable_history && state.tracked,
+                        p,
+                    );
+                }
+            } else if external {
+                stamp.unlink(&target)?;
+            } else if stamp.dir {
+                match fs::remove_dir(&target) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(false),
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("无法删除目录 {}", target.display()));
+                    }
+                }
+            } else {
+                archives.remove(self, row, p)?;
+            }
+            Ok(true)
+        };
+        let mut first = true;
+        let mut attempt = || {
+            if external || !first {
+                recheck(!first)?;
+            }
+            first = false;
+            remove()
+        };
+        let backup = if external {
+            archives.backup(self, row, p)
+        } else {
+            Ok(())
+        };
+        let can_retry = backup.is_ok() && replay;
+        let mut result = backup.and_then(|()| {
+            if replay {
+                retry::run(&self.job, p, &mut attempt)
+            } else {
+                attempt()
+            }
+        });
+        loop {
+            let error = match result {
+                Ok(removed) => return Ok(removed),
+                Err(error) => error,
+            };
+            if row.follows_links() || !(p.can_prompt() || self.job.continue_on_error) {
+                return Err(error);
+            }
+            if let Err(changed) = recheck(true) {
+                return Err(error).context(format!("无法确认删除后的文件状态：{changed:#}"));
+            }
+            let why = format!("{error:#}");
+            if !self.retry_or_skip(p, row.pair, &row.rel, "删除或存档", error, can_retry)? {
+                bail!(
+                    "已跳过 {}，后续删除和目录更名已停止：{why}",
+                    row.rel.display()
+                );
+            }
+            result = retry::run(&self.job, p, &mut attempt);
+        }
+    }
+
+    // A move has no archive side effects. Only retry it when both
+    // originals still match the verified preview and neither destination
+    // has appeared. A lost reply after a successful remote rename is
+    // handled by publish_verified before reaching this recovery path.
+    fn transfer_move(
+        &self,
+        row: &Operation<'_>,
+        archives: &Archives,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+    ) -> Result<()> {
+        let state = &self.pairs[row.pair];
+        let target = row.action.target().unwrap();
+        if !row.is_dir() && p.decisions.failed.load(Relaxed) {
+            return Ok(());
+        }
+        let spelling = row.diff == Diff::Rename;
+        let mut saved = row.entry_stamp(target).clone();
+        let simple = !row.follows_links() && saved.document.is_none();
+        // Directories have no content digest. Pin a local directory before
+        // retrying its rename. FTP/SFTP cannot prove identity on reconnect.
+        let directory = if simple
+            && saved.dir
+            && state.server(target).is_none()
+            && (self.job.retry_count > 0 || p.can_prompt())
+        {
+            Some(roots::Anchor::local(
+                state.roots[target].join(row.path(target)),
+            )?)
+        } else {
+            None
+        };
+        // A spelling change need not have been compared by content.
+        // Avoid downloading a remote file unless retries are requested.
+        if spelling
+            && !saved.dir
+            && simple
+            && self.job.retry_count > 0
+            && saved.hash.is_none()
+            && saved.link.is_none()
+        {
+            saved.hash = Some(retry::run(&self.job, p, || {
+                row.content_hash(state, target, p)
+            })?);
+        }
+        let replay = simple
+            && (directory.is_some() || saved.hash.is_some() || saved.link.is_some())
+            && (spelling
+                || row
+                    .sides
+                    .iter()
+                    .all(|s| s.as_ref().is_some_and(|v| v.hash.is_some())));
+        let recheck = || -> Result<()> {
+            p.check()?;
+            ensure!(row.completed.get().is_none(), "移动已完成");
+            writers.verify()?;
+            for (side, anchor) in state.anchors.iter().enumerate() {
+                anchor.verify_local()?;
+                anchor.verify_drive(p)?;
+                if let Some(server) = &anchor.server {
+                    server.check_root(p)?;
+                } else {
+                    writers.verify_root(&state.roots[side])?;
+                }
+            }
+            self.validate(row, p, true)?;
+            if let Some(original) = &directory {
+                original.verify_local()?;
+            }
+            if spelling {
+                names::check_spelling(self, &[row.row], p)?;
+                if row.entry_stamp(target).hash.is_none()
+                    && let Some(hash) = saved.hash
+                {
+                    ensure!(
+                        row.content_hash(state, target, p)? == hash,
+                        "更名前文件内容已改变"
+                    );
+                    self.validate(row, p, false)?;
+                }
+            }
+            if let Some(server) = state.server(target) {
+                if !spelling {
+                    server.confirm_absent(row.path(1 - target), p)?;
+                }
+                server.check_writer()?;
+            }
+            writers.verify()
+        };
+        let perform = || -> Result<()> {
+            p.check()?;
+            if !row.is_dir() && p.decisions.failed.load(Relaxed) {
+                return Ok(());
+            }
+            let Some(remote) = state.server(target) else {
+                if row.is_dir() {
+                    self.validate(row, p, false)?;
+                    row.fix_name(&state.roots[target])?;
+                    row.finish(p, None);
+                    return Ok(());
+                }
+                return self.transfer_file(row, archives, p);
+            };
+            self.validate(row, p, false)?;
+            remote.check_writer()?;
+            let from = row.path(target);
+            let other = row.path(1 - target);
+            let dst = if spelling {
+                from.with_file_name(other.file_name().unwrap())
+            } else {
+                remote.ensure_dir(other.parent().unwrap())?;
+                other.to_owned()
+            };
+            remote.publish_verified(from, &dst, &saved, || remote.check_writer())?;
+            let published = remote
+                .published_link_time(&dst, &saved)?
+                .map(|modified| Published {
+                    modified,
+                    file_id: saved.file_id,
+                });
+            row.finish(p, published);
+            Ok(())
+        };
+        let mut first = true;
+        loop {
+            let result = if replay {
+                retry::run(&self.job, p, || {
+                    if !first {
+                        recheck()?;
+                    }
+                    first = false;
+                    perform()
+                })
+            } else {
+                perform()
+            };
+            let Err(error) = result else { return Ok(()) };
+            if !simple || !(self.job.continue_on_error || p.can_prompt()) {
+                return Err(error);
+            }
+            if let Err(changed) = recheck() {
+                return Err(error).context(format!("无法确认移动后的文件状态：{changed:#}"));
+            }
+            if !self.retry_or_skip(p, row.pair, &row.rel, row.label(row.action), error, replay)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn transfer_file(&self, row: &Operation<'_>, archives: &Archives, p: &Progress) -> Result<()> {
+        p.check()?;
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        if let Some(remote) = state.server(t) {
+            debug_assert!(!row.moves_only());
+            if let Some(saved) = remote.upload(self, row, archives, p)? {
+                row.finish(
+                    p,
+                    Some(Published {
+                        modified: saved.modified,
+                        file_id: saved.file_id,
+                    }),
+                );
+            }
+            return Ok(());
+        }
+        let target = &self.pairs[row.pair].roots[t];
+        if self
+            .file_step(row, p, |retry| {
+                self.validate(row, p, retry)?;
+                let (base, rel) = if row.diff == Diff::Moved {
+                    (target.as_path(), row.path(1 - t))
+                } else {
+                    row.location(target, t, row.moves_only())
+                };
+                check_parents(base, rel, true)
+            })?
+            .is_none()
+        {
+            return Ok(());
+        }
+        if row.moves_only() {
+            let from = row.physical(&self.pairs[row.pair], t, false);
+            let to = target.join(row.path(1 - t));
+            if self.job.verify
+                && state.server(1 - t).is_none()
+                && row.sides[t].as_ref().unwrap().link.is_none()
+            {
+                transfer::verify_bytes(
+                    &mut crate::safety::open_read_nofollow(&from)?,
+                    &mut crate::safety::open_read_nofollow(&row.physical(
+                        &self.pairs[row.pair],
+                        1 - t,
+                        false,
+                    ))?,
+                    p,
+                    self.policy(row.pair).buffer,
+                )?;
+            }
+            p.check()?;
+            if row.diff == Diff::Rename {
+                row.fix_name(target)?;
+            } else {
+                moves::rename(&from, &to)
+                    .with_context(|| format!("无法移动 {} 至 {}", from.display(), to.display()))?;
+            }
+            row.finish(p, None);
+            return Ok(());
+        }
+        if let Some(link) = &row.sides[1 - t].as_ref().unwrap().link {
+            let dst = target.join(row.path(t));
+            let source = row.physical(&self.pairs[row.pair], 1 - t, false);
+            let Some(tmp) = self.file_step(row, p, |_| {
+                retry::run(&self.job, p, || {
+                    self.validate(row, p, false)?;
+                    let tmp = link.stage(&dst, row.sides[1 - t].as_ref().unwrap().modified)?;
+                    permissions::link(&source, &tmp.path, self.job.metadata)?;
+                    self.validate(row, p, false)?;
+                    tmp.check(link)?;
+                    Ok(tmp)
+                })
+            })?
+            else {
+                return Ok(());
+            };
+            let time = tmp.modified;
+            self.publish(row, archives, p, &dst, |replace| {
+                tmp.publish(&dst, row.sides[t].as_ref().filter(|_| replace), p)
+            })?;
+            row.finish(
+                p,
+                Some(Published {
+                    modified: time,
+                    file_id: None,
+                }),
+            );
+            return Ok(());
+        }
+        let Some(tmp) = self.file_step(row, p, |retry| self.prepare(row, true, retry, false, p))?
+        else {
+            return Ok(());
+        };
+        let published = tmp.published();
+        self.commit(row, tmp, archives, p).with_context(|| {
+            format!(
+                "{}   {}",
+                row.label(row.action),
+                target.join(row.path(t)).display()
+            )
+        })?;
+        row.finish(p, Some(published));
+        Ok(())
+    }
+
+    // The versioning device participates only in replacements. Keep new
+    // files on the normal source/destination pool even with a slow vault.
+    pub(super) fn transfer_policy(&self, row: &Row) -> Policy {
+        let pair = &self.pairs[row.pair];
+        let mut policy = row.policy(pair);
+        if let Some(limit) = pair.archive_workers
+            && !row.moves_only()
+            && row
+                .action
+                .target()
+                .is_some_and(|side| row.sides[side].is_some())
+        {
+            policy.workers = policy.workers.min(limit);
+        }
+        policy
+    }
+
+    pub(super) fn can_batch(&self, row: &Row) -> bool {
+        let Some(t) = row.action.target() else {
+            return false;
+        };
+        let limit = self.policy(row.pair).batch_file_limit(t);
+        cfg!(target_os = "linux")
+            && !self.pairs[row.pair].remote()
+            && limit > 0
+            && !self.job.verify
+            && !self.job.continue_on_error
+            && !row.follows_links()
+            && !row.moves_only()
+            && !row.action.deletes()
+            && !row.sides.iter().flatten().any(|m| m.link.is_some())
+            && !self.job.pairs[row.pair].local.io.per_file_flush
+            && row.sides[1 - t].as_ref().unwrap().size <= limit
+    }
+
+    // Keep the old targets live until all staged data reaches the filesystem.
+    // Close individual handles to stay below small descriptor limits.
+    #[cfg(target_os = "linux")]
+    fn batch(&self, rows: &[Operation<'_>], archives: &Archives, p: &Progress) -> Result<()> {
+        let stage_parents = CheckedParents::prepare_rows(&self.pairs, rows);
+        let staged: Result<Vec<_>> = rows
+            .par_iter()
+            .map(|row| {
+                self.file_step(row, p, |retry| {
+                    let t = row.action.target().unwrap();
+                    let state = &self.pairs[row.pair];
+                    let target = &state.roots[t];
+                    if retry {
+                        self.validate(row, p, true)?;
+                        check_parents(target, row.path(t), true)?;
+                        return self.prepare(row, false, false, false, p);
+                    }
+                    stage_parents.check_parents(target, row.path(t), true)?;
+                    if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true) {
+                        self.validate(row, p, false)?;
+                    }
+                    self.prepare(row, false, false, true, p)
+                })
+            })
+            .collect();
+        let staged = staged?;
+        p.check()?;
+        let mut synced_devs = std::collections::HashSet::new();
+        for tmp in staged.iter().flatten() {
+            if synced_devs.insert(tmp.identity.0) {
+                let handle = crate::safety::open_read_nofollow(&tmp.path)?;
+                tmp.verify_object(&handle.metadata()?)?;
+                rustix::fs::syncfs(handle).context("批量落盘失败，尚未提交这批文件")?;
+            }
+        }
+        let commit_parents = CheckedParents::prepare_rows(&self.pairs, rows);
+        rows.par_iter()
+            .zip(staged)
+            .try_for_each(|(row, tmp)| -> Result<()> {
+                let Some(tmp) = tmp else {
+                    return Ok(());
+                };
+                let published = tmp.published();
+                self.commit_with_parents(row, tmp, archives, p, Some(&commit_parents))?;
+                row.finish(p, Some(published));
+                Ok(())
+            })
+    }
+
+    // Restart the complete staging operation on a locked byte range. Never
+    // append snapshot data to a prefix read from the live file.
+    pub(super) fn stage_source<T>(
+        &self,
+        row: &Row,
+        p: &Progress,
+        stage: impl Fn(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let side = 1 - row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let src = row.physical(state, side, false);
+        p.check()?;
+        let result = stage(&src);
+        #[cfg(windows)]
+        if self.job.copy_locked
+            && state.server(side).is_none()
+            && result.as_ref().is_err_and(snapshot::locked)
+        {
+            row.validate_side(state, side, p, false)?;
+            let stamp = row.sides[side].as_ref().context("缺少来源信息")?;
+            let path = snapshot::source(&src, stamp, p)
+                .with_context(|| format!("无法为锁定文件创建卷影副本：{}", src.display()))?;
+            return stage(&path);
+        }
+        result
+    }
+
+    fn prepare(
+        &self,
+        row: &Row,
+        flush: bool,
+        retry: bool,
+        verify_source: bool,
+        p: &Progress,
+    ) -> Result<Staged> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let dst = row.physical(state, t, false);
+        let stamp = row.sides[1 - t].as_ref().unwrap();
+        let policy = row.policy(state);
+        let check_close_time = cfg!(any(target_os = "macos", windows))
+            || policy.network_volume[t]
+            || [policy.left, policy.right][t] == crate::storage::Medium::Network;
+        let mut first = !retry;
+        retry::run(&self.job, p, || {
+            if !first {
+                self.validate(row, p, true)?;
+            }
+            first = false;
+            self.stage_source(row, p, |src| {
+                let mut tmp = transfer::stage(&dst)?;
+                let options = transfer::Options {
+                    verify: self.job.verify,
+                    flush,
+                    metadata: self.job.metadata,
+                };
+                if let Some(remote) = state.server(1 - t) {
+                    let hash = remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?;
+                    ensure!(
+                        stamp.hash.is_none_or(|h| h == hash),
+                        "远程来源内容已改变，请重新比较"
+                    );
+                    tmp.as_file().set_modified(stamp.modified)?;
+                    tmp.as_file().sync_all()?;
+                    if self.job.verify {
+                        ensure!(
+                            fingerprint(tmp.path(), p, policy.buffer)? == hash,
+                            "远程下载校验失败"
+                        );
+                        p.verified.fetch_add(stamp.size, Relaxed);
+                    }
+                    p.bytes.fetch_add(stamp.size, Relaxed);
+                    return Staged::capture_copy(tmp, stamp.modified);
+                }
+                let copied =
+                    transfer::copy_staged(src, &mut tmp, stamp, policy, options, verify_source, p)
+                        .with_context(|| format!("暂存失败：{}", dst.display()))?;
+                let staged =
+                    Staged::capture_local_copy(tmp, copied.meta, stamp.modified, check_close_time)?;
+                #[cfg(windows)]
+                return Ok(Staged {
+                    omitted: copied.omitted,
+                    ..staged
+                });
+                #[cfg(not(windows))]
+                {
+                    debug_assert!(copied.omitted.is_empty());
+                    Ok(staged)
+                }
+            })
+        })
+    }
+
+    fn commit(&self, row: &Row, tmp: Staged, archives: &Archives, p: &Progress) -> Result<()> {
+        self.commit_with_parents(row, tmp, archives, p, None)
+    }
+
+    fn commit_with_parents(
+        &self,
+        row: &Row,
+        tmp: Staged,
+        archives: &Archives,
+        p: &Progress,
+        parents: Option<&CheckedParents>,
+    ) -> Result<()> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let dst = row.physical(state, t, false);
+        // The source was hashed while copying. Recheck both routes and
+        // hash the old destination before replacing it.
+        Self::validate_side_with_parents(row, state, 1 - t, p, false, parents)?;
+        Self::validate_side_with_parents(row, state, t, p, true, parents)?;
+        let needs_archive = row.sides[t].is_some()
+            && (archives.external(row)
+                || self.job.protection_for(row.pair).deletion != Deletion::Permanent);
+        if needs_archive {
+            tmp.check()?;
+        }
+        #[cfg(windows)]
+        let omitted = tmp.omitted.clone();
+        self.publish(row, archives, p, &dst, |replace| tmp.publish(&dst, replace))?;
+        #[cfg(windows)]
+        if !omitted.is_empty() {
+            let mut warnings = p.omitted_streams.lock_ok();
+            for name in omitted {
+                warnings.push(format!("{}{}", dst.display(), name.to_string_lossy()));
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        row: &Row,
+        archives: &Archives,
+        p: &Progress,
+        dst: &Path,
+        write: impl FnOnce(bool) -> Result<()>,
+    ) -> Result<()> {
+        let t = row.action.target().unwrap();
+        if row.sides[t].is_none() {
+            write(false)?;
+        } else if archives.external(row) {
+            archives.backup(self, row, p)?;
+            write(true)?;
+        } else if self.job.protection_for(row.pair).deletion == Deletion::Permanent {
+            write(true)?;
+        } else {
+            match archives.remove(self, row, p)? {
+                versions::Removal::Copied => write(true)?,
+                versions::Removal::Discarded => {
+                    write(false).context("提交失败，原文件已移至回收站")?
+                }
+                versions::Removal::Moved(old) => {
+                    if let Err(error) = write(false) {
+                        if let Err(rollback) = archives.rollback(self, row, &old, dst) {
+                            return Err(error).context(format!(
+                                "回滚失败，请检查 {}：{rollback:#}",
+                                old.display()
+                            ));
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        row.fix_name(&self.pairs[row.pair].roots[t])
+    }
+}

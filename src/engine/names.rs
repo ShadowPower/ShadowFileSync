@@ -1,0 +1,502 @@
+//! The comparison key is only for pairing. Always open a path with the
+//! spelling returned by the filesystem on that side.
+use super::*;
+use std::{ffi::OsString, sync::OnceLock};
+use unicode_normalization::UnicodeNormalization;
+
+// FreeFileSync comparison.cpp/getCanonicalName and zen::isWhiteSpace.
+// Pair by normalized spelling, but use the original name for every I/O call.
+pub(super) fn trim_name(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t'..='\r'))
+}
+#[inline]
+fn trim_canonical(s: &str) -> &str {
+    match trim_name(s) {
+        "" | "." | ".." => s,
+        name => name,
+    }
+}
+#[inline]
+fn fold_ascii_stack<'a>(s: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+    if !s.is_ascii() || s.len() > buf.len() {
+        return None;
+    }
+    let dst = &mut buf[..s.len()];
+    dst.copy_from_slice(s.as_bytes());
+    dst.make_ascii_uppercase();
+    std::str::from_utf8(dst).ok()
+}
+fn push_canonical(out: &mut String, s: &str) {
+    let s = trim_canonical(s);
+    if s.is_ascii() {
+        out.reserve(s.len());
+        let mut buf = [0u8; 256];
+        for chunk in s.as_bytes().chunks(buf.len()) {
+            let dst = &mut buf[..chunk.len()];
+            dst.copy_from_slice(chunk);
+            dst.make_ascii_uppercase();
+            out.push_str(std::str::from_utf8(dst).unwrap());
+        }
+    } else {
+        let start = out.len();
+        let mut changed = false;
+        for c in s.nfc() {
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap();
+            if first != c {
+                changed = true;
+                out.push(first);
+                for extra in upper {
+                    out.push(extra);
+                }
+            } else if let Some(second) = upper.next() {
+                changed = true;
+                out.push(first);
+                out.push(second);
+                for extra in upper {
+                    out.push(extra);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        if changed {
+            let normalized: String = out[start..].nfc().collect();
+            out.truncate(start);
+            out.push_str(&normalized);
+        }
+    }
+}
+pub(super) fn canonical(s: &str) -> String {
+    let s = trim_canonical(s);
+    if s.is_ascii() {
+        s.to_ascii_uppercase()
+    } else {
+        let mut out = String::with_capacity(s.len());
+        push_canonical(&mut out, s);
+        out
+    }
+}
+
+pub(super) fn key(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    // Windows accepts both separators. Prefix constants, imported
+    // receipts and PathBuf::join can all use different spellings.
+    #[cfg(windows)]
+    let text = if text.contains('/') {
+        std::borrow::Cow::Owned(text.replace('/', "\\"))
+    } else {
+        text
+    };
+    if !text.contains([' ', '\t', '\n', '\r', '\x0b', '\x0c']) {
+        return canonical(&text);
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split(std::path::MAIN_SEPARATOR).enumerate() {
+        if i != 0 {
+            out.push(std::path::MAIN_SEPARATOR);
+        }
+        push_canonical(&mut out, part);
+    }
+    out
+}
+
+pub(super) fn same_leaf(a: &Path, b: &Path) -> bool {
+    let (Some(a), Some(b)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    a == b || matches!((a.to_str(), b.to_str()), (Some(x), Some(y)) if x.nfc().eq(y.nfc()))
+}
+
+pub(super) struct Entry {
+    pub name: OsString,
+    pub right: Option<OsString>,
+    pub sides: [Option<Stamp>; 2],
+    pub special: [bool; 2],
+    pub ambiguous: bool,
+}
+
+// Index while walking rather than sorting a second copy of every directory.
+// Keep all ambiguous entries for display, but never schedule them for writes.
+#[derive(Default)]
+pub(super) struct Entries {
+    pub cache_tag_sizes: [u64; 2],
+    by_name: HashMap<OsString, Entry>,
+    conflicts: Vec<Entry>,
+    failed: std::collections::HashSet<OsString>,
+}
+impl Entries {
+    fn entry_key(name: &std::ffi::OsStr) -> OsString {
+        name.to_str()
+            .map_or_else(|| name.to_owned(), |s| canonical(s).into())
+    }
+    fn merge_entry(first: &mut Entry, mut single: Entry, side: usize, conflicts: &mut Vec<Entry>) {
+        // Keep the other side's rule file readable even if this pair is
+        // protected against sync by an excluded link or special file.
+        let old = &mut first.sides;
+        if !first.ambiguous && !first.special[side] && old[side].is_none() {
+            first.special[side] = single.special[side];
+            // A retried left-side lookup may arrive after the right side.
+            if side == 0 {
+                std::mem::swap(&mut first.name, &mut single.name);
+            }
+            old[side] = single.sides[side].take();
+            if first.name != single.name {
+                first.right = Some(single.name);
+            }
+            return;
+        }
+        first.ambiguous = true;
+        if let Some(name) = first.right.take() {
+            conflicts.push(Entry {
+                name,
+                right: None,
+                sides: [None, old[1].take()],
+                special: [false, std::mem::take(&mut first.special[1])],
+                ambiguous: true,
+            });
+        }
+        single.ambiguous = true;
+        conflicts.push(single);
+    }
+    pub fn add(&mut self, name: OsString, side: usize, stamp: Option<Stamp>) {
+        // Canonical pairing may hide the marker among ambiguous names.
+        // Preserve the exact regular marker independently of that pairing.
+        if name == filter::CACHE_TAG
+            && let Some(s) = &stamp
+            && !s.dir
+            && s.link.is_none()
+            && s.document.is_none()
+        {
+            self.cache_tag_sizes[side] = s.size;
+        }
+        let mut single = Entry {
+            name,
+            right: None,
+            special: std::array::from_fn(|i| i == side && stamp.is_none()),
+            sides: [None, None],
+            ambiguous: false,
+        };
+        single.sides[side] = stamp;
+        if let Some(s) = single.name.to_str() {
+            let trimmed = trim_canonical(s);
+            let mut buf = [0u8; 256];
+            if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
+                let key_ref = std::ffi::OsStr::new(folded);
+                if let Some(first) = self.by_name.get_mut(key_ref) {
+                    Self::merge_entry(first, single, side, &mut self.conflicts);
+                } else {
+                    self.by_name.insert(OsString::from(folded), single);
+                }
+                return;
+            }
+            let key = OsString::from(canonical(trimmed));
+            match self.by_name.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(single);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    Self::merge_entry(slot.into_mut(), single, side, &mut self.conflicts);
+                }
+            }
+        } else if let Some(first) = self.by_name.get_mut(&single.name) {
+            Self::merge_entry(first, single, side, &mut self.conflicts);
+        } else {
+            let key = single.name.clone();
+            self.by_name.insert(key, single);
+        }
+    }
+    pub fn unreadable(&mut self, name: OsString) {
+        self.failed.insert(Self::entry_key(&name));
+    }
+    pub fn ignore_file_key(
+        &self,
+        name: &str,
+        key: &std::ffi::OsStr,
+        side: usize,
+        follow_drive: bool,
+    ) -> Result<Option<&Stamp>> {
+        ensure!(!self.failed.contains(key), "无法确认忽略文件：{name}");
+        let Some(item) = self.by_name.get(key) else {
+            return Ok(None);
+        };
+        ensure!(!item.ambiguous, "忽略文件存在多个同名候选：{name}");
+        let actual = if side == 1 {
+            item.right.as_ref().unwrap_or(&item.name)
+        } else {
+            &item.name
+        };
+        Ok(item.sides[side]
+            .as_ref()
+            .filter(|m| actual == name && !m.dir && (follow_drive || m.link.is_none())))
+    }
+    #[allow(dead_code)]
+    pub fn ignore_file(
+        &self,
+        name: &str,
+        side: usize,
+        follow_drive: bool,
+    ) -> Result<Option<&Stamp>> {
+        let key = canonical(name);
+        self.ignore_file_key(name, std::ffi::OsStr::new(&key), side, follow_drive)
+    }
+    pub fn len(&self) -> usize {
+        self.by_name.len() + self.conflicts.len()
+    }
+    pub fn items(self) -> impl Iterator<Item = Entry> {
+        let mut entries = self.by_name;
+        let mut conflicts = self.conflicts;
+        if !self.failed.is_empty() {
+            for key in &self.failed {
+                entries.remove(key);
+            }
+            conflicts.retain(|entry| !self.failed.contains(&Self::entry_key(&entry.name)));
+        }
+        entries.into_values().chain(conflicts)
+    }
+}
+
+// Most comparisons reuse exact paths. Only build the secondary history
+// index on the first miss, and release it after scanning the pair.
+type HistoryEntry<'a> = Option<(&'a Path, &'a [Stamp; 2])>;
+
+#[derive(Default)]
+pub(super) struct Index<'a>(OnceLock<HashMap<String, HistoryEntry<'a>>>);
+impl<'a> Index<'a> {
+    pub fn previous(&self, history: &'a History, row: &mut Row) -> Result<Option<&'a [Stamp; 2]>> {
+        if history.is_empty() {
+            return Ok(None);
+        }
+        if let Some(stamps) = history.get(&row.rel) {
+            return Ok(Some(stamps));
+        }
+        let index = self.0.get_or_init(|| {
+            let mut index = HashMap::with_capacity(history.len());
+            if history.len() >= 4096 {
+                let pairs: Vec<_> = history
+                    .par_iter()
+                    .map(|(name, stamps)| (key(name), name.as_path(), stamps))
+                    .collect();
+                for (k, path, stamps) in pairs {
+                    index
+                        .entry(k)
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some((path, stamps)));
+                }
+            } else {
+                for (name, stamps) in history {
+                    index
+                        .entry(key(name))
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some((name.as_path(), stamps)));
+                }
+            }
+            index
+        });
+        let Some(found) = index.get(&key(&row.rel)) else {
+            return Ok(None);
+        };
+        let (old, stamps) =
+            found.with_context(|| format!("同步历史中存在重名路径：{}", row.rel.display()))?;
+        row.previous = Some(Box::from(old));
+        Ok(Some(stamps))
+    }
+}
+
+impl Row {
+    pub(super) fn old_name(&self) -> &Path {
+        self.previous.as_deref().unwrap_or(&self.rel)
+    }
+    pub(super) fn changes_name(&self) -> bool {
+        self.diff != Diff::Moved
+            && self.alternate.is_some()
+            && !same_leaf(self.path(0), self.path(1))
+    }
+    pub(super) fn fix_name(&self, root: &Path) -> Result<()> {
+        if !self.changes_name() {
+            return Ok(());
+        }
+        let t = self.action.target().unwrap();
+        let (base, rel) = self.location(root, t, true);
+        let from = base.join(rel);
+        let to = from.with_file_name(self.path(1 - t).file_name().unwrap());
+        rename_case(&from, &to)
+            .with_context(|| format!("无法更名 {} → {}", from.display(), to.display()))
+    }
+}
+
+// Avoid quadratic I/O for a folder full of spelling changes. The normal
+// metadata preflight has already verified each parent component.
+pub(super) fn check_spelling(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<()> {
+    if plan.pairs.iter().any(PairState::remote) {
+        check_remote_entries(plan, actions, p)?;
+    }
+    let mut directories = HashMap::<PathBuf, HashMap<String, &std::ffi::OsStr>>::new();
+    for row in actions.iter().filter(|r| r.changes_name()) {
+        for (side, root) in plan.pairs[row.pair].roots.iter().enumerate() {
+            if plan.pairs[row.pair].server(side).is_some() {
+                continue;
+            }
+            let (root, path) = row.location(root, side, true);
+            let expected = path.file_name().unwrap();
+            directories
+                .entry(root.join(path.parent().unwrap()))
+                .or_default()
+                .insert(canonical(expected.to_str().unwrap()), expected);
+        }
+    }
+    let mut buf = [0u8; 256];
+    for (parent, expected) in directories {
+        let mut seen = 0;
+        for entry in fs::read_dir(&parent)? {
+            p.check()?;
+            let name = entry?.file_name();
+            if let Some(text) = name.to_str() {
+                let trimmed = trim_canonical(text);
+                let found = if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
+                    expected.get(folded).copied()
+                } else {
+                    expected.get(&canonical(trimmed)).copied()
+                };
+                if let Some(original) = found {
+                    ensure!(
+                        name == original,
+                        "比较后出现同名项目，请重新比较：{}",
+                        parent.join(name).display()
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        ensure!(
+            seen == expected.len(),
+            "比较后名称已改变，请重新比较：{}",
+            parent.display()
+        );
+    }
+    Ok(())
+}
+
+// FTP status 550 can indicate missing entries or insufficient permissions.
+// Cross-check one fresh listing per affected parent, including aliases and
+// missing paths that would otherwise authorize a mirror deletion.
+type RemoteDirKey<'a> = (usize, usize, &'a Path);
+type ExpectedEntries<'a> = Vec<(&'a str, bool)>;
+
+fn check_remote_entries(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<()> {
+    let mut directories: HashMap<RemoteDirKey<'_>, ExpectedEntries<'_>> = HashMap::new();
+    for row in actions {
+        let state = &plan.pairs[row.pair];
+        for side in 0..2 {
+            if state.server(side).is_none() {
+                continue;
+            }
+            let path = row.path(side);
+            let parent = path.parent().context("远程路径缺少父目录")?;
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("远程名称无效")?;
+            directories
+                .entry((row.pair, side, parent))
+                .or_default()
+                .push((name, row.sides[side].is_some()));
+        }
+    }
+    let pairs = &plan.pairs;
+    let check_dir =
+        |((pair, side, parent), expected): (RemoteDirKey<'_>, ExpectedEntries<'_>)| -> Result<()> {
+            p.check()?;
+            let remote = pairs[pair].server(side).unwrap();
+            if !parent.as_os_str().is_empty() && remote.stat(parent)?.is_none() {
+                ensure!(
+                    expected.iter().all(|(_, exists)| !*exists),
+                    "远程目录已改变，请重新比较"
+                );
+                return Ok(());
+            }
+            let listed = remote.list_for_scan(parent, p)?;
+            let mut entries = HashMap::with_capacity(listed.len());
+            for (name, stamp) in listed {
+                entries
+                    .entry(canonical(&name))
+                    .and_modify(|v| *v = None)
+                    .or_insert(stamp.map(|_| name));
+            }
+            let mut buf = [0u8; 256];
+            for (name, exists) in expected {
+                let trimmed = trim_canonical(name);
+                let actual = if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
+                    entries.get(folded)
+                } else {
+                    entries.get(&canonical(trimmed))
+                };
+                ensure!(
+                    if exists {
+                        actual.is_some_and(|v| v.as_deref() == Some(name))
+                    } else {
+                        actual.is_none()
+                    },
+                    "远程名称已改变或出现同名项目，请重新比较：{}",
+                    parent.join(name).display()
+                );
+            }
+            Ok(())
+        };
+    if directories.len() <= 1 {
+        for item in directories {
+            check_dir(item)?;
+        }
+        Ok(())
+    } else {
+        let dirs: Vec<_> = directories.into_iter().collect();
+        dirs.into_par_iter().try_for_each(check_dir)
+    }
+}
+
+pub(super) fn rename_case(from: &Path, to: &Path) -> Result<()> {
+    // On some Windows file systems a move to the same directory entry
+    // reports success but leaves its spelling unchanged. Use the two-step
+    // path when the new spelling already resolves to an existing entry.
+    if !cfg!(windows)
+        || fs::symlink_metadata(to).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        match moves::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Some case-insensitive volumes require an intermediate name. Keep
+    // the directory until the original entry has safely left it. A failed
+    // rollback must never cause the temporary directory to delete the data.
+    let dir = tempfile::Builder::new()
+        .prefix(".shadow-")
+        .suffix(".sfs_tmp")
+        .tempdir_in(from.parent().unwrap())?
+        .keep();
+    let tmp = dir.join("original");
+    let result = (|| -> Result<()> {
+        moves::rename(from, &tmp)?;
+        if let Err(error) = moves::rename(&tmp, to) {
+            moves::rename(&tmp, from)
+                .with_context(|| format!("还原原始名称失败，请从 {} 恢复", tmp.display()))?;
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_dir(dir);
+    result
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_keys_normalize_mixed_remote_archive_paths() {
+    let path = Path::new(".shadowfilesync/versions")
+        .join("2025-01-01 120000")
+        .join("a");
+    assert_eq!(
+        key(&path),
+        key(Path::new(".shadowfilesync/versions/2025-01-01 120000/a"))
+    );
+}
