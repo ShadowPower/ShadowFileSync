@@ -1,5 +1,15 @@
 use super::*;
 
+const DISK_REPORTS_TTL: Duration = Duration::from_secs(2);
+
+type DiskReportEntry = (PathBuf, String, u64);
+
+struct DiskReportsCache {
+    dir: PathBuf,
+    at: Instant,
+    files: Vec<DiskReportEntry>,
+}
+
 #[derive(Default)]
 pub(super) struct LogFilter {
     query: String,
@@ -7,8 +17,35 @@ pub(super) struct LogFilter {
     errors: bool,
     outcome: Option<crate::model::RunResult>,
     show_files: bool,
+    disk_reports_cache: Option<DiskReportsCache>,
 }
 impl LogFilter {
+    pub(super) fn invalidate_disk_reports(&mut self) {
+        self.disk_reports_cache = None;
+    }
+
+    fn disk_reports(&mut self, dir: &Path) -> &[DiskReportEntry] {
+        let fresh = self
+            .disk_reports_cache
+            .as_ref()
+            .is_some_and(|cache| cache.dir == dir && cache.at.elapsed() < DISK_REPORTS_TTL);
+        if !fresh {
+            let files = if dir.is_dir() {
+                list_disk_reports(dir)
+            } else {
+                Vec::new()
+            };
+            self.disk_reports_cache = Some(DiskReportsCache {
+                dir: dir.to_path_buf(),
+                at: Instant::now(),
+                files,
+            });
+        }
+        self.disk_reports_cache
+            .as_ref()
+            .map_or(&[], |cache| cache.files.as_slice())
+    }
+
     fn matching<'a>(&self, records: &'a [Record], job: &str) -> Vec<&'a Record> {
         let key = self.query.trim().to_lowercase();
         records
@@ -33,29 +70,19 @@ fn list_disk_reports(dir: &Path) -> Vec<(PathBuf, String, u64)> {
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = check_report_meta(&path) else {
             continue;
-        }
-        let ok_ext = path.extension().is_some_and(|e| {
-            e.eq_ignore_ascii_case("html")
-                || e.eq_ignore_ascii_case("json")
-                || e.eq_ignore_ascii_case("txt")
-        });
-        if !ok_ext {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            let modified = meta
-                .modified()
-                .ok()
-                .map(|t| {
-                    chrono::DateTime::<chrono::Local>::from(t)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            files.push((path, modified, meta.len()));
-        }
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .map(|t| {
+                chrono::DateTime::<chrono::Local>::from(t)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        files.push((path, modified, meta.len()));
     }
     files.sort_by(|a, b| b.1.cmp(&a.1));
     files.truncate(100);
@@ -63,6 +90,10 @@ fn list_disk_reports(dir: &Path) -> Vec<(PathBuf, String, u64)> {
 }
 impl Desktop {
     pub(super) fn logs(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("logs") {
+            self.log_filter.invalidate_disk_reports();
+            return;
+        }
         sheet(ui, "logs", "运行日志", 510, |ui| {
             let t = ui.theme();
             let has_job = self.has_job();
@@ -73,6 +104,7 @@ impl Desktop {
                 .placeholder(tr("搜索任务、日期或日志内容"))
                 .clearable()
                 .w_fill();
+            let was_files = self.log_filter.show_files;
             ui.row().w_fill().gap(10).children(|ui| {
                 ui.segmented(&mut self.log_filter.show_files)
                     .aria_label(tr("日志来源"))
@@ -106,31 +138,37 @@ impl Desktop {
                     }
                 }
             });
+            if self.log_filter.show_files && !was_files {
+                self.log_filter.invalidate_disk_reports();
+            }
             if self.log_filter.show_files {
-                let dir = &self.job().log.folder;
-                let folder = if dir.is_empty() {
-                    Ok(self.data.join("Logs"))
-                } else {
-                    crate::paths::resolve(dir, chrono::Local::now())
+                let folder = {
+                    let dir = &self.job().log.folder;
+                    if dir.is_empty() {
+                        Ok(self.data.join("Logs"))
+                    } else {
+                        crate::paths::resolve(dir, chrono::Local::now())
+                    }
                 };
-                let disk_files = folder
-                    .ok()
-                    .filter(|p| p.is_dir())
-                    .map(|p| list_disk_reports(&p))
-                    .unwrap_or_default();
                 let key = self.log_filter.query.trim().to_lowercase();
-                let filtered_files: Vec<_> = disk_files
-                    .into_iter()
-                    .filter(|(p, time, _)| {
-                        key.is_empty()
-                            || p.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_lowercase()
-                                .contains(&key)
-                            || time.to_lowercase().contains(&key)
-                    })
-                    .collect();
+                let filtered_files: Vec<_> = match folder {
+                    Ok(path) => self
+                        .log_filter
+                        .disk_reports(&path)
+                        .iter()
+                        .filter(|(p, time, _)| {
+                            key.is_empty()
+                                || p.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .contains(&key)
+                                || time.to_lowercase().contains(&key)
+                        })
+                        .cloned()
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
                 line(ui);
                 if filtered_files.is_empty() {
                     ui.column().fill().center().gap(10).children(|ui| {
@@ -160,9 +198,11 @@ impl Desktop {
                                             .text_size(12);
                                     });
                                     if ui.button(tr("打开")).small().outline().clicked()
-                                        && let Err(e) = crate::safety::open_detached_clean(path)
+                                        && let Err(e) = check_report(path)
+                                            .and_then(|_| crate::safety::open_detached_clean(path))
                                     {
-                                        ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                                        ui.toast(tf("打开失败：{0}", &[&format_args!("{:#}", e)]))
+                                            .danger();
                                     }
                                 });
                         }
@@ -327,7 +367,7 @@ impl Desktop {
     }
 }
 
-fn check_report(path: &Path) -> Result<()> {
+fn check_report_meta(path: &Path) -> Result<fs::Metadata> {
     anyhow::ensure!(
         path.is_absolute()
             && !crate::safety::is_windows_unc_or_device(path)
@@ -345,6 +385,11 @@ fn check_report(path: &Path) -> Result<()> {
             tr("无法作为报告打开可执行文件")
         );
     }
+    Ok(meta)
+}
+
+fn check_report(path: &Path) -> Result<()> {
+    check_report_meta(path)?;
     Ok(())
 }
 
@@ -439,6 +484,29 @@ mod tests {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
             assert!(check_report(&file).is_err());
         }
+    }
+
+    #[test]
+    fn list_disk_reports_excludes_symlinks_dirs_and_executables() {
+        let temp = tempfile::tempdir().unwrap();
+        let valid = temp.path().join("report.html");
+        fs::write(&valid, "<html/>").unwrap();
+        let other = temp.path().join("notes.sh");
+        fs::write(&other, "echo hi").unwrap();
+        let dir_like = temp.path().join("folder.json");
+        fs::create_dir(&dir_like).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let link = temp.path().join("link.txt");
+            std::os::unix::fs::symlink(&valid, &link).unwrap();
+            let exec = temp.path().join("exec.txt");
+            fs::write(&exec, "run").unwrap();
+            fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let listed = list_disk_reports(temp.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, valid);
     }
 
     #[test]

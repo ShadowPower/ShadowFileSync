@@ -399,11 +399,14 @@ impl Desktop {
                 ) {
                     ui.close_dialog("confirm");
                     self.start(true);
-                    if self.sync_minimize {
+                    if self.work.is_some() && self.sync_minimize {
                         self.tray.request = true;
                     }
                 }
             });
+        if !ui.is_dialog_open("confirm") && self.work.is_none() {
+            self.clear_sync_options();
+        }
         if !ui.is_dialog_open("power-countdown") {
             self.power_countdown = None;
         }

@@ -79,6 +79,7 @@ pub(super) struct View {
     pub(super) external: external::Dialog,
     pub(super) copy_to: copy_to::Dialog,
     anchor: Option<usize>,
+    cursor: Option<usize>,
     side: usize,
     menu_side: usize,
     jump: Option<usize>,
@@ -105,6 +106,7 @@ impl View {
         self.marked.clear();
         self.marked_sides.clear();
         self.anchor = None;
+        self.cursor = None;
     }
 
     fn mark(&mut self, i: usize, shift: bool, command: bool) {
@@ -113,6 +115,7 @@ impl View {
             self.marked.clear();
             self.marked_sides.clear();
         }
+        self.cursor = Some(i);
         if shift && let Some(start) = self.anchor {
             let slice = &self.indices[i.min(start)..=i.max(start)];
             self.marked.reserve(slice.len());
@@ -132,12 +135,32 @@ impl View {
         }
     }
 
+    fn move_cursor(&mut self, key: Key, shift: bool) -> Option<usize> {
+        let len = self.indices.len();
+        if len == 0 {
+            return None;
+        }
+        let current = self.cursor.or(self.anchor).map(|pos| pos.min(len - 1));
+        let pos = match key {
+            Key::Down => current.map_or(0, |i| (i + 1).min(len - 1)),
+            Key::Up => current.map_or(len - 1, |i| i.saturating_sub(1)),
+            Key::Home => 0,
+            Key::End => len - 1,
+            Key::PageDown => current.map_or(0, |i| (i + 15).min(len - 1)),
+            Key::PageUp => current.map_or(0, |i| i.saturating_sub(15)),
+            _ => return None,
+        };
+        self.mark(pos, shift, false);
+        Some(pos)
+    }
+
     fn next_match(&mut self, previous: bool) -> Option<usize> {
         let n = self.indices.len();
         if n == 0 {
             return None;
         }
-        let i = match (self.anchor, previous) {
+        let current = self.cursor.or(self.anchor).map(|pos| pos.min(n - 1));
+        let i = match (current, previous) {
             (Some(i), true) => (i + n - 1) % n,
             (Some(i), false) => (i + 1) % n,
             (None, true) => n - 1,
@@ -643,6 +666,7 @@ impl View {
 
     pub fn resort(&mut self, plan: &Plan) {
         self.anchor = None;
+        self.cursor = None;
         let key = self.sort_key();
         if self.sorted_as == Some(key) {
             return;
@@ -797,10 +821,19 @@ impl View {
         } else {
             self.selected = self.selected.saturating_sub(usize::from(old_active));
             self.selectable = self.selectable.saturating_sub(usize::from(old_selectable));
-            if self.indices.get(pos) == Some(&index) {
+            let removed = if self.indices.get(pos) == Some(&index) {
                 self.indices.remove(pos);
+                true
             } else if let Some(p) = self.indices.iter().position(|&id| id == index) {
                 self.indices.remove(p);
+                true
+            } else {
+                false
+            };
+            if removed {
+                let max = self.indices.len().checked_sub(1);
+                self.anchor = self.anchor.and_then(|a| max.map(|m| a.min(m)));
+                self.cursor = self.cursor.and_then(|c| max.map(|m| c.min(m)));
             }
             self.dock = None;
         }
@@ -1340,30 +1373,21 @@ impl Desktop {
                             && !ui.input().command
                             && !v.indices.is_empty()
                         {
-                            let len = v.indices.len();
-                            let current = v.anchor.map(|pos| pos.min(len - 1));
-                            let navigate = |key| {
+                            let nav_key = [
+                                Key::Down,
+                                Key::Up,
+                                Key::Home,
+                                Key::End,
+                                Key::PageDown,
+                                Key::PageUp,
+                            ]
+                            .into_iter()
+                            .find(|&key| {
                                 ui.shortcut_pressed(Shortcut::new(key))
                                     || ui.shortcut_pressed(Shortcut::new(key).shift())
-                            };
-                            let next_pos = if navigate(Key::Down) {
-                                Some(current.map_or(0, |i| (i + 1).min(len - 1)))
-                            } else if navigate(Key::Up) {
-                                Some(current.map_or(len - 1, |i| i.saturating_sub(1)))
-                            } else if navigate(Key::Home) {
-                                Some(0)
-                            } else if navigate(Key::End) {
-                                Some(len - 1)
-                            } else if navigate(Key::PageDown) {
-                                Some(current.map_or(0, |i| (i + 15).min(len - 1)))
-                            } else if navigate(Key::PageUp) {
-                                Some(current.map_or(0, |i| i.saturating_sub(15)))
-                            } else {
-                                None
-                            };
-                            if let Some(pos) = next_pos {
-                                v.mark(pos, ui.input().shift, false);
-                                jump = Some(pos);
+                            });
+                            if let Some(key) = nav_key {
+                                jump = v.move_cursor(key, ui.input().shift);
                             }
                         }
                         let mut changed = false;
@@ -1473,15 +1497,20 @@ impl Desktop {
                                     v.external_apps(ui, plan);
                                 }
                                 RowCommand::Filter(mode) => v.apply_filter(plan, mode),
-                                RowCommand::Copy => v.copy_to.open(
-                                    ui,
-                                    plan,
-                                    &v.marked,
-                                    &v.marked_sides,
-                                    v.menu_side,
-                                ),
+                                RowCommand::Copy => {
+                                    v.side = v.menu_side;
+                                    v.marked_sides.insert(id, v.side);
+                                    v.copy_to.open(
+                                        ui,
+                                        plan,
+                                        &v.marked,
+                                        &v.marked_sides,
+                                        v.menu_side,
+                                    );
+                                }
                                 RowCommand::Edit(mode) => {
                                     v.side = v.menu_side;
+                                    v.marked_sides.insert(id, v.side);
                                     v.edit_files(ui, plan, mode, self.settings.confirm.delete);
                                 }
                                 RowCommand::PermanentExclude => {
@@ -2419,6 +2448,46 @@ mod tests {
         v.clear_marked();
         v.mark(4, true, false);
         assert_eq!(v.marked, std::collections::HashSet::from([4]));
+    }
+
+    #[test]
+    fn shift_navigation_extends_and_shrinks_range_from_anchor() {
+        let mut v = View {
+            indices: vec![10, 20, 30, 40, 50],
+            ..Default::default()
+        };
+        v.mark(1, false, false);
+        assert_eq!(v.anchor, Some(1));
+        assert_eq!(v.cursor, Some(1));
+        assert_eq!(v.marked, std::collections::HashSet::from([20]));
+
+        // Multi-step Shift+Down extends selection across rows while keeping anchor at 1.
+        assert_eq!(v.move_cursor(Key::Down, true), Some(2));
+        assert_eq!(v.marked, std::collections::HashSet::from([20, 30]));
+        assert_eq!(v.move_cursor(Key::Down, true), Some(3));
+        assert_eq!(v.marked, std::collections::HashSet::from([20, 30, 40]));
+        assert_eq!(v.move_cursor(Key::Down, true), Some(4));
+        assert_eq!(v.marked, std::collections::HashSet::from([20, 30, 40, 50]));
+        assert_eq!(v.anchor, Some(1));
+        assert_eq!(v.cursor, Some(4));
+
+        // Shift+Up shrinks back toward anchor and crosses over to row 0.
+        assert_eq!(v.move_cursor(Key::Up, true), Some(3));
+        assert_eq!(v.marked, std::collections::HashSet::from([20, 30, 40]));
+        assert_eq!(v.move_cursor(Key::Up, true), Some(2));
+        assert_eq!(v.marked, std::collections::HashSet::from([20, 30]));
+        assert_eq!(v.move_cursor(Key::Up, true), Some(1));
+        assert_eq!(v.marked, std::collections::HashSet::from([20]));
+        assert_eq!(v.move_cursor(Key::Up, true), Some(0));
+        assert_eq!(v.marked, std::collections::HashSet::from([10, 20]));
+        assert_eq!(v.anchor, Some(1));
+        assert_eq!(v.cursor, Some(0));
+
+        // Plain Down resets anchor to the new cursor position.
+        assert_eq!(v.move_cursor(Key::Down, false), Some(1));
+        assert_eq!(v.anchor, Some(1));
+        assert_eq!(v.cursor, Some(1));
+        assert_eq!(v.marked, std::collections::HashSet::from([20]));
     }
 
     #[test]

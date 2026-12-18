@@ -947,6 +947,7 @@ impl Desktop {
                 }
             }
             if let Some(idx) = open_group_rules {
+                i = idx;
                 self.pair = idx;
                 self.options(ui, Page::Group);
             }

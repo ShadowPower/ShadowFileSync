@@ -241,6 +241,12 @@ struct Desktop {
     guide: help::Guide,
 }
 impl Desktop {
+    pub(super) fn clear_sync_options(&mut self) {
+        self.sync_post_action = crate::model::PostSyncPower::None;
+        self.sync_minimize = false;
+        self.sync_auto_close = false;
+    }
+
     pub(super) fn request_sync(&mut self, ui: &mut Ui<'_>) {
         let Some(plan) = &self.plan else {
             return;
@@ -271,13 +277,11 @@ impl Desktop {
             || self.results.scoped.is_some()
             || self.results.hidden_actions() > 0
             || s.count == 0;
+        self.clear_sync_options();
         if must_confirm {
             ui.open_dialog("confirm");
         } else {
             self.start(true);
-            if self.sync_minimize {
-                self.tray.request = true;
-            }
         }
     }
 
@@ -367,6 +371,7 @@ impl Desktop {
     fn select(&mut self, index: usize) {
         self.settings.selected = index;
         self.pair = 0;
+        self.clear_sync_options();
         self.reset();
         self.changed();
     }
@@ -516,6 +521,7 @@ impl Desktop {
         if run.result == RunResult::Success {
             notifications::play(&self.settings.sounds[1]);
         }
+        self.log_filter.invalidate_disk_reports();
         let info = &mut self.settings.jobs[self.settings.selected].info;
         info.last = Some(run);
         info.report = report;
@@ -840,23 +846,19 @@ impl Desktop {
                 Err(_) if w.live && w.progress.cancel.load(Relaxed) => {
                     self.reset();
                     self.log(tr("已停止监视").into(), RunResult::Success);
-                    if w.progress.offline.lock_ok().is_none() {
+                    if !self.quit_after_cancel && w.progress.offline.lock_ok().is_none() {
                         self.start(false);
                     }
                 }
                 Err(_) if w.progress.cancel.load(Relaxed) => {
-                    self.sync_post_action = crate::model::PostSyncPower::None;
-                    self.sync_minimize = false;
-                    self.sync_auto_close = false;
+                    self.clear_sync_options();
                     self.log(
                         tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)]),
                         RunResult::Stopped,
                     );
                 }
                 Err(e) => {
-                    self.sync_post_action = crate::model::PostSyncPower::None;
-                    self.sync_minimize = false;
-                    self.sync_auto_close = false;
+                    self.clear_sync_options();
                     if w.live {
                         self.reset();
                     }
@@ -970,10 +972,13 @@ impl App for Desktop {
         if let Some(message) = self.tray.error.take() {
             ui.toast(&message);
         }
-        if !ui.is_dialog_open("confirm")
-            && let Some(plan) = &mut self.plan
-        {
-            self.results.cancel_scoped(plan);
+        if !ui.is_dialog_open("confirm") {
+            if let Some(plan) = &mut self.plan {
+                self.results.cancel_scoped(plan);
+            }
+            if self.work.is_none() {
+                self.clear_sync_options();
+            }
         }
         if std::mem::take(&mut self.incoming.show) {
             ui.open_dialog(if self.incoming.command && self.incoming.jobs.is_empty() {

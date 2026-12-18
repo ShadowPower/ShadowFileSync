@@ -184,9 +184,13 @@ impl Desktop {
         if let Some(path) = ui.file_dialog_result("read-apps").and_then(|p| p.first()) {
             match crate::migration::external_apps(path) {
                 Ok(entries) => {
-                    dialog.imported = entries;
-                    index = apps.len() + 2;
-                    dialog.choose(index, apps);
+                    if entries.is_empty() {
+                        ui.toast(tr("暂无外部应用"));
+                    } else {
+                        dialog.imported = entries;
+                        index = apps.len() + 2;
+                        dialog.choose(index, apps);
+                    }
                 }
                 Err(e) => {
                     ui.toast(format!("{e:#}")).danger();
@@ -286,7 +290,7 @@ impl Desktop {
             .w_fill()
             .text_size(13);
         }
-        let saved_app = dialog.selected >= 2;
+        let saved_app = (2..apps.len() + 2).contains(&dialog.selected);
         let confirm =
             count > 8 || remote || (custom && (!saved_app || self.settings.confirm.external));
         if confirm {

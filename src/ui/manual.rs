@@ -13,7 +13,66 @@ pub(super) struct Editor {
     focus: bool,
 }
 
+fn build_edit_request(
+    plan: &Plan,
+    ids: &[usize],
+    mode: EditMode,
+    preferred: usize,
+    choices: &std::collections::HashMap<usize, usize>,
+) -> Option<EditRequest> {
+    let template = ids.len() > 1;
+    let mut request = EditRequest {
+        mode,
+        first: 1,
+        template,
+        ..Default::default()
+    };
+    let mut used = [false; 2];
+    let mut first_eligible = None;
+    for &id in ids {
+        let row = &plan.rows[id];
+        if row.omitted || row.diff == Diff::Ambiguous {
+            continue;
+        }
+        let clicked = choices.get(&id).copied().unwrap_or(preferred);
+        let actual = if row.sides[clicked].is_some() {
+            clicked
+        } else {
+            1 - clicked
+        };
+        first_eligible.get_or_insert((id, actual));
+        used[actual] = true;
+        request.mixed.insert(id, actual);
+    }
+    let (first_id, first_side) = first_eligible?;
+    if used == [true, true] {
+        request.sides = EditRequest::MIXED;
+    } else {
+        request.sides = used;
+        request.mixed.clear();
+    }
+    if template && mode == EditMode::Rename {
+        request.pattern = plan.rename_pattern(ids, &request);
+    } else {
+        request.pattern = plan.rows[first_id]
+            .path(first_side)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    }
+    Some(request)
+}
+
 impl Editor {
+    fn is_safe_quick_recycle(&self, confirm_delete: bool) -> bool {
+        !confirm_delete
+            && self.request.mode == EditMode::Recycle
+            && !self.through_link
+            && self.request.sides != [true, true]
+            && self.request.sides != EditRequest::MIXED
+            && self.preview.as_ref().is_some_and(|e| !e.items.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         &mut self,
@@ -25,61 +84,10 @@ impl Editor {
         choices: &std::collections::HashMap<usize, usize>,
         confirm_delete: bool,
     ) {
-        let mut eligible = ids
-            .iter()
-            .map(|&id| &plan.rows[id])
-            .filter(|r| !r.omitted && r.diff != Diff::Ambiguous);
-        let first = eligible
-            .clone()
-            .find(|r| r.sides[preferred].is_some())
-            .or_else(|| eligible.next());
-        let Some(first) = first else {
+        let Some(request) = build_edit_request(plan, &ids, mode, preferred, choices) else {
             ui.toast(tr("所选行已临时排除或存在名称冲突"));
             return;
         };
-        let side = if first.sides[preferred].is_some() {
-            preferred
-        } else {
-            1 - preferred
-        };
-        let template = ids.len() > 1;
-        let mut request = EditRequest {
-            mode,
-            sides: [side == 0, side == 1],
-            first: 1,
-            template,
-            ..Default::default()
-        };
-        if template && mode == EditMode::Rename {
-            let mut used = [false; 2];
-            for &id in &ids {
-                let row = &plan.rows[id];
-                if row.omitted || row.diff == engine::Diff::Ambiguous {
-                    continue;
-                }
-                let clicked = choices.get(&id).copied().unwrap_or(preferred);
-                let actual = if row.sides[clicked].is_some() {
-                    clicked
-                } else {
-                    1 - clicked
-                };
-                used[actual] = true;
-                request.mixed.insert(id, actual);
-            }
-            if used == [true, true] {
-                request.sides = EditRequest::MIXED;
-            } else {
-                request.sides = used;
-                request.mixed.clear();
-            }
-            request.pattern = plan.rename_pattern(&ids, &request);
-        } else {
-            request.pattern = first
-                .path(side)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-        }
         *self = Self {
             request,
             ids,
@@ -87,13 +95,7 @@ impl Editor {
             ..Default::default()
         };
         self.refresh(plan);
-        let safe_quick_recycle = !confirm_delete
-            && mode == EditMode::Recycle
-            && !self.through_link
-            && self.request.sides != [true, true]
-            && self.request.sides != EditRequest::MIXED
-            && self.preview.as_ref().is_some_and(|e| !e.items.is_empty());
-        if safe_quick_recycle {
+        if self.is_safe_quick_recycle(confirm_delete) {
             self.auto_submit = self.preview.take();
         } else {
             ui.open_dialog("manual");
@@ -380,5 +382,101 @@ impl Desktop {
             };
             let _ = tx.send(result);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn sample_plan() -> (tempfile::TempDir, Plan) {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("alpha.txt"), "left-alpha").unwrap();
+        fs::write(right.join("alpha.txt"), "right-alpha-longer").unwrap();
+        fs::write(left.join("beta.txt"), "left-beta").unwrap();
+        fs::write(right.join("beta.txt"), "right-beta-longer").unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            detect_moves: false,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let plan = engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+        assert_eq!(plan.rows.len(), 2);
+        (tmp, plan)
+    }
+
+    #[test]
+    fn mixed_side_recycle_and_remove_set_mixed_and_block_quick_recycle() {
+        let (_tmp, plan) = sample_plan();
+        let ids = vec![0, 1];
+        let choices = HashMap::from([(0, 0), (1, 1)]);
+
+        for mode in [EditMode::Recycle, EditMode::Remove] {
+            let req = build_edit_request(&plan, &ids, mode, 0, &choices).unwrap();
+            assert_eq!(req.sides, EditRequest::MIXED);
+            assert_eq!(req.mixed, choices);
+
+            let mut editor = Editor {
+                request: req,
+                ids: ids.clone(),
+                ..Default::default()
+            };
+            editor.refresh(&plan);
+            let preview = editor.preview.as_ref().unwrap();
+            assert_eq!(preview.items.len(), 2);
+            assert_eq!(preview.items[0].id, 0);
+            assert_eq!(preview.items[0].side, 0);
+            assert_eq!(preview.items[1].id, 1);
+            assert_eq!(preview.items[1].side, 1);
+            assert!(!editor.is_safe_quick_recycle(false));
+        }
+    }
+
+    #[test]
+    fn single_row_recycle_respects_chosen_side_over_stale_preferred() {
+        let (_tmp, plan) = sample_plan();
+        let ids = vec![0];
+        let choices = HashMap::from([(0, 1)]);
+
+        let req = build_edit_request(&plan, &ids, EditMode::Recycle, 0, &choices).unwrap();
+        assert_eq!(req.sides, [false, true]);
+        assert!(req.mixed.is_empty());
+
+        let mut editor = Editor {
+            request: req,
+            ids,
+            ..Default::default()
+        };
+        editor.refresh(&plan);
+        let preview = editor.preview.as_ref().unwrap();
+        assert_eq!(preview.items.len(), 1);
+        assert_eq!(preview.items[0].id, 0);
+        assert_eq!(preview.items[0].side, 1);
+        assert!(editor.is_safe_quick_recycle(false));
+        assert!(!editor.is_safe_quick_recycle(true));
+    }
+
+    #[test]
+    fn rename_preserves_single_and_multi_row_patterns_with_chosen_sides() {
+        let (_tmp, plan) = sample_plan();
+        let single_choices = HashMap::from([(0, 1)]);
+        let single = build_edit_request(&plan, &[0], EditMode::Rename, 0, &single_choices).unwrap();
+        assert_eq!(single.sides, [false, true]);
+        assert!(single.mixed.is_empty());
+        assert_eq!(single.pattern, "alpha.txt");
+
+        let multi_choices = HashMap::from([(0, 0), (1, 1)]);
+        let multi =
+            build_edit_request(&plan, &[0, 1], EditMode::Rename, 0, &multi_choices).unwrap();
+        assert_eq!(multi.sides, EditRequest::MIXED);
+        assert_eq!(multi.mixed, multi_choices);
+        assert_eq!(multi.pattern, plan.rename_pattern(&[0, 1], &multi));
     }
 }
