@@ -367,3 +367,76 @@ fn docker_globstar_handles_mid_segment_and_boundary_cases() {
         &["a", "ab", "b/a/x"],
     );
 }
+
+#[test]
+fn system_temp_preset_covers_macos_windows_linux_nas_and_locks() {
+    let mut groups = [false; crate::model::GROUPS.len()];
+    groups[0] = true;
+    let matcher = super::patterns("", &groups).unwrap();
+    for (path, is_dir) in [
+        (".DS_Store", false),
+        ("nested/.DS_Store", false),
+        ("._photo.jpg", false),
+        ("nested/._Report.docx", false),
+        (".Trashes", true),
+        (".Spotlight-V100", true),
+        (".fseventsd", true),
+        (".TemporaryItems", true),
+        (".DocumentRevisions-V100", true),
+        (".AppleDouble", true),
+        (".AppleDB", true),
+        (".AppleDesktop", true),
+        ("THUMBS.DB", false),
+        ("dir/ehthumbs.db", false),
+        ("dir/ehthumbs_vista.db", false),
+        ("Desktop.ini", false),
+        ("$RECYCLE.BIN", true),
+        ("RECYCLER", true),
+        ("System Volume Information", true),
+        ("PageFile.sys", false),
+        ("hiberfil.sys", false),
+        ("swapfile.sys", false),
+        (".Trash-1000", true),
+        ("lost+found", true),
+        ("photos/@eaDir", true),
+        ("#recycle", true),
+        ("photos/.@__thumb", true),
+        ("~$Budget.xlsx", false),
+        (".~lock.Budget.ods#", false),
+        ("notes.swp", false),
+        ("notes.swo", false),
+        ("notes.swn", false),
+    ] {
+        assert!(
+            matcher
+                .matched_path_or_any_parents(Path::new(path), is_dir)
+                .is_ignore(),
+            "expected system temp preset to exclude {path:?} (dir={is_dir})"
+        );
+    }
+    for (path, is_dir) in [
+        ("photo.jpg", false),
+        ("_readme.md", false),
+        (".env", false),
+        ("recycle.txt", false),
+        ("lock.txt", false),
+        ("report.tmp", false),
+        ("#recycle", false),
+        ("lost+found", false),
+    ] {
+        assert!(
+            !matcher
+                .matched_path_or_any_parents(Path::new(path), is_dir)
+                .is_ignore(),
+            "system temp preset must not exclude {path:?} (dir={is_dir})"
+        );
+    }
+    let mut job = crate::model::Job::default();
+    job.pairs[0].left = "/tmp/left".into();
+    job.pairs[0].right = "/tmp/right".into();
+    job.protection.deletion = crate::model::Deletion::Recycle;
+    let exported = crate::migration::export::document(&job, false).unwrap();
+    assert!(exported.contains("<Item>*/._*</Item>"));
+    assert!(exported.contains("<Item>*/#recycle/</Item>"));
+    assert!(!exported.contains("\\#recycle"));
+}

@@ -190,6 +190,7 @@ fn filters(job: &Job) -> Result<(Masks, Option<Masks>)> {
     for ((_, _, rules), enabled) in GROUPS.iter().zip(f.groups) {
         if enabled {
             for pattern in rules.lines() {
+                let pattern = pattern.strip_prefix('\\').unwrap_or(pattern);
                 if pattern == "*.py[co]" {
                     add("*.pyc");
                     add("*.pyo");

@@ -159,8 +159,8 @@ pub struct Migration {
 pub const GROUPS: [(&str, &str, &str); 7] = [
     (
         "系统临时文件",
-        ".DS_Store、Thumbs.db、回收站",
-        ".DS_Store\nThumbs.db\ndesktop.ini\n$RECYCLE.BIN/\nSystem Volume Information/\n.Trashes/\n.Spotlight-V100/\n~$*\n*.swp",
+        ".DS_Store、._*、Thumbs.db、回收站",
+        ".DS_Store\n._*\n.Trashes/\n.Spotlight-V100/\n.fseventsd/\n.TemporaryItems/\n.DocumentRevisions-V100/\n.AppleDouble/\n.AppleDB/\n.AppleDesktop/\nThumbs.db\nehthumbs.db\nehthumbs_vista.db\ndesktop.ini\n$RECYCLE.BIN/\nRECYCLER/\nSystem Volume Information/\npagefile.sys\nhiberfil.sys\nswapfile.sys\n.Trash-*/\nlost+found/\n@eaDir/\n\\#recycle/\n.@__thumb/\n~$*\n.~lock.*#\n*.swp\n*.swo\n*.swn",
     ),
     (
         "应用缓存",

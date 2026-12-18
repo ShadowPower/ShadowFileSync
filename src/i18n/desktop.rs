@@ -887,7 +887,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     ("保留历史版本", "Keep versions", "保留歷史版本", "履歴を保持"),
     ("移到系统回收站", "Move to trash", "移到系統回收站", "ごみ箱に移動"),
     ("系统临时文件", "System temp files", "系統臨時檔案", "システム一時ファイル"),
-    (".DS_Store、Thumbs.db、回收站", ".DS_Store, Thumbs.db, Trash", ".DS_Store、Thumbs.db、回收站", ".DS_Store、Thumbs.db、ごみ箱"),
+    (".DS_Store、._*、Thumbs.db、回收站", ".DS_Store, ._*, Thumbs.db, Trash", ".DS_Store、._*、Thumbs.db、回收站", ".DS_Store、._*、Thumbs.db、ごみ箱"),
     ("应用缓存", "App cache", "應用快取", "アプリキャッシュ"),
     ("Web 与 Node.js", "Web & Node.js", "Web 與 Node.js", "Web と Node.js"),
     ("Python 环境", "Python environments", "Python 環境", "Python 環境"),
