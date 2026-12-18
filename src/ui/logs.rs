@@ -120,7 +120,11 @@ impl Desktop {
                     .small()
                     .clicked()
                 {
-                    let dir = &self.job().log.folder;
+                    let dir = if has_job {
+                        self.job().log.folder.as_str()
+                    } else {
+                        ""
+                    };
                     let folder = if dir.is_empty() {
                         Ok(self.data.join("Logs"))
                     } else {
@@ -143,7 +147,11 @@ impl Desktop {
             }
             if self.log_filter.show_files {
                 let folder = {
-                    let dir = &self.job().log.folder;
+                    let dir = if has_job {
+                        self.job().log.folder.as_str()
+                    } else {
+                        ""
+                    };
                     if dir.is_empty() {
                         Ok(self.data.join("Logs"))
                     } else {
@@ -240,9 +248,12 @@ impl Desktop {
                     }
                 }
             });
-            let records = self
-                .log_filter
-                .matching(&self.settings.records, &self.job().name);
+            let job_name = if has_job {
+                self.job().name.as_str()
+            } else {
+                ""
+            };
+            let records = self.log_filter.matching(&self.settings.records, job_name);
             line(ui);
             if records.is_empty() {
                 ui.column().fill().center().gap(10).children(|ui| {

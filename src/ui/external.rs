@@ -163,6 +163,21 @@ impl Desktop {
                 .w_fill()
                 .tooltip(&path);
         });
+        if let Some(path) = ui.file_dialog_result("read-apps").and_then(|p| p.first()) {
+            match crate::migration::external_apps(path) {
+                Ok(entries) => {
+                    if entries.is_empty() {
+                        ui.toast(tr("暂无外部应用"));
+                    } else {
+                        dialog.imported = entries;
+                        dialog.choose(apps.len() + 2, apps);
+                    }
+                }
+                Err(e) => {
+                    ui.toast(format!("{e:#}")).danger();
+                }
+            }
+        }
         let mut index = dialog.selected;
         let mut options = vec![
             (0, tr("系统默认应用").to_owned()),
@@ -197,27 +212,15 @@ impl Desktop {
                 );
             }
         });
-        if let Some(path) = ui.file_dialog_result("read-apps").and_then(|p| p.first()) {
-            match crate::migration::external_apps(path) {
-                Ok(entries) => {
-                    if entries.is_empty() {
-                        ui.toast(tr("暂无外部应用"));
-                    } else {
-                        dialog.imported = entries;
-                        index = apps.len() + 2;
-                        dialog.choose(index, apps);
-                    }
-                }
-                Err(e) => {
-                    ui.toast(format!("{e:#}")).danger();
-                }
-            }
-        }
         if index != dialog.selected {
             dialog.choose(index, apps);
         }
         let saved = (2..apps.len() + 2).contains(&index);
         if index != 0 {
+            if let Some(path) = ui.file_dialog_result("application").and_then(|p| p.first()) {
+                dialog.draft.1 = format!("\"{}\" %item_paths%", path.display());
+                dialog.confirmed = false;
+            }
             if dialog.draft.1.chars().count() > 48 {
                 ui.text(&dialog.draft.1).text_size(12).muted().w_fill();
             }
@@ -238,10 +241,6 @@ impl Desktop {
                         "application",
                         FileDialog::open_file().title(tr("选择应用程序")),
                     );
-                }
-                if let Some(path) = ui.file_dialog_result("application").and_then(|p| p.first()) {
-                    dialog.draft.1 = format!("\"{}\" %item_paths%", path.display());
-                    dialog.confirmed = false;
                 }
             });
             ui.text(tr(

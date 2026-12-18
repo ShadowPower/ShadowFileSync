@@ -1754,12 +1754,15 @@ impl Desktop {
         }
     }
 
-    fn folder_panes(&self, ui: &mut Ui<'_>) {
+    fn folder_panes(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        let pair = &self.job().pairs[self.pair];
+        let task_idx = self.settings.selected;
+        let pair_idx = self.pair;
+        let pair = &self.job().pairs[pair_idx];
         let filled = [&pair.left, &pair.right].map(|path| !path.trim().is_empty());
         let hovering = ui.files_hovering();
         let right = self.drop_right(ui);
+        let mut pick = None;
         ui.row().fill().children(|ui| {
             for (side, ready) in filled.into_iter().enumerate() {
                 let left = side == 0;
@@ -1785,14 +1788,20 @@ impl Desktop {
                         if target {
                             ui.text(tr("松开以填入路径")).text_color(color);
                         } else if !ready && ui.button(label).outline().clicked() {
-                            ui.show_file_dialog(
-                                if left { "left" } else { "right" },
-                                FileDialog::open_folder().title(label),
-                            );
+                            pick = Some((left, label));
                         }
                     });
             }
         });
+        if let Some((left, label)) = pick {
+            workspace::open_dir_picker(
+                ui,
+                &mut self.pending_dir_pick,
+                left,
+                (task_idx, pair_idx),
+                FileDialog::open_folder().title(label),
+            );
+        }
     }
 }
 

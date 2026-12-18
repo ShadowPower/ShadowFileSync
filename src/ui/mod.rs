@@ -404,7 +404,13 @@ impl Desktop {
         self.status_error = result == RunResult::Error;
         let rec = Record {
             time: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-            job: self.job().name.clone(),
+            job: if self.has_job() {
+                self.job().name.clone()
+            } else if self.work.as_ref().is_some_and(|w| w.live) {
+                tr("命令监视").into()
+            } else {
+                "ShadowFileSync".into()
+            },
             message,
             error: self.status_error,
             result: Some(result),

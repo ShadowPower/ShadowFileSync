@@ -1009,6 +1009,14 @@ fn execution(ui: &mut Ui<'_>, job: &mut Job) {
 }
 
 fn post_options(ui: &mut Ui<'_>, post: &mut PostSync) {
+    if let Some(path) = ui.file_dialog_result("read-post").and_then(|p| p.first()) {
+        match crate::migration::post_sync(path) {
+            Ok(value) => *post = value,
+            Err(e) => {
+                ui.toast(format!("{e:#}")).danger();
+            }
+        }
+    }
     line(ui);
     ui.row().w_fill().gap(8).children(|ui| {
         ui.switch(&mut post.enabled, tr("同步后运行程序"));
@@ -1023,14 +1031,6 @@ fn post_options(ui: &mut Ui<'_>, post: &mut PostSync) {
             );
         }
     });
-    if let Some(path) = ui.file_dialog_result("read-post").and_then(|p| p.first()) {
-        match crate::migration::post_sync(path) {
-            Ok(value) => *post = value,
-            Err(e) => {
-                ui.toast(format!("{e:#}")).danger();
-            }
-        }
-    }
     if post.mail_enabled || !post.recipient.is_empty() {
         ui.text_input(&mut post.recipient)
             .placeholder(tr("收件人邮箱"))
@@ -1077,6 +1077,9 @@ fn log_options(ui: &mut Ui<'_>, log: &mut LogOptions) {
         );
         return;
     }
+    if let Some(path) = ui.file_dialog_result("log-folder").and_then(|v| v.first()) {
+        log.folder = path.display().to_string();
+    }
     ui.row().w_fill().gap(7).children(|ui| {
         ui.text_input(&mut log.folder)
             .clearable()
@@ -1087,9 +1090,6 @@ fn log_options(ui: &mut Ui<'_>, log: &mut LogOptions) {
                 "log-folder",
                 FileDialog::open_folder().title(tr("选择日志目录")),
             );
-        }
-        if let Some(path) = ui.file_dialog_result("log-folder").and_then(|v| v.first()) {
-            log.folder = path.display().to_string();
         }
     });
     ui.row().w_fill().children(|ui| {

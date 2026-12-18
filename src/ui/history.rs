@@ -89,6 +89,13 @@ impl Desktop {
         if !b.legacy {
             return;
         }
+        if let Some(path) = ui
+            .file_dialog_result("legacy-folder")
+            .and_then(|p| p.first())
+        {
+            b.folder = path.display().to_string();
+            b.reset();
+        }
         ui.row().w_fill().gap(6).children(|ui| {
             if ui
                 .text_input(&mut b.folder)
@@ -109,13 +116,6 @@ impl Desktop {
                     "legacy-folder",
                     FileDialog::open_folder().title(tr("选择 FreeFileSync 存档目录")),
                 );
-            }
-            if let Some(path) = ui
-                .file_dialog_result("legacy-folder")
-                .and_then(|p| p.first())
-            {
-                b.folder = path.display().to_string();
-                b.reset();
             }
         });
         let old = (b.side, b.replace);

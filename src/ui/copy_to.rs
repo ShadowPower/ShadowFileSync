@@ -134,6 +134,13 @@ impl Desktop {
                 .muted()
                 .w_fill()
                 .text_size(13);
+                if let Some(path) = ui
+                    .file_dialog_result("copy-destination")
+                    .and_then(|v| v.first())
+                {
+                    dialog.request.destination = path.display().to_string();
+                    dialog.last_selected.clone_from(&dialog.request.destination);
+                }
                 ui.row().gap(6).w_fill().children(|ui| {
                     ui.text_input(&mut dialog.request.destination)
                         .w_fill()
@@ -165,13 +172,6 @@ impl Desktop {
                             picker = picker.directory(&dialog.last_selected);
                         }
                         ui.show_file_dialog("copy-destination", picker);
-                    }
-                    if let Some(path) = ui
-                        .file_dialog_result("copy-destination")
-                        .and_then(|v| v.first())
-                    {
-                        dialog.request.destination = path.display().to_string();
-                        dialog.last_selected.clone_from(&dialog.request.destination);
                     }
                 });
                 ui.checkbox(&mut dialog.request.relative, tr("保留相对目录结构"));

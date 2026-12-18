@@ -67,7 +67,11 @@ impl Desktop {
         } else {
             tf("已扫描 {0} 项", &[&p.scanned.load(Relaxed)])
         };
-        let name: String = self.job().name.chars().take(32).collect();
+        let name: String = if self.has_job() {
+            self.job().name.chars().take(32).collect()
+        } else {
+            tr("命令监视").into()
+        };
         State {
             tip: format!("ShadowFileSync · {name}\n{status}"),
             paused,

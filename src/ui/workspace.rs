@@ -248,16 +248,17 @@ impl Desktop {
                     }
                     return;
                 }
-                ui.text(if self.has_job() {
+                let title = if self.has_job() {
                     self.job().name.as_str()
                 } else {
                     tr("命令监视")
-                })
-                .font_semibold()
-                .text_size(15)
-                .tooltip(&self.job().name)
-                .truncate()
-                .when(self.job().name.chars().count() > 10, |t| t.w(170));
+                };
+                ui.text(title)
+                    .font_semibold()
+                    .text_size(15)
+                    .tooltip(title)
+                    .truncate()
+                    .when(title.chars().count() > 10, |t| t.w(170));
                 if self.has_job() {
                     let more = ui
                         .button(tr("管理任务"))
@@ -326,7 +327,8 @@ impl Desktop {
                         }
                     });
                 }
-                if self.job().migration.is_some()
+                if self.has_job()
+                    && self.job().migration.is_some()
                     && ui
                         .button(tr("已迁移"))
                         .icon(I::Check)
@@ -1088,7 +1090,7 @@ impl Desktop {
                         &[&total.count, &bytes(total.bytes)],
                     ))
                     .font_medium();
-                } else {
+                } else if self.has_job() {
                     if self.work.is_none()
                         && let Some((index, _)) = self.missing_path()
                         && index != self.pair
@@ -1117,6 +1119,18 @@ fn separator(ui: &mut Ui<'_>) {
     let c = ui.theme().border;
     ui.row().w(1).h(16).mx(4).bg(c);
 }
+pub(super) fn open_dir_picker(
+    ui: &mut Ui<'_>,
+    pending_dir_pick: &mut std::collections::HashMap<&'static str, (usize, usize)>,
+    left: bool,
+    target: (usize, usize),
+    dialog: FileDialog,
+) {
+    let key = if left { "left" } else { "right" };
+    pending_dir_pick.insert(key, target);
+    ui.show_file_dialog(key, dialog);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn path_box(
     ui: &mut Ui<'_>,
@@ -1138,7 +1152,6 @@ fn path_box(
     } else {
         tr("右侧文件夹")
     };
-    let key = if left { "left" } else { "right" };
     let input = ui.column().w_fill().gap(3).children(|ui| {
         ui.row().w_fill().gap(6).h(24).children(|ui| {
             ui.icon(I::Folder).size(16).text_color(color);
@@ -1229,8 +1242,7 @@ fn path_box(
                 } else if !value.is_empty() && !crate::paths::dynamic(value) {
                     dialog = dialog.directory(&*value)
                 }
-                pending_dir_pick.insert(key, target);
-                ui.show_file_dialog(key, dialog);
+                open_dir_picker(ui, pending_dir_pick, left, target, dialog);
             }
             input
         })
