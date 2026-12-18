@@ -187,9 +187,11 @@ pub(super) fn publish_entry(
         return Ok(moves::rename(src, dest)?);
     };
     #[cfg(windows)]
-    if let Some(link) = &_old.link {
+    {
         use std::os::windows::fs::FileTypeExt;
-        if link.directory || fs::symlink_metadata(src)?.file_type().is_symlink_dir() {
+        if _old.link.as_ref().is_some_and(|link| link.directory)
+            || fs::symlink_metadata(src)?.file_type().is_symlink_dir()
+        {
             return replace_link(dest, _old, _p, || moves::rename(src, dest));
         }
     }
@@ -210,9 +212,16 @@ fn replace_link(
     let verify = |path: &Path| -> Result<()> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
-            old.link.as_deref() == Some(&Link::read(path, &meta)?)
-                && meta.modified()? == old.modified,
-            "旧链接已改变：{}",
+            old.link.is_some() == meta.is_symlink(),
+            "旧条目已改变：{}",
+            path.display()
+        );
+        let current = Stamp::read_entry(path, &meta)?;
+        ensure!(
+            !current.dir
+                && current.same(old)
+                && (old.link.is_none() || current.modified == old.modified),
+            "旧条目已改变：{}",
             path.display()
         );
         Ok(())
@@ -332,6 +341,34 @@ fn link_cleanup_keeps_changed_backup_and_warns() {
     assert_eq!(p.warning_count(), 1);
     assert_eq!(fs::read_link(&dest).unwrap(), Path::new("new"));
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn replace_link_handles_regular_file_old_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("live");
+    fs::write(&dest, "original").unwrap();
+    let old = Stamp::read_entry(&dest, &fs::symlink_metadata(&dest).unwrap()).unwrap();
+    let p = Progress::default();
+
+    let error = replace_link(&dest, &old, &p, || {
+        Err(std::io::ErrorKind::CrossesDevices.into())
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::CrossesDevices
+    );
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "original");
+
+    replace_link(&dest, &old, &p, || {
+        std::os::unix::fs::symlink("dir-target", &dest)
+    })
+    .unwrap();
+    assert_eq!(p.warning_count(), 0);
+    assert_eq!(fs::read_link(&dest).unwrap(), Path::new("dir-target"));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
 }
 
 #[cfg(windows)]

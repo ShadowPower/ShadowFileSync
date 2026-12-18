@@ -257,11 +257,12 @@ impl Scanner<'_> {
                 let mut ancestors = parent.iter().flat_map(|p| p.ancestors());
                 ensure!(
                     !path.starts_with(&target)
-                        && !ancestors.any(|h| h.id == id
-                            || h.target.starts_with(&target)
-                            || location(root, &h.prefix, h.parent.as_deref())
-                                .0
-                                .starts_with(&target)),
+                        && !ancestors.any(|h| {
+                            let (base, rel) = location(root, &h.prefix, h.parent.as_deref());
+                            h.id == id
+                                || h.target.starts_with(&target)
+                                || base.join(rel).starts_with(&target)
+                        }),
                     "目录链接形成循环：{} → {}",
                     path.display(),
                     target.display()
@@ -447,11 +448,11 @@ impl Plan {
                 removed_links.insert((row.pair, t, row.path(t)));
             }
             let path = row.physical(state, t, entry);
+            let owner = (row.pair, t, row.path(t));
             let mut reserve = |path: PathBuf| -> Result<()> {
+                let key = write_key(&path);
                 ensure!(
-                    writes
-                        .insert(path.clone(), (row.pair, t, row.path(t)))
-                        .is_none(),
+                    writes.insert(key, owner).is_none_or(|prev| prev == owner),
                     "多个操作写入同一路径，请核对符号链接：{}",
                     path.display()
                 );
@@ -478,7 +479,7 @@ impl Plan {
                 let same =
                     |owner: &(usize, usize, &Path)| *owner == (row.pair, side, row.path(side));
                 ensure!(
-                    writes.get(&path).is_none_or(same),
+                    writes.get(&write_key(&path)).is_none_or(same),
                     "写入会影响另一条路径，请核对链接或排除重复项：{}",
                     path.display()
                 );
@@ -495,7 +496,7 @@ impl Plan {
                     // where the link points, possibly breaking it altogether.
                     for ancestor in hop.target.ancestors().skip(1) {
                         ensure!(
-                            !writes.contains_key(ancestor),
+                            !writes.contains_key(&write_key(ancestor)),
                             "链接目标的上级目录也将改变，请分开同步：{}",
                             ancestor.display()
                         );
@@ -521,6 +522,16 @@ impl Plan {
             })
             .collect()
     }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn write_key(path: &Path) -> String {
+    names::key(path)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn write_key(path: &Path) -> PathBuf {
+    path.to_owned()
 }
 
 #[cfg(windows)]

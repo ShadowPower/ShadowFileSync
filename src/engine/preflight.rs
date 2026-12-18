@@ -68,7 +68,15 @@ pub(super) fn acquire(
             continue;
         }
         for (side, root) in state.roots.iter().enumerate() {
-            if !roots.contains(root) && versions::existing_retention_root(plan, i, side)? {
+            if !roots.contains(root)
+                && plan
+                    .pairs
+                    .iter()
+                    .filter(|pair| pair.roots.contains(root))
+                    .count()
+                    == 1
+                && versions::existing_retention_root(plan, i, side)?
+            {
                 roots.insert(root);
             }
         }

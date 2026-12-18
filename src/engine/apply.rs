@@ -667,7 +667,7 @@ impl Plan {
             || !filters.extra_names.trim().is_empty()
         {
             let mut check = self.job.clone();
-            check.compare = Compare::Size;
+            check.compare = Compare::Time;
             check.detect_moves = false;
             for pair in &mut check.pairs {
                 pair.local.compare = None
@@ -719,7 +719,8 @@ impl Plan {
             ensure!(
                 found.is_ok_and(|i| {
                     let current = &self.rows[i];
-                    !current.locked()
+                    current.diff != Diff::Ambiguous
+                        && (current.diff != Diff::Type || action.diff == Diff::Type)
                         && (action.diff == Diff::Moved
                             || (0..2).all(|side| current.path(side) == action.path(side)))
                 }),
@@ -1009,6 +1010,12 @@ impl Plan {
                     r.pair,
                     (self.transfer_policy(r).workers << 1) | usize::from(!self.can_batch(r)),
                 )
+            } else if self.copy_destination.is_some() {
+                (
+                    0,
+                    0,
+                    r.path(r.action.target().unwrap()).components().count(),
+                )
             } else {
                 (0, r.pair, r.rel.components().count())
             }
@@ -1213,13 +1220,21 @@ impl Plan {
         // A successful directory unlink removes the logical tree in one
         // operation, including any hidden entries in its old baseline.
         let mut unlinked = std::collections::HashSet::new();
+        let mut renamed_dirs: Vec<HashMap<String, std::ffi::OsString>> =
+            vec![HashMap::new(); self.pairs.len()];
         for op in operations {
-            if op.action.deletes()
-                && op.is_dir()
-                && op.completed.get().is_some()
-                && op.follows_leaf(op.action.target().unwrap())
-            {
+            if op.completed.get().is_none() {
+                continue;
+            }
+            if op.action.deletes() && op.is_dir() && op.follows_leaf(op.action.target().unwrap()) {
                 unlinked.insert((op.pair, names::key(op.old_name())));
+            } else if op.diff == Diff::Rename
+                && op.is_dir()
+                && !op.action.deletes()
+                && let Some(t) = op.action.target()
+                && let Some(leaf) = op.path(1 - t).file_name()
+            {
+                renamed_dirs[op.pair].insert(names::key(&op.rel), leaf.to_owned());
             }
         }
         let mut errors = Vec::new();
@@ -1239,6 +1254,10 @@ impl Plan {
                             .any(|a| unlinked.contains(&(i, names::key(a))))
                     });
                 }
+            }
+            if !renamed_dirs[i].is_empty() {
+                rewrite_history(&mut snapshot.synced, &renamed_dirs[i]);
+                rewrite_history(&mut snapshot.deferred, &renamed_dirs[i]);
             }
             if self.job.portable_history
                 && let Some(db) = &pair.foreign
@@ -1323,7 +1342,13 @@ impl Plan {
         let (dirs, files) = copies.split_at(copies.partition_point(|r| r.is_dir()));
         // Keep directory creation ordered inside a pair. In particular, two
         // paths can have an implicit common parent on a remote server.
-        let groups: Vec<_> = dirs.chunk_by(|a, b| a.pair == b.pair).collect();
+        // Copy-to pairs all share one destination root, so run all directory
+        // creations in depth order within a single sequential group.
+        let groups: Vec<_> = if self.copy_destination.is_some() {
+            (!dirs.is_empty()).then_some(dirs).into_iter().collect()
+        } else {
+            dirs.chunk_by(|a, b| a.pair == b.pair).collect()
+        };
         parallel::run(
             &self.job,
             &self.pairs,
@@ -2154,5 +2179,68 @@ impl Plan {
             }
         }
         row.fix_name(&self.pairs[row.pair].roots[t])
+    }
+}
+
+fn rewrite_renamed_path(
+    path: &Path,
+    renamed_dirs: &HashMap<String, std::ffi::OsString>,
+) -> PathBuf {
+    let mut prefix = PathBuf::new();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if let Some(leaf) = renamed_dirs.get(&names::key(&prefix)) {
+            out.push(leaf);
+        } else {
+            out.push(component);
+        }
+    }
+    out
+}
+
+fn rewrite_history(table: &mut History, renamed_dirs: &HashMap<String, std::ffi::OsString>) {
+    if renamed_dirs.is_empty() || table.is_empty() {
+        return;
+    }
+    *table = std::mem::take(table)
+        .into_iter()
+        .map(|(path, stamps)| (rewrite_renamed_path(&path, renamed_dirs), stamps))
+        .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn rewrite_renamed_path_updates_simple_and_nested_directory_ancestors() {
+        let mut renamed = HashMap::new();
+        renamed.insert(names::key(Path::new("dir")), OsString::from("DIR"));
+        renamed.insert(names::key(Path::new("a")), OsString::from("A"));
+        renamed.insert(names::key(Path::new("a/b")), OsString::from("b"));
+        renamed.insert(names::key(Path::new("a/b/sub")), OsString::from("Sub"));
+
+        assert_eq!(
+            rewrite_renamed_path(Path::new("dir"), &renamed),
+            PathBuf::from("DIR")
+        );
+        assert_eq!(
+            rewrite_renamed_path(Path::new("dir/file.txt"), &renamed),
+            PathBuf::from("DIR/file.txt")
+        );
+        assert_eq!(
+            rewrite_renamed_path(Path::new("A/B"), &renamed),
+            PathBuf::from("A/b")
+        );
+        assert_eq!(
+            rewrite_renamed_path(Path::new("a/B/SUB/leaf.txt"), &renamed),
+            PathBuf::from("A/b/Sub/leaf.txt")
+        );
+        assert_eq!(
+            rewrite_renamed_path(Path::new("other/file.txt"), &renamed),
+            PathBuf::from("other/file.txt")
+        );
     }
 }
