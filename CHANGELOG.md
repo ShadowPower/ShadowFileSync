@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-18
+
+### Fixed
+- Fixed empty-pane "Select Left/Right Folder" buttons not filling the path bars after picking a folder by registering `pending_dir_pick` through a shared folder-picker helper.
+- Fixed file/folder pickers in Copy To, Legacy Version Browser, External Apps, Post-Sync Actions, and Log Directory settings leaving inputs/switches stale until the next UI event.
+- Fixed header/footer/tray/log fallback display when running Command Watch or viewing logs with an empty task list.
+
 ## [0.1.1] - 2026-12-18
 
 ### Fixed
