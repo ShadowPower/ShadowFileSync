@@ -646,14 +646,19 @@ impl Address {
     }
     pub fn browse(mut self, password: String) -> Result<Vec<String>> {
         self.expand_folder(chrono::Local::now())?;
-        let ftp = if password.is_empty() && (!self.needs_password() || self.auth == Auth::Password)
-        {
-            self.connect()?
+        let server = if self.protocol == Protocol::Mtp {
+            Remote::new(self)
         } else {
-            self.connect_with(password)?
+            let ftp =
+                if password.is_empty() && (!self.needs_password() || self.auth == Auth::Password) {
+                    self.connect()?
+                } else {
+                    self.connect_with(password)?
+                };
+            let server = Remote::new(self);
+            server.idle.lock_ok().push((ftp, std::time::Instant::now()));
+            server
         };
-        let server = Remote::new(self);
-        server.idle.lock_ok().push((ftp, std::time::Instant::now()));
         let mut folders = server
             .list(Path::new(""), &Progress::default())?
             .into_iter()
@@ -755,6 +760,9 @@ pub(crate) struct Remote {
 }
 impl Remote {
     pub fn new(address: Address) -> Self {
+        if address.protocol == Protocol::Mtp {
+            mtp::register_remote(&address);
+        }
         Self {
             address,
             archived: Default::default(),
@@ -920,6 +928,19 @@ impl Remote {
         self.with_client(false, f)
     }
     fn with_client<T>(&self, listing: bool, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
+        if self.address.protocol == Protocol::Mtp {
+            // Share and serialize MTP sessions across all Remote instances in this
+            // process so concurrent operations, heartbeat renewals, and same-device
+            // pairs never collide with exclusive USB interface claims.
+            let mut lease = mtp::MtpLease::acquire(&self.address)?;
+            let mut client = Client::Mtp(lease.take());
+            let result = f(&mut client)?;
+            let Client::Mtp(mtp) = client else {
+                unreachable!()
+            };
+            lease.checkin(mtp);
+            return Ok(result);
+        }
         // Pool independent SFTP sessions up to `chan=N` so parallel workers do not
         // serialize on a single ssh2::Session mutex, and never hold a mutex across connect().
         struct TraversalPermit<'a>(&'a (Mutex<usize>, std::sync::Condvar));
@@ -930,14 +951,8 @@ impl Remote {
                 self.0.1.notify_one();
             }
         }
-        let limit = if self.address.protocol == Protocol::Mtp {
-            1
-        } else {
-            self.address.channels.unwrap_or(1) as usize
-        };
-        let _permit = if self.address.protocol == Protocol::Mtp
-            || (listing && self.address.protocol == Protocol::Sftp)
-        {
+        let limit = self.address.channels.unwrap_or(1) as usize;
+        let _permit = if listing && self.address.protocol == Protocol::Sftp {
             let mut active = self.traversal.0.lock_ok();
             while *active >= limit {
                 active = self
@@ -1168,6 +1183,14 @@ impl Remote {
     }
 }
 
+impl Drop for Remote {
+    fn drop(&mut self) {
+        if self.address.protocol == Protocol::Mtp {
+            mtp::unregister_remote(&self.address);
+        }
+    }
+}
+
 thread_local! {
     static PUMP_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1234,6 +1257,20 @@ fn remote_ids_match_reference_binary_string_hash() {
 }
 
 fn parse_line(line: &str) -> Result<Option<(String, Option<Stamp>)>> {
+    parse_mlsx_line(line, false)
+}
+
+pub(super) fn parse_mlst_line(line: &str) -> Result<Stamp> {
+    let (facts, _) = line
+        .trim_start()
+        .split_once(' ')
+        .context("远程文件属性无效")?;
+    let (_, stamp) =
+        parse_mlsx_line(&format!("{facts} entry"), true)?.context("远程文件类型已改变")?;
+    stamp.context("不能写入 远程特殊文件或链接")
+}
+
+fn parse_mlsx_line(line: &str, allow_nav_dir: bool) -> Result<Option<(String, Option<Stamp>)>> {
     let (facts, name) = line.split_once(' ').context("FTP 清单缺少文件名")?;
     let mut kind: Option<&str> = None;
     let mut modified = None;
@@ -1259,11 +1296,12 @@ fn parse_line(line: &str) -> Result<Option<(String, Option<Stamp>)>> {
         }
     }
     let kind = kind.context("FTP 清单缺少类型")?;
-    if kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir") {
+    let nav_dir = kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir");
+    if nav_dir && !allow_nav_dir {
         return Ok(None);
     }
     ensure!(valid_name(name), "FTP 返回无效文件名");
-    let dir = kind.eq_ignore_ascii_case("dir");
+    let dir = kind.eq_ignore_ascii_case("dir") || nav_dir;
     if !dir && !kind.eq_ignore_ascii_case("file") {
         return Ok(Some((name.into(), None)));
     }
@@ -1463,6 +1501,21 @@ mod tests {
             assert!(parse_line(bad).is_err());
         }
         assert!(parse_line("type=pdir; ..").unwrap().is_none());
+        assert!(
+            parse_line("type=cdir;modify=20260101123456; .")
+                .unwrap()
+                .is_none()
+        );
+
+        let cdir = parse_mlst_line("type=cdir;modify=20260101123456; /").unwrap();
+        assert!(cdir.dir);
+        assert_eq!(cdir.size, 0);
+        let pdir = parse_mlst_line(" type=pdir;modify=20260101123456; /parent").unwrap();
+        assert!(pdir.dir);
+        let cdir_no_mtime = parse_mlst_line("type=CDIR; /").unwrap();
+        assert!(cdir_no_mtime.dir);
+        assert_eq!(cdir_no_mtime.modified, SystemTime::UNIX_EPOCH);
+        assert!(parse_mlst_line("type=OS.unix=symlink; /link").is_err());
     }
 
     #[test]

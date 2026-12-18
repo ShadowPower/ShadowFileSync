@@ -453,13 +453,14 @@ impl Remote {
 
     fn confirm_heartbeat(&self, path: &str, old: Option<&str>, next: &str, p: &Progress) -> bool {
         if self.address.protocol == Protocol::Drive {
-            if self.check_drive_lock(path, next).is_err() {
-                return false;
-            }
-            if let Some(old) = old {
-                self.drive_stages.lock_ok().remove(&format!("{path}/{old}"));
-            }
-            return true;
+            return self
+                .with(|client| {
+                    let Client::Drive(drive) = client else {
+                        bail!("写入锁协议不一致");
+                    };
+                    drive.confirm_heartbeat(path, old, next)
+                })
+                .is_ok();
         }
         self.list(Path::new(LOCK), p).is_ok_and(|entries|
             matches!(entries.as_slice(), [(name, Some(meta))] if name == next && meta.dir && meta.link.is_none()))

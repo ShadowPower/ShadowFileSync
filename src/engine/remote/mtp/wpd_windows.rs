@@ -12,6 +12,7 @@ use crate::engine::remote::{Address, Progress, Stamp, remote_stamp};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     collections::HashMap,
+    ffi::c_void,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     ptr,
@@ -45,12 +46,15 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree, CoUninitialize, IStream, STGC_DEFAULT, STGM_READ,
-                StructuredStorage::{InitPropVariantFromFileTime, PropVariantToFileTime},
+                StructuredStorage::{
+                    InitPropVariantFromFileTime, PROPVARIANT, PropVariantClear,
+                    PropVariantToFileTime,
+                },
             },
-            Variant::PSTF_UTC,
+            Variant::{PSTF_UTC, VT_ERROR},
         },
     },
-    core::{IUnknown, Interface, PCWSTR, PWSTR},
+    core::{HRESULT, IUnknown, Interface, PCWSTR, PWSTR},
 };
 
 const IO_BUF: usize = 64 * 1024;
@@ -158,6 +162,107 @@ fn make_id_collection(obj_id: &str) -> Result<IPortableDevicePropVariantCollecti
         coll.Add(&pv)?;
         Ok(coll)
     }
+}
+
+fn check_prop_variant_results(results: Option<IPortableDevicePropVariantCollection>) -> Result<()> {
+    let Some(coll) = results else {
+        return Ok(());
+    };
+    let mut count = 0u32;
+    unsafe { coll.GetCount(ptr::from_mut(&mut count).cast_const()) }
+        .context("读取 WPD 操作结果数量失败")?;
+    for i in 0..count {
+        let mut pv = PROPVARIANT::default();
+        unsafe { coll.GetAt(i, ptr::from_mut(&mut pv).cast_const()) }
+            .context("读取 WPD 操作结果失败")?;
+        let err_hr = unsafe {
+            (pv.Anonymous.Anonymous.vt == VT_ERROR)
+                .then(|| HRESULT(pv.Anonymous.Anonymous.Anonymous.scode))
+        };
+        let _ = unsafe { PropVariantClear(&mut pv) };
+        if let Some(hr) = err_hr {
+            hr.ok()
+                .with_context(|| format!("WPD 操作子项失败：{hr:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn wpd_delete(
+    content: &IPortableDeviceContent,
+    options: u32,
+    coll: &IPortableDevicePropVariantCollection,
+) -> Result<()> {
+    let mut raw_results: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        (Interface::vtable(content).Delete)(
+            content.as_raw(),
+            options,
+            coll.as_raw(),
+            &mut raw_results,
+        )
+    };
+    let results = (!raw_results.is_null())
+        .then(|| unsafe { IPortableDevicePropVariantCollection::from_raw(raw_results) });
+    hr.ok()?;
+    check_prop_variant_results(results)?;
+    ensure!(hr != S_FALSE, "WPD 删除对象未成功（S_FALSE）");
+    Ok(())
+}
+
+fn wpd_move(
+    content: &IPortableDeviceContent,
+    coll: &IPortableDevicePropVariantCollection,
+    dst: PCWSTR,
+) -> Result<()> {
+    let mut raw_results: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        (Interface::vtable(content).Move)(content.as_raw(), coll.as_raw(), dst, &mut raw_results)
+    };
+    let results = (!raw_results.is_null())
+        .then(|| unsafe { IPortableDevicePropVariantCollection::from_raw(raw_results) });
+    hr.ok()?;
+    check_prop_variant_results(results)?;
+    ensure!(hr != S_FALSE, "WPD 移动对象未成功（S_FALSE）");
+    Ok(())
+}
+
+fn wpd_set_string_prop(
+    props: &IPortableDeviceProperties,
+    obj_id: PCWSTR,
+    key: *const PROPERTYKEY,
+    value: PCWSTR,
+) -> Result<()> {
+    let vals: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
+    unsafe { vals.SetStringValue(key, value) }?;
+    let mut raw_results: *mut c_void = ptr::null_mut();
+    let hr = unsafe {
+        (Interface::vtable(props).SetValues)(
+            props.as_raw(),
+            obj_id,
+            vals.as_raw(),
+            &mut raw_results,
+        )
+    };
+    let results =
+        (!raw_results.is_null()).then(|| unsafe { IPortableDeviceValues::from_raw(raw_results) });
+    hr.ok()?;
+    if let Some(res) = results {
+        if let Ok(prop_hr) = unsafe { res.GetErrorValue(key) } {
+            prop_hr.ok()?;
+        } else if let Ok(mut pv) = unsafe { res.GetValue(key) } {
+            let err_hr = unsafe {
+                (pv.Anonymous.Anonymous.vt == VT_ERROR)
+                    .then(|| HRESULT(pv.Anonymous.Anonymous.Anonymous.scode))
+            };
+            let _ = unsafe { PropVariantClear(&mut pv) };
+            if let Some(prop_hr) = err_hr {
+                prop_hr.ok()?;
+            }
+        }
+    }
+    ensure!(hr != S_FALSE, "WPD 属性更新未成功（S_FALSE）");
+    Ok(())
 }
 
 fn enum_child_ids(content: &IPortableDeviceContent, parent_id: PCWSTR) -> Result<Vec<String>> {
@@ -700,13 +805,11 @@ impl WpdSession {
         };
         ensure!(!st.dir, "不能按文件删除 MTP 目录：{path}");
         let coll = make_id_collection(&id)?;
-        unsafe {
-            self.content.Delete(
-                PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
-                &coll,
-                ptr::null_mut(),
-            )
-        }
+        wpd_delete(
+            &self.content,
+            PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
+            &coll,
+        )
         .with_context(|| format!("删除 WPD 文件失败：{path}"))
     }
 
@@ -720,13 +823,11 @@ impl WpdSession {
             "MTP 目录非空，拒绝删除：{path}"
         );
         let coll = make_id_collection(&id)?;
-        unsafe {
-            self.content.Delete(
-                PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
-                &coll,
-                ptr::null_mut(),
-            )
-        }
+        wpd_delete(
+            &self.content,
+            PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
+            &coll,
+        )
         .with_context(|| format!("删除 WPD 目录失败：{path}"))?;
         self.invalidate(path);
         Ok(())
@@ -746,24 +847,28 @@ impl WpdSession {
         if from_parent != to_parent {
             let coll = make_id_collection(&id)?;
             let dst_w = Wide::new(&to_parent);
-            unsafe { self.content.Move(&coll, dst_w.pcwstr(), ptr::null_mut()) }
+            wpd_move(&self.content, &coll, dst_w.pcwstr())
                 .with_context(|| format!("移动 WPD 对象失败：{from} -> {to}"))?;
         }
         let from_parts = clean_rel(from);
         let from_leaf = from_parts.last().copied().unwrap_or("");
         if from_leaf != *to_leaf {
-            let vals: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
             let id_w = Wide::new(&id);
             let name_w = Wide::new(to_leaf);
-            unsafe {
-                vals.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, name_w.pcwstr())?;
-            }
-            if unsafe { self.props.SetValues(id_w.pcwstr(), &vals) }.is_err() {
-                let fallback: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
-                unsafe {
-                    fallback.SetStringValue(&WPD_OBJECT_NAME, name_w.pcwstr())?;
-                    self.props.SetValues(id_w.pcwstr(), &fallback)
-                }
+            if wpd_set_string_prop(
+                &self.props,
+                id_w.pcwstr(),
+                &WPD_OBJECT_ORIGINAL_FILE_NAME,
+                name_w.pcwstr(),
+            )
+            .is_err()
+            {
+                wpd_set_string_prop(
+                    &self.props,
+                    id_w.pcwstr(),
+                    &WPD_OBJECT_NAME,
+                    name_w.pcwstr(),
+                )
                 .with_context(|| format!("重命名 WPD 对象失败：{from} -> {to}"))?;
             }
         }

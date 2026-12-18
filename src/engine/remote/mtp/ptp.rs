@@ -137,6 +137,16 @@ impl Session {
         Ok(s)
     }
 
+    #[cfg(test)]
+    pub fn from_usb_for_test(usb: Box<dyn UsbBulk>) -> Self {
+        Self {
+            usb,
+            tx_id: 1,
+            session_open: false,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }
+    }
+
     pub fn close_session(&mut self) -> Result<()> {
         if !self.session_open {
             return Ok(());
@@ -514,7 +524,7 @@ impl Session {
                     self.usb.clear_halt();
                     bail!("操作已取消");
                 }
-                let ask = ((want - written) as usize).min(chunk.len());
+                let ask = (want - written).min(chunk.len() as u64) as usize;
                 let n = self.usb.bulk_read(&mut chunk[..ask], self.timeout_ms)?;
                 ensure!(n > 0, "MTP 文件下载中断");
                 dst.write_all(&chunk[..n])?;
@@ -575,7 +585,7 @@ impl Session {
                 self.usb.clear_halt();
                 bail!("操作已取消");
             }
-            let ask = ((size - sent) as usize).min(buf.len() - first_fill);
+            let ask = (size - sent).min((buf.len() - first_fill) as u64) as usize;
             let n = src.read(&mut buf[first_fill..first_fill + ask])?;
             if n == 0 {
                 break;
@@ -588,19 +598,26 @@ impl Session {
         self.write_all_usb(&buf[..first_fill])?;
 
         while sent < size {
-            if cancel.load(Relaxed) {
-                self.usb.clear_halt();
-                bail!("操作已取消");
+            let want = (size - sent).min(buf.len() as u64) as usize;
+            let mut filled = 0usize;
+            while filled < want {
+                if cancel.load(Relaxed) {
+                    self.usb.clear_halt();
+                    bail!("操作已取消");
+                }
+                let n = src.read(&mut buf[filled..want])?;
+                if n == 0 {
+                    break;
+                }
+                hasher.write(&buf[filled..filled + n]);
+                filled += n;
+                sent += n as u64;
+                counter.fetch_add(n as u64, Relaxed);
             }
-            let ask = ((size - sent) as usize).min(buf.len());
-            let n = src.read(&mut buf[..ask])?;
-            if n == 0 {
+            if filled < want {
                 break;
             }
-            hasher.write(&buf[..n]);
-            self.write_all_usb(&buf[..n])?;
-            sent += n as u64;
-            counter.fetch_add(n as u64, Relaxed);
+            self.write_all_usb(&buf[..filled])?;
         }
         if sent < size {
             self.usb.clear_halt();
@@ -1311,5 +1328,85 @@ mod tests {
         assert!(parse_ptp_datetime("invalid").is_none());
         // Non-ASCII garbage must never panic on byte-index slicing
         assert!(parse_ptp_datetime("中文日期2026T123456").is_none());
+    }
+
+    #[test]
+    fn send_object_coalesces_short_reads_into_full_usb_chunks() {
+        struct RecordingUsb {
+            inner: MockMtp,
+            writes: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        }
+        impl UsbBulk for RecordingUsb {
+            fn bulk_write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize> {
+                self.writes.lock().unwrap().push(data.len());
+                self.inner.bulk_write(data, timeout_ms)
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+                self.inner.bulk_read(buf, timeout_ms)
+            }
+            fn max_packet_size(&self) -> usize {
+                self.inner.max_packet_size()
+            }
+            fn clear_halt(&mut self) {
+                self.inner.clear_halt();
+            }
+        }
+        struct TrickleReader<'a> {
+            rest: &'a [u8],
+            step: usize,
+        }
+        impl Read for TrickleReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let take = self.rest.len().min(self.step).min(buf.len());
+                buf[..take].copy_from_slice(&self.rest[..take]);
+                self.rest = &self.rest[take..];
+                Ok(take)
+            }
+        }
+
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let usb = RecordingUsb {
+            inner: MockMtp::new(),
+            writes: writes.clone(),
+        };
+        let mut s = Session::open(Box::new(usb)).unwrap();
+        writes.lock().unwrap().clear();
+
+        let payload: Vec<u8> = (0..(CHUNK_SIZE * 2 + 100))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut reader = TrickleReader {
+            rest: &payload,
+            step: 137,
+        };
+        let cancel = AtomicBool::new(false);
+        let counter = AtomicU64::new(0);
+        let (handle, sent, digest) = s
+            .send_object(
+                0x0001_0001,
+                10,
+                "chunked.bin",
+                payload.len() as u64,
+                SystemTime::UNIX_EPOCH,
+                &mut reader,
+                &cancel,
+                &counter,
+            )
+            .unwrap();
+        assert_eq!(sent, payload.len() as u64);
+        assert_eq!(counter.load(Relaxed), payload.len() as u64);
+        assert_eq!(digest, transfer::digest(&payload));
+
+        // The last 3 bulk_write calls belong to the OP_SEND_OBJECT data phase:
+        // two full CHUNK_SIZE buffers followed by the final tail (HEADER_LEN + 100).
+        let recorded = writes.lock().unwrap();
+        let data_writes = &recorded[recorded.len() - 3..];
+        assert_eq!(data_writes, &[CHUNK_SIZE, CHUNK_SIZE, HEADER_LEN + 100]);
+        drop(recorded);
+
+        let mut readback = Vec::new();
+        s.get_object_to_writer(handle, &mut readback, &cancel)
+            .unwrap();
+        assert_eq!(readback, payload);
     }
 }

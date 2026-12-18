@@ -1269,6 +1269,58 @@ impl Drive {
         self.check_stage(&format!("{path}/{token}"), &marker.id)
     }
 
+    pub(super) fn confirm_heartbeat(
+        &self,
+        path: &str,
+        old: Option<&str>,
+        next: &str,
+    ) -> Result<()> {
+        let parent = self.directory(path)?;
+        self.check_stage(path, &parent)?;
+        let children = self.children(&parent, None, None)?;
+        let [marker] = children.as_slice() else {
+            bail!("Drive 写入锁丢失或存在多个写入者");
+        };
+        ensure!(
+            marker.name == next && marker.mime_type == FOLDER,
+            "Drive 锁已被替换"
+        );
+        valid_id(&marker.id)?;
+        let next_key = format!("{path}/{next}");
+        let mut stages = self.stages.lock_ok();
+        if let Some(old) = old {
+            let old_key = format!("{path}/{old}");
+            let known = stages
+                .get(&old_key)
+                .or_else(|| stages.get(&next_key))
+                .context("缺少 Drive 写入锁心跳记录")?;
+            ensure!(known.id == marker.id, "Drive 写入锁标识已改变");
+            stages.insert(
+                next_key.clone(),
+                Stage {
+                    id: marker.id.clone(),
+                    document_version: None,
+                },
+            );
+            if old_key != next_key {
+                stages.remove(&old_key);
+            }
+        } else if let Some(known) = stages.get(&next_key) {
+            ensure!(known.id == marker.id, "Drive 写入锁标识已改变");
+        } else {
+            // `path` is already verified against our recorded lock folder ID, and
+            // `next` is our fresh 128-bit nonce as its sole folder child.
+            stages.insert(
+                next_key,
+                Stage {
+                    id: marker.id.clone(),
+                    document_version: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
     // Pin the owner directory before the conditional heartbeat update.
     // A later removal by path must not target a new writer's directory.
     pub(super) fn retire_heartbeat(&self, path: &str, token: &str) -> Result<()> {
@@ -1292,7 +1344,20 @@ impl Drive {
     fn prune_archive(&self, path: &str, verify: impl FnOnce() -> Result<()>) -> Result<()> {
         let (folder, name) = path.rsplit_once('/').context("无效的 Drive 存档路径")?;
         let parent = self.directory(folder)?;
-        let id = self.directory(path)?;
+        let (id, parent) = if parent == "root" {
+            let item = self
+                .children(&parent, Some(name), None)?
+                .pop()
+                .context("Drive 目录不存在")?;
+            ensure!(item.mime_type == FOLDER, "Drive 路径不是目录");
+            let [owner] = item.parents.as_slice() else {
+                bail!("Drive 未确认根目录标识")
+            };
+            valid_id(owner)?;
+            (item.id, owner.clone())
+        } else {
+            (self.directory(path)?, parent)
+        };
         if !self.children(&id, None, None)?.is_empty() {
             return Ok(());
         }
@@ -1305,6 +1370,19 @@ impl Drive {
         })?;
         self.cache_invalidate(path);
         Ok(())
+    }
+
+    fn resolve_root_id(&self) -> Result<String> {
+        let req = self
+            .http
+            .get(format!("{}/files/root", self.api))
+            .header("Authorization", self.auth.clone())
+            .query("supportsAllDrives", "true")
+            .query("fields", "id");
+        let root: Id = read_json_limited(read_response(req)?, 64 * 1024)?;
+        valid_id(&root.id)?;
+        ensure!(root.id != "root", "Drive 未返回真实根目录标识");
+        Ok(root.id)
     }
 
     fn retire_empty_lock(&self, id: &str, name: &str, parent: &str) -> Result<()> {
@@ -1706,6 +1784,30 @@ impl Drive {
         p: &Progress,
         counter: &AtomicU64,
     ) -> Result<Digest> {
+        self.upload_resumable_inner(
+            upload_api,
+            id,
+            file,
+            total,
+            RESUMABLE_CHUNK,
+            Duration::from_millis(500),
+            p,
+            counter,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_resumable_inner(
+        &self,
+        upload_api: &str,
+        id: &str,
+        file: &mut dyn Read,
+        total: u64,
+        chunk_size: usize,
+        retry_base: Duration,
+        p: &Progress,
+        counter: &AtomicU64,
+    ) -> Result<Digest> {
         let init_req = self
             .http
             .patch(format!("{upload_api}/files/{id}"))
@@ -1729,53 +1831,158 @@ impl Drive {
                 Some(v) => v,
                 None => &mut fallback,
             };
-            if buf.len() < RESUMABLE_CHUNK {
-                buf.resize(RESUMABLE_CHUNK, 0);
+            if buf.len() < chunk_size {
+                buf.resize(chunk_size, 0);
             }
             let mut offset = 0u64;
             while offset < total {
                 p.check()?;
-                let want = (total - offset).min(RESUMABLE_CHUNK as u64) as usize;
+                let want = (total - offset).min(chunk_size as u64) as usize;
                 let mut filled = 0;
                 while filled < want {
                     let n = file.read(&mut buf[filled..want])?;
                     ensure!(n > 0, "Drive 上传来源已改变");
                     filled += n;
                 }
-                let end = offset + filled as u64 - 1;
-                let range = format!("bytes {offset}-{end}/{total}");
-                let mut attempts = 0;
+                let chunk_start = offset;
+                let chunk_end = chunk_start + filled as u64;
+                let is_final = chunk_end == total;
+                let mut sent_in_chunk = 0usize;
+                let mut attempts = 0u32;
+                let mut query_status = false;
                 loop {
                     p.check()?;
-                    let resp = self
-                        .http
-                        .put(&session_uri)
-                        .header("Content-Type", "application/octet-stream")
-                        .header("Content-Range", &range)
-                        .config()
-                        .http_status_as_error(false)
-                        .build()
-                        .send(&buf[..filled])?;
+                    let send_res = if query_status {
+                        self.http
+                            .put(&session_uri)
+                            .header("Content-Range", format!("bytes */{total}"))
+                            .config()
+                            .http_status_as_error(false)
+                            .max_redirects(0)
+                            .max_redirects_will_error(false)
+                            .build()
+                            .send(&[][..])
+                    } else {
+                        let cur_start = chunk_start + sent_in_chunk as u64;
+                        let range = format!("bytes {cur_start}-{}/{total}", chunk_end - 1);
+                        self.http
+                            .put(&session_uri)
+                            .header("Content-Type", "application/octet-stream")
+                            .header("Content-Range", &range)
+                            .config()
+                            .http_status_as_error(false)
+                            .max_redirects(0)
+                            .max_redirects_will_error(false)
+                            .build()
+                            .send(&buf[sent_in_chunk..filled])
+                    };
+                    let resp = match send_res {
+                        Ok(resp) => resp,
+                        Err(e) => {
+                            let err: anyhow::Error = e.into();
+                            if attempts < 3 && retry::drive_io_failure(&err) {
+                                attempts += 1;
+                                query_status = true;
+                                std::thread::sleep(retry_base * (1u32 << attempts));
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    };
                     let code = resp.status().as_u16();
-                    if code == 308 || (200..300).contains(&code) {
+                    if (200..300).contains(&code) {
+                        ensure!(is_final, "Drive 在最终分块前提前结束了续传上传");
                         break;
+                    }
+                    if code == 308 {
+                        let range_hdr = match resp.headers().get("range") {
+                            Some(v) => Some(
+                                v.to_str()
+                                    .context("Drive 返回了非 UTF-8 的续传 Range 头")?,
+                            ),
+                            None => None,
+                        };
+                        let committed = parse_resumable_range(range_hdr)?.unwrap_or(0);
+                        ensure!(
+                            committed >= chunk_start && committed <= chunk_end,
+                            "Drive 续传已接收范围异常（已接收 {committed}，当前分块 {chunk_start}..{chunk_end}）"
+                        );
+                        if committed == chunk_end {
+                            if !is_final {
+                                break;
+                            }
+                            if attempts < 3 {
+                                attempts += 1;
+                                query_status = true;
+                                std::thread::sleep(retry_base * (1u32 << attempts));
+                                continue;
+                            }
+                            bail!("Drive 最终分块未返回完成状态（HTTP 308）");
+                        }
+                        let next_in_chunk = (committed - chunk_start) as usize;
+                        if query_status {
+                            sent_in_chunk = next_in_chunk;
+                            query_status = false;
+                            continue;
+                        }
+                        if next_in_chunk > sent_in_chunk {
+                            sent_in_chunk = next_in_chunk;
+                            attempts = 0;
+                            continue;
+                        }
+                        if attempts < 3 {
+                            attempts += 1;
+                            query_status = true;
+                            std::thread::sleep(retry_base * (1u32 << attempts));
+                            continue;
+                        }
+                        bail!("Drive 续传上传未推进已接收范围");
                     }
                     let err = classify_response(resp).unwrap_err();
                     if attempts < 3 && retry::drive_io_failure(&err) {
                         attempts += 1;
-                        std::thread::sleep(Duration::from_millis(500 * (1 << attempts)));
+                        query_status = true;
+                        std::thread::sleep(retry_base * (1u32 << attempts));
                         continue;
                     }
                     return Err(err);
                 }
                 hasher.write(&buf[..filled]);
                 counter.fetch_add(filled as u64, Relaxed);
-                offset += filled as u64;
+                offset = chunk_end;
             }
             ensure!(file.read(&mut [0])? == 0, "Drive 上传来源已改变");
             Ok(hasher.finish_128().to_le_bytes())
         })
     }
+}
+
+fn parse_resumable_range(header: Option<&str>) -> Result<Option<u64>> {
+    let Some(raw) = header else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("bytes="))
+        .map(|_| &trimmed[6..])
+        .with_context(|| format!("Drive 续传 Range 头格式无效：{raw}"))?;
+    let (start, end) = rest
+        .split_once('-')
+        .with_context(|| format!("Drive 续传 Range 头格式无效：{raw}"))?;
+    let start: u64 = start
+        .trim()
+        .parse()
+        .with_context(|| format!("Drive 续传 Range 起点无效：{raw}"))?;
+    let end: u64 = end
+        .trim()
+        .parse()
+        .with_context(|| format!("Drive 续传 Range 终点无效：{raw}"))?;
+    ensure!(start == 0, "Drive 续传 Range 起点不为 0：{raw}");
+    let committed = end
+        .checked_add(1)
+        .with_context(|| format!("Drive 续传 Range 终点溢出：{raw}"))?;
+    Ok(Some(committed))
 }
 
 impl Address {
@@ -1912,6 +2119,11 @@ impl Remote {
                 bail!("在线文档只能存档到 Drive")
             };
             let parent = d.directory(folder)?;
+            let parent = if parent == "root" {
+                d.resolve_root_id()?
+            } else {
+                parent
+            };
             d.conditional_trash(&revision.id, name, &parent, |current| {
                 let stamp = current.stamp(false, true)?.context("文档类型已改变")?;
                 ensure!(

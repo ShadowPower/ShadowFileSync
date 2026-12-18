@@ -167,6 +167,7 @@ struct IOUSBInterfaceInterface190 {
     _read_isoch_pipe_async: *const c_void,
     _write_isoch_pipe_async: *const c_void,
     _control_request_to: *const c_void,
+    _control_request_async_to: *const c_void,
     read_pipe_to: unsafe extern "C" fn(
         this: *mut c_void,
         pipe_ref: u8,
@@ -183,6 +184,8 @@ struct IOUSBInterfaceInterface190 {
         no_data_timeout: u32,
         completion_timeout: u32,
     ) -> IOReturn,
+    _read_pipe_async_to: *const c_void,
+    _write_pipe_async_to: *const c_void,
     _get_interface_string_index: *const c_void,
     _usb_interface_open_seize: *const c_void,
     clear_pipe_stall_both_ends: unsafe extern "C" fn(this: *mut c_void, pipe_ref: u8) -> IOReturn,
@@ -848,8 +851,39 @@ mod tests {
 
     #[test]
     fn macos_iokit_abi_sizes() {
+        let ptr = std::mem::size_of::<*const c_void>();
         assert_eq!(std::mem::size_of::<CFUUIDBytes>(), 16);
         assert_eq!(std::mem::size_of::<IOUSBFindInterfaceRequest>(), 8);
         assert_eq!(std::mem::size_of::<IOUSBDevRequestTO>(), 32);
+        // Verify exact IOUSBDeviceStruct187 and IOUSBInterfaceStruct190 vtable slots
+        // against Apple's <IOKit/usb/IOUSBLib.h>.
+        assert_eq!(
+            std::mem::offset_of!(IOUSBDeviceInterface187, create_interface_iterator),
+            28 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBDeviceInterface187, device_request_to),
+            30 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBInterfaceInterface190, get_pipe_properties),
+            26 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBInterfaceInterface190, abort_pipe),
+            28 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBInterfaceInterface190, read_pipe_to),
+            39 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBInterfaceInterface190, write_pipe_to),
+            40 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBInterfaceInterface190, clear_pipe_stall_both_ends),
+            45 * ptr
+        );
     }
 }

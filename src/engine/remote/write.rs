@@ -75,10 +75,7 @@ impl Remote {
                 }
                 Err(e) => return Err(e).context("无法复查远程文件，服务器需支持 MLST"),
             };
-            let (facts, _) = line.split_once(' ').context("远程文件属性无效")?;
-            let (_, stamp) =
-                parse_line(&format!("{facts} entry"))?.context("远程文件类型已改变")?;
-            Ok(Some(stamp.context("不能写入 远程特殊文件或链接")?))
+            Ok(Some(parse_mlst_line(&line)?))
         })
     }
 

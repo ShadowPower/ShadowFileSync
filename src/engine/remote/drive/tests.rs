@@ -1783,3 +1783,377 @@ fn reject_incomplete_ambiguous_or_wrong_account() {
     assert!(d.stat("/hello.txt").is_err());
     server.join().unwrap();
 }
+
+#[test]
+fn resumable_range_parser_validates_headers() {
+    assert_eq!(parse_resumable_range(None).unwrap(), None);
+    assert_eq!(parse_resumable_range(Some("bytes=0-0")).unwrap(), Some(1));
+    assert_eq!(
+        parse_resumable_range(Some("BYTES=0-4194303")).unwrap(),
+        Some(4_194_304)
+    );
+    for bad in [
+        "bytes=1-10",
+        "items=0-10",
+        "bytes=0",
+        "bytes=0-abc",
+        "bytes=0-18446744073709551615",
+    ] {
+        assert!(parse_resumable_range(Some(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn resumable_upload_recovers_from_io_error_partial_308_and_rejects_final_308() {
+    fn read_http_req(
+        stream: &std::net::TcpStream,
+    ) -> (String, std::collections::HashMap<String, String>, Vec<u8>) {
+        let mut reader = std::io::BufReader::new(stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        let mut headers = std::collections::HashMap::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.trim().split_once(':') {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim().to_owned();
+                if k == "content-length" {
+                    content_len = v.parse().unwrap();
+                }
+                headers.insert(k, v);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+        (req_line, headers, body)
+    }
+
+    // 1. Mid-chunk connection drop -> status query -> partial 308 resync -> final 200.
+    {
+        let payload: Vec<u8> = b"0123456789abcdef".to_vec();
+        let expected_payload = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_api = format!("http://{addr}/upload/drive/v3");
+        let session_uri = format!("http://{addr}/session/1");
+        let worker = thread::spawn(move || {
+            // Init resumable session
+            let (mut s, _) = listener.accept().unwrap();
+            let (line, _, _) = read_http_req(&s);
+            assert!(line.contains("PATCH /upload/drive/v3/files/f1?"));
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nLocation: {session_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(s);
+
+            // Chunk 1 attempt 1: drop TCP connection after reading body (simulates transport error)
+            let (s, _) = listener.accept().unwrap();
+            let (line, hdrs, body) = read_http_req(&s);
+            assert!(line.starts_with("PUT /session/1 "));
+            assert_eq!(
+                hdrs.get("content-range").map(String::as_str),
+                Some("bytes 0-7/16")
+            );
+            assert_eq!(body, &expected_payload[0..8]);
+            drop(s);
+
+            // Status query: report first 4 bytes committed
+            let (mut s, _) = listener.accept().unwrap();
+            let (line, hdrs, body) = read_http_req(&s);
+            assert!(line.starts_with("PUT /session/1 "));
+            assert_eq!(
+                hdrs.get("content-range").map(String::as_str),
+                Some("bytes */16")
+            );
+            assert!(body.is_empty());
+            write!(
+                s,
+                "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(s);
+
+            // Chunk 1 remainder: bytes 4-7/16
+            let (mut s, _) = listener.accept().unwrap();
+            let (_, hdrs, body) = read_http_req(&s);
+            assert_eq!(
+                hdrs.get("content-range").map(String::as_str),
+                Some("bytes 4-7/16")
+            );
+            assert_eq!(body, &expected_payload[4..8]);
+            write!(
+                s,
+                "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(s);
+
+            // Chunk 2 (final): bytes 8-15/16 -> 200 OK
+            let (mut s, _) = listener.accept().unwrap();
+            let (_, hdrs, body) = read_http_req(&s);
+            assert_eq!(
+                hdrs.get("content-range").map(String::as_str),
+                Some("bytes 8-15/16")
+            );
+            assert_eq!(body, &expected_payload[8..16]);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .unwrap();
+        });
+
+        let drive = Drive {
+            http: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .max_redirects(0)
+                .max_redirects_will_error(true)
+                .build()
+                .new_agent(),
+            auth: bearer_header("fixture").unwrap(),
+            root: "root".into(),
+            drive_id: None,
+            api: format!("http://{addr}/drive/v3"),
+            direct: false,
+            documents: false,
+            targets: None,
+            stages: Default::default(),
+            folders: Default::default(),
+        };
+        let p = Progress::default();
+        let digest = drive
+            .upload_resumable_inner(
+                &upload_api,
+                "f1",
+                &mut payload.as_slice(),
+                payload.len() as u64,
+                8,
+                Duration::from_millis(1),
+                &p,
+                &p.bytes,
+            )
+            .unwrap();
+        assert_eq!(digest, transfer::digest(&payload));
+        assert_eq!(p.bytes.load(Relaxed), payload.len() as u64);
+        worker.join().unwrap();
+    }
+
+    // 2. Final chunk returning HTTP 308 must never be treated as completion.
+    {
+        let payload = b"01234567".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_api = format!("http://{addr}/upload/drive/v3");
+        let session_uri = format!("http://{addr}/session/2");
+        let worker = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_http_req(&s);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nLocation: {session_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(s);
+
+            // Initial final chunk + 3 status queries all return 308 instead of 2xx.
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_http_req(&s);
+                write!(
+                    s,
+                    "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+
+        let drive = Drive {
+            http: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .max_redirects(0)
+                .max_redirects_will_error(true)
+                .build()
+                .new_agent(),
+            auth: bearer_header("fixture").unwrap(),
+            root: "root".into(),
+            drive_id: None,
+            api: format!("http://{addr}/drive/v3"),
+            direct: false,
+            documents: false,
+            targets: None,
+            stages: Default::default(),
+            folders: Default::default(),
+        };
+        let p = Progress::default();
+        assert!(
+            drive
+                .upload_resumable_inner(
+                    &upload_api,
+                    "f2",
+                    &mut payload.as_slice(),
+                    payload.len() as u64,
+                    8,
+                    Duration::from_millis(1),
+                    &p,
+                    &p.bytes,
+                )
+                .is_err()
+        );
+        assert_eq!(p.bytes.load(Relaxed), 0);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn confirm_heartbeat_recovers_dropped_create_and_rename_but_rejects_hijack() {
+    let path = format!("/{}", lease::LOCK);
+    let list_of = |items: serde_json::Value| {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch":false,"files":items}).to_string(),
+        )
+    };
+    let owner = || list_of(json!([{"id":"owner","name":lease::LOCK,"mimeType":FOLDER}]));
+
+    // 1. Recover dropped rename response: marker keeps same ID, stage migrates old -> next.
+    {
+        let next_marker = || list_of(json!([{"id":"marker","name":"next","mimeType":FOLDER}]));
+        let (drive, worker) = fixture(vec![owner(), next_marker(), owner(), next_marker()]);
+        drive.record_stage(&path, "owner");
+        drive.record_stage(&format!("{path}/old"), "marker");
+        drive.confirm_heartbeat(&path, Some("old"), "next").unwrap();
+        assert!(
+            !drive
+                .stages
+                .lock()
+                .unwrap()
+                .contains_key(&format!("{path}/old"))
+        );
+        drive.check_lock(&path, "next").unwrap();
+        worker.join().unwrap();
+    }
+
+    // 2. Reject hijacked rename where marker ID changed.
+    {
+        let hijacked = list_of(json!([{"id":"foreign","name":"next","mimeType":FOLDER}]));
+        let (drive, worker) = fixture(vec![owner(), hijacked]);
+        drive.record_stage(&path, "owner");
+        drive.record_stage(&format!("{path}/old"), "marker");
+        assert!(drive.confirm_heartbeat(&path, Some("old"), "next").is_err());
+        worker.join().unwrap();
+    }
+
+    // 3. Recover dropped initial create response inside our verified lock folder.
+    {
+        let fresh = || list_of(json!([{"id":"marker","name":"fresh","mimeType":FOLDER}]));
+        let (drive, worker) = fixture(vec![owner(), fresh(), owner(), fresh()]);
+        drive.record_stage(&path, "owner");
+        drive.confirm_heartbeat(&path, None, "fresh").unwrap();
+        drive.check_lock(&path, "fresh").unwrap();
+        worker.join().unwrap();
+    }
+
+    // 4. Reject initial create confirmation if the lock directory itself was replaced.
+    {
+        let replaced_owner =
+            list_of(json!([{"id":"other_owner","name":lease::LOCK,"mimeType":FOLDER}]));
+        let (drive, worker) = fixture(vec![replaced_owner]);
+        drive.record_stage(&path, "owner");
+        assert!(drive.confirm_heartbeat(&path, None, "fresh").is_err());
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn prune_archive_and_retire_document_resolve_my_drive_real_root_id() {
+    // 1. prune_archive directly under My Drive root with opaque real root ID.
+    for moved in [false, true] {
+        let listed = json!({
+            "id": "marker",
+            "trashed": false,
+            "mimeType": FOLDER,
+            "parents": ["0AH_real_root"],
+            "name": "archive"
+        });
+        let mut fetched = listed.clone();
+        if moved {
+            fetched["parents"] = json!(["elsewhere"]);
+        }
+        let listing = |items: serde_json::Value| {
+            (
+                "GET /drive/v3/files?",
+                json!({"incompleteSearch":false,"files":items}).to_string(),
+            )
+        };
+        let empty = || listing(json!([]));
+        let mut script = vec![
+            listing(json!([listed])),
+            empty(),
+            ("GET /drive/v3/files/marker?", fetched.to_string()),
+        ];
+        if !moved {
+            script.push(empty());
+            script.push((
+                "PATCH /drive/v3/files/marker?",
+                json!({"id":"marker","trashed":true}).to_string(),
+            ));
+        }
+        let (drive, worker) = fixture(script);
+        let res = drive.prune_archive("/archive", || Ok(()));
+        assert_eq!(res.is_ok(), !moved, "moved={moved}: {res:?}");
+        worker.join().unwrap();
+    }
+
+    // 2. retire_document directly under My Drive root resolves "root" -> opaque ID.
+    for moved in [false, true] {
+        let mut item = workspace_entry("marker", "archived");
+        item["parents"] = json!(["0AH_real_root"]);
+        let stamp = serde_json::from_value::<Entry>(item.clone())
+            .unwrap()
+            .stamp(false, true)
+            .unwrap()
+            .unwrap();
+        if moved {
+            item["parents"] = json!(["elsewhere"]);
+        }
+        let mut script = vec![
+            (
+                "GET /drive/v3/files/root?",
+                json!({"id":"0AH_real_root"}).to_string(),
+            ),
+            ("GET /drive/v3/files/marker?", item.to_string()),
+        ];
+        if !moved {
+            script.push((
+                "PATCH /drive/v3/files/marker?",
+                json!({"id":"marker","trashed":true}).to_string(),
+            ));
+        }
+        let (mut d, worker) = fixture(script);
+        d.documents = true;
+        let remote = Remote::new(parse("user@example.org|documents").unwrap());
+        remote
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(d), std::time::Instant::now()));
+        let p = Progress::default();
+        assert_eq!(
+            remote
+                .retire_document(Path::new("archived"), &stamp, &p)
+                .unwrap(),
+            !moved,
+            "moved={moved}"
+        );
+        worker.join().unwrap();
+    }
+}

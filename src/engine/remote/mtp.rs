@@ -24,15 +24,280 @@ use std::io::Read;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use {
     ptp::{ObjectInfoData, ROOT_HANDLE, Session},
-    std::{
-        collections::HashMap,
-        io::{Seek, SeekFrom},
-    },
+    std::io::{Seek, SeekFrom},
 };
 
 /// Serialize raw USB enumeration / device open calls across threads.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 static USB_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+
+const MTP_IDLE_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MtpKey {
+    device: String,
+    storage: String,
+}
+
+impl MtpKey {
+    fn from_addr(addr: &Address) -> Self {
+        Self {
+            device: addr.host.trim().to_ascii_lowercase(),
+            storage: addr.user.trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+struct PooledMtp {
+    key: MtpKey,
+    client: Mtp,
+    idle_since: std::time::Instant,
+}
+
+#[derive(Default)]
+struct MtpPool {
+    idle: Vec<PooledMtp>,
+    active: HashSet<MtpKey>,
+    refs: HashMap<MtpKey, usize>,
+    active_usb: usize,
+    enumerating: bool,
+}
+
+impl MtpPool {
+    fn take_expired(&mut self) -> Vec<Mtp> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.idle.len() {
+            if self.idle[i].idle_since.elapsed() >= MTP_IDLE_TTL {
+                evicted.push(self.idle.swap_remove(i).client);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+
+    fn take_idle_usb(&mut self) -> Vec<Mtp> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.idle.len() {
+            if self.idle[i].client.is_exclusive_usb() {
+                evicted.push(self.idle.swap_remove(i).client);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+}
+
+struct SharedMtpPool {
+    state: Mutex<MtpPool>,
+    ready: std::sync::Condvar,
+}
+
+impl SharedMtpPool {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MtpPool::default()),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn register(&self, key: MtpKey) {
+        let mut pool = self.state.lock_ok();
+        *pool.refs.entry(key).or_insert(0) += 1;
+    }
+
+    fn unregister(&self, key: &MtpKey) {
+        let evicted = {
+            let mut pool = self.state.lock_ok();
+            let mut drop_idle = false;
+            if let Some(count) = pool.refs.get_mut(key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    pool.refs.remove(key);
+                    drop_idle = true;
+                }
+            }
+            let mut evicted = pool.take_expired();
+            if drop_idle {
+                let mut i = 0;
+                while i < pool.idle.len() {
+                    if pool.idle[i].key == *key {
+                        evicted.push(pool.idle.swap_remove(i).client);
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            evicted
+        };
+        drop(evicted);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn begin_enumerate(&self) -> EnumerateGuard<'_> {
+        let evicted = {
+            let mut pool = self.state.lock_ok();
+            while pool.enumerating || pool.active_usb > 0 {
+                pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
+            }
+            pool.enumerating = true;
+            let mut evicted = pool.take_expired();
+            evicted.extend(pool.take_idle_usb());
+            evicted
+        };
+        // Synchronously close idle exclusive-USB handles before probing USB.
+        drop(evicted);
+        EnumerateGuard(self)
+    }
+
+    fn acquire_with(
+        &self,
+        key: MtpKey,
+        connect: impl FnOnce() -> Result<Mtp>,
+    ) -> Result<MtpLease<'_>> {
+        let (cached, evicted) = {
+            let mut pool = self.state.lock_ok();
+            let mut evicted = Vec::new();
+            loop {
+                while pool.active.contains(&key) || pool.enumerating {
+                    pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
+                }
+                evicted.extend(pool.take_expired());
+                if let Some(pos) = pool.idle.iter().position(|e| e.key == key) {
+                    let client = pool.idle.swap_remove(pos).client;
+                    let is_usb = client.is_exclusive_usb();
+                    pool.active.insert(key.clone());
+                    if is_usb {
+                        pool.active_usb += 1;
+                    }
+                    break (Some((client, is_usb)), evicted);
+                }
+                if pool.active_usb > 0 {
+                    pool = self.ready.wait(pool).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                // Release any idle exclusive-USB handles before opening a different
+                // storage or device alias so we never collide with our own claim.
+                evicted.extend(pool.take_idle_usb());
+                pool.active.insert(key.clone());
+                pool.active_usb += 1;
+                break (None, evicted);
+            }
+        };
+        drop(evicted);
+
+        if let Some((client, is_usb)) = cached {
+            return Ok(MtpLease {
+                pool: self,
+                key,
+                is_usb,
+                client: Some(client),
+                released: false,
+            });
+        }
+
+        let mut lease = MtpLease {
+            pool: self,
+            key,
+            is_usb: true,
+            client: None,
+            released: false,
+        };
+        let client = connect()?;
+        if !client.is_exclusive_usb() {
+            let mut pool = self.state.lock_ok();
+            pool.active_usb = pool.active_usb.saturating_sub(1);
+            self.ready.notify_all();
+            lease.is_usb = false;
+        }
+        lease.client = Some(client);
+        Ok(lease)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct EnumerateGuard<'a>(&'a SharedMtpPool);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for EnumerateGuard<'_> {
+    fn drop(&mut self) {
+        let mut pool = self.0.state.lock_ok();
+        pool.enumerating = false;
+        self.0.ready.notify_all();
+    }
+}
+
+static MTP_POOL: LazyLock<SharedMtpPool> = LazyLock::new(SharedMtpPool::new);
+
+pub(super) struct MtpLease<'a> {
+    pool: &'a SharedMtpPool,
+    key: MtpKey,
+    is_usb: bool,
+    client: Option<Mtp>,
+    released: bool,
+}
+
+impl MtpLease<'_> {
+    pub(super) fn acquire(addr: &Address) -> Result<MtpLease<'static>> {
+        MTP_POOL.acquire_with(MtpKey::from_addr(addr), || Mtp::connect(addr))
+    }
+
+    pub(super) fn take(&mut self) -> Mtp {
+        self.client.take().expect("MTP lease already taken")
+    }
+
+    pub(super) fn checkin(mut self, client: Mtp) {
+        let discarded = {
+            let mut pool = self.pool.state.lock_ok();
+            pool.active.remove(&self.key);
+            if self.is_usb {
+                pool.active_usb = pool.active_usb.saturating_sub(1);
+            }
+            let keep = pool.refs.get(&self.key).copied().unwrap_or(0) > 0;
+            let mut discarded = pool.take_expired();
+            if keep {
+                pool.idle.push(PooledMtp {
+                    key: self.key.clone(),
+                    client,
+                    idle_since: std::time::Instant::now(),
+                });
+            } else {
+                discarded.push(client);
+            }
+            self.released = true;
+            self.pool.ready.notify_all();
+            discarded
+        };
+        drop(discarded);
+    }
+}
+
+impl Drop for MtpLease<'_> {
+    fn drop(&mut self) {
+        // Close any owned USB/WPD client before waking waiting callers.
+        drop(self.client.take());
+        if !self.released {
+            let mut pool = self.pool.state.lock_ok();
+            pool.active.remove(&self.key);
+            if self.is_usb {
+                pool.active_usb = pool.active_usb.saturating_sub(1);
+            }
+            self.released = true;
+            self.pool.ready.notify_all();
+        }
+    }
+}
+
+pub(super) fn register_remote(addr: &Address) {
+    MTP_POOL.register(MtpKey::from_addr(addr));
+}
+
+pub(super) fn unregister_remote(addr: &Address) {
+    MTP_POOL.unregister(&MtpKey::from_addr(addr));
+}
 
 #[derive(Clone, Debug)]
 pub struct StorageInfo {
@@ -139,6 +404,7 @@ fn inspect_usb_session(
 #[cfg(target_os = "linux")]
 pub fn list_devices() -> Result<Vec<DeviceInfo>> {
     let mut devices = gvfs_linux::list_devices();
+    let _enum_guard = MTP_POOL.begin_enumerate();
     let _guard = USB_LOCK.lock_ok();
     let candidates = usb_linux::discover_candidates();
     let mut first_err: Option<anyhow::Error> = None;
@@ -180,6 +446,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
 
 #[cfg(target_os = "macos")]
 pub fn list_devices() -> Result<Vec<DeviceInfo>> {
+    let _enum_guard = MTP_POOL.begin_enumerate();
     let _guard = USB_LOCK.lock_ok();
     let candidates = usb_macos::discover_candidates();
     let mut devices = Vec::new();
@@ -618,6 +885,17 @@ impl Mtp {
         bail!("当前平台暂未提供原生 MTP 后端")
     }
 
+    fn is_exclusive_usb(&self) -> bool {
+        match &self.0 {
+            #[cfg(target_os = "linux")]
+            Backend::Gvfs(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            Backend::Ptp(_) => true,
+            #[cfg(windows)]
+            Backend::Wpd(_) => false,
+        }
+    }
+
     #[cfg(test)]
     fn from_session(session: Session, storage_id: u32) -> Self {
         Self(Backend::Ptp(PtpMtp::from_session(session, storage_id)))
@@ -732,5 +1010,104 @@ mod tests {
             let _ = list_devices();
         }
         let _ = Mtp::from_session;
+    }
+
+    #[test]
+    fn shared_mtp_pool_reuses_and_serializes_exclusive_usb_sessions() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct DummyUsb {
+            live: Arc<AtomicUsize>,
+        }
+        impl DummyUsb {
+            fn open(live: Arc<AtomicUsize>, max_live: &AtomicUsize) -> Result<Self> {
+                let cur = live.fetch_add(1, Ordering::SeqCst) + 1;
+                max_live.fetch_max(cur, Ordering::SeqCst);
+                ensure!(cur == 1, "simulated USB EBUSY: concurrent claims ({cur})");
+                Ok(Self { live })
+            }
+        }
+        impl Drop for DummyUsb {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl ptp::UsbBulk for DummyUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, _buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(0)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let max_live = Arc::new(AtomicUsize::new(0));
+        let connects = Arc::new(AtomicUsize::new(0));
+        let pool = Arc::new(SharedMtpPool::new());
+
+        let key_a = MtpKey {
+            device: "pixel 8".into(),
+            storage: "internal".into(),
+        };
+        let key_b = MtpKey {
+            device: "pixel 8".into(),
+            storage: "sd card".into(),
+        };
+        pool.register(key_a.clone());
+        pool.register(key_a.clone()); // simulate two Remote instances on same (device, storage)
+
+        let open_dummy = |live: &Arc<AtomicUsize>,
+                          max_live: &Arc<AtomicUsize>,
+                          connects: &Arc<AtomicUsize>|
+         -> Result<Mtp> {
+            connects.fetch_add(1, Ordering::SeqCst);
+            let usb = DummyUsb::open(live.clone(), max_live)?;
+            Ok(Mtp(Backend::Ptp(PtpMtp::from_session(
+                Session::from_usb_for_test(Box::new(usb)),
+                1,
+            ))))
+        };
+
+        // 1. First checkout connects once and returns to idle pool.
+        let mut l1 = pool
+            .acquire_with(key_a.clone(), || open_dummy(&live, &max_live, &connects))
+            .unwrap();
+        let m1 = l1.take();
+        l1.checkin(m1);
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        // 2. Second checkout on same key reuses the pooled session without reconnecting.
+        let mut l2 = pool
+            .acquire_with(key_a.clone(), || open_dummy(&live, &max_live, &connects))
+            .unwrap();
+        let m2 = l2.take();
+        l2.checkin(m2);
+        assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+        // 3. Checkout on a different storage of the same physical USB device evicts idle
+        //    handle first so live claims never exceed 1 (no EBUSY).
+        pool.register(key_b.clone());
+        let mut l3 = pool
+            .acquire_with(key_b.clone(), || open_dummy(&live, &max_live, &connects))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert_eq!(max_live.load(Ordering::SeqCst), 1);
+        let m3 = l3.take();
+        l3.checkin(m3);
+
+        // 4. Unregistering all remotes for key_b immediately releases the idle USB handle.
+        pool.unregister(&key_b);
+        pool.unregister(&key_a);
+        pool.unregister(&key_a);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 }
