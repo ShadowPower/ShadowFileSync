@@ -264,6 +264,7 @@ impl super::Layer {
         let mut priority = 0;
         let mut ripgrep = None;
         let mut descend = None;
+        let mut decided: Vec<&str> = Vec::new();
         #[cfg(windows)]
         let mut normalized: Option<Option<Cow<'_, str>>> = None;
         #[cfg(not(windows))]
@@ -285,6 +286,9 @@ impl super::Layer {
                 if rank != 0 && rank <= priority {
                     continue;
                 }
+                if rank == 0 && decided.contains(&file.name.as_str()) {
+                    continue;
+                }
                 let label = |rule: &str| {
                     format!(
                         "{}侧 {}   {}",
@@ -299,10 +303,15 @@ impl super::Layer {
                 match matched {
                     Decision::None => continue,
                     Decision::Descend(rule) => {
-                        descend = Some(Block {
-                            reason: label(rule),
-                            descend: true,
-                        });
+                        if rank == 0 {
+                            decided.push(file.name.as_str());
+                        }
+                        if descend.is_none() {
+                            descend = Some(Block {
+                                reason: label(rule),
+                                descend: true,
+                            });
+                        }
                     }
                     Decision::Exclude(rule) if rank == 0 => {
                         return Ok(Some(Block::prune(label(&rule))));
@@ -315,7 +324,9 @@ impl super::Layer {
                         ripgrep = None;
                         priority = rank;
                     }
-                    Decision::Include => {}
+                    Decision::Include => {
+                        decided.push(file.name.as_str());
+                    }
                 }
             }
         }

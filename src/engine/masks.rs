@@ -19,6 +19,26 @@ pub(super) struct Imported {
     since: Option<SystemTime>,
     limit_dirs: bool,
 }
+fn local_start_of_day<Tz: chrono::TimeZone>(
+    date: chrono::NaiveDate,
+    tz: &Tz,
+) -> Option<chrono::DateTime<Tz>> {
+    // Some time zones spring forward across 00:00 (e.g. 00:00 -> 01:00),
+    // making midnight a non-existent local wall time. Step forward to the
+    // earliest valid local instant on that calendar date.
+    for minutes in 0..=180u32 {
+        let h = minutes / 60;
+        let m = minutes % 60;
+        if let Some(dt) = date
+            .and_hms_opt(h, m, 0)
+            .and_then(|naive| tz.from_local_datetime(&naive).earliest())
+        {
+            return Some(dt);
+        }
+    }
+    None
+}
+
 impl Imported {
     pub fn compile(f: &Masks, at: crate::paths::Instant) -> Result<Self> {
         f.validate_include()?;
@@ -29,12 +49,8 @@ impl Imported {
                 Period::Month => now.with_day(1).unwrap(),
                 Period::Year => now.with_ordinal(1).unwrap(),
             };
-            let midnight = date
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_local_timezone(at.timezone())
-                .earliest()
-                .context("无法计算当地午夜时间")?;
+            let midnight =
+                local_start_of_day(date, &at.timezone()).context("无法计算当地午夜时间")?;
             let days = if let Period::Days(d) = period {
                 *d as u64
             } else {
@@ -438,5 +454,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn midnight_dst_spring_forward_falls_back_to_earliest_valid_time() {
+        use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+
+        #[derive(Clone, Debug)]
+        struct MidnightGap;
+
+        #[allow(deprecated)]
+        impl TimeZone for MidnightGap {
+            type Offset = FixedOffset;
+            fn from_offset(_offset: &Self::Offset) -> Self {
+                Self
+            }
+            fn offset_from_local_date(&self, _local: &NaiveDate) -> LocalResult<Self::Offset> {
+                LocalResult::Single(FixedOffset::east_opt(-3 * 3600).unwrap())
+            }
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> LocalResult<Self::Offset> {
+                let one_am = NaiveTime::from_hms_opt(1, 0, 0).unwrap();
+                if local.time() < one_am {
+                    LocalResult::None
+                } else {
+                    LocalResult::Single(FixedOffset::east_opt(-2 * 3600).unwrap())
+                }
+            }
+            fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+                FixedOffset::east_opt(-2 * 3600).unwrap()
+            }
+            fn offset_from_utc_datetime(&self, _utc: &NaiveDateTime) -> Self::Offset {
+                FixedOffset::east_opt(-2 * 3600).unwrap()
+            }
+        }
+
+        let date = NaiveDate::from_ymd_opt(2024, 11, 3).unwrap();
+        let start = local_start_of_day(date, &MidnightGap).unwrap();
+        assert_eq!(
+            start.naive_local().time(),
+            NaiveTime::from_hms_opt(1, 0, 0).unwrap()
+        );
     }
 }

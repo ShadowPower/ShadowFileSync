@@ -15,6 +15,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug)]
+pub(crate) struct StoppedOnDifference;
+
+impl std::fmt::Display for StoppedOnDifference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("文件夹差异过大，未执行同步。请核对两侧目录和同步方向")
+    }
+}
+
+impl std::error::Error for StoppedOnDifference {}
+
+pub(crate) fn is_stopped_on_difference(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<StoppedOnDifference>())
+}
+
+fn cancelled_snapshot(p: &Progress) -> Progress {
+    let snap = Progress::default();
+    snap.cancel.store(true, Relaxed);
+    snap.retries.store(p.retries.load(Relaxed), Relaxed);
+    snap.skipped_conflicts
+        .store(p.skipped_conflicts.load(Relaxed), Relaxed);
+    snap.difference_count
+        .store(p.difference_count.load(Relaxed), Relaxed);
+    snap.read.store(p.read.load(Relaxed), Relaxed);
+    snap.verified.store(p.verified.load(Relaxed), Relaxed);
+    snap.scanned.store(p.scanned.load(Relaxed), Relaxed);
+    snap.done.store(p.done.load(Relaxed), Relaxed);
+    snap.bytes.store(p.bytes.load(Relaxed), Relaxed);
+    snap.native_bytes
+        .store(p.native_bytes.load(Relaxed), Relaxed);
+    *snap.cleanup_warnings.lock_ok() = p.cleanup_warnings.lock_ok().clone();
+    *snap.omitted_streams.lock_ok() = p.omitted_streams.lock_ok().clone();
+    *snap.file_errors.lock_ok() = p.file_errors.lock_ok().clone();
+    snap
+}
+
 pub struct Options {
     pub post: crate::model::PostSync,
     pub apply: bool,
@@ -180,9 +216,9 @@ impl Options {
             if self.apply {
                 ensure!(!blocked, "存在冲突，批处理已停止，请在界面中决定处理方式");
                 if difference {
-                    // BatchStatusHandler::reportWarning cancels before writes.
-                    p.cancel.store(true, Relaxed);
-                    anyhow::bail!("文件夹差异过大，未执行同步。请核对两侧目录和同步方向");
+                    // BatchStatusHandler::reportWarning cancels before writes without
+                    // setting p.cancel so alerts, post-commands, and loops still run.
+                    return Err(anyhow::Error::new(StoppedOnDifference));
                 }
                 let done = outcome.unwrap()?;
                 if !self.json && !self.quiet {
@@ -210,7 +246,12 @@ impl Options {
         let mut publication = None;
         let mut result = result;
         if self.json || report.file.is_some() {
-            let saved = report.finish(job, p, &result);
+            let snap = result
+                .as_ref()
+                .err()
+                .is_some_and(is_stopped_on_difference)
+                .then(|| cancelled_snapshot(p));
+            let saved = report.finish(job, snap.as_ref().unwrap_or(p), &result);
             if self.json {
                 println!("{}", report.values);
             } else if !self.quiet
@@ -228,7 +269,13 @@ impl Options {
             }
         }
         if self.apply && !job.browse_only() {
-            let run = crate::run_log::latest::info(p, start, result.is_ok());
+            let snap = result
+                .as_ref()
+                .err()
+                .is_some_and(is_stopped_on_difference)
+                .then(|| cancelled_snapshot(p));
+            let run =
+                crate::run_log::latest::info(snap.as_ref().unwrap_or(p), start, result.is_ok());
             crate::run_log::latest::publish(data, job, run, publication);
         }
         let streams = p.omitted_streams.lock_ok();

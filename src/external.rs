@@ -154,7 +154,10 @@ fn format_word(
                 allowed,
                 "出于安全限制，同步后命令不允许将环境变量 %{name}% 展开到命令行参数"
             );
-            arg.push(std::env::var_os(name).with_context(|| format!("未设置环境变量 %{name}%"))?);
+            arg.push(
+                crate::paths::env_var_os_ci(name)
+                    .with_context(|| format!("未设置环境变量 %{name}%"))?,
+            );
         } else {
             let (item, copies) = item
                 .as_mut()
@@ -364,7 +367,26 @@ mod tests {
         if let Some(path) = std::env::var_os("PATH") {
             assert_eq!(
                 post_arguments("log %PATH%").unwrap(),
+                [OsString::from("log"), path.clone()]
+            );
+            assert_eq!(
+                post_arguments("log %path%").unwrap(),
                 [OsString::from("log"), path]
+            );
+        }
+        let temp_args = post_arguments("log %TEMP% %tmp%").unwrap();
+        assert_eq!(temp_args.len(), 3);
+        assert!(!temp_args[1].is_empty() && !temp_args[2].is_empty());
+        if let Some(host) = crate::paths::env_var_os_ci("ComputerName") {
+            assert_eq!(
+                post_arguments("log %ComputerName%").unwrap(),
+                [OsString::from("log"), host]
+            );
+        }
+        if let Some(user) = crate::paths::env_var_os_ci("UserName") {
+            assert_eq!(
+                post_arguments("log %UserName%").unwrap(),
+                [OsString::from("log"), user]
             );
         }
         let calls = expand(

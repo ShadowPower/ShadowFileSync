@@ -424,4 +424,20 @@ mod tests {
         );
         assert!(crate::Args::try_parse_from(["app", "--apply", "--post-action", "sleep"]).is_ok());
     }
+
+    #[test]
+    fn notify_only_skips_on_real_cancellation() {
+        let post = PostSync {
+            mail_enabled: true,
+            recipient: "invalid-address".into(),
+            mail_when: MailCondition::ErrorOnly,
+            ..Default::default()
+        };
+        let p = Progress::default();
+        // When not cancelled (e.g. StoppedOnDifference), notify attempts delivery.
+        assert!(post.notify("job", &p, false).is_err());
+        // When cancelled (Ctrl+C), notify skips delivery cleanly.
+        p.cancel.store(true, Relaxed);
+        assert!(post.notify("job", &p, false).is_ok());
+    }
 }

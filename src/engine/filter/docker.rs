@@ -104,25 +104,53 @@ fn compile(path: &str) -> Result<String> {
     }
     let mut out = String::with_capacity(path.len());
     let mut chars = path.chars().peekable();
+    let mut at_boundary = true;
     while let Some(c) = chars.next() {
         match c {
             '*' if chars.next_if_eq(&'*').is_some() => {
-                chars.next_if_eq(&'/');
-                if chars.peek().is_none() {
-                    out.push_str(".*");
+                let had_slash = chars.next_if_eq(&'/').is_some();
+                if had_slash {
+                    if at_boundary {
+                        if chars.peek().is_none() {
+                            out.push_str(".*");
+                        } else {
+                            out.push_str("(?:.*/)?");
+                        }
+                    } else {
+                        out.push_str(".*/");
+                    }
+                    at_boundary = true;
                 } else {
-                    out.push_str("(?:.*/)?");
+                    out.push_str(".*");
+                    at_boundary = false;
                 }
             }
-            '*' => out.push_str("[^/]*"),
-            '?' => out.push_str("[^/]"),
-            '\\' => push_escaped(&mut out, chars.next().context("结尾缺少转义字符")?),
+            '*' => {
+                out.push_str("[^/]*");
+                at_boundary = false;
+            }
+            '?' => {
+                out.push_str("[^/]");
+                at_boundary = false;
+            }
+            '\\' => {
+                push_escaped(&mut out, chars.next().context("结尾缺少转义字符")?);
+                at_boundary = false;
+            }
             '[' => {
                 out.push('[');
-                if chars.next_if_eq(&'^').is_some() {
-                    out.push('^');
+                let negated = chars.next_if_eq(&'^').is_some();
+                if negated {
+                    // Negated character classes must never cross directory separators.
+                    out.push_str("^/");
                 }
                 let mut count = 0;
+                let mut had_content = false;
+                let mut prev_was_range = false;
+                let next_is_range = |iter: &std::iter::Peekable<std::str::Chars<'_>>| {
+                    let mut look = iter.clone();
+                    look.next() == Some('-') && look.next().is_some_and(|n| n != ']')
+                };
                 loop {
                     let ch = chars.next().context("字符组缺少 ]")?;
                     if ch == ']' {
@@ -141,19 +169,48 @@ fn compile(path: &str) -> Result<String> {
                         out.push_str("[:");
                         out.push_str(&name);
                         out.push_str(":]");
+                        had_content = true;
+                        prev_was_range = false;
                     } else if ch == '\\' {
-                        push_escaped(&mut out, chars.next().context("字符组转义不完整")?);
-                    } else if ch == '-' {
+                        let escaped = chars.next().context("字符组转义不完整")?;
+                        if !negated && escaped == '/' && !prev_was_range && !next_is_range(&chars) {
+                            // Positive character classes must not match path separators.
+                        } else {
+                            push_escaped(&mut out, escaped);
+                            had_content = true;
+                        }
+                        prev_was_range = false;
+                    } else if ch == '-'
+                        && had_content
+                        && chars.peek() != Some(&']')
+                        && !prev_was_range
+                    {
                         out.push('-');
+                        had_content = true;
+                        prev_was_range = true;
+                    } else if !negated && ch == '/' && !prev_was_range && !next_is_range(&chars) {
+                        // Positive character classes must not match path separators.
+                        prev_was_range = false;
                     } else {
                         push_escaped(&mut out, ch);
+                        had_content = true;
+                        prev_was_range = false;
                     }
                     count += 1;
                 }
                 ensure!(count > 0, "字符组不能为空");
-                out.push(']');
+                if !negated && !had_content {
+                    out.pop();
+                    out.push_str(r"(?:\z.)");
+                } else {
+                    out.push(']');
+                }
+                at_boundary = false;
             }
-            _ => push_escaped(&mut out, c),
+            _ => {
+                push_escaped(&mut out, c);
+                at_boundary = c == '/';
+            }
         }
     }
     Ok(out)

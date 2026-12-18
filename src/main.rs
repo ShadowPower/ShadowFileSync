@@ -259,7 +259,7 @@ fn main() -> ExitCode {
             eprintln!("错误：{error:#}");
             if !compatibility {
                 ExitCode::FAILURE
-            } else if progress.cancel.load(Relaxed) {
+            } else if progress.cancel.load(Relaxed) || batch::is_stopped_on_difference(&error) {
                 ExitCode::from(3)
             } else {
                 ExitCode::from(2)
@@ -638,7 +638,12 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
                 }
                 Err(err) if args.continue_jobs && jobs.len() > 1 => {
                     eprintln!("任务「{}」失败，继续执行其余任务：{err:#}", job.name);
-                    if first_error.is_none() {
+                    if first_error.is_none()
+                        || (first_error
+                            .as_ref()
+                            .is_some_and(batch::is_stopped_on_difference)
+                            && !batch::is_stopped_on_difference(&err))
+                    {
                         first_error = Some(err);
                     }
                 }

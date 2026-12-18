@@ -141,6 +141,7 @@ impl Job {
                 job.name
             );
             out.verify |= job.verify;
+            out.lock_directories |= job.lock_directories;
             out.copy_locked |= job.copy_locked;
             out.background_priority |= job.background_priority;
             out.continue_on_error &= job.continue_on_error;
@@ -366,5 +367,22 @@ mod tests {
         blocked(&b);
         assert!(Job::merge(&[a]).is_err());
         assert!(Job::merge(&[Job::default(), Job::default()]).is_err());
+    }
+
+    #[test]
+    fn merge_conservatively_enables_lock_directories() {
+        let mut a = task("A");
+        let mut b = task("B");
+        a.lock_directories = false;
+        b.lock_directories = true;
+        assert!(
+            Job::merge(&[a.clone(), b.clone()])
+                .unwrap()
+                .lock_directories
+        );
+        assert!(Job::merge(&[b, a.clone()]).unwrap().lock_directories);
+        let mut c = task("C");
+        c.lock_directories = false;
+        assert!(!Job::merge(&[a, c]).unwrap().lock_directories);
     }
 }

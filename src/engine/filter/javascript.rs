@@ -146,7 +146,8 @@ fn alternatives(chars: &[char], mut start: usize) -> Option<(usize, Vec<&[char]>
 fn character_class(chars: &[char], mut i: usize) -> Option<(usize, String)> {
     let mut out = String::from("[");
     if matches!(chars.get(i), Some('!' | '^')) {
-        out.push('^');
+        // Negated segment character classes must never match path separators.
+        out.push_str("^/");
         i += 1;
     }
     let first = i;

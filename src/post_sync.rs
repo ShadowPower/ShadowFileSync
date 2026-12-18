@@ -120,4 +120,25 @@ mod tests {
         p.cancel.store(true, Relaxed);
         assert!(post.finish("test", &p, Ok(())).is_ok());
     }
+
+    #[test]
+    fn stopped_on_difference_still_triggers_error_post_command_and_preserves_marker() {
+        let p = Progress::default();
+        let post = PostSync {
+            enabled: true,
+            command: "nonexistent-shadowfilesync-test-program".into(),
+            when: When::Errors,
+            ..Default::default()
+        };
+        let err = post
+            .finish_blocking(
+                "test",
+                &p,
+                Err(anyhow::Error::new(crate::batch::StoppedOnDifference)),
+            )
+            .unwrap_err();
+        assert!(!p.cancel.load(Relaxed));
+        assert!(crate::batch::is_stopped_on_difference(&err));
+        assert!(format!("{err:#}").contains("同步后命令也失败了"));
+    }
 }

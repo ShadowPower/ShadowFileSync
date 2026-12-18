@@ -60,42 +60,54 @@ pub(crate) fn date_value(name: &str, at: Instant) -> Option<String> {
 fn expand(text: &str, at: Instant) -> Result<String> {
     expand_macros(text, at, true)
 }
-fn env_var_ci(name: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(name)
-        && !v.is_empty()
-    {
+pub(crate) fn env_var_os_ci(name: &str) -> Option<std::ffi::OsString> {
+    if name == "_" {
+        return None;
+    }
+    let non_empty = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+    if let Some(v) = non_empty(name) {
         return Some(v);
     }
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "username" | "user" => std::env::var("USERNAME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var("USER").ok().filter(|v| !v.is_empty())),
-        "computername" | "hostname" => std::env::var("COMPUTERNAME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var("HOSTNAME").ok().filter(|v| !v.is_empty()))
-            .or_else(system_hostname),
-        "home" => std::env::var("HOME")
-            .ok()
-            .filter(|v| !v.is_empty())
+        "username" | "user" => non_empty("USERNAME").or_else(|| non_empty("USER")),
+        "computername" | "hostname" => non_empty("COMPUTERNAME")
+            .or_else(|| non_empty("HOSTNAME"))
+            .or_else(|| system_hostname().map(Into::into)),
+        "home" => non_empty("HOME")
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().as_os_str().to_owned())),
+        "userprofile" => non_empty("USERPROFILE")
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().as_os_str().to_owned())),
+        "temp" | "tmp" | "tmpdir" => non_empty("TEMP")
+            .or_else(|| non_empty("TMP"))
+            .or_else(|| non_empty("TMPDIR"))
             .or_else(|| {
-                directories::BaseDirs::new().map(|d| d.home_dir().to_string_lossy().into_owned())
-            }),
-        "userprofile" => std::env::var("USERPROFILE")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| {
-                directories::BaseDirs::new().map(|d| d.home_dir().to_string_lossy().into_owned())
+                let dir = std::env::temp_dir();
+                (!dir.as_os_str().is_empty()).then(|| dir.into_os_string())
             }),
         _ => std::env::vars_os().find_map(|(k, v)| {
             k.to_str()
                 .filter(|s| s.eq_ignore_ascii_case(name))
-                .and_then(|_| v.into_string().ok())
-                .filter(|s| !s.is_empty())
+                .filter(|_| !v.is_empty())
+                .map(|_| v)
         }),
     }
+}
+
+fn env_var_ci(name: &str) -> Option<String> {
+    env_var_os_ci(name)?.into_string().ok()
+}
+
+fn is_windows_drive(v: &str) -> bool {
+    let bytes = v.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn has_parent_dir(v: &str) -> bool {
+    Path::new(v)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || v.split(['/', '\\']).any(|part| part == "..")
 }
 
 fn system_hostname() -> Option<String> {
@@ -122,8 +134,18 @@ fn system_hostname() -> Option<String> {
 }
 
 pub(crate) fn expand_macros(text: &str, at: Instant, local: bool) -> Result<String> {
+    expand_macros_with(text, at, local, env_var_ci)
+}
+
+fn expand_macros_with(
+    text: &str,
+    at: Instant,
+    local: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
     let mut rest = text;
     let mut out = String::with_capacity(text.len());
+    let mut need_drive_root_sep = false;
     while let Some((literal, tail)) = rest.split_once('%') {
         out.push_str(literal);
         let Some((name, after)) = tail.split_once('%') else {
@@ -131,10 +153,31 @@ pub(crate) fn expand_macros(text: &str, at: Instant, local: bool) -> Result<Stri
             rest = tail;
             break;
         };
+        if need_drive_root_sep {
+            need_drive_root_sep = false;
+            ensure!(
+                literal.is_empty()
+                    && local
+                    && !name.is_empty()
+                    && name != "_"
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && (after.is_empty() || after.starts_with(['/', '\\'])),
+                "目录变量 %{name}% 未设置或未指向有效绝对路径"
+            );
+            let value = lookup(name)
+                .filter(|v| {
+                    !v.contains([':', '\0']) && v.starts_with(['/', '\\']) && !has_parent_dir(v)
+                })
+                .with_context(|| format!("目录变量 %{name}% 未设置或未指向有效绝对路径"))?;
+            out.push_str(&value);
+            rest = after;
+            continue;
+        }
         if let Some(value) = date_value(name, at) {
             out.push_str(&value);
         } else if local
             && !name.is_empty()
+            && name != "_"
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
             let at_root = out.is_empty() && (after.is_empty() || after.starts_with(['/', '\\']));
@@ -145,17 +188,22 @@ pub(crate) fn expand_macros(text: &str, at: Instant, local: bool) -> Result<Stri
                     rest = after;
                     continue;
                 }
-                let value = env_var_ci(name)
+                let value = lookup(name)
                     .filter(|v| {
                         !v.contains('\0')
-                            && Path::new(v).is_absolute()
-                            && !Path::new(v)
-                                .components()
-                                .any(|c| matches!(c, Component::ParentDir))
+                            && !has_parent_dir(v)
+                            && (Path::new(v).is_absolute()
+                                || (after.starts_with(['/', '\\']) && is_windows_drive(v)))
                     })
                     .with_context(|| format!("目录变量 %{name}% 未设置或未指向有效绝对路径"))?;
                 out.push_str(&value);
-            } else if let Some(value) = env_var_ci(name) {
+            } else if out.is_empty()
+                && after.starts_with('%')
+                && let Some(value) = lookup(name).filter(|v| is_windows_drive(v))
+            {
+                out.push_str(&value);
+                need_drive_root_sep = true;
+            } else if let Some(value) = lookup(name) {
                 ensure!(
                     !value.contains(['/', '\\', ':', '\0']) && value != "." && value != "..",
                     "路径中间变量 %{name}% 的值包含非法路径字符"
@@ -175,6 +223,7 @@ pub(crate) fn expand_macros(text: &str, at: Instant, local: bool) -> Result<Stri
         }
         rest = after;
     }
+    ensure!(!need_drive_root_sep, "目录变量未指向有效绝对路径");
     out.push_str(rest);
     Ok(out)
 }
@@ -280,5 +329,41 @@ mod tests {
         );
         // Reject path traversal or separators injected via middle-position variables
         assert!(expand("/backups/%HOME%/sub", at).is_err());
+        // Unix shell-internal '_' must never hijack literal '%' before a date macro
+        assert_eq!(
+            expand("/backups/100%_%Date%", at).unwrap(),
+            "/backups/100%_2021-01-03"
+        );
+        let fake_env = |name: &str| match name.to_ascii_lowercase().as_str() {
+            "_" => Some("/usr/bin/sh".into()),
+            "systemdrive" | "homedrive" => Some("C:".into()),
+            "homepath" => Some(r"\Users\Alice".into()),
+            "badpath" => Some(r"\Users\..\Admin".into()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_macros_with("/backups/100%_%Date%", at, true, fake_env).unwrap(),
+            "/backups/100%_2021-01-03"
+        );
+        assert_eq!(
+            expand_macros_with(r"%SystemDrive%\Windows\Temp", at, true, fake_env).unwrap(),
+            r"C:\Windows\Temp"
+        );
+        assert_eq!(
+            expand_macros_with("%HOMEDRIVE%/Users/Alice", at, true, fake_env).unwrap(),
+            "C:/Users/Alice"
+        );
+        assert_eq!(
+            expand_macros_with(r"%HOMEDRIVE%%HOMEPATH%\Docs", at, true, fake_env).unwrap(),
+            r"C:\Users\Alice\Docs"
+        );
+        assert_eq!(
+            expand_macros_with("%HOMEDRIVE%%HOMEPATH%", at, true, fake_env).unwrap(),
+            r"C:\Users\Alice"
+        );
+        assert!(expand_macros_with("%HOMEDRIVE%", at, true, fake_env).is_err());
+        assert!(expand_macros_with("%HOMEDRIVE%%BADPATH%", at, true, fake_env).is_err());
+        assert!(expand_macros_with("%HOMEDRIVE%%MISSING%", at, true, fake_env).is_err());
+        assert!(expand_macros_with("%HOMEDRIVE%%Date%", at, true, fake_env).is_err());
     }
 }

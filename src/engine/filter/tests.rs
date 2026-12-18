@@ -179,3 +179,191 @@ fn custom_ignore_files_select_a_parser_without_allowing_paths() {
         assert!(Spec::parse(spec).is_err(), "{spec}");
     }
 }
+
+fn make_layer(parent: super::Layer, files: Vec<super::File>) -> super::Layer {
+    let has_files = !files.is_empty() || parent.has_files(0);
+    super::Layer(Some(std::sync::Arc::new(super::IgnoreFiles {
+        parent,
+        files: [
+            files.into_iter().map(std::sync::Arc::new).collect(),
+            Vec::new(),
+        ],
+        has_files: [has_files, false],
+        both_identical: false,
+    })))
+}
+
+#[test]
+fn nested_independent_ignore_files_override_same_syntax_ancestors() {
+    for (name, parent_rules, child_rules, allowed, blocked) in [
+        (
+            ".npmignore",
+            "*.log\n",
+            "!keep.log\n",
+            "sub/keep.log",
+            "sub/other.log",
+        ),
+        (
+            ".prettierignore",
+            "*.snap\n",
+            "!keep.snap\n",
+            "sub/keep.snap",
+            "sub/other.snap",
+        ),
+        (
+            ".dockerignore",
+            "sub/*.tmp\n",
+            "!keep.tmp\n",
+            "sub/keep.tmp",
+            "sub/other.tmp",
+        ),
+    ] {
+        let spec = Spec::parse(name).unwrap();
+        let root = make_layer(
+            super::Layer::default(),
+            vec![
+                spec.compile(Path::new(""), parent_rules.as_bytes())
+                    .unwrap(),
+            ],
+        );
+        let child = make_layer(
+            root,
+            vec![
+                spec.compile(Path::new("sub"), child_rules.as_bytes())
+                    .unwrap(),
+            ],
+        );
+        assert!(
+            child
+                .reason(Path::new(allowed), false, 0)
+                .unwrap()
+                .is_none(),
+            "{name} child !pattern should override ancestor exclude on {allowed}"
+        );
+        let block = child
+            .reason(Path::new(blocked), false, 0)
+            .unwrap()
+            .expect("ancestor rule should still exclude unmatched sibling");
+        assert!(!block.descend, "{name} on {blocked}");
+    }
+
+    // A child .dockerignore returning Descend must not be pruned by an ancestor .dockerignore.
+    let docker = Spec::parse(".dockerignore").unwrap();
+    let root = make_layer(
+        super::Layer::default(),
+        vec![docker.compile(Path::new(""), b"sub/inner/\n").unwrap()],
+    );
+    let child = make_layer(
+        root,
+        vec![
+            docker
+                .compile(Path::new("sub"), b"inner/\n!inner/keep.txt\n")
+                .unwrap(),
+        ],
+    );
+    let dir_block = child
+        .reason(Path::new("sub/inner"), true, 0)
+        .unwrap()
+        .expect("child dockerignore should mark sub/inner as descend");
+    assert!(
+        dir_block.descend,
+        "child Descend must not be turned into prune by ancestor .dockerignore"
+    );
+    assert!(
+        child
+            .reason(Path::new("sub/inner/keep.txt"), false, 0)
+            .unwrap()
+            .is_none()
+    );
+
+    // Cross-syntax isolation: a child .npmignore exception must never cancel an ancestor .prettierignore exclusion.
+    let prettier = Spec::parse(".prettierignore").unwrap();
+    let npm = Spec::parse(".npmignore").unwrap();
+    let root = make_layer(
+        super::Layer::default(),
+        vec![prettier.compile(Path::new(""), b"*.log\n").unwrap()],
+    );
+    let child = make_layer(
+        root,
+        vec![npm.compile(Path::new("sub"), b"!keep.log\n").unwrap()],
+    );
+    let cross = child
+        .reason(Path::new("sub/keep.log"), false, 0)
+        .unwrap()
+        .expect("unrelated syntax exclusion must still apply");
+    assert!(!cross.descend);
+}
+
+#[test]
+fn negated_character_classes_never_cross_slashes() {
+    check(
+        ".prettierignore",
+        "a[!b]*\na[^b]*\n",
+        &["ac", "dir/ac"],
+        &["ab", "a/c", "a/b"],
+    );
+    check(
+        ".prettierignore",
+        "a*[!~]*z\n",
+        &["axz", "dir/a1z"],
+        &["ax/yz", "a~z", "a/z"],
+    );
+    check(
+        ".dockerignore",
+        "a[^b]*\n",
+        &["ac", "ac/nested"],
+        &["ab", "a/c", "a/b"],
+    );
+    check(
+        ".dockerignore",
+        "a[^-b]*\n",
+        &["a0", "aA", "aa", "ac"],
+        &["a-", "ab", "a/c", "a/0"],
+    );
+}
+
+#[test]
+fn docker_globstar_handles_mid_segment_and_boundary_cases() {
+    check(
+        ".dockerignore",
+        "src/**.js\n",
+        &["src/app.js", "src/a/b/app.js", "src/.js"],
+        &["other/app.js", "src/app.ts"],
+    );
+    check(
+        ".dockerignore",
+        "**test*\n",
+        &["test", "mytest1", "dir/mytest1", "dir/test/file"],
+        &["dir/other", "src/app.rs"],
+    );
+    check(
+        ".dockerignore",
+        "a**b\n",
+        &["ab", "axb", "a/x/yb"],
+        &["xab", "a/x/yc"],
+    );
+    check(
+        ".dockerignore",
+        "a**/b\n",
+        &["a/b", "ax/b", "ax/y/b", "a/b/c"],
+        &["ab", "xb", "a/c"],
+    );
+    check(
+        ".dockerignore",
+        "a/**/b\n",
+        &["a/b", "a/x/b", "a/x/y/b"],
+        &["ab", "ax/b", "b"],
+    );
+    check(
+        ".dockerignore",
+        "**/b\n",
+        &["b", "x/b", "x/y/b"],
+        &["xb", "a/xb"],
+    );
+    check(
+        ".dockerignore",
+        "a/**\n",
+        &["a/x", "a/x/y"],
+        &["a", "ab", "b/a/x"],
+    );
+}
