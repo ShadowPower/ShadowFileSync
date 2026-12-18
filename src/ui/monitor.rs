@@ -331,22 +331,29 @@ impl Desktop {
                     let at = monitor.pass_time();
                     let mut plan = engine::compare_at(job.clone(), &data, &p, at)?;
                     monitor.verify(&plan, &p)?;
+                    let mut wrote = false;
                     if apply
                         && !plan.stop_for_difference()
                         && (job.skip_conflicts || Totals::calculate(&plan.rows).conflicts == 0)
                     {
                         tasks::apply(&plan, &p, true, &tx, &post)?;
                         if p.done.load(Relaxed) > 0 {
+                            wrote = true;
+                            monitor.settle(&p)?;
                             plan = engine::compare_at(job.clone(), &data, &p, at)?;
                         }
                     }
+                    let pending_after = Totals::calculate(&plan.rows);
                     let stop = apply
                         && (plan.stop_for_difference()
-                            || !job.skip_conflicts && Totals::calculate(&plan.rows).conflicts > 0);
+                            || !job.skip_conflicts && pending_after.conflicts > 0);
+                    let more_work = wrote && apply && !stop && pending_after.count > 0;
                     if tx.send(Ok(Outcome::Compared(plan, None))).is_err() || stop {
                         return Ok(());
                     }
-                    monitor.wait(&p)?;
+                    if !more_work {
+                        monitor.wait(&p)?;
+                    }
                 }
             })();
             if let Err(e) = result {

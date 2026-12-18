@@ -219,6 +219,7 @@ struct Desktop {
     external_cache: Vec<tempfile::TempDir>,
     editors: Vec<mpsc::Receiver<Result<usize>>>,
     editor_close_notice: bool,
+    pending_plan_reset: bool,
     connection: remote::Editor,
     monitor_apply: bool,
     monitor_minimize: bool,
@@ -395,6 +396,7 @@ impl Desktop {
     }
     fn reset(&mut self) {
         self.plan = None;
+        self.pending_plan_reset = false;
         self.results = results::View::default();
         self.status = "就绪".into();
         self.status_error = false;
@@ -476,7 +478,7 @@ impl Desktop {
         let old = if syncing {
             self.plan.take().filter(|plan| plan.job == job)
         } else {
-            if recompare {
+            if recompare || restore_items.is_some() {
                 self.plan = None;
             }
             None
@@ -876,6 +878,7 @@ impl Desktop {
                     }
                 }
                 Ok(Outcome::Restored(path)) => {
+                    self.reset();
                     ui.toast(tr("已恢复历史版本")).success();
                     let status = match path {
                         Some(path) => tf("已恢复至 {0}", &[&path.display()]),
@@ -889,7 +892,9 @@ impl Desktop {
                     }
                     let was_sync = w.syncing && !w.live;
                     let had_errors = !w.progress.file_errors.lock_ok().is_empty();
+                    let had_warnings = w.progress.warning_count() > 0;
                     let conflicts = self.accept_plan(&w, plan, restored, time);
+                    let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if w.live && !conflicts {
                         self.work = Some(w);
                         ui.request_repaint_after(Duration::from_millis(180));
@@ -897,7 +902,7 @@ impl Desktop {
                         let post_action = std::mem::take(&mut self.sync_post_action);
                         let auto_close = std::mem::take(&mut self.sync_auto_close);
                         self.sync_minimize = false;
-                        if !had_errors && !conflicts {
+                        if !had_errors && !had_warnings && !scan_errors && !conflicts {
                             match post_action {
                                 crate::model::PostSyncPower::Sleep
                                 | crate::model::PostSyncPower::Shutdown => {
@@ -969,6 +974,19 @@ impl Desktop {
             }
         }
         (any_done, any_error)
+    }
+
+    fn try_close_from_background(&mut self, app: &mut cpui::AppControl<'_>) -> BgAction {
+        if !self.editors.is_empty() {
+            self.editor_close_notice = true;
+            return BgAction::Focus;
+        }
+        if let Err(e) = self.flush_settings() {
+            self.exit_error = Some(tf("保存失败：{0}", &[&format_args!("{:#}", e)]));
+            return BgAction::Focus;
+        }
+        app.request_close(cpui::Window::MAIN);
+        BgAction::Closing
     }
 
     pub(super) fn background_tick(
@@ -1044,13 +1062,14 @@ impl Desktop {
                     }
                     let was_sync = w.syncing;
                     let had_errors = !w.progress.file_errors.lock_ok().is_empty();
+                    let had_warnings = w.progress.warning_count() > 0;
                     let conflicts = self.accept_plan(&w, plan, restored, time);
                     let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if was_sync {
                         let post_action = std::mem::take(&mut self.sync_post_action);
                         let auto_close = std::mem::take(&mut self.sync_auto_close);
                         self.sync_minimize = false;
-                        if !had_errors && !conflicts {
+                        if !had_errors && !had_warnings && !scan_errors && !conflicts {
                             match post_action {
                                 crate::model::PostSyncPower::Sleep
                                 | crate::model::PostSyncPower::Shutdown => {
@@ -1059,14 +1078,16 @@ impl Desktop {
                                     action = BgAction::Focus;
                                 }
                                 crate::model::PostSyncPower::Exit => {
-                                    let _ = self.flush_settings();
-                                    app.request_close(cpui::Window::MAIN);
-                                    return BgAction::Closing;
+                                    match self.try_close_from_background(app) {
+                                        BgAction::Closing => return BgAction::Closing,
+                                        other => action = other,
+                                    }
                                 }
                                 crate::model::PostSyncPower::None if auto_close => {
-                                    let _ = self.flush_settings();
-                                    app.request_close(cpui::Window::MAIN);
-                                    return BgAction::Closing;
+                                    match self.try_close_from_background(app) {
+                                        BgAction::Closing => return BgAction::Closing,
+                                        other => action = other,
+                                    }
                                 }
                                 crate::model::PostSyncPower::None => {
                                     if in_tray {
@@ -1083,6 +1104,7 @@ impl Desktop {
                     break;
                 }
                 Ok(Outcome::Restored(path)) => {
+                    self.reset();
                     self.pending_toasts
                         .push((tr("已恢复历史版本").into(), false));
                     let status = match path {
@@ -1139,12 +1161,16 @@ impl Desktop {
 
         if self.quit_after_cancel && self.work.is_none() {
             self.quit_after_cancel = false;
-            let _ = self.flush_settings();
-            app.request_close(cpui::Window::MAIN);
-            return BgAction::Closing;
+            match self.try_close_from_background(app) {
+                BgAction::Closing => return BgAction::Closing,
+                other => action = other,
+            }
         }
 
-        if processed && let Err(e) = self.flush_settings() {
+        if processed
+            && self.exit_error.is_none()
+            && let Err(e) = self.flush_settings()
+        {
             self.tray.error = Some(tf("保存失败：{0}", &[&e]));
             if action == BgAction::Stay {
                 action = BgAction::Focus;
@@ -1541,6 +1567,8 @@ impl App for Desktop {
             self.exit_error = Some(tf("保存失败：{0}", &[&format_args!("{:#}", e)]));
             return false;
         }
+        #[cfg(windows)]
+        taskbar::release_cached();
         true
     }
 }
@@ -1568,6 +1596,7 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         external_cache: Vec::new(),
         editors: Vec::new(),
         editor_close_notice: false,
+        pending_plan_reset: false,
         connection: Default::default(),
         monitor_apply: false,
         monitor_minimize: false,

@@ -98,7 +98,11 @@ impl Editor {
             tr("请分别填写主机、用户名和目录")
         );
         let mut addr = addr.clone();
-        addr.host = addr.host.trim().trim_matches(['[', ']']).to_owned();
+        addr.host = if matches!(addr.protocol, Protocol::Ftp | Protocol::Sftp) {
+            addr.host.trim().trim_matches(['[', ']']).to_owned()
+        } else {
+            addr.host.trim().to_owned()
+        };
         addr.folder = format!("/{}", addr.folder.trim_matches('/'));
         Address::parse(&addr.phrase())
     }
@@ -210,6 +214,7 @@ impl Desktop {
         let editor = &mut self.connection;
         let mut apply = None;
         let mut forgotten = false;
+        let mut keyring_rx = None;
         sheet(
             ui,
             "remote",
@@ -347,7 +352,9 @@ impl Desktop {
                         }
                     }
                     if drive {
-                        ui.switch(&mut a.shortcuts, tr("跟随快捷方式（仅作只读来源）"));
+                        if editor.archive.is_none() && !editor.copy_to {
+                            ui.switch(&mut a.shortcuts, tr("跟随快捷方式（仅作只读来源）"));
+                        }
                         if editor.archive.is_none() {
                             ui.switch(
                                 &mut a.documents,
@@ -622,7 +629,7 @@ impl Desktop {
                             // persisted OS keyring entries asynchronously so a new
                             // password saved right after cannot be wiped in memory.
                             addr.forget_memory();
-                            std::thread::spawn(move || {
+                            crate::engine::remote::enqueue_keyring(move || {
                                 let _ = addr.forget_persisted();
                             });
                             forgotten = true;
@@ -670,8 +677,19 @@ impl Desktop {
                                     {
                                         let save_addr = addr.clone();
                                         let save_secret = secret.clone();
-                                        std::thread::spawn(move || {
-                                            let _ = save_addr.save_secret_to_keyring(&save_secret);
+                                        let (tx, rx) = mpsc::channel();
+                                        keyring_rx = Some(rx);
+                                        crate::engine::remote::enqueue_keyring(move || {
+                                            let result = save_addr
+                                                .save_secret_to_keyring(&save_secret)
+                                                .map(|()| String::new())
+                                                .map_err(|e| {
+                                                    anyhow::anyhow!(tf(
+                                                        "保存到系统凭据库失败：{0}",
+                                                        &[&format_args!("{e:#}")],
+                                                    ))
+                                                });
+                                            let _ = tx.send(result);
                                         });
                                     }
                                     addr.remember(secret);
@@ -690,6 +708,9 @@ impl Desktop {
         let copy_to = editor.copy_to;
         let archive = editor.archive;
         let resume = editor.resume;
+        if let Some(rx) = keyring_rx {
+            self.bg_tasks.push(rx);
+        }
         if forgotten && !copy_to {
             self.reset();
         }

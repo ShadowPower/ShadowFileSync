@@ -906,7 +906,8 @@ impl Desktop {
                         let active = idx == i;
                         let has_cmp = pair.local.compare.is_some()
                             || pair.local.links.is_some()
-                            || pair.local.shift_minutes.is_some();
+                            || pair.local.shift_minutes.is_some()
+                            || !pair.local.additional_shifts.is_empty();
                         let has_flt =
                             pair.local.masks.is_some() || !pair.local.extra_masks.is_empty();
                         let has_syn = pair.local.mode.is_some()

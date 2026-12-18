@@ -71,14 +71,47 @@ impl Desktop {
             self.main_hwnd = Some(raw.hwnd.get());
         }
     }
+}
 
+#[cfg(windows)]
+mod win {
+    use std::cell::RefCell;
+    use winapi::um::shobjidl_core::ITaskbarList3;
+
+    pub(super) struct CachedBar {
+        pub(super) bar: *mut ITaskbarList3,
+    }
+
+    // Do not implement Drop with COM Release/CoUninitialize here: thread_local
+    // destructors run during thread/DllMain teardown after the UI event loop
+    // has torn down OLE/COM. Instead, `release_cached()` releases explicitly
+    // before main-window close.
+    thread_local! {
+        pub(super) static BAR: RefCell<Option<CachedBar>> = const { RefCell::new(None) };
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn release_cached() {
+    win::BAR.with(|cell| {
+        if let Some(cached) = cell.borrow_mut().take() {
+            // SAFETY: Explicitly released on the UI thread before main-window shutdown.
+            unsafe {
+                if !cached.bar.is_null() {
+                    (*cached.bar).Release();
+                }
+                winapi::um::combaseapi::CoUninitialize();
+            }
+        }
+    });
+}
+
+impl Desktop {
     #[cfg(windows)]
     pub(super) fn update_taskbar(&mut self) {
-        use std::cell::RefCell;
         use std::ptr::null_mut;
         use winapi::{
             Interface,
-            shared::winerror::RPC_E_CHANGED_MODE,
             shared::wtypesbase::CLSCTX_INPROC_SERVER,
             um::{
                 combaseapi::{CoCreateInstance, CoInitializeEx, CoUninitialize},
@@ -86,26 +119,6 @@ impl Desktop {
                 shobjidl_core::*,
             },
         };
-        struct CachedBar {
-            bar: *mut ITaskbarList3,
-            com_owned: bool,
-        }
-        impl Drop for CachedBar {
-            fn drop(&mut self) {
-                // SAFETY: Release COM interface before uninitializing the apartment we initialized.
-                unsafe {
-                    if !self.bar.is_null() {
-                        (*self.bar).Release();
-                    }
-                    if self.com_owned {
-                        CoUninitialize();
-                    }
-                }
-            }
-        }
-        thread_local! {
-            static BAR: RefCell<Option<CachedBar>> = const { RefCell::new(None) };
-        }
         let state = if self.tray.request || self.tray.is_hidden() {
             Status::Idle
         } else {
@@ -126,14 +139,13 @@ impl Desktop {
             Status::Paused(n) => (TBPF_PAUSED, n),
             Status::Error => (TBPF_ERROR, None),
         };
-        BAR.with(|cell| {
+        win::BAR.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
-                // SAFETY: Initialize COM on this UI thread once and cache ITaskbarList3.
+                // SAFETY: Initialize STA COM on this UI thread once and cache ITaskbarList3.
                 unsafe {
                     let hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
-                    let com_owned = hr >= 0;
-                    if !com_owned && hr != RPC_E_CHANGED_MODE {
+                    if hr < 0 {
                         return;
                     }
                     let mut ptr = null_mut();
@@ -148,15 +160,13 @@ impl Desktop {
                     {
                         let bar = ptr.cast::<ITaskbarList3>();
                         if (*bar).HrInit() >= 0 {
-                            *slot = Some(CachedBar { bar, com_owned });
+                            *slot = Some(win::CachedBar { bar });
                         } else {
                             (*bar).Release();
-                            if com_owned {
-                                CoUninitialize();
-                            }
+                            CoUninitialize();
                             return;
                         }
-                    } else if com_owned {
+                    } else {
                         CoUninitialize();
                         return;
                     }

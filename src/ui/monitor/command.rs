@@ -66,7 +66,9 @@ impl Desktop {
                         let exe = std::env::current_exe()
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|_| "shadowfilesync".into());
-                        editor.line = format!("\"{exe}\" \"{}\" --apply", path.display());
+                        let path_str = path.display().to_string();
+                        editor.line =
+                            format!("{} {} --apply", shell_quote(&exe), shell_quote(&path_str));
                     }
                     Err(e) => {
                         ui.toast(format!("{e:#}")).danger();
@@ -261,5 +263,27 @@ impl Desktop {
                 });
             let _ = tx.send(Ok(Outcome::CommandStopped(result)));
         });
+    }
+}
+
+fn shell_quote(text: &str) -> String {
+    #[cfg(unix)]
+    {
+        let mut out = String::with_capacity(text.len() + 2);
+        out.push('\'');
+        for ch in text.chars() {
+            if ch == '\'' {
+                out.push_str("'\"'\"'");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        let escaped = text.replace('"', r#"\""#);
+        format!("\"{escaped}\"")
     }
 }

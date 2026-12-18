@@ -170,9 +170,10 @@ impl View {
         Some(i)
     }
 
-    fn collect_external(
+    fn collect_external_with_side(
         &self,
         plan: &Plan,
+        preferred_side: usize,
     ) -> (Vec<crate::external::Item>, crate::external::Sources) {
         let mut sources = crate::external::Sources::new();
         let items = self
@@ -182,7 +183,11 @@ impl View {
             .map(|&id| {
                 let row = &plan.rows[id];
                 let pair = &plan.pairs[row.pair];
-                let preferred = self.marked_sides.get(&id).copied().unwrap_or(self.side);
+                let preferred = self
+                    .marked_sides
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(preferred_side);
                 let first = if row.sides[preferred].is_some() {
                     preferred
                 } else {
@@ -205,11 +210,26 @@ impl View {
     }
 
     fn external_apps(&mut self, ui: &mut Ui<'_>, plan: &Plan) {
-        let (items, sources) = self.collect_external(plan);
+        self.external_apps_with_side(ui, plan, self.side);
+    }
+
+    fn external_apps_with_side(&mut self, ui: &mut Ui<'_>, plan: &Plan, preferred_side: usize) {
+        let (items, sources) = self.collect_external_with_side(plan, preferred_side);
         self.external.open(ui, items, sources);
     }
 
     fn edit_files(&mut self, ui: &mut Ui<'_>, plan: &Plan, mode: EditMode, confirm_delete: bool) {
+        self.edit_files_with_side(ui, plan, mode, self.side, confirm_delete);
+    }
+
+    fn edit_files_with_side(
+        &mut self,
+        ui: &mut Ui<'_>,
+        plan: &Plan,
+        mode: EditMode,
+        preferred_side: usize,
+        confirm_delete: bool,
+    ) {
         let ids = self
             .indices
             .iter()
@@ -221,7 +241,7 @@ impl View {
             plan,
             ids,
             mode,
-            self.side,
+            preferred_side,
             &self.marked_sides,
             confirm_delete,
         );
@@ -238,6 +258,7 @@ impl View {
             self.external_apps(ui, plan);
         }
         if keys && ui.action(Cmd::All) {
+            self.marked_sides.clear();
             self.marked
                 .reserve(self.indices.len().saturating_sub(self.marked.len()));
             self.marked.extend(&self.indices);
@@ -306,6 +327,7 @@ impl View {
                     .text_size(13)
                     .font_medium();
                 if ui.button(tr("全选可见行")).small().ghost().clicked() {
+                    self.marked_sides.clear();
                     self.marked
                         .reserve(self.indices.len().saturating_sub(self.marked.len()));
                     self.marked.extend(&self.indices);
@@ -1501,28 +1523,51 @@ impl Desktop {
                                 v.clear_marked();
                                 v.marked.insert(id);
                             }
+                            let multi = v.marked.len() > 1;
+                            let menu_preferred = if multi && !v.marked_sides.is_empty() {
+                                v.side
+                            } else {
+                                v.menu_side
+                            };
                             match mode {
                                 RowCommand::External => {
-                                    v.side = v.menu_side;
-                                    v.marked_sides.insert(id, v.side);
-                                    v.external_apps(ui, plan);
+                                    if !multi {
+                                        v.side = v.menu_side;
+                                        v.marked_sides.insert(id, v.side);
+                                    }
+                                    v.external_apps_with_side(ui, plan, menu_preferred);
                                 }
                                 RowCommand::Filter(mode) => v.apply_filter(plan, mode),
                                 RowCommand::Copy => {
-                                    v.side = v.menu_side;
-                                    v.marked_sides.insert(id, v.side);
+                                    if !multi {
+                                        v.side = v.menu_side;
+                                        v.marked_sides.insert(id, v.side);
+                                    }
                                     v.copy_to.open(
                                         ui,
                                         plan,
                                         &v.marked,
                                         &v.marked_sides,
-                                        v.menu_side,
+                                        menu_preferred,
                                     );
                                 }
                                 RowCommand::Edit(mode) => {
-                                    v.side = v.menu_side;
-                                    v.marked_sides.insert(id, v.side);
-                                    v.edit_files(ui, plan, mode, self.settings.confirm.delete);
+                                    let side_mismatch = multi
+                                        && v.marked.iter().any(|r| {
+                                            v.marked_sides.get(r).copied().unwrap_or(v.side)
+                                                != v.menu_side
+                                        });
+                                    if !multi {
+                                        v.side = v.menu_side;
+                                        v.marked_sides.insert(id, v.side);
+                                    }
+                                    v.edit_files_with_side(
+                                        ui,
+                                        plan,
+                                        mode,
+                                        menu_preferred,
+                                        self.settings.confirm.delete || side_mismatch,
+                                    );
                                 }
                                 RowCommand::PermanentExclude => {
                                     v.builder.open(ui, plan, &v.marked);
@@ -1533,9 +1578,12 @@ impl Desktop {
                                 }
                                 RowCommand::RunApp(app_idx) => {
                                     if let Some((_, cmd)) = apps_snapshot.get(app_idx) {
-                                        v.side = v.menu_side;
-                                        v.marked_sides.insert(id, v.side);
-                                        let (items, sources) = v.collect_external(plan);
+                                        if !multi {
+                                            v.side = v.menu_side;
+                                            v.marked_sides.insert(id, v.side);
+                                        }
+                                        let (items, sources) =
+                                            v.collect_external_with_side(plan, menu_preferred);
                                         if !items.is_empty() {
                                             let remote = !sources.is_empty()
                                                 || items.iter().any(|[p0, p1]| {

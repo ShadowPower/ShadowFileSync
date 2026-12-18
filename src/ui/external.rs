@@ -66,12 +66,14 @@ impl Desktop {
             ui.toast(tr("仍有远程文件正在编辑，请先关闭编辑器待上传完成后再退出"));
         }
         let mut failures = Vec::new();
+        let mut uploaded = false;
         self.editors.retain(|rx| {
             match rx.try_recv() {
                 Ok(Ok(0)) => {
                     ui.toast(tr("文件内容未变化"));
                 }
                 Ok(Ok(count)) => {
+                    uploaded = true;
                     ui.toast(tf("已上传 {0} 个修改后的文件（旧版本已保留）", &[&count]))
                         .success();
                 }
@@ -86,6 +88,25 @@ impl Desktop {
             }
             false
         });
+        if uploaded {
+            self.pending_plan_reset = true;
+        }
+        let plan_modal = [
+            "confirm",
+            "manual",
+            "copy-to",
+            "append-rules",
+            "overview",
+            "file-properties",
+            "excluded",
+            "external",
+        ]
+        .iter()
+        .any(|k| ui.is_dialog_open(*k));
+        if self.pending_plan_reset && self.work.is_none() && !plan_modal {
+            self.pending_plan_reset = false;
+            self.reset();
+        }
         if !failures.is_empty() {
             self.fail(ui, failures.join("\n"));
         }

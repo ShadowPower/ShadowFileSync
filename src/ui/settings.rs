@@ -847,12 +847,13 @@ fn synchronization(ui: &mut Ui<'_>, job: &mut Job) {
 
 // These settings only affect execution. Keep the reviewed comparison,
 // including manual directions, filters, checkboxes and the scroll position.
+// Metadata options are validated against platform/remote endpoints during scan(),
+// so changing metadata intentionally forces a re-compare instead of mutating Plan.
 fn copy_execution(to: &mut Job, from: &Job) {
     to.verify = from.verify;
     to.lock_directories = from.lock_directories;
     to.copy_locked = from.copy_locked;
     to.background_priority = from.background_priority;
-    to.metadata = from.metadata;
     to.continue_on_error = from.continue_on_error;
     to.skip_conflicts = from.skip_conflicts;
     to.stop_on_difference = from.stop_on_difference;
