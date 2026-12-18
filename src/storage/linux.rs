@@ -142,7 +142,11 @@ pub(super) fn probe(root: &Path) -> Option<Device> {
 }
 pub(super) fn mounts(label: &str) -> anyhow::Result<Vec<PathBuf>> {
     use anyhow::{Context, ensure};
-    let mut cmd = std::process::Command::new("/usr/bin/lsblk");
+    let bin = ["/usr/bin/lsblk", "/bin/lsblk"]
+        .into_iter()
+        .find(|path| Path::new(path).exists())
+        .unwrap_or("lsblk");
+    let mut cmd = std::process::Command::new(bin);
     crate::safety::scrub_sfs_env(&mut cmd);
     let output = cmd
         .args(["--list", "--json", "-o", "LABEL,MOUNTPOINTS"])

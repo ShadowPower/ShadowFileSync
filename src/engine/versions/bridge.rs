@@ -130,7 +130,7 @@ impl Endpoint {
         old: Option<&Stamp>,
         guard: &Guard,
         p: &Progress,
-    ) -> Result<Stamp> {
+    ) -> Result<(Stamp, Option<PathBuf>)> {
         let from = &file.rel;
         let stamp = &file.file;
         if stamp.document.is_some() {
@@ -156,7 +156,7 @@ impl Endpoint {
             guard.verify()?;
             Ok(replace)
         };
-        let (hash, revision) = if let Some(server) = &self.server {
+        let (hash, revision, displaced) = if let Some(server) = &self.server {
             server.ensure_dir(dest.parent().unwrap())?;
             let temp = dest.with_file_name(remote::temporary_name()?);
             let staged = (|| {
@@ -214,11 +214,7 @@ impl Endpoint {
                     }
                     return Err(e);
                 }
-                if let Some(previous) = previous {
-                    guard.verify()?;
-                    p.cleanup(&previous, server.remove_file(&previous));
-                }
-                Ok((hash, saved.drive_revision))
+                Ok((hash, saved.drive_revision, previous))
             })();
             if staged
                 .as_ref()
@@ -236,8 +232,23 @@ impl Endpoint {
             let replace = check(Some(hash))?;
             check_parents(&self.root, dest, false)?;
             staged.check(link)?;
-            staged.publish(&abs, old.filter(|_| replace), p)?;
-            (Some(hash), None)
+            let parked = if replace && old.is_some() {
+                let mut bytes = [0u8; 8];
+                getrandom::fill(&mut bytes).context("无法生成临时备份名")?;
+                let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let parked_rel = dest.with_file_name(format!(".shadow-old-{hex}.sfs_tmp"));
+                let parked_abs = self.root.join(&parked_rel);
+                moves::rename(&abs, &parked_abs)?;
+                if let Err(err) = staged.publish(&abs, None, p) {
+                    let _ = moves::rename(&parked_abs, &abs);
+                    return Err(err);
+                }
+                Some(parked_rel)
+            } else {
+                staged.publish(&abs, old.filter(|_| replace), p)?;
+                None
+            };
+            (Some(hash), None, parked)
         } else {
             let src = source.server.as_ref().context("跨端存档缺少服务器")?;
             check_parents(&self.root, dest, true)?;
@@ -246,6 +257,7 @@ impl Endpoint {
             let hash = src.download(from, &mut tmp, stamp.size, p)?;
             tmp.as_file().set_modified(stamp.modified)?;
             tmp.as_file().sync_all()?;
+            transfer::drop_page_cache(tmp.as_file());
             ensure!(
                 fingerprint(tmp.path(), p, 1024 * 1024)? == hash,
                 "本地暂存文件校验失败"
@@ -253,9 +265,28 @@ impl Endpoint {
             let staged = apply::Staged::capture_copy(tmp, stamp.modified)?;
             let replace = check(Some(hash))?;
             check_parents(&self.root, dest, false)?;
-            staged.publish(&abs, replace)?;
-            (Some(hash), None)
+            let parked = if replace && old.is_some() {
+                let mut bytes = [0u8; 8];
+                getrandom::fill(&mut bytes).context("无法生成临时备份名")?;
+                let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let parked_rel = dest.with_file_name(format!(".shadow-old-{hex}.sfs_tmp"));
+                let parked_abs = self.root.join(&parked_rel);
+                moves::rename(&abs, &parked_abs)?;
+                if let Err(err) = staged.publish(&abs, false) {
+                    let _ = moves::rename(&parked_abs, &abs);
+                    return Err(err);
+                }
+                Some(parked_rel)
+            } else {
+                staged.publish(&abs, replace)?;
+                None
+            };
+            (Some(hash), None, parked)
         };
+        let is_mtp = self
+            .server
+            .as_ref()
+            .is_some_and(|s| s.address.protocol == remote::Protocol::Mtp);
         let mut result = self.stat(dest)?.context("无法复查已保存版本")?;
         ensure!(
             result.size == stamp.size
@@ -263,12 +294,13 @@ impl Endpoint {
                 && result.drive_revision == revision
                 && result.link == stamp.link
                 && (stamp.link.is_some()
+                    || is_mtp
                     || timestamp::seconds(result.modified) == timestamp::seconds(stamp.modified)),
             "存档文件大小或时间不一致"
         );
         result.hash = hash;
         self.validate(dest, &result, p)?;
-        Ok(result)
+        Ok((result, displaced))
     }
 }
 
@@ -281,6 +313,7 @@ pub(super) struct Bridge {
     portable: bool,
     added: Mutex<Vec<Saved>>,
     retired: Mutex<Vec<PathBuf>>,
+    displaced: Mutex<HashMap<PathBuf, (PathBuf, PathBuf, Stamp)>>,
     time: DateTime<Local>,
     rule: Protection,
 }
@@ -362,6 +395,7 @@ impl Bridge {
             portable: job.portable_history && job.changes_for(pair).is_some(),
             added: Mutex::default(),
             retired: Mutex::default(),
+            displaced: Mutex::default(),
             time,
             rule,
         })
@@ -461,24 +495,117 @@ impl Bridge {
         } else {
             None
         };
-        saved.file =
+        let (copied, displaced) =
             self.vault
                 .copy_from(&self.target, &saved, &path, old.map(|e| &e.file), guard, p)?;
+        saved.file = copied;
+        let old_path = if let Some(old_rel) = &replaced_rel {
+            self.prefix.join("latest").join(old_rel)
+        } else {
+            path.clone()
+        };
+        if let (Some(parked), Some(old_entry)) = (displaced, old) {
+            self.displaced
+                .lock_ok()
+                .insert(rel.to_owned(), (parked, old_path, old_entry.file.clone()));
+        }
         let mut expected = stamp.clone();
         expected.hash = saved.file.hash;
         if let Some(old_rel) = replaced_rel {
             self.retired.lock_ok().push(old_rel);
         }
         self.added.lock_ok().push(saved);
-        self.target.validate(rel, &expected, p)?;
+        let verified = (|| -> Result<()> {
+            self.target.validate(rel, &expected, p)?;
+            guard.verify()?;
+            p.check()?;
+            Ok(())
+        })();
+        if let Err(err) = verified {
+            let _ = self.rollback_entry(rel, guard, p);
+            return Err(err);
+        }
+        Ok(())
+    }
+    pub(super) fn commit_displaced(&self, rel: &Path, guard: &Guard, p: &Progress) {
+        let Some((parked, _, old_stamp)) = self.displaced.lock_ok().remove(rel) else {
+            return;
+        };
+        if guard.verify().is_err() {
+            return;
+        }
+        if let Some(server) = &self.vault.server {
+            p.cleanup(&parked, server.remove_file(&parked));
+        } else {
+            let abs = self.vault.root.join(&parked);
+            p.cleanup(&abs, old_stamp.unlink(&abs));
+        }
+    }
+    pub(super) fn rollback_entry(&self, rel: &Path, guard: &Guard, p: &Progress) -> Result<()> {
+        let has_displaced = self.displaced.lock_ok().contains_key(rel);
+        if !has_displaced && self.rule.style != Style::Replace {
+            return Ok(());
+        }
         guard.verify()?;
-        p.check()?;
+        let saved = {
+            let added = self.added.lock_ok();
+            added.iter().rev().find(|item| item.rel == rel).cloned()
+        };
+        if let Some(saved) = &saved {
+            let dest = self.prefix.join(saved.archived()?);
+            if let Some(server) = &self.vault.server {
+                server.validate(&dest, Some(&saved.file), false, p)?;
+                server.remove_file(&dest)?;
+            } else {
+                let abs = self.vault.root.join(&dest);
+                validate(
+                    &self.vault.root,
+                    &dest,
+                    Some(&saved.file),
+                    p,
+                    false,
+                    1024 * 1024,
+                )?;
+                saved.file.unlink(&abs)?;
+            }
+        }
+        {
+            let mut added = self.added.lock_ok();
+            if let Some(pos) = added.iter().rposition(|item| item.rel == rel) {
+                added.remove(pos);
+            }
+        }
+        if let Some(old_entry) = self.displaced.lock_ok().get(rel).cloned() {
+            let (parked, old_path, _) = old_entry;
+            if let Some(server) = &self.vault.server {
+                server.restore_backup(&parked, &old_path, || guard.verify())?;
+            } else {
+                moves::rename(
+                    &self.vault.root.join(&parked),
+                    &self.vault.root.join(&old_path),
+                )?;
+            }
+            self.displaced.lock_ok().remove(rel);
+            self.retired
+                .lock_ok()
+                .retain(|old_rel| self.prefix.join("latest").join(old_rel) != old_path);
+        }
         Ok(())
     }
     pub(super) fn finish(self, guard: &Guard, success: bool, cleanup: &Retention) -> Result<()> {
         let p = cleanup.p;
         let links = self.supports_links();
         let documents = self.vault.accepts_documents_from(&self.target);
+        if success {
+            for (_, (parked, _, old_stamp)) in self.displaced.into_inner().unwrap() {
+                if let Some(server) = &self.vault.server {
+                    p.cleanup(&parked, server.remove_file(&parked));
+                } else {
+                    let abs = self.vault.root.join(&parked);
+                    p.cleanup(&abs, old_stamp.unlink(&abs));
+                }
+            }
+        }
         let mut all = self.initial;
         let added = self.added.into_inner().unwrap();
         let pending = shared::Pending::new(&self.index);
@@ -790,7 +917,7 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
         metadata: Default::default(),
         linked_parent: None,
     };
-    let result = dst
+    let (result, _) = dst
         .copy_from(&src, &item, Path::new("archive"), None, &guard, &p)
         .unwrap();
     assert!(result.verified_receipt());
@@ -829,6 +956,7 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
         portable: true,
         added: Mutex::default(),
         retired: Mutex::default(),
+        displaced: Mutex::default(),
         time,
         rule: Default::default(),
     };

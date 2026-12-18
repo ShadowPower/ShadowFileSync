@@ -155,6 +155,14 @@ impl Entries {
                 special: [false, std::mem::take(&mut first.special[1])],
                 ambiguous: true,
             });
+        } else if (old[0].is_some() || first.special[0]) && (old[1].is_some() || first.special[1]) {
+            conflicts.push(Entry {
+                name: first.name.clone(),
+                right: None,
+                sides: [None, old[1].take()],
+                special: [false, std::mem::take(&mut first.special[1])],
+                ambiguous: true,
+            });
         }
         single.ambiguous = true;
         conflicts.push(single);
@@ -401,6 +409,18 @@ fn check_remote_entries(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<(
                 .entry((row.pair, side, parent))
                 .or_default()
                 .push((name, row.sides[side].is_some()));
+            if row.diff == Diff::Moved && row.action.target() == Some(side) {
+                let dst = row.path(1 - side);
+                let dst_parent = dst.parent().context("远程路径缺少父目录")?;
+                let dst_name = dst
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("远程名称无效")?;
+                directories
+                    .entry((row.pair, side, dst_parent))
+                    .or_default()
+                    .push((dst_name, false));
+            }
         }
     }
     let pairs = &plan.pairs;

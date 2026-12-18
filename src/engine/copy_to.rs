@@ -510,6 +510,7 @@ impl Plan {
             at,
             data: self.data.clone(),
             excluded: Vec::new(),
+            skipped_dirs: Vec::new(),
             limited: true,
             copy_destination: Some(Box::new(anchor)),
         };

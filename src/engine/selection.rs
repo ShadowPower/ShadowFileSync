@@ -187,6 +187,7 @@ impl Plan {
                 data: &self.data,
                 latest: SystemTime::from(self.at) + Duration::from_secs(365 * 86400),
                 excluded: &std::sync::Mutex::new(Vec::new()),
+                skipped_dirs: Default::default(),
                 subset: Some(&subset),
             };
             let pool = workers.for_policy(state.policy)?;

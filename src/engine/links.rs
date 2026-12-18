@@ -263,6 +263,10 @@ impl Stamp {
             fs::remove_dir(path)?;
             return Ok(());
         }
+        #[cfg(windows)]
+        if self.link.is_none() {
+            transfer::clear_readonly(path);
+        }
         fs::remove_file(path)?;
         Ok(())
     }

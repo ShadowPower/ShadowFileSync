@@ -57,6 +57,33 @@ fn open_input(path: &Path) -> std::io::Result<File> {
     #[cfg(not(windows))]
     crate::safety::open_nofollow(path, &mut opts)
 }
+pub(super) fn drop_page_cache(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = file;
+}
+
+#[cfg(windows)]
+pub(super) fn clear_readonly(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
 pub(super) fn fingerprint(path: &Path, p: &Progress, buffer: usize) -> Result<Digest> {
     let mut input = open_input(path).context(SourceRead)?;
     let len = input.metadata()?.len();
@@ -283,7 +310,7 @@ pub(super) fn copy_staged(
     }
     let output = tmp.as_file_mut();
     #[cfg(target_os = "macos")]
-    if stamp.size >= 8 * 1024 * 1024 {
+    if options.verify || stamp.size >= 8 * 1024 * 1024 {
         use std::os::fd::AsRawFd;
         // F_NOCACHE is a per-handle hint. Unsupported mounts can ignore it.
         for file in [&input, &*output] {
@@ -350,17 +377,26 @@ pub(super) fn copy_staged(
     // Apply attributes last, including read-only, before sealing the file.
     #[cfg(windows)]
     output.set_modified(stamp.modified)?;
-    permissions::copy_with_meta(&input, &input_meta, output, options.metadata)?;
-    #[cfg(not(windows))]
-    output.set_modified(stamp.modified)?;
-    if options.flush || options.verify {
-        output.sync_all()?;
+    let finalize = (|| -> Result<Metadata> {
+        permissions::copy_with_meta(&input, &input_meta, output, options.metadata)?;
+        #[cfg(not(windows))]
+        output.set_modified(stamp.modified)?;
+        if options.flush || options.verify {
+            output.sync_all()?;
+        }
+        let meta = output.metadata()?;
+        ensure!(meta.len() == stamp.size, "写入字节数与预览不一致");
+        if options.verify {
+            drop_page_cache(output);
+            verify_bytes(&mut input, output, p, policy.buffer)?;
+        }
+        Ok(meta)
+    })();
+    #[cfg(windows)]
+    if finalize.is_err() {
+        clear_readonly(tmp.path());
     }
-    let meta = output.metadata()?;
-    ensure!(meta.len() == stamp.size, "写入字节数与预览不一致");
-    if options.verify {
-        verify_bytes(&mut input, output, p, policy.buffer)?;
-    }
+    let meta = finalize?;
     Ok(CopyOutput { meta, omitted })
 }
 

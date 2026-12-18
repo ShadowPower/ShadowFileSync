@@ -7,15 +7,27 @@ use versions::Archives;
 // Capture identity from the open handle, then check the name immediately
 // before publishing. Staged batches may outlive the original handles.
 pub(super) struct Staged {
+    #[cfg(not(windows))]
     path: tempfile::TempPath,
+    #[cfg(windows)]
+    path: Option<tempfile::TempPath>,
     len: u64,
     pub(super) time: SystemTime,
     #[cfg(unix)]
     identity: (u64, u64),
     #[cfg(windows)]
-    identity: same_file::Handle,
+    identity: Option<same_file::Handle>,
     #[cfg(windows)]
     omitted: Vec<std::ffi::OsString>,
+}
+#[cfg(windows)]
+impl Drop for Staged {
+    fn drop(&mut self) {
+        self.identity.take();
+        if let Some(path) = self.path.as_ref() {
+            transfer::clear_readonly(path);
+        }
+    }
 }
 #[derive(Debug)]
 struct Published {
@@ -23,17 +35,46 @@ struct Published {
     file_id: FileId,
 }
 impl Staged {
-    pub(super) fn publish(self, target: &Path, replace: bool) -> Result<()> {
+    #[allow(unused_mut)]
+    pub(super) fn publish(mut self, target: &Path, replace: bool) -> Result<()> {
         self.check()?;
         #[cfg(windows)]
         {
-            let mut path = self.path;
+            // Release our open identity handle before renaming so SMB/NAS/FUSE
+            // mounts on Windows do not reject the rename with SHARING_VIOLATION.
+            // Borrow `self.path` rather than taking it so `Drop for Staged`
+            // still clears FILE_ATTRIBUTE_READONLY if rename fails.
+            drop(self.identity.take());
+            let path = self.path.as_mut().unwrap();
             if replace {
-                fs::rename(&path, target)?;
+                use std::os::windows::fs::FileTypeExt;
+                let target_is_dir_link =
+                    fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink_dir());
+                if target_is_dir_link {
+                    let temp_backup = target
+                        .with_file_name(format!(".shadow-dirlink-{}.sfs_tmp", std::process::id()));
+                    // Replace directory symlink/junction safely: park it, move file in, remove link.
+                    let mut bytes = [0u8; 8];
+                    let parked = if getrandom::fill(&mut bytes).is_ok() {
+                        let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                        target.with_file_name(format!(".shadow-dirlink-{hex}.sfs_tmp"))
+                    } else {
+                        temp_backup
+                    };
+                    moves::rename(target, &parked)?;
+                    if let Err(err) = moves::rename(&*path, target) {
+                        let _ = moves::rename(&parked, target);
+                        return Err(err.into());
+                    }
+                    let _ = fs::remove_dir(&parked);
+                } else {
+                    fs::rename(&*path, target)?;
+                }
             } else {
-                moves::rename(&path, target)?;
+                moves::rename(&*path, target)?;
             }
             path.disable_cleanup(true);
+            self.path = None;
         }
         #[cfg(not(windows))]
         if replace {
@@ -43,13 +84,26 @@ impl Staged {
         }
         Ok(())
     }
+    fn temp_path(&self) -> &Path {
+        #[cfg(windows)]
+        {
+            self.path.as_ref().unwrap().as_ref()
+        }
+        #[cfg(not(windows))]
+        {
+            self.path.as_ref()
+        }
+    }
     fn published(&self) -> Published {
         Published {
             modified: self.time,
             #[cfg(unix)]
             file_id: std::num::NonZeroU64::new(self.identity.1),
             #[cfg(windows)]
-            file_id: file_id::handle(self.identity.as_file()),
+            file_id: self
+                .identity
+                .as_ref()
+                .and_then(|h| file_id::handle(h.as_file())),
             #[cfg(not(any(unix, windows)))]
             file_id: None,
         }
@@ -122,10 +176,13 @@ impl Staged {
             #[cfg(unix)]
             identity: (meta.dev(), meta.ino()),
             #[cfg(windows)]
-            identity,
+            identity: Some(identity),
             #[cfg(windows)]
             omitted: Vec::new(),
+            #[cfg(not(windows))]
             path: file.into_temp_path(),
+            #[cfg(windows)]
+            path: Some(file.into_temp_path()),
         };
         if check_close_time {
             staged.finish_time(requested.is_some())?;
@@ -136,7 +193,7 @@ impl Staged {
     // As in FreeFileSync zen/file_access.cpp, Samba can reset mtime when
     // closing the writer. Repair only on the same object, before publication.
     fn finish_time(&mut self, smb: bool) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
+        let meta = fs::symlink_metadata(self.temp_path())?;
         if meta.modified()? != self.time {
             let mut options = File::options();
             #[cfg(unix)]
@@ -156,13 +213,16 @@ impl Staged {
                     .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            let file = options.open(&self.path)?;
+            let file = options.open(self.temp_path())?;
             self.verify_object(&file.metadata()?)?;
             #[cfg(windows)]
-            ensure!(
-                same_file::Handle::from_file(file.try_clone()?)? == self.identity,
-                "暂存文件已被替换"
-            );
+            {
+                let current = same_file::Handle::from_file(file.try_clone()?)?;
+                ensure!(
+                    self.identity.as_ref().is_some_and(|id| current == *id),
+                    "暂存文件已被替换"
+                );
+            }
             if smb {
                 // Explicit times avoid UTIME_OMIT on SMB drivers. Record
                 // the server's actual precision for the publication check.
@@ -196,7 +256,7 @@ impl Staged {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
+        let meta = fs::symlink_metadata(self.temp_path())?;
         self.verify_object(&meta)?;
         ensure!(
             self.time == meta.modified()?,
@@ -204,7 +264,9 @@ impl Staged {
         );
         #[cfg(windows)]
         ensure!(
-            same_file::Handle::from_path(&self.path)? == self.identity,
+            self.identity.as_ref().is_some_and(
+                |id| same_file::Handle::from_path(self.temp_path()).is_ok_and(|h| h == *id)
+            ),
             "暂存文件已被替换"
         );
         Ok(())
@@ -479,11 +541,9 @@ fn finalize<T>(outcome: Result<T>, cleanup: Result<()>) -> Result<T> {
 
 pub(super) fn local_lock(data: &Path) -> Result<crate::lock::Exclusive> {
     fs::create_dir_all(data)?;
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(data.join("sync.lock"))?;
+    let mut opts = File::options();
+    opts.write(true).create(true).truncate(false);
+    let lock = crate::safety::open_nofollow(&data.join("sync.lock"), &mut opts)?;
     crate::lock::Exclusive::acquire(lock).context("另一个同步任务正在执行")
 }
 
@@ -744,6 +804,11 @@ impl Plan {
         ensure!(
             self.pairs.iter().all(|pair| pair.empty_side.is_none()),
             "单侧浏览不能同步，请补全左右文件夹后重新比较"
+        );
+        permissions::supported(self.job.metadata)?;
+        ensure!(
+            self.job.metadata == Default::default() || self.pairs.iter().all(|pair| !pair.remote()),
+            "远程存储不支持复制所有者、权限或扩展属性"
         );
         #[cfg(any(windows, target_os = "macos"))]
         let _activity = activity::begin();
@@ -1082,6 +1147,7 @@ impl Plan {
                 Ok(totals)
             });
         p.set_phase(Phase::Saving);
+        self.sync_written_targets(&operations);
         if let Some(completed) = completed {
             completed.extend(
                 operations
@@ -1107,6 +1173,79 @@ impl Plan {
             .context("历史版本索引或清理未完成，请检查存档目录");
         let finalizers = finish_errors([history.err(), versions.err()].into_iter().flatten());
         finalize(outcome, finalizers)
+    }
+
+    // Flush published directory entries / target filesystems before writing
+    // durable local history so sudden power loss or USB removal cannot leave
+    // history claiming a file exists on both sides while the target entry is lost.
+    fn sync_written_targets(&self, operations: &[Operation<'_>]) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut devs = std::collections::HashSet::new();
+            let mut roots = std::collections::HashSet::new();
+            for op in operations {
+                if op.completed.get().is_none() {
+                    continue;
+                }
+                let Some(t) = op.action.target() else {
+                    continue;
+                };
+                let state = &self.pairs[op.pair];
+                if state.server(t).is_some() {
+                    continue;
+                }
+                if op.follows_links() {
+                    let target = op.physical(state, t, op.action.deletes() || op.moves_only());
+                    if let Some(parent) = target.parent() {
+                        roots.insert(parent.to_owned());
+                    }
+                } else {
+                    roots.insert(state.roots[t].clone());
+                }
+            }
+            for dir in roots {
+                if let Ok(file) = File::open(&dir)
+                    && let Ok(meta) = file.metadata()
+                    && devs.insert(meta.dev())
+                {
+                    let _ = rustix::fs::syncfs(&file);
+                }
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let mut parents = std::collections::HashSet::new();
+            for op in operations {
+                if op.completed.get().is_none() {
+                    continue;
+                }
+                let Some(t) = op.action.target() else {
+                    continue;
+                };
+                let state = &self.pairs[op.pair];
+                if state.server(t).is_some() {
+                    continue;
+                }
+                let target = op.physical(state, t, op.action.deletes() || op.moves_only());
+                if let Some(parent) = target.parent() {
+                    parents.insert(parent.to_owned());
+                }
+                if op.diff == Diff::Moved {
+                    let dest = state.roots[t].join(op.path(1 - t));
+                    if let Some(parent) = dest.parent() {
+                        parents.insert(parent.to_owned());
+                    }
+                }
+            }
+            for parent in parents {
+                if let Ok(dir) = File::open(&parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = operations;
     }
 
     fn save_history(
@@ -1149,8 +1288,14 @@ impl Plan {
                 .flat_map(|e| e.path.ancestors().skip(1))
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(names::key)
+                .chain(
+                    self.skipped_dirs
+                        .iter()
+                        .filter(|(pair, _)| *pair == i)
+                        .map(|(_, path)| names::key(path)),
+                )
                 .collect();
-            if !hidden.is_empty() {
+            if !hidden.is_empty() || !hidden_parents.is_empty() {
                 let next = &mut next[i];
                 for (source, dest) in [
                     (&state.history, &mut next.synced),
@@ -1274,6 +1419,12 @@ impl Plan {
                 rewrite_history(&mut snapshot.synced, &renamed_dirs[i]);
                 rewrite_history(&mut snapshot.deferred, &renamed_dirs[i]);
             }
+            normalize_history_parents(
+                &mut snapshot.synced,
+                &mut snapshot.deferred,
+                &pair.history,
+                &renamed_dirs[i],
+            );
             if self.job.portable_history
                 && let Some(db) = &pair.foreign
             {
@@ -1504,7 +1655,35 @@ impl Plan {
             }
         }
         self.verify_operation_roots(deletes, writers, p, true)?;
+        let mut created_parents = std::collections::HashSet::new();
+        for op in dirs.iter().chain(files.iter()) {
+            if op.completed.get().is_none() || op.action.deletes() {
+                continue;
+            }
+            if let Some(t) = op.action.target() {
+                let dest = if op.diff == Diff::Moved {
+                    op.path(1 - t)
+                } else {
+                    op.path(t)
+                };
+                for anc in dest.ancestors().skip(1) {
+                    if anc.as_os_str().is_empty() {
+                        break;
+                    }
+                    created_parents.insert((op.pair, t, names::key(anc)));
+                }
+            }
+        }
         for row in deletes {
+            if row.is_dir()
+                && let Some(t) = row.action.target()
+                && row.sides[1 - t].is_none()
+                && created_parents.contains(&(row.pair, 1 - t, names::key(row.path(t))))
+            {
+                totals.count -= 1;
+                totals.remove -= 1;
+                continue;
+            }
             match self.delete_one(row, archives, writers, p)? {
                 true => row.finish(p, None),
                 false => {
@@ -1671,10 +1850,18 @@ impl Plan {
         });
         loop {
             let error = match result {
-                Ok(removed) => return Ok(removed),
+                Ok(removed) => {
+                    if external {
+                        archives.commit_backup(self, row, p);
+                    }
+                    return Ok(removed);
+                }
                 Err(error) => error,
             };
             if row.follows_links() || !(p.can_prompt() || self.job.continue_on_error) {
+                if external {
+                    let _ = archives.rollback_backup(self, row, p);
+                }
                 return Err(error);
             }
             if let Err(changed) = recheck(true) {
@@ -1682,6 +1869,9 @@ impl Plan {
             }
             let why = format!("{error:#}");
             if !self.retry_or_skip(p, row.pair, &row.rel, "删除或存档", error, can_retry)? {
+                if external {
+                    let _ = archives.rollback_backup(self, row, p);
+                }
                 bail!(
                     "已跳过 {}，后续删除和目录更名已停止：{why}",
                     row.rel.display()
@@ -1927,6 +2117,7 @@ impl Plan {
                     file_id: None,
                 }),
             );
+            row.fix_name(&self.pairs[row.pair].roots[t])?;
             return Ok(());
         }
         let Some(tmp) = self.file_step(row, p, |retry| self.prepare(row, true, retry, false, p))?
@@ -1942,6 +2133,14 @@ impl Plan {
             )
         })?;
         row.finish(p, Some(published));
+        row.fix_name(&self.pairs[row.pair].roots[t])
+            .with_context(|| {
+                format!(
+                    "{}   {}",
+                    row.label(row.action),
+                    target.join(row.path(t)).display()
+                )
+            })?;
         Ok(())
     }
 
@@ -2025,6 +2224,8 @@ impl Plan {
                 let published = tmp.published();
                 self.commit_with_parents(row, tmp, archives, p, Some(&commit_parents))?;
                 row.finish(p, Some(published));
+                let t = row.action.target().unwrap();
+                row.fix_name(&self.pairs[row.pair].roots[t])?;
                 Ok(())
             })
     }
@@ -2094,6 +2295,7 @@ impl Plan {
                     tmp.as_file().set_modified(stamp.modified)?;
                     tmp.as_file().sync_all()?;
                     if self.job.verify {
+                        transfer::drop_page_cache(tmp.as_file());
                         ensure!(
                             fingerprint(tmp.path(), p, policy.buffer)? == hash,
                             "远程下载校验失败"
@@ -2160,7 +2362,7 @@ impl Plan {
         Ok(())
     }
 
-    fn publish(
+    pub(super) fn publish(
         &self,
         row: &Row,
         archives: &Archives,
@@ -2173,12 +2375,26 @@ impl Plan {
             write(false)?;
         } else if archives.external(row) {
             archives.backup(self, row, p)?;
-            write(true)?;
+            if let Err(error) = write(true) {
+                if let Err(rollback) = archives.rollback_backup(self, row, p) {
+                    return Err(error).context(format!("无法恢复跨端旧历史版本：{rollback:#}"));
+                }
+                return Err(error);
+            }
+            archives.commit_backup(self, row, p);
         } else if self.job.protection_for(row.pair).deletion == Deletion::Permanent {
             write(true)?;
         } else {
             match archives.remove(self, row, p)? {
-                versions::Removal::Copied => write(true)?,
+                versions::Removal::Copied => {
+                    if let Err(error) = write(true) {
+                        if let Err(rollback) = archives.rollback_copied(self, row) {
+                            return Err(error).context(format!("无法恢复旧历史版本：{rollback:#}"));
+                        }
+                        return Err(error);
+                    }
+                    archives.commit_displaced(self, row);
+                }
                 versions::Removal::Discarded => {
                     write(false).context("提交失败，原文件已移至回收站")?
                 }
@@ -2192,11 +2408,116 @@ impl Plan {
                         }
                         return Err(error);
                     }
+                    archives.commit_displaced(self, row);
                 }
             }
         }
-        row.fix_name(&self.pairs[row.pair].roots[t])
+        Ok(())
     }
+}
+
+fn normalize_history_parents(
+    synced: &mut History,
+    deferred: &mut History,
+    prior: &History,
+    renamed_dirs: &HashMap<String, std::ffi::OsString>,
+) {
+    if synced.is_empty() && deferred.is_empty() {
+        return;
+    }
+    let mut dirs: HashMap<String, std::ffi::OsString> = HashMap::new();
+    let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut synced_dirs: Vec<&Path> = synced
+        .iter()
+        .filter(|(_, s)| s[0].dir)
+        .map(|(p, _)| p.as_path())
+        .collect();
+    synced_dirs.sort_unstable();
+    let mut deferred_dirs: Vec<&Path> = deferred
+        .iter()
+        .filter(|(_, s)| s[0].dir)
+        .map(|(p, _)| p.as_path())
+        .collect();
+    deferred_dirs.sort_unstable();
+    let mut record_dir = |path: &Path| {
+        if let Some(leaf) = path.file_name() {
+            let key = names::key(path);
+            if let Some(existing) = dirs.get(&key) {
+                if existing != leaf {
+                    ambiguous.insert(key);
+                }
+            } else {
+                dirs.insert(key, leaf.to_owned());
+            }
+        }
+    };
+    for path in synced_dirs {
+        record_dir(path);
+    }
+    for path in deferred_dirs {
+        record_dir(path);
+    }
+    let mut prior_dirs: Vec<&Path> = prior
+        .iter()
+        .filter(|(_, s)| s[0].dir)
+        .map(|(p, _)| p.as_path())
+        .collect();
+    prior_dirs.sort_unstable();
+    for path in prior_dirs {
+        let key = names::key(path);
+        let leaf = renamed_dirs
+            .get(&key)
+            .cloned()
+            .or_else(|| path.file_name().map(ToOwned::to_owned));
+        if let Some(leaf) = leaf {
+            dirs.entry(key).or_insert(leaf);
+        }
+    }
+    let mut implicit: Vec<&Path> = synced
+        .keys()
+        .chain(deferred.keys())
+        .map(PathBuf::as_path)
+        .collect();
+    implicit.sort_unstable();
+    for path in implicit {
+        for anc in path.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            if let Some(leaf) = anc.file_name() {
+                dirs.entry(names::key(anc))
+                    .or_insert_with(|| leaf.to_owned());
+            }
+        }
+    }
+    for key in ambiguous {
+        dirs.remove(&key);
+    }
+    rewrite_history_parents(synced, &dirs);
+    rewrite_history_parents(deferred, &dirs);
+}
+
+fn rewrite_history_parents(table: &mut History, dirs: &HashMap<String, std::ffi::OsString>) {
+    if dirs.is_empty() || table.is_empty() {
+        return;
+    }
+    *table = std::mem::take(table)
+        .into_iter()
+        .map(|(path, stamps)| {
+            let rewritten = if stamps[0].dir {
+                rewrite_renamed_path(&path, dirs)
+            } else if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
+                if parent.as_os_str().is_empty() {
+                    path
+                } else {
+                    rewrite_renamed_path(parent, dirs).join(leaf)
+                }
+            } else {
+                path
+            };
+            (rewritten, stamps)
+        })
+        .collect();
 }
 
 fn rewrite_renamed_path(

@@ -27,13 +27,7 @@ pub(super) fn overlap(a: &Path, b: &Path) -> bool {
     component_overlap(a, b)
 }
 
-fn component_overlap(a: &Path, b: &Path) -> bool {
-    if a.starts_with(b) || b.starts_with(a) {
-        return true;
-    }
-    if !cfg!(any(windows, target_os = "macos")) && !(remote::is_path(a) && remote::is_path(b)) {
-        return false;
-    }
+fn component_overlap_icase(a: &Path, b: &Path) -> bool {
     a.components().zip(b.components()).all(|(x, y)| {
         x == y
             || match (x.as_os_str().to_str(), y.as_os_str().to_str()) {
@@ -41,6 +35,42 @@ fn component_overlap(a: &Path, b: &Path) -> bool {
                 _ => false,
             }
     })
+}
+
+#[cfg(target_os = "linux")]
+fn is_potentially_case_insensitive(dir: &Path) -> bool {
+    let Ok(stat) = rustix::fs::statfs(dir) else {
+        return false;
+    };
+    const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: i64 = 0x2011_bab0;
+    const NTFS_SB_MAGIC: i64 = 0x5346_544e;
+    const NTFS3_SUPER_MAGIC: i64 = 0x7366_746e;
+    const SMB_SUPER_MAGIC: i64 = 0x517b;
+    const CIFS_SUPER_MAGIC: i64 = 0xff53_4d42;
+    const SMB2_SUPER_MAGIC: i64 = 0xfe53_4d42;
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    matches!(
+        stat.f_type,
+        MSDOS_SUPER_MAGIC
+            | EXFAT_SUPER_MAGIC
+            | NTFS_SB_MAGIC
+            | NTFS3_SUPER_MAGIC
+            | SMB_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | FUSE_SUPER_MAGIC
+    )
+}
+
+fn component_overlap(a: &Path, b: &Path) -> bool {
+    if a.starts_with(b) || b.starts_with(a) {
+        return true;
+    }
+    if !cfg!(any(windows, target_os = "macos")) && !(remote::is_path(a) && remote::is_path(b)) {
+        return false;
+    }
+    component_overlap_icase(a, b)
 }
 
 #[derive(Clone)]
@@ -81,19 +111,40 @@ impl Anchor {
     // ancestor and its lock.
     pub(super) fn alias_overlap(&self, root: &Path, other: &Self, peer: &Path) -> bool {
         if self.identity.is_some() && other.identity.is_some() {
+            #[cfg(target_os = "linux")]
+            let icase = is_potentially_case_insensitive(&self.existing)
+                || is_potentially_case_insensitive(&other.existing);
+            #[cfg(not(target_os = "linux"))]
+            let icase = false;
+            let suffix_overlap = |left: &Path, right: &Path| {
+                if icase {
+                    component_overlap_icase(left, right)
+                } else {
+                    component_overlap(left, right)
+                }
+            };
+            if icase && self.existing == other.existing {
+                return match (
+                    root.strip_prefix(self.path()),
+                    peer.strip_prefix(other.path()),
+                ) {
+                    (Ok(left), Ok(right)) => component_overlap_icase(left, right),
+                    _ => true,
+                };
+            }
             if self.existing != other.existing && self.same_directory(other) {
                 return match (
                     root.strip_prefix(self.path()),
                     peer.strip_prefix(other.path()),
                 ) {
-                    (Ok(left), Ok(right)) => component_overlap(left, right),
+                    (Ok(left), Ok(right)) => suffix_overlap(left, right),
                     _ => true,
                 };
             }
             for anc in other.existing.ancestors().skip(1) {
                 if anc != self.existing && self.same_path(anc) {
                     return match (root.strip_prefix(self.path()), peer.strip_prefix(anc)) {
-                        (Ok(left), Ok(right)) => component_overlap(left, right),
+                        (Ok(left), Ok(right)) => suffix_overlap(left, right),
                         _ => true,
                     };
                 }
@@ -101,7 +152,7 @@ impl Anchor {
             for anc in self.existing.ancestors().skip(1) {
                 if anc != other.existing && other.same_path(anc) {
                     return match (root.strip_prefix(anc), peer.strip_prefix(other.path())) {
-                        (Ok(left), Ok(right)) => component_overlap(left, right),
+                        (Ok(left), Ok(right)) => suffix_overlap(left, right),
                         _ => true,
                     };
                 }
@@ -109,7 +160,7 @@ impl Anchor {
         }
         matches!((&self.drive, &other.drive), (Some(a),Some(b)) if a.overlaps(b))
     }
-    fn same_path(&self, path: &Path) -> bool {
+    pub(super) fn same_path(&self, path: &Path) -> bool {
         let Some(identity) = &self.identity else {
             return false;
         };
@@ -290,7 +341,19 @@ impl Anchor {
             }
             match fs::create_dir(&here) {
                 Ok(()) => (),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && here != root => (),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && here != root => {
+                    // On Linux case-insensitive mounts (FAT32/exFAT/NTFS/SMB),
+                    // canonicalize() preserves the queried case; verify the real
+                    // directory entry has the exact spelling rather than aliasing
+                    // another pair's newly created root.
+                    #[cfg(target_os = "linux")]
+                    if let (Some(parent), Some(expected)) = (here.parent(), here.file_name()) {
+                        let exact = fs::read_dir(parent)?
+                            .filter_map(std::result::Result::ok)
+                            .any(|entry| entry.file_name() == expected);
+                        ensure!(exact, "目标目录与已有目录大小写冲突：{}", here.display());
+                    }
+                }
                 Err(e) => {
                     return Err(e).with_context(|| format!("无法创建目录 {}", here.display()));
                 }

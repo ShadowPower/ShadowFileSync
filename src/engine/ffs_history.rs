@@ -477,6 +477,7 @@ impl<'a> Table<'a> {
             drive_revision: None,
             foreign_link: false,
             compared_content: false,
+            archived_utc: None,
         })
     }
 
@@ -561,6 +562,7 @@ impl<'a> Table<'a> {
                 drive_revision: None,
                 foreign_link: false,
                 compared_content: false,
+                archived_utc: None,
             });
             ensure!(
                 out.insert(parent.clone(), dirs).is_none(),

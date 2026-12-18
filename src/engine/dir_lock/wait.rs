@@ -192,10 +192,18 @@ fn reclaim(
         if apply::check_parents(root, rel, false)? && apply::metadata(&root.join(rel))?.is_some() {
             let mut opts = File::options();
             opts.read(true).write(true);
-            let file = crate::safety::open_nofollow(&root.join(rel), &mut opts)?;
-            match crate::lock::Exclusive::acquire(file) {
-                Ok(lock) => Some(lock),
-                Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            match crate::safety::open_nofollow(&root.join(rel), &mut opts) {
+                Ok(file) => match crate::lock::Exclusive::acquire(file) {
+                    Ok(lock) => Some(lock),
+                    Err(fs::TryLockError::WouldBlock) => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if early {
+                        return Ok(());
+                    }
+                    None
+                }
                 Err(e) => return Err(e.into()),
             }
         } else if early {

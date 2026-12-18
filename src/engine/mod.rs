@@ -229,6 +229,10 @@ pub struct Stamp {
     // strength even when this entry is excluded from a later run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     compared_content: bool,
+    // Exact UTC archive timestamp (seconds since Unix epoch) for remote version
+    // retention, avoiding timezone-naive local wall-clock ordering bugs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archived_utc: Option<i64>,
 }
 impl Stamp {
     pub fn document_label(&self) -> Option<&'static str> {
@@ -257,6 +261,7 @@ impl Stamp {
             drive_revision: None,
             foreign_link: false,
             compared_content: false,
+            archived_utc: None,
         })
     }
     fn matches_history(&self, old: &Self) -> bool {
@@ -476,8 +481,12 @@ impl Row {
         };
         let tolerance = Duration::from_secs(job.tolerance.into());
         let local = &job.pairs[self.pair].local;
-        let (shift, extra) = if let Some(shift) = local.shift_minutes {
-            (shift, &local.additional_shifts)
+        let (shift, extra) = if local.shift_minutes.is_some() || !local.additional_shifts.is_empty()
+        {
+            (
+                local.shift_minutes.unwrap_or(job.shift_minutes),
+                &local.additional_shifts,
+            )
         } else {
             (job.shift_minutes, &job.additional_shifts)
         };
@@ -667,6 +676,7 @@ pub struct Plan {
     pub job: Job,
     pub rows: Vec<Row>,
     pub excluded: Vec<Excluded>,
+    pub(crate) skipped_dirs: Vec<(usize, PathBuf)>,
     pub(crate) pairs: Vec<PairState>,
     pub(crate) at: crate::paths::Instant,
     data: PathBuf,
@@ -832,6 +842,7 @@ struct Scanner<'a> {
     index: names::Index<'a>,
     data: &'a Path,
     excluded: &'a std::sync::Mutex<Vec<Excluded>>,
+    skipped_dirs: std::sync::Mutex<Vec<PathBuf>>,
     subset: Option<&'a selection::Subset>,
 }
 #[derive(Default)]
@@ -1356,6 +1367,13 @@ impl Scanner<'_> {
                             .as_ref()
                             .is_some_and(|path| !self.rules.allows_dir(path)))
                 {
+                    if self.state.tracked {
+                        let mut skipped = self.skipped_dirs.lock_ok();
+                        skipped.push(sub);
+                        if let Some(alt) = right {
+                            skipped.push(alt);
+                        }
+                    }
                     continue;
                 }
             }
@@ -1645,6 +1663,12 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
             );
             source.pending = snapshot.shared_pending;
             if let Some(history) = shared {
+                ensure!(
+                    revision.is_none() || snapshot.shared.is_some(),
+                    crate::i18n::tr(
+                        "本机已存在独立同步历史，且目录中存在未关联的 FreeFileSync 数据库。请先核对两侧内容并清理旧数据库或本机历史后再启用便携历史"
+                    )
+                );
                 snapshot.synced = history;
                 snapshot.deferred.clear();
             }
@@ -1677,6 +1701,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
     parallel::configure(&job, &mut pairs, &mut devices, at);
     let mut rows = Vec::new();
     let mut excluded = Vec::new();
+    let mut skipped_dirs = Vec::new();
     let global = Rules::global(&job, at)?;
     let mut workers = Workers::new(job.background_priority);
     let mut external_targets = follow::Targets::new();
@@ -1707,6 +1732,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                         data: &data,
                         latest: SystemTime::from(at) + Duration::from_secs(365 * 86400),
                         excluded: &excluded,
+                        skipped_dirs: Default::default(),
                         subset: None,
                     };
                     let mut found = scanner.walk()?;
@@ -1728,13 +1754,15 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                     }
 
                     let targets = scanner.cache.targets.into_inner().unwrap();
-                    Ok((found, excluded.into_inner().unwrap(), targets))
+                    let dirs = scanner.skipped_dirs.into_inner().unwrap();
+                    Ok((pair, found, excluded.into_inner().unwrap(), dirs, targets))
                 })
                 .collect::<Result<Vec<_>>>()
         },
     )?;
     for results in scans {
-        for (mut found, mut omitted, mut targets) in results {
+        for (pair, mut found, mut omitted, dirs, mut targets) in results {
+            skipped_dirs.extend(dirs.into_iter().map(|d| (pair, d)));
             rows.append(&mut found);
             excluded.append(&mut omitted);
             external_targets.append(&mut targets);
@@ -1764,8 +1792,10 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
         rows,
         pairs,
         excluded,
+        skipped_dirs,
         data,
     };
+    reconcile_parent_deletes(&mut plan.rows);
     if plan.scan_errors() != 0 {
         plan.register_errors(progress);
         for row in &mut plan.rows {
@@ -1784,4 +1814,55 @@ mod tests;
 
 pub fn validate_filters(filters: &crate::model::Filters) -> Result<()> {
     Rules::new(filters, SystemTime::now()).map(|_| ())
+}
+
+// A directory scheduled for deletion on one side cannot coexist with active
+// descendant creations on the opposite side (e.g., Right deleted `sub/` while
+// Left created `sub/new.txt` in Two-Way sync). Flip the parent directory from
+// deletion to creation on the target side so Phase 1 creates it cleanly and
+// Phase 3 never crashes validating the already-created directory.
+fn reconcile_parent_deletes(rows: &mut [Row]) {
+    let mut created_ancestors = std::collections::HashSet::new();
+    for row in rows.iter() {
+        if !row.active() || row.action.deletes() {
+            continue;
+        }
+        let Some(t) = row.action.target() else {
+            continue;
+        };
+        let dest = if row.diff == Diff::Moved {
+            row.path(1 - t)
+        } else {
+            row.path(t)
+        };
+        for anc in dest.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            created_ancestors.insert((row.pair, t, names::key(anc)));
+        }
+    }
+    if created_ancestors.is_empty() {
+        return;
+    }
+    for row in rows.iter_mut() {
+        if !row.is_dir() || !row.action.deletes() {
+            continue;
+        }
+        let Some(del_side) = row.action.target() else {
+            continue;
+        };
+        let keep_side = 1 - del_side;
+        if row.sides[keep_side].is_none()
+            && created_ancestors.contains(&(row.pair, keep_side, names::key(row.path(del_side))))
+        {
+            let replacement = if keep_side == 1 {
+                Action::ToRight
+            } else {
+                Action::ToLeft
+            };
+            row.suggested = replacement;
+            row.choose(replacement);
+        }
+    }
 }

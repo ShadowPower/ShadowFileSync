@@ -48,6 +48,15 @@ fn ensure_dir<'a>(
         dir = if let Some(&id) = folders[dir].dirs.get(name) {
             id
         } else {
+            let key = names::canonical(name);
+            ensure!(
+                !folders[dir]
+                    .dirs
+                    .keys()
+                    .any(|existing| names::canonical(existing) == key),
+                "同步历史中存在大小写冲突的重复目录：{}",
+                rel.display()
+            );
             let id = folders.len();
             folders[dir].dirs.insert(name, id);
             folders.push(Folder::default());

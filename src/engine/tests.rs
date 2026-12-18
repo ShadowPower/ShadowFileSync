@@ -6737,6 +6737,7 @@ fn reconnected_share_ids_require_unique_content_and_retired_identities() {
             data: &s.data,
             latest: SystemTime::now(),
             excluded: &Default::default(),
+            skipped_dirs: Default::default(),
             subset: None,
         };
         moves::identify(&mut plan.rows, &scanner, false).unwrap();
@@ -6862,4 +6863,259 @@ fn ignored_descendants_block_ancestor_rename_and_delete_but_allow_siblings() {
     assert_eq!(read(s.r.join("work/nested/keep")), "safe");
     assert_eq!(read(s.r.join("spare/keep")), "safe");
     assert!(!s.r.join("spare/delete").exists());
+}
+
+#[test]
+fn npmignore_multi_segment_negation_protects_excluded_dirs_in_mirror_sync() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.filters.ignores[3] = true; // .npmignore
+    put(
+        s.l.join(".npmignore"),
+        "secrets/\ndist/\n!dist/README.md\n!**/public.md\n",
+        1,
+    );
+    put(s.l.join("dist/README.md"), "readme", 1);
+    put(s.l.join("secrets/private.key"), "secret", 1);
+    put(s.l.join("secrets/public.md"), "pub", 1);
+    put(s.r.join("dist/local-artifact.bin"), "keep-me", 1);
+    put(s.r.join("secrets/right-only.key"), "keep-me-too", 1);
+    s.sync();
+    assert_eq!(read(s.r.join("dist/README.md")), "readme");
+    assert_eq!(read(s.r.join("secrets/public.md")), "pub");
+    assert_eq!(read(s.r.join("dist/local-artifact.bin")), "keep-me");
+    assert_eq!(read(s.r.join("secrets/right-only.key")), "keep-me-too");
+    assert!(!s.r.join("secrets/private.key").exists());
+}
+
+#[test]
+fn enabling_portable_history_rejects_clobbering_diverged_local_history() {
+    let mut s = Sandbox::new();
+    s.job.portable_history = true;
+    put(s.l.join("old.txt"), "v1", 1);
+    s.sync();
+
+    // Turn off portable_history and advance local history independently.
+    s.job.portable_history = false;
+    fs::remove_file(s.l.join("old.txt")).unwrap();
+    put(s.l.join("new.txt"), "v2", 2);
+    s.sync();
+    assert!(!s.r.join("old.txt").exists());
+    assert!(s.r.join("new.txt").exists());
+
+    // Re-enabling portable_history while stale .sync.ffs_db remains must fail
+    // instead of silently clobbering the newer local history.
+    s.job.portable_history = true;
+    put(s.r.join("old.txt"), "v1", 1);
+    assert!(compare(s.job, &s.data, &Progress::default()).is_err());
+}
+
+#[test]
+fn unrenamed_directory_casing_does_not_corrupt_portable_ffs_db() {
+    let mut s = Sandbox::new();
+    s.job.portable_history = true;
+    s.job.filters.groups[0] = true; // excludes .DS_Store
+    put(s.l.join("work/doc.txt"), "v1", 1);
+    put(s.l.join("work/.DS_Store"), "meta", 1);
+    put(s.r.join("work/.DS_Store"), "meta", 1);
+    s.sync();
+
+    // Rename directory on Left while .DS_Store keeps directory rename suppressed.
+    fs::rename(s.l.join("work"), s.l.join("WORK")).unwrap();
+    put(s.l.join("WORK/doc.txt"), "v2", 2);
+    s.sync();
+
+    // Reloading .sync.ffs_db on another device must not fail with duplicate
+    // canonical directories or reverse the rename.
+    fs::remove_file(s.l.join("WORK/.DS_Store")).unwrap();
+    fs::remove_file(s.r.join("work/.DS_Store")).unwrap();
+    let other = s._temp.path().join("other-machine");
+    let plan = compare(s.job, &other, &Progress::default()).unwrap();
+    let dir_row = plan
+        .rows
+        .iter()
+        .find(|r| r.is_dir() && r.rel == Path::new("WORK"))
+        .expect("expected WORK rename row");
+    assert_eq!(dir_row.action, Action::ToRight);
+}
+
+#[test]
+fn two_way_parent_delete_with_child_create_reconciles_without_crashing() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::TwoWay;
+    fs::create_dir(s.l.join("sub")).unwrap();
+    s.sync();
+    assert!(s.r.join("sub").is_dir());
+
+    // Right deletes empty `sub/`, while Left adds `sub/new.txt`.
+    fs::remove_dir(s.r.join("sub")).unwrap();
+    put(s.l.join("sub/new.txt"), "important", 2);
+
+    let plan = s.plan();
+    let sub_row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("sub"))
+        .expect("sub row");
+    assert_eq!(sub_row.action, Action::ToRight);
+    plan.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.r.join("sub/new.txt")), "important");
+    assert_eq!(read(s.l.join("sub/new.txt")), "important");
+}
+
+#[test]
+fn allows_dir_filtered_directories_keep_two_way_history_baseline() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::TwoWay;
+    fs::create_dir(s.l.join("notes")).unwrap();
+    put(s.l.join("work/a.txt"), "v1", 1);
+    s.sync();
+    assert!(s.r.join("notes").is_dir());
+
+    // Sync with an include filter that causes allows_dir("notes") == false.
+    s.job.filters.include = "*.txt".into();
+    put(s.l.join("work/a.txt"), "v2", 2);
+    s.sync();
+
+    // Remove the filter and delete `notes/` on Left: it must be deleted on Right,
+    // NOT resurrected onto Left.
+    s.job.filters.include.clear();
+    fs::remove_dir(s.l.join("notes")).unwrap();
+    let plan = s.plan();
+    let notes = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("notes"))
+        .expect("notes row");
+    assert_eq!(notes.action, Action::DeleteRight);
+    plan.apply(&Progress::default()).unwrap();
+    assert!(!s.l.join("notes").exists());
+    assert!(!s.r.join("notes").exists());
+}
+
+#[test]
+fn local_replace_version_rollback_preserves_previous_backup() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.protection.deletion = crate::model::Deletion::Versions;
+    s.job.protection.style = crate::model::Style::Replace;
+    put(s.l.join("doc.txt"), "v2", 2);
+    put(s.r.join("doc.txt"), "v1", 1);
+    s.sync();
+    // Now live right/doc.txt = v2, archived latest/doc.txt = v1.
+    let v_before = versions::list(&s.job, 0, &s.data).unwrap();
+    assert_eq!(v_before.len(), 1);
+    let p = Progress::default();
+    assert_eq!(
+        fs::read(v_before[0].restore(&s.data, &p).unwrap()).unwrap(),
+        b"v1"
+    );
+
+    // Prepare Run 2: v3 replacing v2, then inject publication failure.
+    put(s.l.join("doc.txt"), "v3", 3);
+    let plan = s.plan();
+    let row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("doc.txt"))
+        .unwrap();
+    let writers = dir_lock::Writers::default();
+    let mut parents = remote::CreatedParents::default();
+    let archives = versions::Archives::prepare(
+        &plan,
+        &[row],
+        &std::collections::HashSet::new(),
+        &mut parents,
+        &p,
+    )
+    .unwrap();
+    let dst = s.r.join("doc.txt");
+    let err = plan
+        .publish(row, &archives, &p, &dst, |_| bail!("injected write error"))
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("injected write error"));
+    // Both live v2 AND previous archived backup v1 must be intact!
+    assert_eq!(read(dst), "v2");
+    archives
+        .finish(
+            false,
+            &p,
+            &plan,
+            &mut Workers::new(false),
+            &writers,
+            Default::default(),
+        )
+        .unwrap();
+    let v_after = versions::list(&s.job, 0, &s.data).unwrap();
+    assert_eq!(v_after.len(), 1);
+    assert_eq!(
+        fs::read(v_after[0].restore(&s.data, &p).unwrap()).unwrap(),
+        b"v1"
+    );
+}
+
+#[test]
+fn legacy_ffs_v18_update_with_pair_compare_override_preserves_newer_right() {
+    let tmp = tempfile::tempdir().unwrap();
+    let l = tmp.path().join("left");
+    let r = tmp.path().join("right");
+    fs::create_dir_all(&l).unwrap();
+    fs::create_dir_all(&r).unwrap();
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<FreeFileSync XmlType="GUI" XmlFormat="18">
+    <Compare>
+        <Variant>Content</Variant>
+        <Symlinks>Exclude</Symlinks>
+        <IgnoreTimeShift/>
+    </Compare>
+    <Synchronize>
+        <Variant>Update</Variant>
+        <DetectMovedFiles>false</DetectMovedFiles>
+        <DeletionPolicy>RecycleBin</DeletionPolicy>
+    </Synchronize>
+    <FolderPairs>
+        <Pair>
+            <Left>{}</Left>
+            <Right>{}</Right>
+            <Compare>
+                <Variant>TimeAndSize</Variant>
+                <Symlinks>Exclude</Symlinks>
+                <IgnoreTimeShift/>
+            </Compare>
+        </Pair>
+    </FolderPairs>
+</FreeFileSync>"#,
+        l.display(),
+        r.display()
+    );
+    let ffs = tmp.path().join("legacy.ffs_gui");
+    fs::write(&ffs, xml).unwrap();
+    let job = Job::load(&ffs).unwrap();
+    put(l.join("a.txt"), "older", 1);
+    put(r.join("a.txt"), "newer-content", 10);
+    let plan = compare(job, &tmp.path().join("data"), &Progress::default()).unwrap();
+    let row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("a.txt"))
+        .unwrap();
+    assert_eq!(row.diff, Diff::NewRight);
+    assert_eq!(row.action, Action::Skip);
+}
+
+#[test]
+fn pair_additional_shifts_apply_without_changing_shift_minutes() {
+    let mut s = Sandbox::new();
+    s.job.pairs[0].local.compare = Some(Compare::Time);
+    s.job.pairs[0].local.additional_shifts = vec![60];
+    put(s.l.join("photo.jpg"), "same", 100);
+    put(s.r.join("photo.jpg"), "same", 100 + 3600);
+    let plan = s.plan();
+    let row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("photo.jpg"))
+        .unwrap();
+    assert_eq!(row.diff, Diff::Equal);
 }

@@ -229,8 +229,14 @@ impl Scanner<'_> {
                     || self
                         .pairs
                         .iter()
-                        .flat_map(|s| &s.roots)
-                        .all(|r| !target.starts_with(r) && !r.starts_with(&target)),
+                        .flat_map(|s| s.anchors.iter().zip(&s.roots))
+                        .all(|(anchor, r)| {
+                            !roots::overlap(&target, r)
+                                && !target.ancestors().any(|anc| anchor.same_path(anc))
+                                && !r.ancestors().any(|anc| {
+                                    same_file::is_same_file(anc, &target).unwrap_or(false)
+                                })
+                        }),
                 "链接目标与其他同步目录重叠：{} → {}",
                 path.display(),
                 target.display()
@@ -430,6 +436,7 @@ impl Plan {
             return Ok(());
         }
         let mut writes = HashMap::new();
+        let mut write_ids: HashMap<ObjectKey, (usize, usize, &Path)> = HashMap::new();
         let mut removed_links = std::collections::HashSet::new();
         let mut verified = std::collections::HashSet::new();
         for &row in actions {
@@ -449,22 +456,30 @@ impl Plan {
             }
             let path = row.physical(state, t, entry);
             let owner = (row.pair, t, row.path(t));
-            let mut reserve = |path: PathBuf| -> Result<()> {
+            let mut reserve = |path: PathBuf, follow_leaf: bool| -> Result<()> {
                 let key = write_key(&path);
                 ensure!(
                     writes.insert(key, owner).is_none_or(|prev| prev == owner),
                     "多个操作写入同一路径，请核对符号链接：{}",
                     path.display()
                 );
+                if let Some(id) = object_key(&path, follow_leaf) {
+                    ensure!(
+                        write_ids.insert(id, owner).is_none_or(|prev| prev == owner),
+                        "多个操作写入同一物理对象，请核对符号链接或挂载别名：{}",
+                        path.display()
+                    );
+                }
                 Ok(())
             };
-            reserve(path)?;
+            reserve(path, !entry)?;
             if row.diff == Diff::Moved {
-                reserve(state.roots[t].join(row.path(1 - t)))?;
+                reserve(state.roots[t].join(row.path(1 - t)), true)?;
             } else if row.changes_name() {
                 reserve(
                     row.physical(state, t, true)
                         .with_file_name(row.path(1 - t).file_name().unwrap()),
+                    false,
                 )?;
             }
         }
@@ -483,6 +498,15 @@ impl Plan {
                     "写入会影响另一条路径，请核对链接或排除重复项：{}",
                     path.display()
                 );
+                if !write_ids.is_empty()
+                    && let Some(id) = object_key(&path, true)
+                {
+                    ensure!(
+                        write_ids.get(&id).is_none_or(same),
+                        "写入会影响另一条路径，请核对链接或挂载别名：{}",
+                        path.display()
+                    );
+                }
                 if let Some(hop) = row.route.hop(side) {
                     if row.active() || row.action == Action::Conflict {
                         ensure!(
@@ -500,6 +524,15 @@ impl Plan {
                             "链接目标的上级目录也将改变，请分开同步：{}",
                             ancestor.display()
                         );
+                        if !write_ids.is_empty()
+                            && let Some(id) = object_key(ancestor, true)
+                        {
+                            ensure!(
+                                !write_ids.contains_key(&id),
+                                "链接目标的上级目录也将改变，请分开同步：{}",
+                                ancestor.display()
+                            );
+                        }
                     }
                 }
             }
@@ -521,6 +554,50 @@ impl Plan {
                 )
             })
             .collect()
+    }
+}
+
+#[cfg(unix)]
+type ObjectKey = (u64, u64);
+
+#[cfg(windows)]
+type ObjectKey = (u64, [u8; 16]);
+
+#[cfg(not(any(unix, windows)))]
+type ObjectKey = ();
+
+fn object_key(path: &Path, follow_leaf: bool) -> Option<ObjectKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = if follow_leaf {
+            fs::metadata(path).ok()?
+        } else {
+            fs::symlink_metadata(path).ok()?
+        };
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        };
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if !follow_leaf {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        let file = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(flags)
+            .open(path)
+            .ok()?;
+        file_id::wide(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, follow_leaf);
+        None
     }
 }
 

@@ -145,6 +145,9 @@ pub(super) struct Store {
     policy: Policy,
     added: Mutex<Vec<Saved>>,
     retired: Mutex<Vec<(PathBuf, PathBuf)>>,
+    // Previous Style::Replace backup parked to a temp name until the new live
+    // file is published (or restored if live publication fails and rolls back).
+    displaced: Mutex<HashMap<PathBuf, (PathBuf, PathBuf, Stamp)>>,
     latest: HashMap<PathBuf, Stamp>,
     latest_by_key: HashMap<String, Vec<PathBuf>>,
     portable: bool,
@@ -516,6 +519,7 @@ impl Store {
             policy,
             added: Mutex::default(),
             retired: Mutex::default(),
+            displaced: Mutex::default(),
             latest,
             latest_by_key,
             portable: plan.job.portable_history
@@ -604,8 +608,31 @@ impl Store {
             None
         };
         p.check()?;
-        let removal = match links::publish_entry(&src, &dst, old, p) {
-            Ok(()) => Removal::Moved(dst),
+        let parked = if let Some(old_stamp) = old {
+            let mut bytes = [0u8; 8];
+            getrandom::fill(&mut bytes).context("无法生成临时备份名")?;
+            let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let old_dst = if let Some(old_rel) = &replaced_rel {
+                self.loc
+                    .base
+                    .join(self.loc.prefix.join("latest").join(old_rel))
+            } else {
+                dst.clone()
+            };
+            let temp = dst.with_file_name(format!(".shadow-old-{hex}.sfs_tmp"));
+            moves::rename(&dst, &temp)
+                .with_context(|| format!("无法暂存旧历史版本：{}", dst.display()))?;
+            Some((temp, old_dst, old_stamp.clone()))
+        } else {
+            None
+        };
+        let restore_parked = |parked: &Option<(PathBuf, PathBuf, Stamp)>| {
+            if let Some((temp, old_dst, _)) = parked {
+                let _ = moves::rename(temp, old_dst);
+            }
+        };
+        let archive_result: Result<Removal> = (|| match links::publish_entry(&src, &dst, None, p) {
+            Ok(()) => Ok(Removal::Moved(dst.clone())),
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::CrossesDevices) =>
@@ -622,11 +649,8 @@ impl Store {
                         false,
                         self.policy.buffer,
                     )?;
-                    if old.is_some() {
-                        validate(&self.loc.base, &backup, old, p, false, self.policy.buffer)?;
-                    }
                     tmp.check(link)?;
-                    tmp.publish(&dst, old, p)?;
+                    tmp.publish(&dst, None, p)?;
                 } else {
                     let mut tmp = transfer::stage(&dst)?;
                     let options = transfer::Options {
@@ -645,24 +669,26 @@ impl Store {
                     )?;
                     let tmp = apply::Staged::capture_copy(tmp, stamp.modified)?;
                     saved.file.modified = tmp.time;
-
-                    if old.is_some()
-                        && leaf_metadata(&dst, old.is_some_and(|f| f.link.is_some()))?.is_some()
-                    {
-                        validate(&self.loc.base, &backup, old, p, true, self.policy.buffer)?;
-                        tmp.publish(&dst, true)?;
-                    } else {
-                        tmp.publish(&dst, false)?;
-                    }
+                    tmp.publish(&dst, false)?;
                 }
                 // Keep the live entry intact until an atomic replacement
                 // succeeds. A cross-device rename cannot restore it on error.
-                Removal::Copied
+                Ok(Removal::Copied)
             }
+            Err(e) => Err(e).with_context(|| format!("无法保留历史版本：{}", dst.display())),
+        })();
+        let removal = match archive_result {
+            Ok(r) => r,
             Err(e) => {
-                return Err(e).with_context(|| format!("无法保留历史版本：{}", dst.display()));
+                restore_parked(&parked);
+                return Err(e);
             }
         };
+        if let Some((temp, old_dst, old_stamp)) = parked {
+            self.displaced
+                .lock_ok()
+                .insert(rel.to_owned(), (temp, old_dst, old_stamp));
+        }
         if let Some(old_rel) = replaced_rel {
             self.retired.lock_ok().push((rel.to_owned(), old_rel));
         }
@@ -672,6 +698,13 @@ impl Store {
 
     fn finish(self, success: bool, cleanup: &Retention, writers: &dir_lock::Writers) -> Result<()> {
         let p = cleanup.p;
+        // Only discard displaced backups on a clean commit; any still-parked
+        // backup on failure was never committed to live and must be preserved.
+        if success {
+            for (_, (temp, _, old_stamp)) in self.displaced.into_inner().unwrap() {
+                let _ = old_stamp.unlink(&temp);
+            }
+        }
         let new = self.added.into_inner().unwrap();
         let trim = success && cleanup.plan.trim_versions(cleanup.pair);
         let pending = shared::Pending::new(&self.loc.index);
@@ -908,7 +941,26 @@ impl Archives {
             &self.guards[bridge.root()],
             p,
         )?;
-        plan.validate(row, p, true)
+        if let Err(err) = plan.validate(row, p, true) {
+            let _ = bridge.rollback_entry(row.path(t), &self.guards[bridge.root()], p);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn commit_backup(&self, _plan: &Plan, row: &Row, p: &Progress) {
+        let t = row.action.target().unwrap();
+        if let Some(bridge) = self.bridges.get(&(row.pair, t)) {
+            bridge.commit_displaced(row.path(t), &self.guards[bridge.root()], p);
+        }
+    }
+
+    pub fn rollback_backup(&self, _plan: &Plan, row: &Row, p: &Progress) -> Result<()> {
+        let t = row.action.target().unwrap();
+        if let Some(bridge) = self.bridges.get(&(row.pair, t)) {
+            bridge.rollback_entry(row.path(t), &self.guards[bridge.root()], p)?;
+        }
+        Ok(())
     }
     pub fn finish(
         self,
@@ -1064,21 +1116,31 @@ impl Archives {
                 let removal =
                     store.archive(row.path(side), source, row.link_ancestor(side), stamp, p)?;
                 if matches!(removal, Removal::Copied) {
-                    if let Some(guard) = self.guards.get(store.base()) {
-                        guard.verify()?;
+                    let check = (|| -> Result<()> {
+                        if let Some(guard) = self.guards.get(store.base()) {
+                            guard.verify()?;
+                        }
+                        plan.pairs[row.pair].anchors[side].verify_local()?;
+                        validate(
+                            source.0,
+                            source.1,
+                            Some(stamp),
+                            p,
+                            true,
+                            store.policy.buffer,
+                        )?;
+                        if entry {
+                            stamp.unlink(&path)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = check {
+                        let _ = self.rollback_copied(plan, row);
+                        return Err(err);
                     }
-                    plan.pairs[row.pair].anchors[side].verify_local()?;
-                    validate(
-                        source.0,
-                        source.1,
-                        Some(stamp),
-                        p,
-                        true,
-                        store.policy.buffer,
-                    )?;
-                    if entry {
-                        stamp.unlink(&path)?;
-                    }
+                }
+                if entry {
+                    store.discard_displaced(row.path(side));
                 }
                 return Ok(removal);
             }
@@ -1131,6 +1193,87 @@ impl Archives {
             .retired
             .lock_ok()
             .retain(|(new_rel, _)| new_rel != rel);
+        store.restore_displaced(rel)?;
+        Ok(())
+    }
+
+    pub fn commit_displaced(&self, plan: &Plan, row: &Row) {
+        let side = row.action.target().unwrap();
+        if let Some(store) = self.stores.get(&(row.pair, side)) {
+            store.discard_displaced(row.path(side));
+        }
+        let _ = plan;
+    }
+
+    pub fn rollback_copied(&self, plan: &Plan, row: &Row) -> Result<()> {
+        let side = row.action.target().unwrap();
+        let Some(store) = self.stores.get(&(row.pair, side)) else {
+            return Ok(());
+        };
+        let rel = row.path(side);
+        let has_displaced = store.displaced.lock_ok().contains_key(rel);
+        // For timestamped styles (Folder/File), keep a cross-device copy if live
+        // publication fails (preserves existing behavior). For Style::Replace,
+        // always roll back the uncommitted latest/<rel> copy so retries and prior
+        // backups stay consistent.
+        if !has_displaced && store.rule.style != Style::Replace {
+            return Ok(());
+        }
+        if let Some(guard) = self.guards.get(store.base()) {
+            guard.verify()?;
+        }
+        let target_saved = {
+            let added = store.added.lock_ok();
+            added.iter().rev().find(|item| item.rel == rel).cloned()
+        };
+        if let Some(saved) = &target_saved {
+            let backup = store.loc.rel(saved)?;
+            let dst = store.loc.base.join(&backup);
+            let progress = Progress::default();
+            validate(
+                store.base(),
+                &backup,
+                Some(&saved.file),
+                &progress,
+                false,
+                store.policy.buffer,
+            )?;
+            saved
+                .file
+                .unlink(&dst)
+                .with_context(|| format!("无法清理未提交的新版本：{}", dst.display()))?;
+        }
+        // Only mutate `added`/`retired` after unlink succeeded.
+        {
+            let mut added = store.added.lock_ok();
+            if let Some(pos) = added.iter().rposition(|item| item.rel == rel) {
+                added.remove(pos);
+            }
+        }
+        store
+            .retired
+            .lock_ok()
+            .retain(|(new_rel, _)| new_rel != rel);
+        store.restore_displaced(rel)?;
+        let _ = plan;
+        Ok(())
+    }
+}
+
+impl Store {
+    fn discard_displaced(&self, rel: &Path) {
+        if let Some((temp, _, old_stamp)) = self.displaced.lock_ok().remove(rel) {
+            let _ = old_stamp.unlink(&temp);
+        }
+    }
+
+    fn restore_displaced(&self, rel: &Path) -> Result<()> {
+        let entry = self.displaced.lock_ok().get(rel).cloned();
+        if let Some((temp, dst, _)) = entry {
+            moves::rename(&temp, &dst)
+                .with_context(|| format!("无法恢复旧历史版本：{}", dst.display()))?;
+            self.displaced.lock_ok().remove(rel);
+        }
         Ok(())
     }
 }

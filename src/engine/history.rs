@@ -105,6 +105,7 @@ fn eq_ignoring_file_id(a: &Stamp, b: &Stamp) -> bool {
         seconds_only,
         foreign_link,
         compared_content,
+        archived_utc: _,
     } = a;
     *document == b.document
         && *drive_revision == b.drive_revision

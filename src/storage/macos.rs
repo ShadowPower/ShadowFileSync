@@ -219,34 +219,9 @@ fn match_volume(path: &Path, label: &str) -> anyhow::Result<Option<PathBuf>> {
 }
 
 pub(super) fn mounts(label: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
-    let mut entries = Vec::new();
-    for item in std::fs::read_dir("/Volumes")? {
-        entries.push(item?.path());
-    }
-    let mut checked_fast = None;
-    if !label.is_empty() && !label.contains('/') && !matches!(label, "." | "..") {
-        let candidate = Path::new("/Volumes").join(label);
-        let has_candidate = entries.iter().any(|p| p == &candidate);
-        let possible_duplicate = entries.iter().any(|p| {
-            p != &candidate
-                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.len() >= label.len()
-                        && n.is_char_boundary(label.len())
-                        && n[..label.len()].eq_ignore_ascii_case(label)
-                })
-        });
-        if has_candidate && !possible_duplicate {
-            if let Some(found) = match_volume(&candidate, label)? {
-                return Ok(vec![found]);
-            }
-            checked_fast = Some(candidate);
-        }
-    }
     let mut matched = Vec::new();
-    for path in entries {
-        if checked_fast.as_ref().is_some_and(|done| done == &path) {
-            continue;
-        }
+    for item in std::fs::read_dir("/Volumes")? {
+        let path = item?.path();
         if let Some(found) = match_volume(&path, label)? {
             matched.push(found);
         }

@@ -68,6 +68,11 @@ pub(super) fn decode_with_label(path: &Path, stamp: &Stamp) -> Option<(Saved, St
     {
         return None;
     }
+    let time = stamp
+        .archived_utc
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(DateTime::<Local>::from)
+        .unwrap_or(time);
     Some((
         Saved {
             metadata: Default::default(),

@@ -213,23 +213,33 @@ pub(super) fn directory(
     }
     let input = open_directory(source)?;
     let output = open_output_directory(staged.path())?;
-    copy(&input, &output, options)?;
-    #[cfg(windows)]
-    drop(output);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if options.permissions {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = output.metadata()?;
-        if meta.mode() & 0o200 == 0 && meta.uid() == unsafe { libc::geteuid() } {
-            output.set_permissions(fs::Permissions::from_mode(meta.mode() | 0o200))?;
-            _pending
-                .0
-                .lock()
-                .unwrap()
-                .push((output, meta.permissions()));
+    let publish = (|| -> Result<()> {
+        copy(&input, &output, options)?;
+        #[cfg(windows)]
+        drop(output);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut defer_seal = None;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if options.permissions {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = output.metadata()?;
+            if meta.mode() & 0o200 == 0 && meta.uid() == unsafe { libc::geteuid() } {
+                output.set_permissions(fs::Permissions::from_mode(meta.mode() | 0o200))?;
+                defer_seal = Some((output, meta.permissions()));
+            }
         }
+        moves::rename(staged.path(), dst)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(item) = defer_seal {
+            _pending.0.lock().unwrap().push(item);
+        }
+        Ok(())
+    })();
+    #[cfg(windows)]
+    if publish.is_err() {
+        transfer::clear_readonly(staged.path());
     }
-    moves::rename(staged.path(), dst)?;
+    publish?;
     let _ = staged.keep();
     Ok(())
 }
