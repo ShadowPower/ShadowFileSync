@@ -549,6 +549,15 @@ fn parse(xml: &str, name: &str) -> Result<Job> {
             local.changes = (kind == Mode::Changes).then_some(rules);
             local.mode = Some(kind);
             local.custom = custom;
+        } else if version < 20
+            && let Some(kind) = local.compare
+            && (kind == Compare::Time) != (job.compare == Compare::Time)
+        {
+            let mut rules = ChangeRules::default();
+            let (sync_mode, custom) = sync(global, &mut rules, kind, version)?;
+            local.changes = (sync_mode == Mode::Changes).then_some(rules);
+            local.mode = Some(sync_mode);
+            local.custom = custom;
         }
         local.masks = child(n, "Filter").map(masks).transpose()?;
         let mut path = |side| -> Result<String> {
@@ -686,18 +695,20 @@ impl GlobalDefaults {
         }
         if self.allow_difference && job.stop_on_difference {
             job.stop_on_difference = false;
+            let msg = "原全局设置关闭了文件夹差异过大的提示。自动同步不会因此停止。";
             if let Some(migration) = &mut job.migration {
-                migration
-                    .warnings
-                    .push("原全局设置关闭了文件夹差异过大的提示。自动同步不会因此停止。".into());
+                migration.warnings.push(msg.into());
+            } else {
+                eprintln!("警告（{}）：{msg}", job.name);
             }
         }
         if self.skip_conflicts && !job.skip_conflicts {
             job.skip_conflicts = true;
+            let msg = "原全局设置关闭了未解决冲突提示。自动同步会跳过冲突并执行其余操作。";
             if let Some(migration) = &mut job.migration {
-                migration.warnings.push(
-                    "原全局设置关闭了未解决冲突提示。自动同步会跳过冲突并执行其余操作。".into(),
-                );
+                migration.warnings.push(msg.into());
+            } else {
+                eprintln!("警告（{}）：{msg}", job.name);
             }
         }
         if let Some(flag) = self.verify {
@@ -719,6 +730,14 @@ impl GlobalDefaults {
             job.background_priority = value;
         }
         if let Some(flag) = self.lock_directories {
+            if !flag && job.lock_directories {
+                let msg = "原全局设置关闭了同步期间目录写锁（LockDirectoriesDuringSync）。";
+                if let Some(migration) = &mut job.migration {
+                    migration.warnings.push(msg.into());
+                } else {
+                    eprintln!("警告（{}）：{msg}", job.name);
+                }
+            }
             job.lock_directories = flag;
         }
         if let Some(flag) = self.permissions {
@@ -729,8 +748,10 @@ impl GlobalDefaults {
         job.tree_layouts.clone_from(&self.tree_layouts);
         if let Some(m) = &mut job.migration {
             m.warnings.push(format!(
-                "沿用 GlobalSettings.xml 的设置。时间容差 {} 秒，写入后校验{}，复制权限{}，后台优先级{}。执行前请核对全部操作。",
-                job.tolerance, if job.verify { "开启" } else { "关闭" },
+                "沿用 GlobalSettings.xml 的设置。时间容差 {} 秒，写入后校验{}，目录写锁{}，复制权限{}，后台优先级{}。执行前请核对全部操作。",
+                job.tolerance,
+                if job.verify { "开启" } else { "关闭" },
+                if job.lock_directories { "开启" } else { "关闭" },
                 if job.metadata.permissions { "开启" } else { "关闭" },
                 if job.background_priority { "开启" } else { "关闭" }
             ));

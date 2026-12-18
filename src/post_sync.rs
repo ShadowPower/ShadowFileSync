@@ -43,14 +43,15 @@ impl PostSync {
         {
             return sync;
         }
-        let result = self.run(name, sync.is_ok(), wait);
+        let result = self.run(name, sync.is_ok(), wait, p);
         match (sync, result) {
             (sync, Ok(())) => sync,
             (Ok(()), Err(error)) => Err(error).context("文件同步已完成，但同步后命令失败"),
             (Err(sync), Err(error)) => Err(sync).context(format!("同步后命令也失败了，{error:#}")),
         }
     }
-    fn run(&self, name: &str, success: bool, wait: bool) -> Result<()> {
+    fn run(&self, name: &str, success: bool, wait: bool, p: &Progress) -> Result<()> {
+        const MAX_STDERR_BYTES: u64 = 64 * 1024;
         let args = crate::external::post_arguments(&self.command)?;
         let mut command = Command::new(&args[0]);
         crate::safety::scrub_sfs_env(&mut command);
@@ -61,16 +62,39 @@ impl PostSync {
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         if wait {
-            let output = command
+            use std::io::Read;
+            let mut child = command
                 .stderr(Stdio::piped())
-                .output()
+                .spawn()
                 .context("无法启动指定程序")?;
-            if !output.status.success() {
-                let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    anyhow::bail!("程序返回 {}", output.status);
+            let stderr_handle = child.stderr.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = (&mut pipe).take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                    buf
+                })
+            });
+            let status = loop {
+                if let Some(status) = child.try_wait()? {
+                    break status;
                 }
-                anyhow::bail!("程序返回 {}：{detail}", output.status);
+                if p.cancel.load(Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("操作已取消");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+                if detail.is_empty() {
+                    anyhow::bail!("程序返回 {status}");
+                }
+                anyhow::bail!("程序返回 {status}：{detail}");
             }
             return Ok(());
         }

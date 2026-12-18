@@ -100,30 +100,52 @@ impl Snapshot {
 
     fn scan(paths: &Paths, data: &Path, p: &Progress) -> Result<Self> {
         let mut snapshot = Self::new();
-        let mut pending: Vec<_> = paths.roots.iter().cloned().collect();
-        while let Some(dir) = pending.pop() {
+        let mut pending: Vec<(PathBuf, bool)> = paths
+            .roots
+            .iter()
+            .cloned()
+            .map(|root| (root, true))
+            .collect();
+        while let Some((dir, is_root)) = pending.pop() {
             p.check()?;
             if dir.starts_with(data) {
                 continue;
             }
-            let Some(meta) = entry(&dir)? else { continue };
+            let Some(meta) = entry(&dir, is_root)? else {
+                continue;
+            };
             if !meta.is_dir() || special(&meta) {
                 continue;
             }
             let entries = match fs::read_dir(&dir) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if !is_root && e.kind() == std::io::ErrorKind::PermissionDenied => continue,
                 result => result.with_context(|| format!("无法轮询目录 {}", dir.display()))?,
             };
             for e in entries {
                 p.check()?;
-                let path = e?.path();
+                let path = match e {
+                    Ok(item) => item.path(),
+                    Err(e)
+                        if !is_root
+                            && matches!(
+                                e.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                            ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 if path.starts_with(data) || filter::internal(&path) {
                     continue;
                 }
-                let Some(meta) = entry(&path)? else { continue };
+                let Some(meta) = entry(&path, false)? else {
+                    continue;
+                };
                 snapshot.record(&path, &meta)?;
                 if meta.is_dir() && !special(&meta) {
-                    pending.push(path);
+                    pending.push((path, false));
                 }
             }
         }
@@ -132,7 +154,7 @@ impl Snapshot {
             p.check()?;
             if !path.starts_with(data)
                 && !filter::internal(path)
-                && let Some(meta) = entry(path)?
+                && let Some(meta) = entry(path, true)?
             {
                 snapshot.record(path, &meta)?;
             }
@@ -141,10 +163,11 @@ impl Snapshot {
     }
 }
 
-fn entry(path: &Path) -> Result<Option<Metadata>> {
+fn entry(path: &Path, strict: bool) -> Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) => Ok(Some(m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if !strict && e.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
         Err(e) => Err(e).with_context(|| format!("无法轮询 {}", path.display())),
     }
 }
@@ -163,6 +186,13 @@ impl Poll {
             snapshot,
             next: Instant::now(),
         })
+    }
+
+    pub fn reset_snapshot(&mut self, data: &Path, p: &Progress) -> Result<()> {
+        let now = Instant::now();
+        self.snapshot = Snapshot::scan(&self.paths, data, p)?;
+        self.next = Instant::now() + Duration::from_secs(1).max(now.elapsed() * 2);
+        Ok(())
     }
 
     pub fn changed(

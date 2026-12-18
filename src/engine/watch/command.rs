@@ -5,12 +5,19 @@ use super::*;
 
 #[cfg(unix)]
 fn event_variables(script: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Subshell {
+        DollarParen,
+        Backtick,
+    }
     let mut out = String::with_capacity(script.len());
     let mut quote = None;
     let mut paren_depth: usize = 0;
-    let mut stack: Vec<(Option<char>, usize)> = Vec::new();
+    let mut case_depth: usize = 0;
+    let mut stack: Vec<(Subshell, Option<char>, usize, usize, bool)> = Vec::new();
     let mut in_comment = false;
     let mut word_start = true;
+    let mut cmd_start = true;
     let mut chars = script.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         if in_comment {
@@ -18,6 +25,7 @@ fn event_variables(script: &str) -> String {
             if c == '\n' {
                 in_comment = false;
                 word_start = true;
+                cmd_start = true;
             }
             continue;
         }
@@ -28,6 +36,7 @@ fn event_variables(script: &str) -> String {
         }
         if c == '\\' && quote != Some('\'') {
             word_start = false;
+            cmd_start = false;
             out.push(c);
             if let Some((_, next)) = chars.next() {
                 out.push(next);
@@ -38,22 +47,102 @@ fn event_variables(script: &str) -> String {
         if c == '$' && quote != Some('\'') && chars.peek().is_some_and(|&(_, next)| next == '(') {
             chars.next();
             out.push_str("$(");
-            stack.push((quote, paren_depth));
+            stack.push((
+                Subshell::DollarParen,
+                quote,
+                paren_depth,
+                case_depth,
+                cmd_start,
+            ));
             quote = None;
             paren_depth = 0;
+            case_depth = 0;
             word_start = true;
+            cmd_start = true;
             continue;
         }
-        if quote.is_none() && !stack.is_empty() {
+        // Backticks `` `...` `` also open a fresh quoting context inside double quotes.
+        if c == '`' && quote != Some('\'') {
+            out.push(c);
+            if quote.is_none() && stack.last().is_some_and(|s| s.0 == Subshell::Backtick) {
+                let (_, outer_quote, outer_depth, outer_case, outer_cmd) = stack.pop().unwrap();
+                quote = outer_quote;
+                paren_depth = outer_depth;
+                case_depth = outer_case;
+                word_start = false;
+                cmd_start = outer_cmd;
+            } else {
+                stack.push((
+                    Subshell::Backtick,
+                    quote,
+                    paren_depth,
+                    case_depth,
+                    cmd_start,
+                ));
+                quote = None;
+                paren_depth = 0;
+                case_depth = 0;
+                word_start = true;
+                cmd_start = true;
+            }
+            continue;
+        }
+        // Track `case ... esac` ONLY in shell command-keyword position so an
+        // ordinary argument like `grep case foo` never increments `case_depth`.
+        if quote.is_none() && cmd_start && !c.is_whitespace() {
+            let rest = &script[at..];
+            let boundary = |len: usize| {
+                rest.as_bytes().get(len).is_none_or(|b| {
+                    b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b')' | b'(')
+                })
+            };
+            if rest.starts_with("case") && boundary(4) {
+                case_depth += 1;
+                cmd_start = false;
+                word_start = false;
+                out.push_str("case");
+                for _ in 0..3 {
+                    chars.next();
+                }
+                continue;
+            } else if rest.starts_with("esac") && boundary(4) {
+                case_depth = case_depth.saturating_sub(1);
+                cmd_start = false;
+                word_start = false;
+                out.push_str("esac");
+                for _ in 0..3 {
+                    chars.next();
+                }
+                continue;
+            } else if let Some(kw) = ["then", "else", "elif", "do"]
+                .into_iter()
+                .find(|kw| rest.starts_with(kw) && boundary(kw.len()))
+            {
+                // Advance past the whole control-flow prefix keyword so
+                // `cmd_start` remains true for the immediately following command.
+                out.push_str(kw);
+                for _ in 1..kw.len() {
+                    chars.next();
+                }
+                word_start = false;
+                continue;
+            } else if !matches!(c, ';' | '&' | '|' | '(' | '{' | ')') {
+                cmd_start = false;
+            }
+        }
+        if quote.is_none() && stack.last().is_some_and(|s| s.0 == Subshell::DollarParen) {
             if c == '(' {
                 paren_depth += 1;
             } else if c == ')' {
                 if paren_depth > 0 {
                     paren_depth -= 1;
-                } else if let Some((outer_quote, outer_depth)) = stack.pop() {
+                } else if case_depth == 0 {
+                    let (_, outer_quote, outer_depth, outer_case, outer_cmd) = stack.pop().unwrap();
                     quote = outer_quote;
                     paren_depth = outer_depth;
+                    case_depth = outer_case;
                     word_start = false;
+                    cmd_start = outer_cmd;
                     out.push(c);
                     continue;
                 }
@@ -85,7 +174,15 @@ fn event_variables(script: &str) -> String {
                 out.extend(surround.chars().rev());
                 chars.nth(name.len());
                 word_start = false;
+                cmd_start = false;
                 continue;
+            }
+        }
+        if quote.is_none() {
+            if matches!(c, ';' | '&' | '|' | '(' | '{' | '\n') || (c == ')' && case_depth > 0) {
+                cmd_start = true;
+            } else if !c.is_whitespace() && !word_start {
+                cmd_start = false;
             }
         }
         word_start = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '('));
@@ -222,5 +319,24 @@ fn command_substitution_inside_double_quotes_quotes_event_variables() {
             "file * with $HOME spaces.txt",
             "file * with $HOME spaces.txt Create",
         ]
+    );
+    // Backticks and `case ... in a)` inside `$(...)` must keep `%change_path%` quoted.
+    assert_eq!(
+        event_variables(r#"printf '%s\n' "`basename %change_path%`""#),
+        r#"printf '%s\n' "`basename "${change_path}"`""#
+    );
+    assert_eq!(
+        event_variables(r#"echo "$(case x in a) printf '%s' %change_path% ;; esac)""#),
+        r#"echo "$(case x in a) printf '%s' "${change_path}" ;; esac)""#
+    );
+    // Non-keyword argument named `case` inside `$(...)` must NOT swallow the closing `)`.
+    assert_eq!(
+        event_variables(r#"echo "$(grep case foo) %change_path%""#),
+        r#"echo "$(grep case foo) ${change_path}""#
+    );
+    // Compound keyword (`then`) preceding `case` inside `$(...)` must preserve `cmd_start`.
+    assert_eq!(
+        event_variables(r#"echo "$(if true; then case x in a) echo %change_path% ;; esac; fi)""#),
+        r#"echo "$(if true; then case x in a) echo "${change_path}" ;; esac; fi)""#
     );
 }

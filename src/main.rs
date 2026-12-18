@@ -616,18 +616,23 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
         let at = monitor
             .as_mut()
             .map_or_else(chrono::Local::now, |w| w.pass_time());
-        if jobs.len() > 1 && args.watch.is_none() && !args.continue_jobs {
-            for job in jobs.iter().filter(|j| j.log.enabled) {
-                run_log::directory(job, &jobs, &data, at)?;
-            }
-        }
+        let mut wrote_any = false;
         for (i, job) in jobs.iter().enumerate() {
             if jobs.len() > 1 && !args.json && !args.quiet {
                 println!("任务 {}/{}  {}", i + 1, jobs.len(), job.name);
             }
             progress.start_pass();
             ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-            match run.execute(job, &data, progress, at, monitor.as_mut()) {
+            let step = (|| -> Result<bool> {
+                if jobs.len() > 1 && job.log.enabled {
+                    run_log::directory(job, &jobs, &data, at)?;
+                }
+                run.execute(job, &data, progress, at, monitor.as_mut())
+            })();
+            if progress.done.load(Relaxed) > 0 {
+                wrote_any = true;
+            }
+            match step {
                 Ok(w) => warnings |= w,
                 Err(err) if progress.cancel.load(Relaxed) => return Err(err),
                 Err(err) if args.watch.is_some() => {
@@ -651,6 +656,9 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
             }
         }
         if let Some(watch) = &mut monitor {
+            if args.apply && wrote_any {
+                watch.settle(progress)?;
+            }
             if !args.quiet {
                 eprintln!("正在监视文件变化，按 Ctrl+C 退出");
             }

@@ -144,6 +144,14 @@ fn synchronize(
             }
         }
     }
+    if !rule.folder.trim().is_empty() && crate::engine::remote::is_remote(&rule.folder) {
+        let addr =
+            crate::engine::remote::Address::parse(&crate::engine::remote::redact(&rule.folder))?;
+        ensure!(
+            !addr.shortcuts && !addr.documents,
+            "FreeFileSync 版本目录不支持 Drive 快捷方式或在线文档选项，请导出 JSON"
+        );
+    }
     writeln!(
         out,
         ">{}</VersioningFolder>\n</Synchronize>",
@@ -400,12 +408,20 @@ pub fn document(job: &Job, batch: bool) -> Result<String> {
             };
             writeln!(out, "<{tag}{threads}>{}</{tag}>", escape(path))?;
         }
-        if local.compare.is_some() || local.links.is_some() || local.shift_minutes.is_some() {
-            let (shift, extra) = if let Some(shift) = local.shift_minutes {
-                (shift, &local.additional_shifts)
-            } else {
-                (job.shift_minutes, &job.additional_shifts)
-            };
+        if local.compare.is_some()
+            || local.links.is_some()
+            || local.shift_minutes.is_some()
+            || !local.additional_shifts.is_empty()
+        {
+            let (shift, extra) =
+                if local.shift_minutes.is_some() || !local.additional_shifts.is_empty() {
+                    (
+                        local.shift_minutes.unwrap_or(job.shift_minutes),
+                        &local.additional_shifts,
+                    )
+                } else {
+                    (job.shift_minutes, &job.additional_shifts)
+                };
             comparison(&mut out, job.compare_for(i), shift, extra, job.links_for(i))?;
         }
         if local.mode.is_some()

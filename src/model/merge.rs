@@ -176,10 +176,15 @@ impl Job {
                 }
                 let mut pair = pair.clone();
                 let local = &mut pair.local;
-                let (shift, more) = match local.shift_minutes {
-                    Some(shift) => (shift, local.additional_shifts.clone()),
-                    None => (job.shift_minutes, job.additional_shifts.clone()),
-                };
+                let (shift, more) =
+                    if local.shift_minutes.is_some() || !local.additional_shifts.is_empty() {
+                        (
+                            local.shift_minutes.unwrap_or(job.shift_minutes),
+                            local.additional_shifts.clone(),
+                        )
+                    } else {
+                        (job.shift_minutes, job.additional_shifts.clone())
+                    };
                 comparisons.push((job.compare_for(i), job.links_for(i), shift, more));
                 let mode = job.mode_for(i);
                 syncs.push((

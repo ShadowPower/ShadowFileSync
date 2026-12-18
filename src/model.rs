@@ -672,6 +672,7 @@ impl Overrides {
             || self.masks.is_some()
             || !self.extra_masks.is_empty()
             || self.shift_minutes.is_some()
+            || !self.additional_shifts.is_empty()
             || self.custom.is_some()
             || self.protection.is_some()
     }
@@ -1234,4 +1235,12 @@ fn oversized_settings_do_not_replace_readable_configuration() {
     settings.jobs[0].job.name = "a".repeat(crate::safety::MAX_CONFIG_BYTES as usize);
     assert!(settings.save(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn overrides_has_rules_includes_additional_shifts() {
+    let mut ov = Overrides::default();
+    assert!(!ov.has_rules());
+    ov.additional_shifts.push(60);
+    assert!(ov.has_rules());
 }
