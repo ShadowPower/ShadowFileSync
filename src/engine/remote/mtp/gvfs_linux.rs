@@ -151,6 +151,8 @@ fn discover_mounts_in(root: &Path) -> Vec<GvfsMount> {
         if storages.is_empty() {
             continue;
         }
+        storages.sort_by(|a, b| a.name.cmp(&b.name));
+        storage_paths.sort_by(|a, b| a.0.cmp(&b.0));
         mounts.push(GvfsMount {
             info: DeviceInfo {
                 name,
@@ -190,6 +192,7 @@ impl GvfsMtp {
     fn try_connect_in(gvfs_dir: &Path, addr: &Address) -> Option<Self> {
         let want_device = addr.host.trim();
         let want_storage = addr.user.trim();
+        let mut matched: Option<PathBuf> = None;
         for m in discover_mounts_in(gvfs_dir) {
             let name_ok = want_device.is_empty()
                 || m.info.name.eq_ignore_ascii_case(want_device)
@@ -200,20 +203,31 @@ impl GvfsMtp {
                 continue;
             }
             let storage = if want_storage.is_empty() {
+                if m.storage_paths.len() > 1 {
+                    return None;
+                }
                 m.storage_paths.first()
             } else {
-                m.storage_paths
+                let mut found = m
+                    .storage_paths
                     .iter()
-                    .find(|(s, _)| s.eq_ignore_ascii_case(want_storage))
+                    .filter(|(s, _)| s.eq_ignore_ascii_case(want_storage));
+                let first = found.next();
+                if found.next().is_some() {
+                    return None;
+                }
+                first
             };
             if let Some((_, storage_path)) = storage {
                 let _ = &m.dir;
-                return Some(Self {
-                    root: storage_path.clone(),
-                });
+                if matched.is_some() {
+                    // Reject ambiguous device matches instead of picking arbitrarily.
+                    return None;
+                }
+                matched = Some(storage_path.clone());
             }
         }
-        None
+        matched.map(|root| Self { root })
     }
 
     fn resolve(&self, path: &str) -> Result<PathBuf> {

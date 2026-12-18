@@ -769,11 +769,14 @@ impl MacUsb {
 impl UsbBulk for MacUsb {
     fn bulk_write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize> {
         if data.is_empty() {
+            // IOKit WritePipeTO rejects a NULL buffer pointer with kIOReturnBadArgument
+            // even for a 0-length ZLP; pass a valid stack pointer with size 0.
+            let mut zlp = [0u8; 1];
             let kr = unsafe {
                 ((**self.intf).write_pipe_to)(
                     self.intf as *mut c_void,
                     self.pipe_out,
-                    ptr::null_mut(),
+                    zlp.as_mut_ptr() as *mut c_void,
                     0,
                     timeout_ms,
                     timeout_ms,

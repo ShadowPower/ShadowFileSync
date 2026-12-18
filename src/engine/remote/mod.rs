@@ -509,7 +509,25 @@ fn env_multi_account_secret(key: &str, auth: Auth) -> Option<String> {
     None
 }
 
-static KEYRING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+pub(super) static KEYRING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+static KEYRING_QUEUE: LazyLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>> =
+    LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+        let _ = std::thread::Builder::new()
+            .name("sfs-keyring".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            });
+        tx
+    });
+
+/// Run persistent OS keyring mutations in strict FIFO order so a clear
+/// followed immediately by a save can never be reordered by thread scheduling.
+pub(crate) fn enqueue_keyring(task: impl FnOnce() + Send + 'static) {
+    let _ = KEYRING_QUEUE.send(Box::new(task));
+}
 
 fn keyring_entry(key: &str) -> Option<keyring::Entry> {
     if std::env::var_os("SFS_IGNORE_KEYRING").is_some() {
@@ -1288,11 +1306,25 @@ fn parse_mlsx_line(line: &str, allow_nav_dir: bool) -> Result<Option<(String, Op
                 id = remote_fingerprint(v);
             }
         } else if k.eq_ignore_ascii_case("modify") {
-            modified = Some(
-                NaiveDateTime::parse_from_str(v, "%Y%m%d%H%M%S%.f")?
-                    .and_utc()
-                    .into(),
-            );
+            let dt = NaiveDateTime::parse_from_str(v, "%Y%m%d%H%M%S%.f")?.and_utc();
+            let secs = dt.timestamp();
+            let nanos = dt.timestamp_subsec_nanos();
+            let time = if secs >= 0 {
+                SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::new(secs as u64, nanos))
+                    .context("FTP 修改时间超出支持范围")?
+            } else {
+                let abs_secs = secs.unsigned_abs();
+                let before = if nanos == 0 {
+                    Duration::new(abs_secs, 0)
+                } else {
+                    Duration::new(abs_secs.saturating_sub(1), 1_000_000_000 - nanos)
+                };
+                SystemTime::UNIX_EPOCH
+                    .checked_sub(before)
+                    .context("FTP 修改时间早于系统支持范围")?
+            };
+            modified = Some(time);
         }
     }
     let kind = kind.context("FTP 清单缺少类型")?;
@@ -1339,6 +1371,7 @@ pub(super) fn remote_stamp(dir: bool, size: u64, modified: SystemTime) -> Stamp 
         drive_revision: None,
         foreign_link: false,
         compared_content: false,
+        archived_utc: None,
     }
 }
 

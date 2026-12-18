@@ -247,9 +247,11 @@ pub(super) fn acquire_with_timing(
                     .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
             "远程写入锁格式未知，已保留"
         );
+        let mut observed_new = false;
         if *name != previous {
             unchanged = Duration::ZERO;
             previous.clone_from(name);
+            observed_new = true;
         } else if (!drive || renewable) && unchanged >= stale {
             p.check()?;
             let result = server.with(|c| {
@@ -289,7 +291,14 @@ pub(super) fn acquire_with_timing(
         let timed = !drive || renewable;
         let countdown = (timed && unchanged > INTERVAL).then(|| stale.saturating_sub(unchanged));
         pause(timed, countdown)?;
-        unchanged = unchanged.saturating_add(io_elapsed.saturating_add(poll));
+        // Never charge I/O latency that happened *before* we observed a brand-new
+        // nonce toward that nonce's unchanged duration.
+        let elapsed = if observed_new {
+            poll
+        } else {
+            io_elapsed.saturating_add(poll)
+        };
+        unchanged = unchanged.saturating_add(elapsed);
     }
 }
 

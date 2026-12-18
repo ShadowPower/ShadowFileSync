@@ -1052,7 +1052,7 @@ impl Drive {
             .transpose()
     }
     pub(super) fn open(&self, path: &str) -> Result<impl Read + Send + use<>> {
-        let item = self.find(path)?.context("Drive 文件已不存在")?;
+        let item = self.find_fresh(path)?.context("Drive 文件已不存在")?;
         self.download(&item)
     }
 
@@ -1105,8 +1105,7 @@ impl Drive {
         if staged_path(path) {
             ensure!(
                 self.stages
-                    .lock()
-                    .unwrap()
+                    .lock_ok()
                     .get(path)
                     .is_some_and(|known| known.id == id),
                 "Drive {}标识已改变，已保留同名项目",
@@ -1574,7 +1573,7 @@ impl Drive {
     }
 
     fn copy_source(&self, path: &str, expected: &Stamp) -> Result<Entry> {
-        let item = self.find(path)?.context("Drive 复制来源不存在")?;
+        let item = self.find_fresh(path)?.context("Drive 复制来源不存在")?;
         let stamp = item
             .stamp(false, self.documents)?
             .context("Drive 复制来源不是普通文件")?;
@@ -1940,6 +1939,23 @@ impl Drive {
             .and_then(|v| v.to_str().ok())
             .context("Drive 未返回可续传上传会话地址")?
             .to_owned();
+        let api_url = url::Url::parse(&self.api).context("Drive API 地址无效")?;
+        let upload_url = url::Url::parse(&session_uri).context("Drive 续传会话地址无效")?;
+        ensure!(
+            upload_url.scheme() == api_url.scheme()
+                && upload_url.host() == api_url.host()
+                && upload_url.port_or_known_default() == api_url.port_or_known_default(),
+            "Drive 续传会话地址与 API 主机不匹配"
+        );
+        let sleep_cancellable = |dur: Duration, p: &Progress| -> Result<()> {
+            let deadline = std::time::Instant::now() + dur;
+            while std::time::Instant::now() < deadline {
+                p.check()?;
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(50)));
+            }
+            p.check()
+        };
         let mut hasher = twox_hash::XxHash3_128::new();
         RESUMABLE_BUF.with(|cell| {
             let mut borrowed = cell.try_borrow_mut().ok();
@@ -2000,7 +2016,7 @@ impl Drive {
                             if attempts < 3 && retry::drive_io_failure(&err) {
                                 attempts += 1;
                                 query_status = true;
-                                std::thread::sleep(retry_base * (1u32 << attempts));
+                                sleep_cancellable(retry_base * (1u32 << attempts), p)?;
                                 continue;
                             }
                             return Err(err);
@@ -2046,7 +2062,7 @@ impl Drive {
                             if attempts < 3 {
                                 attempts += 1;
                                 query_status = true;
-                                std::thread::sleep(retry_base * (1u32 << attempts));
+                                sleep_cancellable(retry_base * (1u32 << attempts), p)?;
                                 continue;
                             }
                             bail!("Drive 最终分块未返回完成状态（HTTP 308）");
@@ -2065,7 +2081,7 @@ impl Drive {
                         if attempts < 3 {
                             attempts += 1;
                             query_status = true;
-                            std::thread::sleep(retry_base * (1u32 << attempts));
+                            sleep_cancellable(retry_base * (1u32 << attempts), p)?;
                             continue;
                         }
                         bail!("Drive 续传上传未推进已接收范围");
@@ -2074,7 +2090,7 @@ impl Drive {
                     if attempts < 3 && retry::drive_io_failure(&err) {
                         attempts += 1;
                         query_status = true;
-                        std::thread::sleep(retry_base * (1u32 << attempts));
+                        sleep_cancellable(retry_base * (1u32 << attempts), p)?;
                         continue;
                     }
                     return Err(err);

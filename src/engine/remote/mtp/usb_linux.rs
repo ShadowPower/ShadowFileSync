@@ -250,13 +250,18 @@ fn parse_ms_os_mtp_ifaces(compat: &[u8]) -> Option<Vec<u32>> {
     if compat.len() < 40 {
         return None;
     }
-    // Header is 16 bytes, followed by 24-byte function sections:
+    // Header is 16 bytes ([8] = bCount), followed by bCount 24-byte function sections:
     // [0]=bFirstInterfaceNumber, [2..10]=compatibleID ("MTP\0...")
-    let ifaces: Vec<u32> = compat[16..]
-        .as_chunks::<24>()
-        .0
+    let count = compat[8] as usize;
+    let sections = compat[16..].as_chunks::<24>().0;
+    let limit = if count == 0 {
+        sections.len()
+    } else {
+        count.min(sections.len())
+    };
+    let ifaces: Vec<u32> = sections[..limit]
         .iter()
-        .filter(|sec| sec[2..5] == *b"MTP")
+        .filter(|sec| sec[2..6] == *b"MTP\0")
         .map(|sec| sec[0] as u32)
         .collect();
     (!ifaces.is_empty()).then_some(ifaces)

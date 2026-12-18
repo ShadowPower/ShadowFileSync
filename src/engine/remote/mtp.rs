@@ -278,6 +278,18 @@ pub(super) struct MtpLease<'a> {
 
 impl MtpLease<'_> {
     pub(super) fn acquire(addr: &Address) -> Result<MtpLease<'static>> {
+        // Linux GVFS mounts are non-exclusive POSIX paths; do not serialize them
+        // on MTP_POOL so long transfers (>15s) never starve the Lease heartbeat.
+        #[cfg(target_os = "linux")]
+        if let Some(gvfs) = gvfs_linux::GvfsMtp::try_connect(addr) {
+            return Ok(MtpLease {
+                pool: &MTP_POOL,
+                key: MtpKey::from_addr(addr),
+                is_usb: false,
+                client: Some(Mtp(Backend::Gvfs(gvfs))),
+                released: true,
+            });
+        }
         MTP_POOL.acquire_with(MtpKey::from_addr(addr), || Mtp::connect(addr))
     }
 
@@ -286,6 +298,10 @@ impl MtpLease<'_> {
     }
 
     pub(super) fn checkin(mut self, client: Mtp) {
+        if self.released {
+            drop(client);
+            return;
+        }
         let (discarded, usb_count) = {
             let mut pool = self.pool.state.lock_ok();
             pool.active.remove(&self.key);
@@ -607,11 +623,19 @@ impl PtpMtp {
         }
         let storages = read_storages(&mut session);
         let storage = if want_storage.is_empty() {
+            if storages.len() > 1 {
+                return None;
+            }
             storages.first()
         } else {
-            storages
+            let mut matched = storages
                 .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(want_storage))
+                .filter(|s| s.name.eq_ignore_ascii_case(want_storage));
+            let first = matched.next();
+            if matched.next().is_some() {
+                return None;
+            }
+            first
         }?;
         Some(Self::from_session(session, storage.id))
     }
@@ -621,37 +645,45 @@ impl PtpMtp {
             .session
             .get_object_handles(self.storage_id, parent_id)?;
         let mut out = Vec::with_capacity(handles.len());
+        let mut seen = std::collections::HashSet::with_capacity(handles.len());
         for handle in handles {
             let info = self.session.get_object_info(handle)?;
             ensure!(valid_name(&info.filename), "MTP 设备返回了无效的文件名");
+            ensure!(
+                seen.insert(names::canonical(&info.filename)),
+                "MTP 目录存在重名或仅大小写不同的条目：{}",
+                info.filename
+            );
             let stamp = stamp_from_object(handle, &info);
             out.push((handle, info.filename, stamp));
         }
         Ok(out)
     }
 
-    fn resolve_dir(&mut self, path: &str) -> Result<Option<u32>> {
+    fn resolve_dir(&mut self, path: &str, allow_cache: bool) -> Result<Option<u32>> {
         let parts = clean_rel(path);
-        let key = parts.join("/");
-        if let Some(&id) = self.folders.get(&key) {
+        let key = names::canonical(&parts.join("/"));
+        if allow_cache && let Some(&id) = self.folders.get(&key) {
             return Ok(Some(id));
         }
         let mut cur_id = ROOT_HANDLE;
         let mut cur_key = String::new();
         for part in parts {
+            let part_key = names::canonical(part);
             if !cur_key.is_empty() {
                 cur_key.push('/');
             }
-            cur_key.push_str(part);
-            if let Some(&cached) = self.folders.get(&cur_key) {
+            cur_key.push_str(&part_key);
+            if allow_cache && let Some(&cached) = self.folders.get(&cur_key) {
                 cur_id = cached;
                 continue;
             }
             let entries = self.children(cur_id)?;
             let found = entries
                 .into_iter()
-                .find(|(_, name, st)| st.dir && name == part);
+                .find(|(_, name, st)| st.dir && names::canonical(name) == part_key);
             let Some((id, _, _)) = found else {
+                self.folders.remove(&cur_key);
                 return Ok(None);
             };
             self.folders.insert(cur_key.clone(), id);
@@ -660,7 +692,7 @@ impl PtpMtp {
         Ok(Some(cur_id))
     }
 
-    fn find_entry(&mut self, path: &str) -> Result<Option<(u32, u32, Stamp)>> {
+    fn find_entry(&mut self, path: &str, allow_cache: bool) -> Result<Option<(u32, u32, Stamp)>> {
         let parts = clean_rel(path);
         let Some((leaf, parents)) = parts.split_last() else {
             return Ok(Some((
@@ -670,41 +702,44 @@ impl PtpMtp {
             )));
         };
         let parent_path = parents.join("/");
-        let Some(parent_id) = self.resolve_dir(&parent_path)? else {
+        let Some(parent_id) = self.resolve_dir(&parent_path, allow_cache)? else {
             return Ok(None);
         };
         let entries = self.children(parent_id)?;
+        let leaf_key = names::canonical(leaf);
         Ok(entries
             .into_iter()
-            .find(|(_, name, _)| name == leaf)
+            .find(|(_, name, _)| names::canonical(name) == leaf_key)
             .map(|(id, _, st)| (id, parent_id, st)))
     }
 
     fn invalidate(&mut self, path: &str) {
-        let key = clean_rel(path).join("/");
+        let key = names::canonical(&clean_rel(path).join("/"));
         if key.is_empty() {
             self.folders.clear();
             self.folders.insert(String::new(), ROOT_HANDLE);
         } else {
+            let prefix = format!("{key}/");
             self.folders
-                .retain(|k, _| k.is_empty() || (k != &key && !k.starts_with(&format!("{key}/"))));
+                .retain(|k, _| k.is_empty() || (k != &key && !k.starts_with(&prefix)));
         }
     }
 
     fn list(&mut self, path: &str, p: &Progress) -> Result<Vec<(String, Option<Stamp>)>> {
         p.check()?;
-        let Some(dir_id) = self.resolve_dir(path)? else {
+        let Some(dir_id) = self.resolve_dir(path, true)? else {
             bail!("MTP 目录不存在：{path}");
         };
         let entries = self.children(dir_id)?;
-        let prefix = clean_rel(path).join("/");
+        let prefix = names::canonical(&clean_rel(path).join("/"));
         let mut out = Vec::with_capacity(entries.len());
         for (id, name, stamp) in entries {
             if stamp.dir {
+                let name_key = names::canonical(&name);
                 let child_key = if prefix.is_empty() {
-                    name.clone()
+                    name_key
                 } else {
-                    format!("{prefix}/{name}")
+                    format!("{prefix}/{name_key}")
                 };
                 self.folders.insert(child_key, id);
             }
@@ -714,11 +749,11 @@ impl PtpMtp {
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<Stamp>> {
-        Ok(self.find_entry(path)?.map(|(_, _, st)| st))
+        Ok(self.find_entry(path, false)?.map(|(_, _, st)| st))
     }
 
     fn open(&mut self, path: &str, p: &Progress) -> Result<File> {
-        let Some((id, _, st)) = self.find_entry(path)? else {
+        let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 文件不存在：{path}");
         };
         ensure!(!st.dir, "不能按文件读取 MTP 目录：{path}");
@@ -748,9 +783,9 @@ impl PtpMtp {
             bail!("MTP 目标路径无效：{path}");
         };
         let parent_id = self
-            .resolve_dir(&parents.join("/"))?
+            .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
-        ensure!(self.find_entry(path)?.is_none(), StageOccupied);
+        ensure!(self.find_entry(path, false)?.is_none(), StageOccupied);
         let (_, sent, digest) = self.session.send_object(
             self.storage_id,
             parent_id,
@@ -769,29 +804,33 @@ impl PtpMtp {
         let Some((leaf, parents)) = parts.split_last() else {
             bail!("MTP 目录路径无效：{path}");
         };
-        if self.find_entry(path)?.is_some() {
+        if self.find_entry(path, false)?.is_some() {
             bail!("MTP 目标已存在：{path}");
         }
         let parent_id = self
-            .resolve_dir(&parents.join("/"))?
+            .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
         let id = self
             .session
             .create_folder(self.storage_id, parent_id, leaf)?;
-        self.folders.insert(parts.join("/"), id);
+        self.folders.insert(names::canonical(&parts.join("/")), id);
         Ok(())
     }
 
     fn remove_file(&mut self, path: &str) -> Result<()> {
-        let Some((id, _, st)) = self.find_entry(path)? else {
+        let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 文件不存在：{path}");
         };
         ensure!(!st.dir, "不能按文件删除 MTP 目录：{path}");
-        self.session.delete_object(id)
+        let res = self.session.delete_object(id);
+        if res.is_err() {
+            self.invalidate(path);
+        }
+        res
     }
 
     fn remove_dir(&mut self, path: &str) -> Result<()> {
-        let Some((id, _, st)) = self.find_entry(path)? else {
+        let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 目录不存在：{path}");
         };
         ensure!(st.dir, "路径不是 MTP 目录：{path}");
@@ -799,13 +838,15 @@ impl PtpMtp {
             self.children(id)?.is_empty(),
             "MTP 目录非空，拒绝删除：{path}"
         );
-        self.session.delete_object(id)?;
+        let res = self.session.delete_object(id);
         self.invalidate(path);
-        Ok(())
+        res
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        let Some((id, from_parent, _)) = self.find_entry(from)? else {
+        self.invalidate(from);
+        self.invalidate(to);
+        let Some((id, from_parent, _)) = self.find_entry(from, false)? else {
             bail!("MTP 源路径不存在：{from}");
         };
         let to_parts = clean_rel(to);
@@ -814,14 +855,70 @@ impl PtpMtp {
         };
         ptp::validate_string(to_leaf)?;
         let to_parent = self
-            .resolve_dir(&to_parents.join("/"))?
+            .resolve_dir(&to_parents.join("/"), false)?
             .with_context(|| format!("MTP 目标父目录不存在：{}", to_parents.join("/")))?;
-        if from_parent != to_parent {
-            self.session.move_object(id, self.storage_id, to_parent)?;
-        }
         let from_parts = clean_rel(from);
         let from_leaf = from_parts.last().copied().unwrap_or("");
-        if from_leaf != *to_leaf {
+        let same_case_folded_leaf = names::canonical(from_leaf) == names::canonical(to_leaf);
+        let to_children = self.children(to_parent)?;
+        let to_leaf_key = names::canonical(to_leaf);
+        if !(from_parent == to_parent && same_case_folded_leaf) {
+            ensure!(
+                !to_children
+                    .iter()
+                    .any(|(_, name, _)| names::canonical(name) == to_leaf_key),
+                "MTP 目标已存在：{to}"
+            );
+        }
+        if from_parent != to_parent {
+            let from_leaf_key = names::canonical(from_leaf);
+            let from_leaf_occupied_in_dest = !same_case_folded_leaf
+                && to_children
+                    .iter()
+                    .any(|(_, name, _)| names::canonical(name) == from_leaf_key);
+            if from_leaf_occupied_in_dest {
+                // Moving with `from_leaf` would silently overwrite an unrelated file in `to_parent`.
+                // Rename first in `from_parent` (via a unique temp name if `to_leaf` is occupied there).
+                let from_children = self.children(from_parent)?;
+                let rename_target = if from_children
+                    .iter()
+                    .any(|(_, name, _)| names::canonical(name) == to_leaf_key)
+                {
+                    let mut bytes = [0u8; 8];
+                    getrandom::fill(&mut bytes).context("无法生成临时名称")?;
+                    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                    Some(format!(".shadow-mv-{hex}.sfs_tmp"))
+                } else {
+                    None
+                };
+                let intermediate = rename_target.as_deref().unwrap_or(to_leaf);
+                self.session.rename_object(id, intermediate)?;
+                if let Err(err) = self.session.move_object(id, self.storage_id, to_parent) {
+                    let _ = self.session.rename_object(id, from_leaf);
+                    return Err(err);
+                }
+                if rename_target.is_some()
+                    && let Err(err) = self.session.rename_object(id, to_leaf)
+                {
+                    if self
+                        .session
+                        .move_object(id, self.storage_id, from_parent)
+                        .is_ok()
+                    {
+                        let _ = self.session.rename_object(id, from_leaf);
+                    }
+                    return Err(err);
+                }
+            } else {
+                self.session.move_object(id, self.storage_id, to_parent)?;
+                if from_leaf != *to_leaf
+                    && let Err(err) = self.session.rename_object(id, to_leaf)
+                {
+                    let _ = self.session.move_object(id, self.storage_id, from_parent);
+                    return Err(err);
+                }
+            }
+        } else if from_leaf != *to_leaf {
             self.session.rename_object(id, to_leaf)?;
         }
         self.invalidate(from);

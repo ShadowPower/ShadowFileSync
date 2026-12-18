@@ -1288,6 +1288,7 @@ fn shortcut_scan_filters_before_lookup_and_isolates_missing_targets() {
             index: Default::default(),
             data: Path::new(""),
             excluded: &excluded,
+            skipped_dirs: Default::default(),
             subset: None,
         }
         .walk();

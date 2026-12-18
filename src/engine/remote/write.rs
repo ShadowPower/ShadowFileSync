@@ -526,18 +526,26 @@ impl Remote {
         self.check_rule(rule)?;
         ensure!(rule.folder.is_empty(), "未准备自定义版本目录");
         let mut offset = 0;
-        let backup = loop {
+        let (backup, chosen_at) = loop {
             let at = at + chrono::Duration::seconds(offset);
             let stamp = at.format("%Y-%m-%d %H%M%S").to_string();
             let backup = versions::remote_archive(rel, rule.style, &stamp)?;
             if rule.style == Style::Replace || self.stat(&backup)?.is_none() {
-                break backup;
+                break (backup, at);
             }
             offset += 1;
             ensure!(offset < 3600, "找不到可用的 远程版本名称");
         };
+        saved.archived_utc = Some(chosen_at.timestamp());
         self.ensure_dir(backup.parent().unwrap())?;
-        if rule.style == Style::Replace && self.stat(&backup)?.is_some() {
+        if rule.style == Style::Replace
+            && let Some(existing) = self.stat(&backup)?
+        {
+            ensure!(
+                !existing.dir,
+                "远程历史版本位置存在同名目录，已停止覆盖：{}",
+                backup.display()
+            );
             let old = backup.with_file_name(random_name()?);
             self.rename(&backup, &old)?;
             if let Err(e) = self.publish_saved(rel, &backup, saved, || self.check_writer()) {
@@ -879,6 +887,15 @@ impl Remote {
                 self.publish_saved(&staging, &target, &mut saved, || self.check_writer())
             {
                 if let Some((old, previous)) = old {
+                    if target != rel {
+                        self.confirm_absent(&target, &Progress::default())
+                            .with_context(|| {
+                                format!(
+                                    "远程回滚失败，新文件可能已提交，原件保存在 {}",
+                                    old.display()
+                                )
+                            })?;
+                    }
                     self.restore_backup(&old, rel, || self.check_writer())
                         .with_context(|| format!("远程回滚失败，原件保存在 {}", old.display()))?;
                     if let Some(previous) = previous {
@@ -888,7 +905,13 @@ impl Remote {
                             })?;
                     }
                 }
+                if external {
+                    let _ = archives.rollback_backup(plan, row, p);
+                }
                 return Err(err);
+            }
+            if external {
+                archives.commit_backup(plan, row, p);
             }
             if let Some(time) = self.published_link_time(&target, &saved)? {
                 saved.modified = time;
@@ -947,6 +970,9 @@ impl Snapshot {
         }
         stamp.hash = Some(hash);
         let server = Arc::new(Remote::new(self.server.address.clone()));
+        if let Some(location) = self.server.drive_location.get() {
+            server.drive_location.get_or_init(|| location.clone());
+        }
         server.wait_root(p)?;
         let lease = Lease::hold(server.clone(), p)?;
         let rel = &self.rel;

@@ -4,7 +4,7 @@
 //! Supports 64-bit object sizes (>4 GiB), USB bulk ZLP termination, streaming
 //! upload/download with cooperative cancellation and single-pass XXH3 hashing.
 use super::*;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 
@@ -29,6 +29,7 @@ const OP_GET_DEVICE_PROP_VALUE: u16 = 0x1015;
 const OP_MOVE_OBJECT: u16 = 0x1019;
 const OP_GET_OBJECT_PROP_VALUE: u16 = 0x9803;
 const OP_SET_OBJECT_PROP_VALUE: u16 = 0x9804;
+const OP_SEND_OBJECT_PROP_LIST: u16 = 0x9808;
 
 // Standard PTP / MTP Response Codes
 const RESP_OK: u16 = 0x2001;
@@ -52,6 +53,11 @@ const ASSOC_GENERIC_FOLDER: u16 = 0x0001;
 const PROP_DEVICE_FRIENDLY_NAME: u16 = 0xD402;
 const PROP_OBJECT_SIZE: u16 = 0xDC04;
 const PROP_OBJECT_FILE_NAME: u16 = 0xDC07;
+const PROP_DATE_MODIFIED: u16 = 0xDC09;
+const DATATYPE_STR: u16 = 0xFFFF;
+// Largest size whose (size + HEADER_LEN) stays strictly below 0xFFFF_FFFF,
+// avoiding collision with the PTP/MTP streaming-container sentinel.
+const MAX_PTP32_SEND_SIZE: u64 = (u32::MAX as u64) - (HEADER_LEN as u64) - 1;
 
 pub(super) const ROOT_HANDLE: u32 = 0xFFFF_FFFF;
 const HEADER_LEN: usize = 12;
@@ -197,7 +203,7 @@ impl Session {
     fn maybe_send_zlp(&mut self, total_bytes: u64) -> Result<()> {
         let mps = self.usb.max_packet_size().max(64) as u64;
         if total_bytes > 0 && total_bytes.is_multiple_of(mps) {
-            let _ = self.usb.bulk_write(&[], self.timeout_ms);
+            self.usb.bulk_write(&[], self.timeout_ms)?;
         }
         Ok(())
     }
@@ -651,21 +657,46 @@ impl Session {
         cancel: &AtomicBool,
         counter: &AtomicU64,
     ) -> Result<(u32, u64, Digest)> {
-        let info = encode_object_info(
-            storage_id,
-            FORMAT_UNDEFINED,
-            size,
-            parent,
-            0,
-            name,
-            modified,
-        )?;
-        let resp = self.command_send_data(OP_SEND_OBJECT_INFO, &[storage_id, parent], &info)?;
-        let new_handle = resp.params.get(2).copied().unwrap_or(0);
+        let new_handle = if size > MAX_PTP32_SEND_SIZE {
+            let prop_list = encode_send_object_prop_list(name, modified)?;
+            // Per MTP 1.1 SendObjectPropList (0x9808): Param 4 is high 32 bits, Param 5 is low 32 bits.
+            let size_hi = (size >> 32) as u32;
+            let size_lo = (size & 0xFFFF_FFFF) as u32;
+            let resp = self
+                .command_send_data(
+                    OP_SEND_OBJECT_PROP_LIST,
+                    &[
+                        storage_id,
+                        parent,
+                        FORMAT_UNDEFINED as u32,
+                        size_hi,
+                        size_lo,
+                    ],
+                    &prop_list,
+                )
+                .context("MTP 设备不支持 4 GiB 以上大文件上传（SendObjectPropList 失败）")?;
+            resp.params.get(2).copied().unwrap_or(0)
+        } else {
+            let info = encode_object_info(
+                storage_id,
+                FORMAT_UNDEFINED,
+                size,
+                parent,
+                0,
+                name,
+                modified,
+            )?;
+            let resp = self.command_send_data(OP_SEND_OBJECT_INFO, &[storage_id, parent], &info)?;
+            resp.params.get(2).copied().unwrap_or(0)
+        };
 
         let tx = self.next_tx();
         self.send_command(OP_SEND_OBJECT, &[], tx)?;
-        let header_len = u32::try_from(size.saturating_add(HEADER_LEN as u64)).unwrap_or(u32::MAX);
+        let header_len = if size > MAX_PTP32_SEND_SIZE {
+            u32::MAX
+        } else {
+            (size + HEADER_LEN as u64) as u32
+        };
         let mut header = [0u8; HEADER_LEN];
         header[0..4].copy_from_slice(&header_len.to_le_bytes());
         header[4..6].copy_from_slice(&CONTAINER_DATA.to_le_bytes());
@@ -725,8 +756,15 @@ impl Session {
             self.usb.clear_halt();
             bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
         }
+        let source_grew = src.read(&mut [0])? != 0;
         self.maybe_send_zlp(sent.saturating_add(HEADER_LEN as u64))?;
         let send_resp = self.read_response(tx)?;
+        if source_grew {
+            if send_resp.code == RESP_OK && new_handle != 0 {
+                let _ = self.delete_object(new_handle);
+            }
+            bail!("上传源文件长度增长（预期 {size} 字节）");
+        }
         ensure!(
             send_resp.code == RESP_OK,
             "上传 MTP 文件失败：{}",
@@ -880,11 +918,14 @@ fn write_ptp_string(out: &mut Vec<u8>, s: &str) -> Result<()> {
 
 fn format_ptp_datetime(t: SystemTime) -> String {
     let dt: DateTime<Utc> = t.into();
-    dt.format("%Y%m%dT%H%M%S").to_string()
+    // Explicit 'Z' marks UTC per ISO 15740 §3.2.5 so responders never
+    // misinterpret UTC wall-clock digits as device local time.
+    dt.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
 fn parse_ptp_datetime(raw: &str) -> Option<SystemTime> {
     // Format: YYYYMMDDTHHMMSS[.s][Z|+HHMM|-HHMM]
+    // Per ISO 15740 §3.2.5, a timestamp without Z or ±HHMM is local time.
     let s = raw.trim();
     if !s.is_ascii() || s.len() < 15 || s.as_bytes()[8] != b'T' {
         return None;
@@ -915,8 +956,13 @@ fn parse_ptp_datetime(raw: &str) -> Option<SystemTime> {
     } else {
         tail
     };
-    let offset_secs = match tz_tail.as_bytes() {
-        b"" | b"Z" | b"z" => 0,
+    let utc = match tz_tail.as_bytes() {
+        b"" => Local
+            .from_local_datetime(&ndt)
+            .earliest()
+            .map(|dt| dt.timestamp())
+            .unwrap_or_else(|| Utc.from_utc_datetime(&ndt).timestamp()),
+        b"Z" | b"z" => Utc.from_utc_datetime(&ndt).timestamp(),
         [sign @ (b'+' | b'-'), digits @ ..]
             if digits.len() == 4 && digits.iter().all(u8::is_ascii_digit) =>
         {
@@ -926,16 +972,30 @@ fn parse_ptp_datetime(raw: &str) -> Option<SystemTime> {
                 return None;
             }
             let seconds = th * 3600 + tm * 60;
-            if *sign == b'-' { -seconds } else { seconds }
+            let offset_secs = if *sign == b'-' { -seconds } else { seconds };
+            Utc.from_utc_datetime(&ndt).timestamp() - offset_secs
         }
         _ => return None,
     };
-    let utc = Utc.from_utc_datetime(&ndt).timestamp() - offset_secs;
     if utc >= 0 {
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(utc as u64))
     } else {
         SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(utc.unsigned_abs()))
     }
+}
+
+fn encode_send_object_prop_list(name: &str, modified: SystemTime) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(128);
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&PROP_OBJECT_FILE_NAME.to_le_bytes());
+    out.extend_from_slice(&DATATYPE_STR.to_le_bytes());
+    write_ptp_string(&mut out, name)?;
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&PROP_DATE_MODIFIED.to_le_bytes());
+    out.extend_from_slice(&DATATYPE_STR.to_le_bytes());
+    write_ptp_string(&mut out, &format_ptp_datetime(modified))?;
+    Ok(out)
 }
 
 fn encode_object_info(
@@ -1413,7 +1473,7 @@ mod tests {
 
     #[test]
     fn ptp_datetime_parser_handles_utc_fraction_and_offsets() {
-        let t1 = parse_ptp_datetime("20260102T030405").unwrap();
+        let t1 = parse_ptp_datetime("20260102T030405Z").unwrap();
         assert_eq!(
             t1.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs(),
             Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
@@ -1423,6 +1483,21 @@ mod tests {
         let t2 = parse_ptp_datetime("20260102T110405.5+0800").unwrap();
         assert_eq!(t1, t2);
         assert_eq!(parse_ptp_datetime("20260101T220405-0500"), Some(t1));
+        assert!(format_ptp_datetime(t1).ends_with('Z'));
+        assert_eq!(parse_ptp_datetime(&format_ptp_datetime(t1)), Some(t1));
+        let local_expected = Local
+            .with_ymd_and_hms(2026, 1, 2, 3, 4, 5)
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let local_t = parse_ptp_datetime("20260102T030405").unwrap();
+        assert_eq!(
+            local_t
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+            local_expected
+        );
         for suffix in [".", ".Z", "+2400", "-0360", "+0800x", "UTC", "+02"] {
             assert!(
                 parse_ptp_datetime(&format!("20260102T030405{suffix}")).is_none(),

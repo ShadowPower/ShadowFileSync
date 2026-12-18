@@ -8,7 +8,10 @@
 //! naturally `Send` and immune to UI-thread STA apartment mismatches.
 
 use super::{DeviceInfo, Digest, StorageInfo, clean_rel};
-use crate::engine::remote::{Address, Progress, Stamp, remote_stamp};
+use crate::engine::{
+    names,
+    remote::{Address, Progress, Stamp, remote_stamp},
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     collections::HashMap,
@@ -158,8 +161,10 @@ fn make_id_collection(obj_id: &str) -> Result<IPortableDevicePropVariantCollecti
         let holder: IPortableDeviceValues = co_create(&PortableDeviceValues)?;
         let wide = Wide::new(obj_id);
         holder.SetStringValue(&WPD_OBJECT_ID, wide.pcwstr())?;
-        let pv = holder.GetValue(&WPD_OBJECT_ID)?;
-        coll.Add(&pv)?;
+        let mut pv = holder.GetValue(&WPD_OBJECT_ID)?;
+        let res = coll.Add(&pv);
+        let _ = PropVariantClear(&mut pv);
+        res?;
         Ok(coll)
     }
 }
@@ -443,6 +448,7 @@ impl WpdSession {
     fn connect(want_device: &str, want_storage: &str) -> Result<Self> {
         let com = ComGuard::init_mta()?;
         let devices = enumerate_wpd_devices()?;
+        let mut matched: Option<(String, String, String)> = None;
         for dev in devices {
             let name_ok = want_device.is_empty()
                 || dev.info.name.eq_ignore_ascii_case(want_device)
@@ -453,41 +459,60 @@ impl WpdSession {
                 continue;
             }
             let storage = if want_storage.is_empty() {
+                ensure!(
+                    dev.storage_ids.len() <= 1,
+                    "WPD 设备包含多个存储位置，请明确指定存储名称：{}",
+                    dev.info.name
+                );
                 dev.storage_ids.first()
             } else {
-                dev.storage_ids
+                let mut found = dev
+                    .storage_ids
                     .iter()
-                    .find(|(s, _)| s.eq_ignore_ascii_case(want_storage))
+                    .filter(|(s, _)| s.eq_ignore_ascii_case(want_storage));
+                let first = found.next();
+                ensure!(
+                    found.next().is_none(),
+                    "WPD 设备存在同名存储位置，请明确区分：{want_storage}"
+                );
+                first
             };
             if let Some((_, storage_id)) = storage {
-                let device: IPortableDevice = unsafe { co_create(&PortableDevice) }?;
-                let client_info = make_client_info()?;
-                let pnp_w = Wide::new(&dev.pnp_id);
-                unsafe { device.Open(pnp_w.pcwstr(), &client_info) }
-                    .with_context(|| format!("打开 WPD 设备失败：{}", dev.info.name))?;
-                let content = unsafe { device.Content() }?;
-                let props = unsafe { content.Properties() }?;
-                let item_keys: IPortableDeviceKeyCollection =
-                    unsafe { co_create(&PortableDeviceKeyCollection) }?;
-                unsafe {
-                    item_keys.Add(&WPD_OBJECT_NAME)?;
-                    item_keys.Add(&WPD_OBJECT_ORIGINAL_FILE_NAME)?;
-                    item_keys.Add(&WPD_OBJECT_CONTENT_TYPE)?;
-                    item_keys.Add(&WPD_OBJECT_SIZE)?;
-                    item_keys.Add(&WPD_OBJECT_DATE_MODIFIED)?;
-                }
-                let mut folders = HashMap::new();
-                folders.insert(String::new(), storage_id.clone());
-                return Ok(Self {
-                    _com: com,
-                    _device: device,
-                    content,
-                    props,
-                    item_keys,
-                    storage_id: storage_id.clone(),
-                    folders,
-                });
+                ensure!(
+                    matched.is_none(),
+                    "找到多个匹配的 Windows WPD 设备，请使用更具体的设备名称或序列号：{want_device}"
+                );
+                matched = Some((dev.info.name, dev.pnp_id, storage_id.clone()));
             }
+        }
+        if let Some((dev_name, pnp_id, storage_id)) = matched {
+            let device: IPortableDevice = unsafe { co_create(&PortableDevice) }?;
+            let client_info = make_client_info()?;
+            let pnp_w = Wide::new(&pnp_id);
+            unsafe { device.Open(pnp_w.pcwstr(), &client_info) }
+                .with_context(|| format!("打开 WPD 设备失败：{dev_name}"))?;
+            let content = unsafe { device.Content() }?;
+            let props = unsafe { content.Properties() }?;
+            let item_keys: IPortableDeviceKeyCollection =
+                unsafe { co_create(&PortableDeviceKeyCollection) }?;
+            unsafe {
+                item_keys.Add(&WPD_OBJECT_NAME)?;
+                item_keys.Add(&WPD_OBJECT_ORIGINAL_FILE_NAME)?;
+                item_keys.Add(&WPD_OBJECT_CONTENT_TYPE)?;
+                item_keys.Add(&WPD_OBJECT_SIZE)?;
+                item_keys.Add(&WPD_OBJECT_DATE_MODIFIED)?;
+            }
+            let mut folders = HashMap::new();
+            folders.insert(String::new(), storage_id.clone());
+            return Ok(Self {
+                _com: com,
+                _device: device,
+                content,
+                props,
+                item_keys,
+                storage_id,
+                folders,
+            });
         }
         bail!(
             "未找到匹配的 Windows WPD 设备或存储位置：{want_device}/{want_storage}（请确认手机已解锁并切换为「文件传输 / MTP」）"
@@ -511,7 +536,11 @@ impl WpdSession {
         };
         let modified = unsafe { vals.GetValue(&WPD_OBJECT_DATE_MODIFIED) }
             .ok()
-            .and_then(|pv| unsafe { PropVariantToFileTime(&pv, PSTF_UTC) }.ok())
+            .and_then(|mut pv| {
+                let ft = unsafe { PropVariantToFileTime(&pv, PSTF_UTC) }.ok();
+                let _ = unsafe { PropVariantClear(&mut pv) };
+                ft
+            })
             .map(filetime_to_system_time)
             .unwrap_or(UNIX_EPOCH);
         Ok((name, remote_stamp(is_dir, size, modified)))
@@ -521,35 +550,42 @@ impl WpdSession {
         let parent_w = Wide::new(parent_id);
         let ids = enum_child_ids(&self.content, parent_w.pcwstr())?;
         let mut out = Vec::with_capacity(ids.len());
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
         for id in ids {
             let (name, stamp) = self.read_object_meta(&id)?;
+            ensure!(
+                seen.insert(names::canonical(&name)),
+                "WPD 目录存在重名或仅大小写不同的条目：{name}"
+            );
             out.push((id, name, stamp));
         }
         Ok(out)
     }
 
-    fn resolve_dir(&mut self, path: &str) -> Result<Option<String>> {
+    fn resolve_dir(&mut self, path: &str, allow_cache: bool) -> Result<Option<String>> {
         let parts = clean_rel(path);
-        let key = parts.join("/");
-        if let Some(id) = self.folders.get(&key) {
+        let key = names::canonical(&parts.join("/"));
+        if allow_cache && let Some(id) = self.folders.get(&key) {
             return Ok(Some(id.clone()));
         }
         let mut cur_id = self.storage_id.clone();
         let mut cur_key = String::new();
         for part in parts {
+            let part_key = names::canonical(part);
             if !cur_key.is_empty() {
                 cur_key.push('/');
             }
-            cur_key.push_str(part);
-            if let Some(cached) = self.folders.get(&cur_key) {
+            cur_key.push_str(&part_key);
+            if allow_cache && let Some(cached) = self.folders.get(&cur_key) {
                 cur_id = cached.clone();
                 continue;
             }
             let entries = self.children(&cur_id)?;
             let found = entries
                 .into_iter()
-                .find(|(_, name, st)| st.dir && name == part);
+                .find(|(_, name, st)| st.dir && names::canonical(name) == part_key);
             let Some((id, _, _)) = found else {
+                self.folders.remove(&cur_key);
                 return Ok(None);
             };
             self.folders.insert(cur_key.clone(), id.clone());
@@ -558,7 +594,11 @@ impl WpdSession {
         Ok(Some(cur_id))
     }
 
-    fn find_entry(&mut self, path: &str) -> Result<Option<(String, String, Stamp)>> {
+    fn find_entry(
+        &mut self,
+        path: &str,
+        allow_cache: bool,
+    ) -> Result<Option<(String, String, Stamp)>> {
         let parts = clean_rel(path);
         let Some((leaf, parents)) = parts.split_last() else {
             return Ok(Some((
@@ -567,18 +607,19 @@ impl WpdSession {
                 remote_stamp(true, 0, UNIX_EPOCH),
             )));
         };
-        let Some(parent_id) = self.resolve_dir(&parents.join("/"))? else {
+        let Some(parent_id) = self.resolve_dir(&parents.join("/"), allow_cache)? else {
             return Ok(None);
         };
         let entries = self.children(&parent_id)?;
+        let leaf_key = names::canonical(leaf);
         Ok(entries
             .into_iter()
-            .find(|(_, name, _)| name == leaf)
+            .find(|(_, name, _)| names::canonical(name) == leaf_key)
             .map(|(id, _, st)| (id, parent_id, st)))
     }
 
     fn invalidate(&mut self, path: &str) {
-        let key = clean_rel(path).join("/");
+        let key = names::canonical(&clean_rel(path).join("/"));
         if key.is_empty() {
             self.folders.clear();
             self.folders.insert(String::new(), self.storage_id.clone());
@@ -591,19 +632,20 @@ impl WpdSession {
 
     fn list(&mut self, path: &str, cancel: &AtomicBool) -> Result<DirectoryEntries> {
         ensure!(!cancel.load(Ordering::Relaxed), "操作已取消");
-        let Some(dir_id) = self.resolve_dir(path)? else {
+        let Some(dir_id) = self.resolve_dir(path, true)? else {
             bail!("MTP 目录不存在：{path}");
         };
         let entries = self.children(&dir_id)?;
-        let prefix = clean_rel(path).join("/");
+        let prefix = names::canonical(&clean_rel(path).join("/"));
         let mut out = Vec::with_capacity(entries.len());
         for (id, name, stamp) in entries {
             ensure!(!cancel.load(Ordering::Relaxed), "操作已取消");
             if stamp.dir {
+                let name_key = names::canonical(&name);
                 let child_key = if prefix.is_empty() {
-                    name.clone()
+                    name_key
                 } else {
-                    format!("{prefix}/{name}")
+                    format!("{prefix}/{name_key}")
                 };
                 self.folders.insert(child_key, id);
             }
@@ -613,11 +655,11 @@ impl WpdSession {
     }
 
     fn stat(&mut self, path: &str) -> Result<Option<Stamp>> {
-        Ok(self.find_entry(path)?.map(|(_, _, st)| st))
+        Ok(self.find_entry(path, false)?.map(|(_, _, st)| st))
     }
 
     fn open(&mut self, path: &str, cancel: &AtomicBool) -> Result<File> {
-        let Some((id, _, st)) = self.find_entry(path)? else {
+        let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 文件不存在：{path}");
         };
         ensure!(!st.dir, "不能按文件读取 MTP 目录：{path}");
@@ -677,9 +719,12 @@ impl WpdSession {
             bail!("MTP 目标路径无效：{path}");
         };
         let parent_id = self
-            .resolve_dir(&parents.join("/"))?
+            .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
-        ensure!(self.find_entry(path)?.is_none(), super::StageOccupied);
+        ensure!(
+            self.find_entry(path, false)?.is_none(),
+            super::StageOccupied
+        );
 
         let obj_vals: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
         let parent_w = Wide::new(&parent_id);
@@ -744,7 +789,12 @@ impl WpdSession {
                     }
                     return Err(e).with_context(|| format!("写入 WPD 数据流失败：{path}"));
                 }
-                ensure!(written > 0, "WPD 数据流写入进度停滞：{path}");
+                if written == 0 {
+                    if let Ok(ds) = stream.cast::<IPortableDeviceDataStream>() {
+                        let _ = unsafe { ds.Cancel() };
+                    }
+                    bail!("WPD 数据流写入进度停滞：{path}");
+                }
                 off += written as usize;
                 sent += written as u64;
             }
@@ -771,11 +821,11 @@ impl WpdSession {
         let Some((leaf, parents)) = parts.split_last() else {
             bail!("MTP 目录路径无效：{path}");
         };
-        if self.find_entry(path)?.is_some() {
+        if self.find_entry(path, false)?.is_some() {
             bail!("MTP 目标已存在：{path}");
         }
         let parent_id = self
-            .resolve_dir(&parents.join("/"))?
+            .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
         let obj_vals: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
         let parent_w = Wide::new(&parent_id);
@@ -794,27 +844,32 @@ impl WpdSession {
         .with_context(|| format!("创建 WPD 目录失败：{path}"))?;
         let created_id = unsafe { take_cotask_pwstr(created) };
         if !created_id.is_empty() {
-            self.folders.insert(parts.join("/"), created_id);
+            self.folders
+                .insert(names::canonical(&parts.join("/")), created_id);
         }
         Ok(())
     }
 
     fn remove_file(&mut self, path: &str) -> Result<()> {
-        let Some((id, _, st)) = self.find_entry(path)? else {
+        let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 文件不存在：{path}");
         };
         ensure!(!st.dir, "不能按文件删除 MTP 目录：{path}");
         let coll = make_id_collection(&id)?;
-        wpd_delete(
+        let res = wpd_delete(
             &self.content,
             PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
             &coll,
         )
-        .with_context(|| format!("删除 WPD 文件失败：{path}"))
+        .with_context(|| format!("删除 WPD 文件失败：{path}"));
+        if res.is_err() {
+            self.invalidate(path);
+        }
+        res
     }
 
     fn remove_dir(&mut self, path: &str) -> Result<()> {
-        let Some((id, _, st)) = self.find_entry(path)? else {
+        let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 目录不存在：{path}");
         };
         ensure!(st.dir, "路径不是 MTP 目录：{path}");
@@ -823,18 +878,20 @@ impl WpdSession {
             "MTP 目录非空，拒绝删除：{path}"
         );
         let coll = make_id_collection(&id)?;
-        wpd_delete(
+        let res = wpd_delete(
             &self.content,
             PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
             &coll,
         )
-        .with_context(|| format!("删除 WPD 目录失败：{path}"))?;
+        .with_context(|| format!("删除 WPD 目录失败：{path}"));
         self.invalidate(path);
-        Ok(())
+        res
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
-        let Some((id, from_parent, _)) = self.find_entry(from)? else {
+        self.invalidate(from);
+        self.invalidate(to);
+        let Some((id, from_parent, _)) = self.find_entry(from, false)? else {
             bail!("MTP 源路径不存在：{from}");
         };
         let to_parts = clean_rel(to);
@@ -842,35 +899,89 @@ impl WpdSession {
             bail!("MTP 目标路径无效：{to}");
         };
         let to_parent = self
-            .resolve_dir(&to_parents.join("/"))?
+            .resolve_dir(&to_parents.join("/"), false)?
             .with_context(|| format!("MTP 目标父目录不存在：{}", to_parents.join("/")))?;
-        if from_parent != to_parent {
-            let coll = make_id_collection(&id)?;
-            let dst_w = Wide::new(&to_parent);
-            wpd_move(&self.content, &coll, dst_w.pcwstr())
-                .with_context(|| format!("移动 WPD 对象失败：{from} -> {to}"))?;
-        }
         let from_parts = clean_rel(from);
         let from_leaf = from_parts.last().copied().unwrap_or("");
-        if from_leaf != *to_leaf {
-            let id_w = Wide::new(&id);
-            let name_w = Wide::new(to_leaf);
-            if wpd_set_string_prop(
-                &self.props,
-                id_w.pcwstr(),
-                &WPD_OBJECT_ORIGINAL_FILE_NAME,
-                name_w.pcwstr(),
-            )
-            .is_err()
-            {
-                wpd_set_string_prop(
-                    &self.props,
+        let same_case_folded_leaf = names::canonical(from_leaf) == names::canonical(to_leaf);
+        let to_children = self.children(&to_parent)?;
+        let to_leaf_key = names::canonical(to_leaf);
+        if !(from_parent == to_parent && same_case_folded_leaf) {
+            ensure!(
+                !to_children
+                    .iter()
+                    .any(|(_, name, _)| names::canonical(name) == to_leaf_key),
+                "MTP 目标已存在：{to}"
+            );
+        }
+        let set_name =
+            |props: &IPortableDeviceProperties, obj_id: &str, new_name: &str| -> Result<()> {
+                let id_w = Wide::new(obj_id);
+                let name_w = Wide::new(new_name);
+                if wpd_set_string_prop(
+                    props,
                     id_w.pcwstr(),
-                    &WPD_OBJECT_NAME,
+                    &WPD_OBJECT_ORIGINAL_FILE_NAME,
                     name_w.pcwstr(),
                 )
-                .with_context(|| format!("重命名 WPD 对象失败：{from} -> {to}"))?;
+                .is_err()
+                {
+                    wpd_set_string_prop(props, id_w.pcwstr(), &WPD_OBJECT_NAME, name_w.pcwstr())
+                        .with_context(|| format!("重命名 WPD 对象失败：{from} -> {to}"))?;
+                }
+                Ok(())
+            };
+        let do_move =
+            |content: &IPortableDeviceContent, obj_id: &str, dst_parent: &str| -> Result<()> {
+                let coll = make_id_collection(obj_id)?;
+                let dst_w = Wide::new(dst_parent);
+                wpd_move(content, &coll, dst_w.pcwstr())
+                    .with_context(|| format!("移动 WPD 对象失败：{from} -> {to}"))
+            };
+        if from_parent != to_parent {
+            let from_leaf_key = names::canonical(from_leaf);
+            let from_leaf_occupied_in_dest = !same_case_folded_leaf
+                && to_children
+                    .iter()
+                    .any(|(_, name, _)| names::canonical(name) == from_leaf_key);
+            if from_leaf_occupied_in_dest {
+                let from_children = self.children(&from_parent)?;
+                let rename_target = if from_children
+                    .iter()
+                    .any(|(_, name, _)| names::canonical(name) == to_leaf_key)
+                {
+                    let mut bytes = [0u8; 8];
+                    getrandom::fill(&mut bytes).context("无法生成临时名称")?;
+                    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                    Some(format!(".shadow-mv-{hex}.sfs_tmp"))
+                } else {
+                    None
+                };
+                let intermediate = rename_target.as_deref().unwrap_or(to_leaf);
+                set_name(&self.props, &id, intermediate)?;
+                if let Err(err) = do_move(&self.content, &id, &to_parent) {
+                    let _ = set_name(&self.props, &id, from_leaf);
+                    return Err(err);
+                }
+                if rename_target.is_some()
+                    && let Err(err) = set_name(&self.props, &id, to_leaf)
+                {
+                    if do_move(&self.content, &id, &from_parent).is_ok() {
+                        let _ = set_name(&self.props, &id, from_leaf);
+                    }
+                    return Err(err);
+                }
+            } else {
+                do_move(&self.content, &id, &to_parent)?;
+                if from_leaf != *to_leaf
+                    && let Err(err) = set_name(&self.props, &id, to_leaf)
+                {
+                    let _ = do_move(&self.content, &id, &from_parent);
+                    return Err(err);
+                }
             }
+        } else if from_leaf != *to_leaf {
+            set_name(&self.props, &id, to_leaf)?;
         }
         self.invalidate(from);
         self.invalidate(to);
@@ -1088,6 +1199,7 @@ impl WpdMtp {
         let mut hasher = XxHash3_128::new();
         let mut buf = vec![0u8; IO_BUF];
         let mut read_err: Option<anyhow::Error> = None;
+        let mut total_read = 0u64;
         loop {
             if let Err(e) = p.check() {
                 cancel.store(true, Ordering::Relaxed);
@@ -1097,6 +1209,14 @@ impl WpdMtp {
             match src.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    total_read = total_read.saturating_add(n as u64);
+                    if total_read > stamp.size {
+                        cancel.store(true, Ordering::Relaxed);
+                        let msg = format!("上传源文件大小已增长（预期 {} 字节）", stamp.size);
+                        let _ = chunk_tx.send(Err(msg.clone()));
+                        read_err = Some(anyhow::anyhow!(msg));
+                        break;
+                    }
                     let slice = &buf[..n];
                     hasher.write(slice);
                     counter.fetch_add(n as u64, Ordering::Relaxed);

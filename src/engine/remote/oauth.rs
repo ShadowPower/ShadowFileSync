@@ -34,6 +34,7 @@ pub(crate) struct Grant {
 impl Grant {
     pub fn remember(mut self, persist: bool, address: &Address) -> Result<()> {
         if persist {
+            let _guard = super::KEYRING_LOCK.lock_ok();
             let entry = self.client.entry(&self.account)?;
             save(&entry, &self.tokens)?;
             self.store = Some(entry);
