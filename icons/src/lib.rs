@@ -1,4 +1,4 @@
-//! CPUI 0.3 stroke adapter for the Lucide SVGs used by ShadowFileSync.
+//! CPUI 0.4 stroke adapter for the Lucide SVGs used by ShadowFileSync.
 #![allow(clippy::excessive_precision)]
 pub const GRID: f32 = 24.;
 pub const STROKE_WIDTH: f32 = 2.;

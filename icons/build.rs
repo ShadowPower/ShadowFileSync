@@ -147,7 +147,7 @@ fn main() {
     }
     code.push_str("} impl IconName {pub fn shapes(self) -> Shapes { Shapes(match self {");
     for (name, icon) in icons {
-        // CPUI 0.3 reserves 40 strokes per icon. Fail the build rather than
+        // CPUI 0.4 reserves 40 strokes per icon. Fail the build rather than
         // silently losing any paths when the artwork changes.
         let lines = [0.055, 0.09, 0.13, 0.18, 0.24]
             .into_iter()
