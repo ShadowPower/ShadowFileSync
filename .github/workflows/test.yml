@@ -156,7 +156,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/check_package.py (Get-ChildItem target/dist/*windows-x64.zip).FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $version = ((& .\target\release\shadowfilesync.exe --version) -split ' ')[1]
+          $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq 'shadowfilesync' }).version
+          if (!$version) { throw "Missing shadowfilesync package version" }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows.iss
       - uses: actions/upload-artifact@v4
         with:
