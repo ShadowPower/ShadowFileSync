@@ -163,11 +163,11 @@ fn synchronize(
 fn filters(job: &Job) -> Result<(Masks, Option<Masks>)> {
     let f = &job.filters;
     ensure!(
-        !f.check_cache_tag(),
+        !f.cache_tag,
         "FreeFileSync 静态过滤器无法验证 CACHEDIR.TAG 签名，请导出任务（JSON）"
     );
     ensure!(
-        !f.ignores.contains(&true) && f.extra_names.trim().is_empty(),
+        !f.ignores.contains(&true) && f.legacy_ignores.is_empty(),
         "逐层忽略文件无法导出为静态过滤器，请导出 JSON"
     );
     let include = git::convert(&f.include, true)?;

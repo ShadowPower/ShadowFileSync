@@ -60,15 +60,39 @@ impl Desktop {
     }
 
     #[cfg(windows)]
-    pub(super) fn cache_taskbar_hwnd(&mut self, ui: &Ui<'_>) {
-        if self.main_hwnd.is_some() {
+    pub(super) fn init_window_icon(&mut self, ui: &Ui<'_>) {
+        use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GWLP_HINSTANCE, GetWindowLongPtrW, ICON_BIG, ICON_SMALL, LoadIconW, SendMessageW,
+            WM_GETICON, WM_SETICON,
+        };
+        let Ok(RawWindowHandle::Win32(raw)) = ui.window_handle().map(|handle| handle.as_raw())
+        else {
+            return;
+        };
+        let slot = if ui.window() == cpui::Window::MAIN {
+            &mut self.main_hwnd
+        } else {
+            &mut self.settings_hwnd
+        };
+        if *slot == Some(raw.hwnd.get()) {
             return;
         }
-        use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(handle) = ui.window_handle()
-            && let RawWindowHandle::Win32(raw) = handle.as_raw()
-        {
-            self.main_hwnd = Some(raw.hwnd.get());
+        *slot = Some(raw.hwnd.get());
+        // winit sets ICON_SMALL only. Use the shared resource from build.rs
+        // for Alt+Tab, falling back to the window's icon on builds without RC.
+        // SAFETY: the UI owns this live HWND. LoadIconW returns a shared icon,
+        // and the fallback icon remains owned by winit for the window lifetime.
+        unsafe {
+            let hwnd = raw.hwnd.get() as _;
+            let instance = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+            let mut icon = LoadIconW(instance as _, std::ptr::without_provenance(1)) as isize;
+            if icon == 0 {
+                icon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0);
+            }
+            if icon != 0 {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon);
+            }
         }
     }
 }

@@ -122,32 +122,24 @@ fn patterns(lines: &str, groups: &[bool]) -> Result<Gitignore> {
 impl Rules {
     pub fn new(f: &Filters, now: SystemTime) -> Result<Self> {
         ensure!(f.max_kb == 0 || f.min_kb <= f.max_kb, "大小下限超过上限");
-        let mut names: Vec<Spec> = Vec::new();
-        let builtins = IGNORE_FILES
+        ensure!(
+            f.legacy_ignores.is_empty(),
+            "{} {}",
+            crate::i18n::tr("旧任务含不支持的忽略文件，请在过滤设置中核对并移除。"),
+            f.legacy_ignores
+        );
+        let names = IGNORE_FILES
             .into_iter()
             .zip(f.ignores)
-            .filter_map(|(name, enabled)| enabled.then_some(name));
-        for value in builtins.chain(f.extra_names.split_whitespace()) {
-            if value == CACHE_TAG {
-                continue;
-            }
-            let spec = Spec::parse(value)?;
-            if names.contains(&spec) {
-                continue;
-            }
-            ensure!(
-                !names.iter().any(|s| s.name == spec.name),
-                "重复指定忽略文件：{}",
-                spec.name
-            );
-            names.push(spec);
-        }
+            .filter(|(_, enabled)| *enabled)
+            .map(|((name, syntax), _)| Spec::new(name, syntax))
+            .collect();
         Ok(Self {
             imported: Vec::new(),
             exclude: patterns(&f.exclude, &f.groups)?,
             include: patterns(&f.include, &[])?,
             names,
-            check_tags: f.check_cache_tag(),
+            check_tags: f.cache_tag,
             now,
             filters: f.clone(),
         })
@@ -189,7 +181,7 @@ impl Rules {
         let mut files: [Vec<std::sync::Arc<File>>; 2] = [Vec::new(), Vec::new()];
         let same_paths = paths[0] == paths[1];
         for spec in &self.names {
-            let name = &spec.name;
+            let name = spec.name;
             let mut left_loaded: Option<(Vec<u8>, std::sync::Arc<File>)> = None;
             for side in 0..2 {
                 // A followed Drive alias can itself supply the rules. Resolve

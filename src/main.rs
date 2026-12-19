@@ -157,8 +157,10 @@ struct Args {
     exclude: Vec<String>,
     #[command(flatten)]
     ffs_filters: command::FfsFilters,
-    /// 按文件名选择忽略语法，可重复
-    #[arg(long)]
+    /// 启用内置忽略文件格式，可重复
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(
+        IGNORE_FILES.iter().map(|&(name, _)| name).chain(["CACHEDIR.TAG"])
+    ))]
     ignore_file: Vec<String>,
     /// 排除带有效 CACHEDIR.TAG 签名的目录及其内容
     #[arg(long, alias = "exclude-cachedir-tag")]
@@ -568,11 +570,8 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
         for name in &args.ignore_file {
             if name == "CACHEDIR.TAG" {
                 job.filters.cache_tag = true;
-            } else if let Some(i) = IGNORE_FILES.iter().position(|s| *s == name) {
+            } else if let Some(i) = IGNORE_FILES.iter().position(|&(file, _)| file == name) {
                 job.filters.ignores[i] = true;
-            } else {
-                job.filters.extra_names.push(' ');
-                job.filters.extra_names.push_str(name);
             }
         }
     }

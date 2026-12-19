@@ -1,9 +1,16 @@
 use super::ignore_file::{Decision, Spec};
 use std::path::Path;
 
+fn builtin(name: &str) -> Spec {
+    let &(file, format) = super::IGNORE_FILES
+        .iter()
+        .find(|&&(file, _)| file == name)
+        .unwrap();
+    Spec::new(file, format)
+}
+
 fn check(name: &str, contents: &str, blocked: &[&str], allowed: &[&str]) {
-    let file = Spec::parse(name)
-        .unwrap()
+    let file = builtin(name)
         .compile(Path::new(""), contents.as_bytes())
         .unwrap();
     for (paths, expected) in [(blocked, true), (allowed, false)] {
@@ -56,45 +63,39 @@ fn git_wildmatch_and_ripgrep_globs_differ() {
 #[test]
 fn docker_context_cleaning_parent_matching_and_exceptions() {
     let patterns = "\u{feff}# comment\r\n.\r\n /temp/  \r\n!temp/keep\r\ntemp/keep/*.bak\r\nx/../dir/./tail/\r\n**/cache/\r\n  #literal\n**.md\n**/[[:digit:]].js\n?.txt";
-    for name in [
-        ".dockerignore",
-        "release.Dockerfile.dockerignore",
-        "docker:build.rules",
-    ] {
-        check(
-            name,
-            patterns,
-            &[
-                "temp",
-                "temp/",
-                "temp/work/data",
-                "temp/keep/test.bak",
-                "dir/tail",
-                "x/cache/data",
-                "cache/",
-                "#literal",
-                "a/b/read.md",
-                "src/2.js",
-                "中.txt",
-            ],
-            &[
-                "src/temp/",
-                "src/temp/file",
-                "temp/keep/",
-                "temp/keep/note",
-                "a/dir/tail",
-                "comment",
-                "中文.txt",
-            ],
+    let name = ".dockerignore";
+    check(
+        name,
+        patterns,
+        &[
+            "temp",
+            "temp/",
+            "temp/work/data",
+            "temp/keep/test.bak",
+            "dir/tail",
+            "x/cache/data",
+            "cache/",
+            "#literal",
+            "a/b/read.md",
+            "src/2.js",
+            "中.txt",
+        ],
+        &[
+            "src/temp/",
+            "src/temp/file",
+            "temp/keep/",
+            "temp/keep/note",
+            "a/dir/tail",
+            "comment",
+            "中文.txt",
+        ],
+    );
+    for invalid in ["!", "[abc"] {
+        assert!(
+            builtin(name)
+                .compile(Path::new(""), invalid.as_bytes())
+                .is_err()
         );
-        for invalid in ["!", "[abc"] {
-            assert!(
-                Spec::parse(name)
-                    .unwrap()
-                    .compile(Path::new(""), invalid.as_bytes())
-                    .is_err()
-            );
-        }
     }
 }
 
@@ -129,7 +130,7 @@ fn npm_uses_minimatch_and_prettier_uses_node_ignore() {
         &["build/", "app.test.txt", "e/IGNORED"],
         &["a/build/", "build", "app.txt"],
     );
-    for name in [".prettierignore", ".eslintignore", "prettier:format.rules"] {
+    for name in [".prettierignore", ".eslintignore"] {
         check(
             name,
             "*.{js,ts}\n/Top\n*.SNAP\n!safe.snap\n?.txt\nvendor/\n\\#literal\ntrail\\ ",
@@ -155,29 +156,31 @@ fn npm_uses_minimatch_and_prettier_uses_node_ignore() {
 }
 
 #[test]
-fn custom_ignore_files_select_a_parser_without_allowing_paths() {
-    check(
-        "npm:.select",
-        "*.{one,two}",
-        &["file.TWO"],
-        &["file.{one,two}"],
+fn legacy_files_require_a_matching_builtin_format() {
+    use crate::model::Job;
+    let mut job: Job = serde_json::from_value(serde_json::json!({
+        "filters": {"ignores": [true, false, false, false, false, true],
+                    "extra_names": ".eslintignore docker:.dockerignore CACHEDIR.TAG npm:.gitignore build.rules"}
+    })).unwrap();
+    assert_eq!(
+        job.filters.ignores,
+        [true, false, true, false, false, true, true]
     );
-    check(
-        "git:.select",
-        "*.{one,two}",
-        &["file.{one,two}"],
-        &["file.two"],
+    assert!(job.filters.cache_tag);
+    assert_eq!(job.filters.legacy_ignores, "npm:.gitignore build.rules");
+    assert!(crate::engine::validate_filters(&job.filters).is_err());
+    let saved = serde_json::to_value(&job).unwrap();
+    assert_eq!(
+        saved["filters"]["extra_names"],
+        "npm:.gitignore build.rules"
     );
-    for spec in [
-        "unknown:file",
-        "docker:../rules",
-        "git:",
-        "git:a/b",
-        "rg:..",
-        "npm:a\\b",
-    ] {
-        assert!(Spec::parse(spec).is_err(), "{spec}");
-    }
+    job.filters.legacy_ignores.clear();
+    assert!(crate::engine::validate_filters(&job.filters).is_ok());
+    assert!(
+        serde_json::to_value(&job).unwrap()["filters"]
+            .get("extra_names")
+            .is_none()
+    );
 }
 
 fn make_layer(parent: super::Layer, files: Vec<super::File>) -> super::Layer {
@@ -218,7 +221,7 @@ fn nested_independent_ignore_files_override_same_syntax_ancestors() {
             "sub/other.tmp",
         ),
     ] {
-        let spec = Spec::parse(name).unwrap();
+        let spec = builtin(name);
         let root = make_layer(
             super::Layer::default(),
             vec![
@@ -248,7 +251,7 @@ fn nested_independent_ignore_files_override_same_syntax_ancestors() {
     }
 
     // A child .dockerignore returning Descend must not be pruned by an ancestor .dockerignore.
-    let docker = Spec::parse(".dockerignore").unwrap();
+    let docker = builtin(".dockerignore");
     let root = make_layer(
         super::Layer::default(),
         vec![docker.compile(Path::new(""), b"sub/inner/\n").unwrap()],
@@ -277,8 +280,8 @@ fn nested_independent_ignore_files_override_same_syntax_ancestors() {
     );
 
     // Cross-syntax isolation: a child .npmignore exception must never cancel an ancestor .prettierignore exclusion.
-    let prettier = Spec::parse(".prettierignore").unwrap();
-    let npm = Spec::parse(".npmignore").unwrap();
+    let prettier = builtin(".prettierignore");
+    let npm = builtin(".npmignore");
     let root = make_layer(
         super::Layer::default(),
         vec![prettier.compile(Path::new(""), b"*.log\n").unwrap()],
@@ -443,8 +446,7 @@ fn system_temp_preset_covers_macos_windows_linux_nas_and_locks() {
 
 #[test]
 fn npm_multi_segment_negation_preserves_directory_exclusions() {
-    let file = Spec::parse(".npmignore")
-        .unwrap()
+    let file = builtin(".npmignore")
         .compile(
             Path::new(""),
             b"secrets/\nnode_modules/\ndist/\n!dist/README.md\n!**/public.md\n",
@@ -486,8 +488,7 @@ fn npm_multi_segment_negation_preserves_directory_exclusions() {
     ));
 
     // Re-including an entire subdirectory un-ignores its descendants unless excluded later.
-    let sub = Spec::parse(".npmignore")
-        .unwrap()
+    let sub = builtin(".npmignore")
         .compile(Path::new(""), b"dist/\n!dist/keep/\n*.log\n")
         .unwrap();
     assert!(matches!(
@@ -513,8 +514,7 @@ fn npm_multi_segment_negation_preserves_directory_exclusions() {
     ));
 
     // Fallback matcher (extglob lookaround) behaves identically.
-    let fb = Spec::parse(".npmignore")
-        .unwrap()
+    let fb = builtin(".npmignore")
         .compile(Path::new(""), b"dist/\n!dist/!(secret).md\n")
         .unwrap();
     assert!(matches!(
@@ -536,16 +536,16 @@ fn npm_multi_segment_negation_preserves_directory_exclusions() {
 }
 
 #[test]
-fn custom_ignore_files_stay_isolated_from_ripgrep_precedence() {
-    let custom = Spec::parse(".syncignore").unwrap();
-    let git = Spec::parse(".gitignore").unwrap();
-    let ignore = Spec::parse(".ignore").unwrap();
-    let rg = Spec::parse(".rgignore").unwrap();
+fn eslint_exclusions_stay_isolated_from_ripgrep_precedence() {
+    let eslint = builtin(".eslintignore");
+    let git = builtin(".gitignore");
+    let ignore = builtin(".ignore");
+    let rg = builtin(".rgignore");
 
-    // A child .gitignore / .ignore / .rgignore negation must NOT cancel a parent custom .syncignore.
+    // A child .gitignore / .ignore / .rgignore negation must NOT cancel a parent .eslintignore.
     let root = make_layer(
         super::Layer::default(),
-        vec![custom.compile(Path::new(""), b"*.pem\n").unwrap()],
+        vec![eslint.compile(Path::new(""), b"*.pem\n").unwrap()],
     );
     let child = make_layer(
         root,
@@ -558,21 +558,21 @@ fn custom_ignore_files_stay_isolated_from_ripgrep_precedence() {
     let block = child
         .reason(Path::new("vendor/test.pem"), false, 0)
         .unwrap()
-        .expect("custom .syncignore exclusion must survive ripgrep/git negations");
+        .expect(".eslintignore exclusion must survive ripgrep/git negations");
     assert!(!block.descend);
 
-    // Same-directory .syncignore negation must NOT cancel .gitignore exclusion.
+    // Same-directory .eslintignore negation must NOT cancel .gitignore exclusion.
     let same = make_layer(
         super::Layer::default(),
         vec![
             git.compile(Path::new(""), b"*.key\n").unwrap(),
-            custom.compile(Path::new(""), b"!keep.key\n").unwrap(),
+            eslint.compile(Path::new(""), b"!keep.key\n").unwrap(),
         ],
     );
     let block = same
         .reason(Path::new("keep.key"), false, 0)
         .unwrap()
-        .expect(".gitignore exclusion must survive custom .syncignore negation");
+        .expect(".gitignore exclusion must survive .eslintignore negation");
     assert!(!block.descend);
 }
 
@@ -592,8 +592,7 @@ fn docker_and_prettier_positive_char_classes_never_cross_slashes_and_descend_res
         &["a/b", "a/c"],
     );
     // `.dockerignore` negation descent must check path-segment boundaries.
-    let f1 = Spec::parse(".dockerignore")
-        .unwrap()
+    let f1 = builtin(".dockerignore")
         .compile(Path::new(""), b"*\n!foobar/keep.txt\n")
         .unwrap();
     assert!(matches!(
@@ -604,8 +603,7 @@ fn docker_and_prettier_positive_char_classes_never_cross_slashes_and_descend_res
         f1.decision(Path::new("foobar"), true).unwrap(),
         Decision::Descend(_)
     ));
-    let f2 = Spec::parse(".dockerignore")
-        .unwrap()
+    let f2 = builtin(".dockerignore")
         .compile(Path::new(""), b"*\n!foo\n")
         .unwrap();
     assert!(matches!(

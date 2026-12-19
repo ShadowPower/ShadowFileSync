@@ -2,75 +2,37 @@
 //! Only ripgrep's three sources share a precedence chain. An npm exception
 //! must never cancel an unrelated Docker exclusion, or vice versa.
 use super::{docker, npm, prettier};
-use anyhow::{Context, Result, bail, ensure};
+use crate::model::IgnoreFormat as Syntax;
+use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
     borrow::Cow,
     ffi::OsString,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Syntax {
-    Git,
-    Ignore,
-    Ripgrep,
-    Docker,
-    Npm,
-    Prettier,
-}
-
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) struct Spec {
-    pub name: String,
+    pub name: &'static str,
     pub canonical_key: OsString,
     syntax: Syntax,
 }
 
 impl Spec {
-    pub fn parse(value: &str) -> Result<Self> {
-        let (syntax, name) = if let Some((syntax, name)) = value.split_once(':') {
-            let syntax = match syntax {
-                "git" => Syntax::Git,
-                "rg" => Syntax::Ripgrep,
-                "ignore" => Syntax::Ignore,
-                "docker" => Syntax::Docker,
-                "npm" => Syntax::Npm,
-                "prettier" => Syntax::Prettier,
-                _ => bail!("未知的忽略语法 {syntax}，可用 git、ignore、rg、docker、npm、prettier"),
-            };
-            (syntax, name)
-        } else {
-            let syntax = match value {
-                ".ignore" => Syntax::Ignore,
-                ".rgignore" => Syntax::Ripgrep,
-                ".npmignore" => Syntax::Npm,
-                ".prettierignore" | ".eslintignore" => Syntax::Prettier,
-                n if n.ends_with(".dockerignore") => Syntax::Docker,
-                _ => Syntax::Git,
-            };
-            (syntax, value)
-        };
-        ensure!(
-            matches!(
-                Path::new(name).components().next(),
-                Some(Component::Normal(_))
-            ) && !name.contains(['/', '\\', ':', '\0']),
-            "忽略文件必须是文件名：{name}"
-        );
-        Ok(Self {
+    pub fn new(name: &'static str, syntax: Syntax) -> Self {
+        Self {
             canonical_key: crate::engine::names::canonical(name).into(),
-            name: name.to_owned(),
+            name,
             syntax,
-        })
+        }
     }
     pub fn compile(&self, base: &Path, bytes: &[u8]) -> Result<File> {
-        let name = self.name.clone();
+        let name = self.name;
         let text = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
         let matcher = match self.syntax {
             Syntax::Git => {
                 let mut search = gix_ignore::Search::default();
-                search.add_patterns_buffer(text.as_bytes(), &name, None, Default::default())?;
+                search.add_patterns_buffer(text.as_bytes(), name, None, Default::default())?;
                 Matcher::Git(search)
             }
             Syntax::Ignore | Syntax::Ripgrep => {
@@ -84,7 +46,9 @@ impl Spec {
             }
             Syntax::Docker => Matcher::Docker(docker::Rules::compile(text)?),
             Syntax::Npm => Matcher::Npm(npm::Rules::compile(text)?),
-            Syntax::Prettier => Matcher::Prettier(prettier::Rules::compile(text)?),
+            Syntax::Prettier | Syntax::Eslint => {
+                Matcher::NodeIgnore(prettier::Rules::compile(text)?)
+            }
         };
         #[cfg(windows)]
         let base_slash = base
@@ -102,7 +66,7 @@ impl Spec {
 }
 
 pub(super) struct File {
-    name: String,
+    name: &'static str,
     syntax: Syntax,
     base: PathBuf,
     #[cfg(windows)]
@@ -114,7 +78,7 @@ enum Matcher {
     Rg(Gitignore),
     Docker(docker::Rules),
     Npm(npm::Rules),
-    Prettier(prettier::Rules),
+    NodeIgnore(prettier::Rules),
 }
 
 pub(super) enum Decision<'a> {
@@ -228,7 +192,7 @@ impl File {
             Matcher::Rg(_) => unreachable!(),
             Matcher::Docker(rules) => rules.decision(text, dir),
             Matcher::Npm(rules) => rules.decision(text, dir)?,
-            Matcher::Prettier(rules) => rules.decision(text, dir),
+            Matcher::NodeIgnore(rules) => rules.decision(text, dir),
         })
     }
 }
@@ -277,17 +241,16 @@ impl super::Layer {
             for file in layer.files[side].iter().rev() {
                 // As in ripgrep, a higher-priority built-in file at an ancestor can
                 // override a lower-priority built-in file closer to the candidate.
-                // Custom/extra ignore files stay isolated by filename (rank 0).
-                let rank = match (file.syntax, file.name.as_str()) {
-                    (Syntax::Ripgrep, ".rgignore") => 3,
-                    (Syntax::Ignore, ".ignore") => 2,
-                    (Syntax::Git, ".gitignore") => 1,
+                let rank = match file.syntax {
+                    Syntax::Ripgrep => 3,
+                    Syntax::Ignore => 2,
+                    Syntax::Git => 1,
                     _ => 0,
                 };
                 if rank != 0 && rank <= priority {
                     continue;
                 }
-                if rank == 0 && decided.contains(&file.name.as_str()) {
+                if rank == 0 && decided.contains(&file.name) {
                     continue;
                 }
                 let label = |rule: &str| {
@@ -305,7 +268,7 @@ impl super::Layer {
                     Decision::None => continue,
                     Decision::Descend(rule) => {
                         if rank == 0 {
-                            decided.push(file.name.as_str());
+                            decided.push(file.name);
                         }
                         if descend.is_none() {
                             descend = Some(Block {
@@ -326,7 +289,7 @@ impl super::Layer {
                         priority = rank;
                     }
                     Decision::Include => {
-                        decided.push(file.name.as_str());
+                        decided.push(file.name);
                     }
                 }
             }

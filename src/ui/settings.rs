@@ -78,13 +78,13 @@ const PREFS: &[(Page, I, &str)] = &[
     (Page::Data, I::Database, "数据管理"),
     (Page::Shortcuts, I::Keyboard, "快捷键"),
 ];
-fn open(ui: &mut Ui<'_>, title: &str) {
+fn open(ui: &mut Ui<'_>, title: &str, icon: &cpui::Bitmap) {
     let height = ui
         .window_monitor()
         .map_or(710., |m| (m.work_area.h - 64.).clamp(520., 710.));
     ui.open_window(
         window(),
-        Options::new(format!("{title} · ShadowFileSync"))
+        window_options(&format!("{title} · ShadowFileSync"), icon)
             .size(900, height)
             .min_size(750, 520)
             .centered()
@@ -98,14 +98,14 @@ fn section(ui: &mut Ui<'_>, content: impl FnOnce(&mut Ui<'_>)) {
 impl Desktop {
     pub(super) fn preferences(&mut self, ui: &mut Ui<'_>) {
         self.tab = Page::Appearance;
-        open(ui, tr("偏好设置"));
+        open(ui, tr("偏好设置"), &self.window_icon);
     }
     pub(super) fn options(&mut self, ui: &mut Ui<'_>, tab: Page) {
         self.draft = self.job().clone();
         self.task_draft.post = self.post();
         self.pending_group_archive_pair = None;
         self.tab = tab;
-        open(ui, tr("任务设置"));
+        open(ui, tr("任务设置"), &self.window_icon);
     }
 
     pub(super) fn settings_window(&mut self, ui: &mut Ui<'_>) {
@@ -1296,26 +1296,33 @@ fn filters(ui: &mut Ui<'_>, f: &mut Filters) {
     caption(ui, tr("读取忽略文件"));
     help(ui, tr("两侧均跳过匹配的文件。"));
     ui.grid_cols(3).w_fill().gap(10).children(|ui| {
-        for (i, name) in IGNORE_FILES.iter().enumerate() {
-            let hint = match *name {
-                ".gitignore" => tr("Git 忽略规则（整目录忽略后无法单独反选其子文件）"),
-                ".rgignore" => tr("ripgrep 规则，优先于 .ignore 与 .gitignore"),
-                ".ignore" => tr("ripgrep 通用规则，优先于 .gitignore"),
-                ".dockerignore" => tr("Docker 规则（可用 **/build 匹配各层目录）"),
-                ".npmignore" => tr("npm 规则，不区分大小写，支持 *.{js,ts}"),
-                ".prettierignore" => tr("Prettier 规则，不区分大小写"),
-                _ => unreachable!(),
+        for (i, (name, format)) in IGNORE_FILES.into_iter().enumerate() {
+            let hint = match format {
+                IgnoreFormat::Git => tr("Git 忽略规则（整目录忽略后无法单独反选其子文件）"),
+                IgnoreFormat::Ripgrep => tr("ripgrep 规则，优先于 .ignore 与 .gitignore"),
+                IgnoreFormat::Ignore => tr("ripgrep 通用规则，优先于 .gitignore"),
+                IgnoreFormat::Docker => tr("Docker 规则（可用 **/build 匹配各层目录）"),
+                IgnoreFormat::Npm => tr("npm 规则，不区分大小写，支持 *.{js,ts}"),
+                IgnoreFormat::Prettier => tr("Prettier 规则，不区分大小写"),
+                IgnoreFormat::Eslint => tr("ESLint 旧版规则，不区分大小写"),
             };
             ui.checkbox(&mut f.ignores[i], name).tooltip(hint);
         }
     });
-    ui.text_input(&mut f.extra_names)
-        .w_fill()
-        .placeholder(tr("其他文件名，如 .eslintignore 或 docker:build.rules"));
-    help(
-        ui,
-        tr("多个文件名用空格分隔，支持前缀指定语法（如 docker:build.rules）。"),
-    );
+    if !f.legacy_ignores.is_empty() {
+        help(
+            ui,
+            tr("旧任务含不支持的忽略文件，请在过滤设置中核对并移除。"),
+        );
+        help(ui, &f.legacy_ignores);
+        if ui
+            .button(tr("移除旧版自定义忽略文件设置"))
+            .outline()
+            .clicked()
+        {
+            f.legacy_ignores.clear();
+        }
+    }
     line(ui);
     caption(ui, tr("自定义匹配"));
     help(

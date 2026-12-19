@@ -64,7 +64,7 @@ ShadowFileSync 是一款采用净室方式独立编写的桌面与命令行文�
 
 ### 1. 为代码仓库与日常工作区设计的过滤能力
 
-- **六类忽略文件开箱即用**：直接按原工具语法逐层解析 `.gitignore`、`.ignore`、`.rgignore`、`.dockerignore`、`.npmignore`、`.prettierignore`，支持自定义文件名与语法前缀（如 `docker:build.rules`）。任一侧命中的路径在两侧均受保护。
+- **七种内置忽略文件**：直接按原工具语法逐层解析 `.gitignore`、`.ignore`、`.rgignore`、`.dockerignore`、`.npmignore`、`.prettierignore`、`.eslintignore`。每种文件使用固定的语法，任意文件名和语法前缀不再受支持。任一侧命中的路径在两侧均受保护。
 - **自动识别 `CACHEDIR.TAG`**：校验标准 43 字节缓存目录签名，自动跳过各类开发工具与系统缓存，无需手动维护冗长的排除清单。
 - **兼容原版通配符与临时召回**：保留 FreeFileSync 通配符与按组局部规则；被大小或日期排除的文件可在「已排除项目」面板中勾选并临时纳入当次比较。
 
@@ -155,6 +155,8 @@ cargo run --locked --release
 
 在窗口两侧拖入文件夹（或点击「远程」连接 FTP / SFTP / Google Drive / MTP），按 `F5` 比较差异，按 `F9` 确认同步。设置环境变量 `SFS_DATA_DIR` 指向同步目录外的绝对路径，即可便携运行。
 
+旧任务中的标准忽略文件会自动转为对应的勾选项。如果旧任务含有自定义文件名或不匹配的语法前缀，程序会停止比较。请在 F7 过滤设置中核对这些条目，补充必要的排除规则后移除旧设置。移除设置不会删除磁盘上的文件。
+
 ### 常用命令行示例
 
 默认仅执行只读比较预览，核对后加上 `--apply` 才会真正写入目标：
@@ -163,9 +165,9 @@ cargo run --locked --release
 # 预览镜像同步，输出结构化逐项 JSON 报告
 shadowfilesync /data/work /mnt/backup --mode mirror --details
 
-# 确认执行镜像同步：开启写后校验 + 自动跳过缓存与 .gitignore 排除项
+# 确认执行镜像同步：开启写后校验 + 自动跳过缓存、.gitignore 和 .dockerignore 排除项
 shadowfilesync /data/work /mnt/backup --mode mirror --apply --verify \
-  --exclude-caches --exclude-cache-tag --ignore-file .gitignore
+  --exclude-caches --exclude-cache-tag --ignore-file .gitignore --ignore-file .dockerignore
 
 # 运行已保存的桌面任务
 shadowfilesync --list-tasks

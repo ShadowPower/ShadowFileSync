@@ -1189,7 +1189,7 @@ fn shortcut_scan_filters_before_lookup_and_isolates_missing_targets() {
             ..Default::default()
         };
         if case == "ignore_file" {
-            job.filters.extra_names = "link".into();
+            job.filters.ignores[0] = true;
         }
         if case == "filtered" {
             job.filters.exclude = "link".into();
@@ -1213,7 +1213,12 @@ fn shortcut_scan_filters_before_lookup_and_isolates_missing_targets() {
         };
         let server = state.server(0).unwrap();
         let mut listing = page();
-        listing["files"].as_array_mut().unwrap().push(json!({"id":"alias","name":"link","mimeType":SHORTCUT,"shortcutDetails":{"targetId":"target"}}));
+        let name = if case == "ignore_file" {
+            ".gitignore"
+        } else {
+            "link"
+        };
+        listing["files"].as_array_mut().unwrap().push(json!({"id":"alias","name":name,"mimeType":SHORTCUT,"shortcutDetails":{"targetId":"target"}}));
         let mut replies = vec![
             ("/files?", listing.to_string()),
             ("/files?", listing.to_string()),

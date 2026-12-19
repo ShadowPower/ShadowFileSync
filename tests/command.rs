@@ -977,3 +977,70 @@ fn desktop_switches_reject_terminal_only_modes() {
         }
     }
 }
+
+#[test]
+fn ignore_file_only_accepts_builtin_formats_before_any_mirror_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    fs::write(right.join("keep.js"), "original").unwrap();
+    fs::write(left.join(".eslintignore"), "*.JS\n").unwrap();
+    for value in [
+        "build.rules",
+        "docker:build.rules",
+        "git:.npmignore",
+        "a.dockerignore",
+        ".eslintignore",
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_shadowfilesync"))
+            .env("SFS_DATA_DIR", root.join("data"))
+            .arg(&left)
+            .arg(&right)
+            .args(["--apply", "--mode", "mirror", "--ignore-file", value])
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            value == ".eslintignore",
+            "{value}: {result:?}"
+        );
+        assert_eq!(fs::read(right.join("keep.js")).unwrap(), b"original");
+        assert_eq!(
+            right.join(".eslintignore").exists(),
+            value == ".eslintignore"
+        );
+    }
+}
+
+#[test]
+fn unsupported_legacy_ignore_blocks_mirror_until_reviewed() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir(&right).unwrap();
+    fs::write(right.join("protected"), "keep").unwrap();
+    let path = root.join("job.json");
+    let job = serde_json::json!({
+        "name": "legacy",
+        "pairs": [{"left": left, "right": right}],
+        "filters": {"extra_names": "docker:build.rules"}
+    });
+    fs::write(&path, job.to_string()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_shadowfilesync"))
+        .env("SFS_DATA_DIR", root.join("data"))
+        .arg(&path)
+        .args(["--apply", "--mode", "mirror"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("docker:build.rules"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(right.join("protected")).unwrap(), b"keep");
+}

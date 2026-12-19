@@ -759,10 +759,7 @@ impl Plan {
         // An ignore file may itself be excluded, or may have been added after
         // the preview. Re-evaluate the visible paths before applying any edits.
         let filters = &self.job.filters;
-        if filters.cache_tag
-            || filters.ignores.contains(&true)
-            || !filters.extra_names.trim().is_empty()
-        {
+        if filters.cache_tag || filters.ignores.contains(&true) {
             let mut check = self.job.clone();
             check.compare = Compare::Time;
             check.detect_moves = false;
@@ -771,7 +768,7 @@ impl Plan {
             }
             let fresh = compare_at(check, &self.data, p, self.at)?;
             // Root creation and shared history can write even with no rows.
-            if filters.check_cache_tag() {
+            if filters.cache_tag {
                 for i in 0..self.pairs.len() {
                     ensure!(
                         !fresh.root_excluded(i) || self.root_excluded(i),
@@ -1041,7 +1038,7 @@ impl Plan {
         }
         self.check_link_writes(&actions, p)?;
         let created_new_targets = self.new_targets().next().is_some();
-        if self.job.filters.check_cache_tag() && created_new_targets {
+        if self.job.filters.cache_tag && created_new_targets {
             self.recheck_ignores(p)?;
         }
         let mut parents = remote::CreatedParents::default();

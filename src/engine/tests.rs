@@ -142,7 +142,7 @@ fn nested_ignore_negation_and_symmetric_protection() {
     let mut s = Sandbox::new();
     s.job.mode = Mode::Mirror;
     s.job.filters.ignores[0] = true;
-    s.job.filters.extra_names = ".localignore".into();
+    s.job.filters.ignores[6] = true;
     s.job.filters.groups[2] = true;
     for (name, value) in [
         (".gitignore", "*.log\nonly-right\n"),
@@ -152,7 +152,7 @@ fn nested_ignore_negation_and_symmetric_protection() {
         ("x/root", "no"),
         ("x/y/root", "yes"),
         ("node_modules/pkg/file", "no"),
-        ("x/.localignore", "local"),
+        ("x/.eslintignore", "local"),
         ("x/local", "no"),
     ] {
         put(s.l.join(name), value, 0)
@@ -253,20 +253,20 @@ fn ignore_file_priorities_are_per_side_and_do_not_cancel_other_tools() {
 }
 
 #[test]
-fn changed_custom_ignore_rule_blocks_write_and_reports_invalid_syntax() {
+fn changed_docker_ignore_rule_blocks_write_and_reports_invalid_syntax() {
     let mut s = Sandbox::new();
-    s.job.filters.extra_names = "docker:project.rules".into();
+    s.job.filters.ignores[2] = true;
     s.job.mode = Mode::Mirror;
     put(s.r.join("remote.only"), "safe", 1);
     let plan = s.plan();
-    put(s.l.join("project.rules"), " /remote.only/ ", 1);
+    put(s.l.join(".dockerignore"), " /remote.only/ ", 1);
     assert!(plan.apply(&Progress::default()).is_err());
     assert_eq!(read(s.r.join("remote.only")), "safe");
-    put(s.l.join("project.rules"), "foo\n!", 2);
+    put(s.l.join(".dockerignore"), "foo\n!", 2);
     let error = compare(s.job, &s.data, &Progress::default()).err().unwrap();
     let reason = format!("{error:#}");
     assert!(
-        reason.contains("project.rules") && reason.contains("第 2 行"),
+        reason.contains(".dockerignore") && reason.contains("第 2 行"),
         "{reason}"
     );
 }

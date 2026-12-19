@@ -193,13 +193,26 @@ pub const GROUPS: [(&str, &str, &str); 7] = [
         ".idea/\n.vscode/\n.vs/\n.settings/",
     ),
 ];
-pub const IGNORE_FILES: [&str; 6] = [
-    ".gitignore",
-    ".ignore",
-    ".dockerignore",
-    ".npmignore",
-    ".prettierignore",
-    ".rgignore",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoreFormat {
+    Git,
+    Ignore,
+    Ripgrep,
+    Docker,
+    Npm,
+    Prettier,
+    Eslint,
+}
+
+// Positions are persisted in the task's ignores array. Append new formats.
+pub const IGNORE_FILES: [(&str, IgnoreFormat); 7] = [
+    (".gitignore", IgnoreFormat::Git),
+    (".ignore", IgnoreFormat::Ignore),
+    (".dockerignore", IgnoreFormat::Docker),
+    (".npmignore", IgnoreFormat::Npm),
+    (".prettierignore", IgnoreFormat::Prettier),
+    (".rgignore", IgnoreFormat::Ripgrep),
+    (".eslintignore", IgnoreFormat::Eslint),
 ];
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -237,7 +250,9 @@ pub struct Filters {
     pub ignores: [bool; IGNORE_FILES.len()],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cache_tag: bool,
-    pub extra_names: String,
+    // Unresolved entries from older tasks are kept until explicitly removed.
+    #[serde(rename = "extra_names", skip_serializing_if = "String::is_empty")]
+    pub legacy_ignores: String,
     pub exclude: String,
     pub include: String,
     pub min_kb: u64,
@@ -251,7 +266,7 @@ impl Default for Filters {
             groups: [true, true, false, false, false, false, false],
             ignores: [false; IGNORE_FILES.len()],
             cache_tag: false,
-            extra_names: String::new(),
+            legacy_ignores: String::new(),
             exclude: String::new(),
             include: String::new(),
             min_kb: 0,
@@ -261,12 +276,39 @@ impl Default for Filters {
     }
 }
 impl Filters {
-    pub fn check_cache_tag(&self) -> bool {
-        self.cache_tag
-            || self
-                .extra_names
-                .split_whitespace()
-                .any(|name| name == "CACHEDIR.TAG")
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut filters = Self::deserialize(d)?;
+        let legacy = std::mem::take(&mut filters.legacy_ignores);
+        for value in legacy.split_whitespace() {
+            if value == "CACHEDIR.TAG" {
+                filters.cache_tag = true;
+                continue;
+            }
+            let (prefix, name) = value
+                .split_once(':')
+                .map_or((None, value), |(p, n)| (Some(p), n));
+            if let Some(i) = IGNORE_FILES.iter().position(|&(file, format)| {
+                name == file
+                    && prefix.is_none_or(|p| {
+                        p == match format {
+                            IgnoreFormat::Git => "git",
+                            IgnoreFormat::Ignore => "ignore",
+                            IgnoreFormat::Ripgrep => "rg",
+                            IgnoreFormat::Docker => "docker",
+                            IgnoreFormat::Npm => "npm",
+                            IgnoreFormat::Prettier | IgnoreFormat::Eslint => "prettier",
+                        }
+                    })
+            }) {
+                filters.ignores[i] = true;
+            } else {
+                if !filters.legacy_ignores.is_empty() {
+                    filters.legacy_ignores.push(' ');
+                }
+                filters.legacy_ignores.push_str(value);
+            }
+        }
+        Ok(filters)
     }
     pub fn count(&self) -> usize {
         self.groups
@@ -275,7 +317,7 @@ impl Filters {
             .filter(|&&x| x)
             .count()
             + usize::from(self.cache_tag)
-            + self.extra_names.split_whitespace().count()
+            + self.legacy_ignores.split_whitespace().count()
             + [&self.exclude, &self.include]
                 .iter()
                 .filter(|v| !v.trim().is_empty())
@@ -535,6 +577,7 @@ pub struct Job {
     pub read_ffs_history: bool,
     pub portable_history: bool,
     pub monitor: MonitorOptions,
+    #[serde(deserialize_with = "Filters::read")]
     pub filters: Filters,
     #[serde(alias = "versions", deserialize_with = "read_protection")]
     pub protection: Protection,

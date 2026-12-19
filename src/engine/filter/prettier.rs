@@ -1,4 +1,4 @@
-//! Prettier delegates ignore paths to node-ignore. Its case-insensitive
+//! Prettier and legacy ESLint use node-ignore. Its case-insensitive
 //! JavaScript globs match characters rather than the bytes of Git wildmatch.
 use super::ignore_file::Decision;
 use anyhow::Result;

@@ -139,6 +139,11 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
             child_id = xdo("search", "--sync", "--onlyvisible", "--all", "--pid", process.pid,
                            "--name", ".+ShadowFileSync").splitlines()[-1].decode()
             assert child_id != window
+            def icon(wid):
+                return check_output(["xprop", "-id", wid, "-f", "_NET_WM_ICON", "32x",
+                                     "_NET_WM_ICON"], env=env, timeout=5)
+            main_icon = icon(window)
+            assert b"0x" in main_icon and icon(child_id) == main_icon, "popup icon differs"
             event("windowfocus", child_id)
             return child_id
 

@@ -1354,10 +1354,10 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         (remote / "output").mkdir()
         (remote / "output/private").write_text("keep")
         (remote / "output/public").write_text("delete")
-        (remote / "publish.rules").write_text("*.{JS,ts}\n")
+        (remote / ".npmignore").write_text("*.{JS,ts}\n")
         (remote / "secret.js").write_text("keep")
         sync("--apply", "--mode", "mirror", "--exclude-caches", "--ignore-file", ".dockerignore",
-             "--ignore-file", "npm:publish.rules", "--ignore-file", ".gitignore")
+             "--ignore-file", ".npmignore", "--ignore-file", ".gitignore")
         assert (remote / "output/private").read_text() == "keep"
         assert not (remote / "output/public").exists()
         assert (remote / "secret.js").read_text() == "keep"

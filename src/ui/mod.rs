@@ -234,12 +234,21 @@ fn background_disconnect_reports_once_and_keeps_pending_tasks() {
 }
 
 type CsvWriter = Box<dyn FnOnce(PathBuf) -> Result<()> + Send>;
+fn window_options(title: &str, icon: &cpui::Bitmap) -> Options {
+    Options::new(title)
+        .icon(icon.clone())
+        .app_id("io.shadowfilesync.ShadowFileSync")
+}
+
 struct Desktop {
+    window_icon: cpui::Bitmap,
     tray: tray::Controller,
     #[cfg(any(windows, target_os = "macos"))]
     indicator: taskbar::Status,
     #[cfg(windows)]
     main_hwnd: Option<isize>,
+    #[cfg(windows)]
+    settings_hwnd: Option<isize>,
     bg_ticker: Option<mpsc::Sender<()>>,
     deferred: Option<Result<Outcome>>,
     scale: u16,
@@ -306,6 +315,10 @@ struct Desktop {
 }
 impl Desktop {
     pub(super) fn clear_settings_transient(&mut self) {
+        #[cfg(windows)]
+        {
+            self.settings_hwnd = None;
+        }
         self.connection = Default::default();
         self.smtp_password.clear();
         self.pending_group_archive_pair = None;
@@ -1333,6 +1346,8 @@ impl App for Desktop {
         self.sync_bg_ticker(app);
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        self.init_window_icon(ui);
         if ui.window() == settings::window() {
             self.poll_bg_tasks(ui, false);
             self.settings_window(ui);
@@ -1390,10 +1405,7 @@ impl App for Desktop {
         self.poll(ui);
         self.poll_editors(ui);
         #[cfg(windows)]
-        {
-            self.cache_taskbar_hwnd(ui);
-            self.update_taskbar();
-        }
+        self.update_taskbar();
         if !had_plan
             && self.plan.is_some()
             && self.results.prefs.tree.docked
@@ -1649,11 +1661,14 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
     let center = settings.window.positions.is_empty();
     let maximized = settings.window.maximized && center;
     let mut app = Desktop {
+        window_icon: cpui::Bitmap::from_png(include_bytes!("../../assets/shadowfilesync.png"))?,
         tray: Default::default(),
         #[cfg(any(windows, target_os = "macos"))]
         indicator: Default::default(),
         #[cfg(windows)]
         main_hwnd: None,
+        #[cfg(windows)]
+        settings_hwnd: None,
         bg_ticker: None,
         deferred: None,
         scale: 0,
@@ -1727,11 +1742,8 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         app.incoming.jobs.extend(tasks);
         app.incoming.show = true;
     }
-    let icon = cpui::Bitmap::from_png(include_bytes!("../../assets/shadowfilesync.png"))?;
-    let opts = Options::new("ShadowFileSync")
+    let opts = window_options("ShadowFileSync", &app.window_icon)
         .keymap(shortcuts::keymap(&app.settings.shortcuts))
-        .icon(icon)
-        .app_id("io.shadowfilesync.ShadowFileSync")
         .fonts(fonts::interface())
         .size(width as f32, height as f32)
         .maximized(maximized)
