@@ -7,10 +7,7 @@ use versions::Archives;
 // Capture identity from the open handle, then check the name immediately
 // before publishing. Staged batches may outlive the original handles.
 pub(super) struct Staged {
-    #[cfg(not(windows))]
     path: tempfile::TempPath,
-    #[cfg(windows)]
-    path: Option<tempfile::TempPath>,
     len: u64,
     pub(super) time: SystemTime,
     #[cfg(unix)]
@@ -19,13 +16,15 @@ pub(super) struct Staged {
     identity: Option<same_file::Handle>,
     #[cfg(windows)]
     omitted: Vec<std::ffi::OsString>,
+    #[cfg(windows)]
+    published: bool,
 }
 #[cfg(windows)]
 impl Drop for Staged {
     fn drop(&mut self) {
         self.identity.take();
-        if let Some(path) = self.path.as_ref() {
-            transfer::clear_readonly(path);
+        if !self.published {
+            transfer::clear_readonly(&self.path);
         }
     }
 }
@@ -42,10 +41,7 @@ impl Staged {
         {
             // Release our open identity handle before renaming so SMB/NAS/FUSE
             // mounts on Windows do not reject the rename with SHARING_VIOLATION.
-            // Borrow `self.path` rather than taking it so `Drop for Staged`
-            // still clears FILE_ATTRIBUTE_READONLY if rename fails.
             drop(self.identity.take());
-            let path = self.path.as_mut().unwrap();
             if replace {
                 use std::os::windows::fs::FileTypeExt;
                 let target_is_dir_link =
@@ -62,19 +58,19 @@ impl Staged {
                         temp_backup
                     };
                     moves::rename(target, &parked)?;
-                    if let Err(err) = moves::rename(&*path, target) {
+                    if let Err(err) = moves::rename(&self.path, target) {
                         let _ = moves::rename(&parked, target);
                         return Err(err.into());
                     }
                     let _ = fs::remove_dir(&parked);
                 } else {
-                    fs::rename(&*path, target)?;
+                    fs::rename(&self.path, target)?;
                 }
             } else {
-                moves::rename(&*path, target)?;
+                moves::rename(&self.path, target)?;
             }
-            path.disable_cleanup(true);
-            self.path = None;
+            self.path.disable_cleanup(true);
+            self.published = true;
         }
         #[cfg(not(windows))]
         if replace {
@@ -83,16 +79,6 @@ impl Staged {
             self.path.persist_noclobber(target)?;
         }
         Ok(())
-    }
-    fn temp_path(&self) -> &Path {
-        #[cfg(windows)]
-        {
-            self.path.as_ref().unwrap().as_ref()
-        }
-        #[cfg(not(windows))]
-        {
-            self.path.as_ref()
-        }
     }
     fn published(&self) -> Published {
         Published {
@@ -179,10 +165,9 @@ impl Staged {
             identity: Some(identity),
             #[cfg(windows)]
             omitted: Vec::new(),
-            #[cfg(not(windows))]
-            path: file.into_temp_path(),
             #[cfg(windows)]
-            path: Some(file.into_temp_path()),
+            published: false,
+            path: file.into_temp_path(),
         };
         if check_close_time {
             staged.finish_time(requested.is_some())?;
@@ -193,7 +178,7 @@ impl Staged {
     // As in FreeFileSync zen/file_access.cpp, Samba can reset mtime when
     // closing the writer. Repair only on the same object, before publication.
     fn finish_time(&mut self, smb: bool) -> Result<()> {
-        let meta = fs::symlink_metadata(self.temp_path())?;
+        let meta = fs::symlink_metadata(&self.path)?;
         if meta.modified()? != self.time {
             let mut options = File::options();
             #[cfg(unix)]
@@ -213,7 +198,7 @@ impl Staged {
                     .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            let file = options.open(self.temp_path())?;
+            let file = options.open(&self.path)?;
             self.verify_object(&file.metadata()?)?;
             #[cfg(windows)]
             {
@@ -256,7 +241,7 @@ impl Staged {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
-        let meta = fs::symlink_metadata(self.temp_path())?;
+        let meta = fs::symlink_metadata(&self.path)?;
         self.verify_object(&meta)?;
         ensure!(
             self.time == meta.modified()?,
@@ -264,9 +249,9 @@ impl Staged {
         );
         #[cfg(windows)]
         ensure!(
-            self.identity.as_ref().is_some_and(
-                |id| same_file::Handle::from_path(self.temp_path()).is_ok_and(|h| h == *id)
-            ),
+            self.identity
+                .as_ref()
+                .is_some_and(|id| same_file::Handle::from_path(&self.path).is_ok_and(|h| h == *id)),
             "暂存文件已被替换"
         );
         Ok(())
@@ -2308,18 +2293,18 @@ impl Plan {
                 let copied =
                     transfer::copy_staged(src, &mut tmp, stamp, policy, options, verify_source, p)
                         .with_context(|| format!("暂存失败：{}", dst.display()))?;
-                let staged =
+                #[allow(unused_mut)]
+                let mut staged =
                     Staged::capture_local_copy(tmp, copied.meta, stamp.modified, check_close_time)?;
                 #[cfg(windows)]
-                return Ok(Staged {
-                    omitted: copied.omitted,
-                    ..staged
-                });
+                {
+                    staged.omitted = copied.omitted;
+                }
                 #[cfg(not(windows))]
                 {
                     debug_assert!(copied.omitted.is_empty());
-                    Ok(staged)
                 }
+                Ok(staged)
             })
         })
     }
