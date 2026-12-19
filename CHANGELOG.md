@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-19
+
+### Fixed
+- Windows now shows familiar drive and network share paths such as `C:\Photos` and `\\nas\Photos` in folder fields, comparison results, progress, dialogs and logs. Copied full paths use the same format.
+- Viewing a task preserves its original paths for file operations and sync history, including extended-length Windows paths.
+
 ## [0.1.8] - 2026-12-19
 
 ### Fixed
