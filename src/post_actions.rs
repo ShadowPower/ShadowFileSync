@@ -330,6 +330,7 @@ impl Power {
             }
             Self::Shutdown => {
                 use std::os::windows::ffi::OsStringExt;
+                use std::os::windows::process::CommandExt;
                 let mut buf = [0u16; 260];
                 // SAFETY: Buffer length matches `buf.len()`.
                 let n = unsafe {
@@ -344,6 +345,7 @@ impl Power {
                 let mut command = Command::new(program);
                 crate::safety::scrub_sfs_env(&mut command);
                 command
+                    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
                     .args(["/s", "/t", "0"])
                     .stdout(std::process::Stdio::null());
                 ensure!(

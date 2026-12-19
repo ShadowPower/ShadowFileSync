@@ -8,7 +8,8 @@ pub(super) struct Browser {
     folder_choice: Option<(PathBuf, Vec<Version>)>,
     visible: Vec<usize>,
     selected: std::collections::HashSet<usize>,
-    batch_filter: String,
+    batch_filter: usize,
+    batches: Vec<String>,
     query: String,
     error: String,
     legacy: bool,
@@ -30,7 +31,8 @@ impl Browser {
         self.folder_choice = None;
         self.visible.clear();
         self.selected.clear();
-        self.batch_filter.clear();
+        self.batch_filter = 0;
+        self.batches.clear();
         self.query.clear();
         self.error.clear();
         self.scanned = false;
@@ -171,6 +173,10 @@ impl Desktop {
             if let Some(rx) = &b.pending {
                 match rx.try_recv() {
                     Ok(Ok(items)) => {
+                        b.batches = items.iter().map(Version::time).collect();
+                        b.batches.sort_unstable();
+                        b.batches.dedup();
+                        b.batches.reverse();
                         b.items = items;
                         b.visible = (0..b.items.len()).collect();
                     }
@@ -235,31 +241,22 @@ impl Desktop {
             {
                 refilter_versions = true;
             }
-            if !b.items.is_empty() {
-                let mut batches: Vec<String> =
-                    b.items.iter().map(|v| v.time().to_owned()).collect();
-                batches.sort();
-                batches.dedup();
-                batches.reverse();
-                if batches.len() > 1 {
-                    let mut choices: Vec<(String, String)> =
-                        vec![(String::new(), tf("全部时间点（{0}）", &[&batches.len()]))];
-                    choices.extend(batches.into_iter().map(|t| (t.clone(), t)));
-                    let options: Vec<(String, &str)> = choices
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.as_str()))
-                        .collect();
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text(tr("按时间批次筛选")).muted().text_size(12);
-                        if ui.select(&mut b.batch_filter, &options).w_fill().changed() {
-                            refilter_versions = true;
-                        }
-                    });
-                }
+            if b.batches.len() > 1 {
+                let label = tf("全部时间点（{0}）", &[&b.batches.len()]);
+                let options: Vec<_> = std::iter::once(label.as_str())
+                    .chain(b.batches.iter().map(String::as_str))
+                    .enumerate()
+                    .collect();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text(tr("按时间批次筛选")).muted().text_size(12);
+                    if ui.select(&mut b.batch_filter, &options).w_fill().changed() {
+                        refilter_versions = true;
+                    }
+                });
             }
             if refilter_versions {
                 let q = b.query.trim().to_lowercase();
-                let batch = b.batch_filter.as_str();
+                let batch = b.batch_filter.checked_sub(1).map(|i| b.batches[i].as_str());
                 b.visible = b
                     .items
                     .iter()
@@ -267,11 +264,11 @@ impl Desktop {
                     .filter_map(|(i, v)| {
                         let name_ok =
                             q.is_empty() || v.name().to_string_lossy().to_lowercase().contains(&q);
-                        let batch_ok = batch.is_empty() || v.time() == batch;
+                        let batch_ok = batch.is_none_or(|t| v.time() == t);
                         (name_ok && batch_ok).then_some(i)
                     })
                     .collect();
-                b.selected.retain(|id| b.visible.contains(id));
+                b.selected.retain(|id| b.visible.binary_search(id).is_ok());
             }
             if !b.selected.is_empty() {
                 ui.row()

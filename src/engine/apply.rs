@@ -448,7 +448,41 @@ pub(super) fn validate(
     hash: bool,
     buffer: usize,
 ) -> Result<()> {
-    validate_with_parents(root, rel, expected, progress, hash, buffer, None)
+    validate_with_parents(
+        root,
+        rel,
+        expected,
+        progress,
+        hash,
+        buffer,
+        Validation::Stored,
+    )
+}
+
+// Archive receipts can describe copies on another volume or installation.
+// Only compare file IDs for live entries in this preview.
+enum Validation<'a> {
+    Stored,
+    Preview(Option<&'a CheckedParents>),
+}
+
+pub(super) fn validate_preview(
+    root: &Path,
+    rel: &Path,
+    expected: Option<&Stamp>,
+    progress: &Progress,
+    hash: bool,
+    buffer: usize,
+) -> Result<()> {
+    validate_with_parents(
+        root,
+        rel,
+        expected,
+        progress,
+        hash,
+        buffer,
+        Validation::Preview(None),
+    )
 }
 
 fn validate_with_parents(
@@ -458,12 +492,12 @@ fn validate_with_parents(
     progress: &Progress,
     hash: bool,
     buffer: usize,
-    parents: Option<&CheckedParents>,
+    validation: Validation<'_>,
 ) -> Result<()> {
     progress.check()?;
-    let exists = match parents {
-        Some(cache) => cache.check_parents(root, rel, false)?,
-        None => check_parents(root, rel, false)?,
+    let exists = match validation {
+        Validation::Preview(Some(cache)) => cache.check_parents(root, rel, false)?,
+        _ => check_parents(root, rel, false)?,
     };
     if !exists {
         ensure!(
@@ -479,6 +513,24 @@ fn validate_with_parents(
         (None, None) => true,
         (Some(m), Some(stamp)) => {
             let mut now = Stamp::read_entry(&path, &m)?;
+            if matches!(validation, Validation::Preview(_))
+                && let Some(expected_id) = stamp.file_id
+            {
+                // Move detection excludes hard links. For a preview we must
+                // still compare the actual ID even if the link count changed.
+                #[cfg(windows)]
+                let current = file_id::exact_at(&path);
+                #[cfg(unix)]
+                let current = {
+                    use std::os::unix::fs::MetadataExt;
+                    std::num::NonZeroU64::new(m.ino())
+                };
+                ensure!(
+                    current == Some(expected_id),
+                    "比较后文件已被替换，请重新比较：{}",
+                    path.display()
+                );
+            }
             if hash && stamp.hash.is_some() {
                 ensure!(
                     now.link.is_some() == stamp.link.is_some() && !now.dir,
@@ -579,7 +631,7 @@ impl Plan {
                 p,
                 hash,
                 row.policy(state).buffer,
-                Some(cache),
+                Validation::Preview(Some(cache)),
             );
         }
         row.validate_side(state, i, p, hash)
@@ -665,7 +717,7 @@ impl Plan {
                         p,
                         false,
                         policy.buffer,
-                        parents,
+                        Validation::Preview(parents),
                     )?;
                     ensure!(
                         moves::single_link(state, i, row.path(i))?,
@@ -1320,16 +1372,17 @@ impl Plan {
                     .synced
                     .insert(r.rel.clone(), r.sides.clone().map(Option::unwrap));
             } else if !success
+                || r.action == Action::Conflict
                 || self.limited
                 || r.omitted
                 || r.diff != Diff::Moved
                 || r.old_name() == r.path(0)
                 || r.old_name() == r.path(1)
             {
-                // A completed full pass retires a missing original after a
-                // skipped dual rename, as in FFS. Keep it on failed or partial
-                // runs so the next preview can still resolve the conflict.
-                next[r.pair].preserve(r, &self.pairs[r.pair], true);
+                // An unresolved dual rename needs its missing original even
+                // when other work succeeded. Without it, the next scan turns
+                // the conflict into two independent file creations.
+                next[r.pair].preserve(r, &self.pairs[r.pair]);
             }
         }
         let mut touched = vec![false; self.pairs.len()];
@@ -1341,7 +1394,11 @@ impl Plan {
             let Some(published) = op.completed.get() else {
                 // A skipped non-empty directory or a cancelled/failed action
                 // must not lose its old baseline, even if its peers finished.
-                next[op.pair].preserve(op, pair, false);
+                let snapshot = &mut next[op.pair];
+                snapshot.preserve(op, pair);
+                if snapshot.deferred.contains_key(op.old_name()) {
+                    snapshot.failed_updates.insert(names::key(op.old_name()));
+                }
                 continue;
             };
             touched[op.pair] = true;
@@ -1410,6 +1467,16 @@ impl Plan {
                 &pair.history,
                 &renamed_dirs[i],
             );
+            if !pair.failed_updates.is_empty() || !snapshot.failed_updates.is_empty() {
+                snapshot.failed_updates = snapshot
+                    .deferred
+                    .keys()
+                    .map(|path| names::key(path))
+                    .filter(|key| {
+                        pair.failed_updates.contains(key) || snapshot.failed_updates.contains(key)
+                    })
+                    .collect();
+            }
             if self.job.portable_history
                 && let Some(db) = &pair.foreign
             {
@@ -2536,6 +2603,45 @@ fn rewrite_history(table: &mut History, renamed_dirs: &HashMap<String, std::ffi:
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn preview_rejects_replacement_by_an_unrelated_hard_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let original = root.join("target");
+        let other = root.join("other");
+        fs::write(&original, b"old").unwrap();
+        fs::write(&other, b"new").unwrap();
+        let stamp = Stamp::read(&original.metadata().unwrap()).unwrap();
+        #[cfg(windows)]
+        let stamp = Stamp {
+            file_id: file_id::at(&original),
+            ..stamp
+        };
+        // Keep the other inode alive and give it the same time and size.
+        File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(stamp.modified)
+            .unwrap();
+        fs::hard_link(&original, root.join("alias")).unwrap();
+        let check = || {
+            validate_preview(
+                root,
+                Path::new("target"),
+                Some(&stamp),
+                &Progress::default(),
+                false,
+                4096,
+            )
+        };
+        check().unwrap();
+        fs::remove_file(&original).unwrap();
+        fs::hard_link(&other, &original).unwrap();
+        assert!(check().is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"new");
+    }
 
     #[test]
     fn rewrite_renamed_path_updates_simple_and_nested_directory_ancestors() {

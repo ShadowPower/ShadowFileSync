@@ -205,6 +205,35 @@ struct Work {
     start: Instant,
     syncing: bool,
 }
+fn collect_background(tasks: &mut Vec<mpsc::Receiver<Result<String>>>) -> Vec<Result<String>> {
+    let mut results = Vec::new();
+    tasks.retain(|rx| {
+        match rx.try_recv() {
+            Ok(result) => results.push(result),
+            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                results.push(Err(anyhow::anyhow!(tr("后台线程意外结束"))))
+            }
+        }
+        false
+    });
+    results
+}
+
+#[test]
+fn background_disconnect_reports_once_and_keeps_pending_tasks() {
+    let (tx, pending) = mpsc::channel();
+    let mut tasks = vec![mpsc::channel().1, pending];
+    let results = collect_background(&mut tasks);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_err());
+    assert_eq!(tasks.len(), 1);
+    tx.send(Ok(String::from("done"))).unwrap();
+    assert_eq!(collect_background(&mut tasks)[0].as_ref().unwrap(), "done");
+    assert!(tasks.is_empty());
+}
+
+type CsvWriter = Box<dyn FnOnce(PathBuf) -> Result<()> + Send>;
 struct Desktop {
     tray: tray::Controller,
     #[cfg(any(windows, target_os = "macos"))]
@@ -234,6 +263,7 @@ struct Desktop {
     pending_dir_pick: std::collections::HashMap<&'static str, (usize, usize)>,
     pending_export_job: Option<Job>,
     pending_ffs_job: Option<Job>,
+    pending_csv: Option<CsvWriter>,
     pending_group_archive_pair: Option<usize>,
     command_watch: monitor::CommandWatch,
     log_filter: logs::LogFilter,
@@ -249,6 +279,7 @@ struct Desktop {
     exit_message: String,
     error_queue: std::collections::VecDeque<String>,
     quit_after_cancel: bool,
+    pending_exit_notice: bool,
     exit_error: Option<String>,
     bg_tasks: Vec<mpsc::Receiver<Result<String>>>,
     autosave: autosave::Autosave,
@@ -286,6 +317,16 @@ impl Desktop {
             crate::model::PostSyncPower::Shutdown => tr("关机"),
             _ => return,
         };
+        if self.work.is_some() || !self.bg_tasks.is_empty() || !self.editors.is_empty() {
+            self.error_queue
+                .push_back(tf("仍有任务或文件编辑未完成，已取消系统{0}", &[&label]));
+            return;
+        }
+        if let Err(e) = self.flush_settings() {
+            self.error_queue
+                .push_back(tf("保存失败：{0}", &[&format_args!("{e:#}")]));
+            return;
+        }
         let power = match action {
             crate::model::PostSyncPower::Sleep => crate::post_actions::Power::Sleep,
             crate::model::PostSyncPower::Shutdown => crate::post_actions::Power::Shutdown,
@@ -484,6 +525,9 @@ impl Desktop {
             None
         };
         if syncing && old.is_none() {
+            self.reset();
+            self.error_queue
+                .push_back(tr("比较结果已过期，请重新比较后再同步").into());
             return;
         }
         self.status = if restore_items.is_some() {
@@ -594,14 +638,34 @@ impl Desktop {
         self.changed();
     }
     fn accept_plan(&mut self, w: &Work, plan: Plan, restored: Option<PathBuf>, time: f32) -> bool {
-        let unresolved = if w.live && self.monitor_apply {
-            Totals::calculate(&plan.rows).conflicts
+        if !w.live || self.plan.is_none() {
+            if !self.settings.disable_history {
+                for pair in plan.job.pairs.iter().take(20).rev() {
+                    self.settings.folders.remember(0, &pair.left);
+                    self.settings.folders.remember(1, &pair.right);
+                }
+            }
+            self.results = results::View::default();
+            self.results.prefs = plan.job.view;
+            self.results.prefs.tree = plan.job.tree_at(self.scale);
+            self.results.prefs.columns = plan.job.columns_at(self.scale);
+            self.results.actions = plan
+                .job
+                .view
+                .actions
+                .unwrap_or_else(|| plan.job.migration.as_ref().is_some_and(|m| m.action_view));
+        }
+        self.results.refresh(&plan);
+        let rechecked = w.syncing && !w.live;
+        let unresolved = if rechecked || (w.live && self.monitor_apply) {
+            self.results.totals.conflicts
         } else {
             0
         };
-        let conflicts = unresolved > 0 && !plan.job.skip_conflicts;
+        let conflicts = w.live && unresolved > 0 && !plan.job.skip_conflicts;
+        let recheck_conflicts = rechecked && unresolved > 0;
         let difference = w.live && self.monitor_apply && plan.stop_for_difference();
-        if conflicts || difference {
+        if conflicts || difference || recheck_conflicts {
             notifications::play(&self.settings.sounds[2]);
         } else if !w.live && !w.syncing && restored.is_none() {
             notifications::play(&self.settings.sounds[0]);
@@ -622,6 +686,8 @@ impl Desktop {
             )
         } else if difference {
             tr("两侧文件夹差异过大，自动同步已暂停，请检查路径与方向").into()
+        } else if recheck_conflicts {
+            tf("同步后重新比较发现 {0} 项冲突，请检查", &[&unresolved])
         } else if conflicts {
             tr("检测到文件冲突，自动同步已暂停").into()
         } else if unresolved > 0 {
@@ -656,24 +722,6 @@ impl Desktop {
                 ],
             )
         };
-        if !w.live || self.plan.is_none() {
-            if !self.settings.disable_history {
-                for pair in plan.job.pairs.iter().take(20).rev() {
-                    self.settings.folders.remember(0, &pair.left);
-                    self.settings.folders.remember(1, &pair.right);
-                }
-            }
-            self.results = results::View::default();
-            self.results.prefs = plan.job.view;
-            self.results.prefs.tree = plan.job.tree_at(self.scale);
-            self.results.prefs.columns = plan.job.columns_at(self.scale);
-            self.results.actions = plan
-                .job
-                .view
-                .actions
-                .unwrap_or_else(|| plan.job.migration.as_ref().is_some_and(|m| m.action_view));
-        }
-        self.results.refresh(&plan);
         self.plan = Some(plan);
         let retries = w.progress.retries.load(Relaxed);
         let details = if w.syncing {
@@ -708,7 +756,7 @@ impl Desktop {
         };
         self.log(details, result);
         self.status = status;
-        conflicts || difference
+        conflicts || difference || recheck_conflicts
     }
     fn poll(&mut self, ui: &mut Ui<'_>) {
         if let Some(w) = &self.work {
@@ -902,7 +950,12 @@ impl Desktop {
                         let post_action = std::mem::take(&mut self.sync_post_action);
                         let auto_close = std::mem::take(&mut self.sync_auto_close);
                         self.sync_minimize = false;
-                        if !had_errors && !had_warnings && !scan_errors && !conflicts {
+                        if !w.progress.cancel.load(Relaxed)
+                            && !had_errors
+                            && !had_warnings
+                            && !scan_errors
+                            && !conflicts
+                        {
                             match post_action {
                                 crate::model::PostSyncPower::Sleep
                                 | crate::model::PostSyncPower::Shutdown => {
@@ -947,15 +1000,7 @@ impl Desktop {
     fn drain_bg_tasks_headless(&mut self) -> (bool, bool) {
         let mut any_done = false;
         let mut any_error = false;
-        let mut bg_done = Vec::new();
-        self.bg_tasks.retain(|rx| match rx.try_recv() {
-            Ok(res) => {
-                bg_done.push(res);
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(_) => false,
-        });
+        let bg_done = collect_background(&mut self.bg_tasks);
         for res in bg_done {
             any_done = true;
             match res {
@@ -979,6 +1024,10 @@ impl Desktop {
     fn try_close_from_background(&mut self, app: &mut cpui::AppControl<'_>) -> BgAction {
         if !self.editors.is_empty() {
             self.editor_close_notice = true;
+            return BgAction::Focus;
+        }
+        if !self.bg_tasks.is_empty() {
+            self.pending_exit_notice = true;
             return BgAction::Focus;
         }
         if let Err(e) = self.flush_settings() {
@@ -1011,6 +1060,9 @@ impl Desktop {
             self.power_countdown = None;
             self.open_power_countdown = false;
             self.execute_power_action(power_action);
+            if !self.error_queue.is_empty() {
+                action = BgAction::Focus;
+            }
         }
 
         if let Some(w) = &self.work
@@ -1069,7 +1121,12 @@ impl Desktop {
                         let post_action = std::mem::take(&mut self.sync_post_action);
                         let auto_close = std::mem::take(&mut self.sync_auto_close);
                         self.sync_minimize = false;
-                        if !had_errors && !had_warnings && !scan_errors && !conflicts {
+                        if !w.progress.cancel.load(Relaxed)
+                            && !had_errors
+                            && !had_warnings
+                            && !scan_errors
+                            && !conflicts
+                        {
                             match post_action {
                                 crate::model::PostSyncPower::Sleep
                                 | crate::model::PostSyncPower::Shutdown => {
@@ -1211,15 +1268,7 @@ impl Desktop {
     }
 
     fn poll_bg_tasks(&mut self, ui: &mut Ui<'_>, show_error_dialog: bool) {
-        let mut bg_done = Vec::new();
-        self.bg_tasks.retain(|rx| match rx.try_recv() {
-            Ok(res) => {
-                bg_done.push(res);
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(_) => false,
-        });
+        let bg_done = collect_background(&mut self.bg_tasks);
         if !self.bg_tasks.is_empty() {
             ui.request_repaint_after(Duration::from_millis(120));
         }
@@ -1298,6 +1347,7 @@ impl App for Desktop {
             self.task_list.day = None;
         }
         self.poll_bg_tasks(ui, !settings_open);
+        self.csv_event(ui);
         for (msg, danger) in self.pending_toasts.drain(..) {
             if danger {
                 ui.toast(&msg).danger();
@@ -1316,6 +1366,16 @@ impl App for Desktop {
             ui.request_close();
             return;
         }
+        if std::mem::take(&mut self.pending_exit_notice) {
+            if self.bg_tasks.is_empty() {
+                if !ui.is_dialog_open("error") {
+                    ui.request_close();
+                    return;
+                }
+            } else {
+                ui.open_dialog("pending-exit");
+            }
+        }
         if let Some(message) = self.exit_error.take() {
             self.exit_message = message;
             ui.open_dialog("exit-unsaved");
@@ -1328,6 +1388,7 @@ impl App for Desktop {
         self.track_window(ui);
         let had_plan = self.plan.is_some();
         self.poll(ui);
+        self.poll_editors(ui);
         #[cfg(windows)]
         {
             self.cache_taskbar_hwnd(ui);
@@ -1386,6 +1447,7 @@ impl App for Desktop {
             "logs",
             "error",
             "exit-unsaved",
+            "pending-exit",
         ];
         let modal = settings_open || MODALS.iter().any(|k| ui.is_dialog_open(*k));
         ui.set_toast_position(if modal {
@@ -1567,6 +1629,10 @@ impl App for Desktop {
             self.exit_error = Some(tf("保存失败：{0}", &[&format_args!("{:#}", e)]));
             return false;
         }
+        if !self.bg_tasks.is_empty() {
+            self.pending_exit_notice = true;
+            return false;
+        }
         #[cfg(windows)]
         taskbar::release_cached();
         true
@@ -1611,6 +1677,7 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         pending_dir_pick: Default::default(),
         pending_export_job: None,
         pending_ffs_job: None,
+        pending_csv: None,
         pending_group_archive_pair: None,
         command_watch: Default::default(),
         log_filter: Default::default(),
@@ -1626,6 +1693,7 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         exit_message: String::new(),
         error_queue: Default::default(),
         quit_after_cancel: false,
+        pending_exit_notice: false,
         exit_error: None,
         bg_tasks: Vec::new(),
         autosave: Default::default(),

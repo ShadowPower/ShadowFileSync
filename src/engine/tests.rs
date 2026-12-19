@@ -7119,3 +7119,236 @@ fn pair_additional_shifts_apply_without_changing_shift_minutes() {
         .unwrap();
     assert_eq!(row.diff, Diff::Equal);
 }
+
+#[cfg(unix)]
+#[test]
+fn stale_preview_cannot_delete_or_overwrite_same_size_same_time_replacement() {
+    for overwrite in [false, true] {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.protection.deletion = crate::model::Deletion::Permanent;
+        if overwrite {
+            put(s.l.join("report"), "incoming", 50);
+        }
+        let path = s.r.join("report");
+        put(path.clone(), "old", 1);
+        let plan = s.plan();
+        let edits = plan
+            .preview_edits(
+                &[0],
+                &EditRequest {
+                    mode: EditMode::Remove,
+                    sides: [false, true],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let replacement = s.r.join("replacement");
+        put(replacement.clone(), "new", 1);
+        fs::rename(replacement, &path).unwrap();
+        assert!(plan.apply_edits(&edits, &Progress::default()).is_err());
+        assert!(plan.apply(&Progress::default()).is_err());
+        assert_eq!(read(path), "new");
+    }
+}
+
+#[test]
+fn copy_to_rejects_unscanned_type_conflict_directory_but_allows_file() {
+    let s = Sandbox::new();
+    put(s.l.join("tree/child"), "child", 1);
+    put(s.r.join("tree"), "file", 1);
+    let plan = s.plan();
+    let out = s._temp.path().join("export");
+    let mut request = CopyTo {
+        destination: out.display().to_string(),
+        ..Default::default()
+    };
+    assert!(plan.copy_to(&[0], &request, &Progress::default()).is_err());
+    assert!(!out.exists());
+    request.side = 1;
+    plan.copy_to(&[0], &request, &Progress::default()).unwrap();
+    assert_eq!(read(out.join("tree")), "file");
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_to_rejects_folders_with_scan_errors_but_allows_readable_files() {
+    let mut s = Sandbox::new();
+    s.job.links = LinkMode::Follow;
+    s.job.continue_on_error = true;
+    put(s.l.join("tree/good"), "ok", 1);
+    std::os::unix::fs::symlink("missing", s.l.join("tree/broken")).unwrap();
+    let plan = s.plan();
+    assert_eq!(plan.scan_errors(), 1);
+    let out = s._temp.path().join("export");
+    let request = CopyTo {
+        destination: out.display().to_string(),
+        ..Default::default()
+    };
+    let ids = plan.copy_selection(&[0].into());
+    assert!(plan.copy_to(&ids, &request, &Progress::default()).is_err());
+    assert!(!out.exists());
+    plan.copy_to(&[1], &request, &Progress::default()).unwrap();
+    assert_eq!(read(out.join("tree/good")), "ok");
+}
+
+#[test]
+fn empty_or_stale_scope_never_expands_to_all_rows() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    put(s.r.join("keep"), "original", 1);
+    let mut plan = s.plan();
+    assert!(plan.rows[0].active());
+    for ids in [Default::default(), [99].into()] {
+        let backup = plan.restrict_to(&ids);
+        assert!(plan.limited && !plan.rows[0].active());
+        plan.restore_selection(backup);
+        assert!(plan.rows[0].active());
+    }
+    plan.restrict_visible(&[99]);
+    assert!(!plan.rows[0].active());
+}
+
+#[test]
+fn admitting_a_filtered_file_preserves_scan_error_protection() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    put(s.r.join("keep"), "original", 1);
+    s.job.filters.min_kb = 1;
+    let mut plan = s.plan();
+    plan.excluded.push(Excluded {
+        scan_error: true,
+        pair: 0,
+        path: "unreadable".into(),
+        reason: "read error".into(),
+        can_include: false,
+    });
+    plan.include_filtered(&[0].into(), &Progress::default())
+        .unwrap();
+    let row = &mut plan.rows[0];
+    assert_eq!(row.suggested, Action::Skip);
+    row.choose(Action::DeleteRight);
+    assert!(!row.active() && !row.can_delete);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn copy_to_rejects_ambiguous_descendants_on_the_requested_side() {
+    let s = Sandbox::new();
+    put(s.l.join("tree/name"), "first", 1);
+    put(s.l.join("tree/NAME"), "second", 1);
+    put(s.r.join("tree/good"), "ok", 1);
+    let plan = s.plan();
+    let out = s._temp.path().join("export");
+    let mut request = CopyTo {
+        destination: out.display().to_string(),
+        ..Default::default()
+    };
+    let ids = plan.copy_selection(&[0].into());
+    assert!(plan.copy_to(&ids, &request, &Progress::default()).is_err());
+    assert!(!out.exists());
+    request.side = 1;
+    plan.copy_to(&ids, &request, &Progress::default()).unwrap();
+    assert_eq!(read(out.join("tree/good")), "ok");
+}
+
+#[test]
+fn first_partial_failure_keeps_uncommitted_update_deferred() {
+    let mut s = Sandbox::new();
+    s.job.continue_on_error = true;
+    put(s.l.join("ok"), "committed", 1);
+    put(s.l.join("update"), "new", 10);
+    put(s.r.join("update"), "old", 1);
+    let plan = s.plan();
+    assert_eq!(plan.rows[1].action, Action::ToRight);
+    let original = s._temp.path().join("unavailable");
+    fs::rename(s.l.join("update"), &original).unwrap();
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert_eq!(read(s.r.join("ok")), "committed");
+    assert_eq!(read(s.r.join("update")), "old");
+    assert_eq!(s.plan().rows[1].action, Action::Conflict);
+    fs::rename(&original, s.l.join("update")).unwrap();
+    let retry = s.plan();
+    assert_eq!(retry.rows[1].action, Action::Conflict);
+    retry.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.r.join("update")), "old");
+    let mut resolved = s.plan();
+    assert_eq!(resolved.rows[1].action, Action::Conflict);
+    resolved.rows[1].choose(Action::ToRight);
+    resolved.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.r.join("update")), "new");
+    assert!(s.plan().pairs[0].failed_updates.is_empty());
+}
+
+#[test]
+fn skipped_dual_rename_conflict_is_not_two_creations_on_next_pass() {
+    let mut s = Sandbox::new();
+    s.job.skip_conflicts = true;
+    put(s.l.join("base"), "same", 1);
+    s.sync();
+    fs::rename(s.l.join("base"), s.l.join("one")).unwrap();
+    fs::rename(s.r.join("base"), s.r.join("two")).unwrap();
+    put(s.l.join("independent"), "ok", 2);
+    let plan = s.plan();
+    assert_eq!(Totals::calculate(&plan.rows).conflicts, 1);
+    plan.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.r.join("independent")), "ok");
+    let retry = s.plan();
+    assert_eq!(Totals::calculate(&retry.rows).conflicts, 1);
+    retry.apply(&Progress::default()).unwrap();
+    assert!(!s.l.join("two").exists() && !s.r.join("one").exists());
+}
+
+#[test]
+fn deferred_history_survives_spelling_changes_and_excludes_move_candidates() {
+    let s = Sandbox::new();
+    put(s.l.join("pending"), "left", 10);
+    put(s.r.join("pending"), "right", 1);
+    put(s.l.join("base"), "same", 3);
+    let mut plan = s.plan();
+    plan.rows[1].selected = false;
+    plan.apply(&Progress::default()).unwrap();
+
+    fs::remove_file(s.r.join("pending")).unwrap();
+    fs::rename(s.l.join("pending"), s.l.join("Pending")).unwrap();
+    let alias = s.plan();
+    assert_eq!(alias.rows[0].action, Action::Conflict);
+    alias.apply(&Progress::default()).unwrap();
+    assert!(!s.r.join("Pending").exists());
+
+    fs::remove_file(s.l.join("Pending")).unwrap();
+    fs::rename(s.l.join("base"), s.l.join("pending")).unwrap();
+    let candidate = s.plan();
+    assert_eq!(Totals::calculate(&candidate.rows).conflicts, 2);
+    candidate.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.r.join("base")), "same");
+    assert!(!s.r.join("pending").exists());
+}
+
+#[test]
+fn invalid_edit_selection_aborts_before_mutating_any_file() {
+    let s = Sandbox::new();
+    put(s.l.join("a"), "one", 1);
+    put(s.l.join("b"), "two", 2);
+    let plan = s.plan();
+    let request = EditRequest {
+        sides: [true, false],
+        pattern: "❶-new".into(),
+        template: true,
+        ..Default::default()
+    };
+    assert!(plan.preview_edits(&[0, 99], &request).is_err());
+    assert!(plan.rename_pattern(&[0, 99], &request).is_empty());
+    let request = EditRequest {
+        mode: EditMode::Remove,
+        ..request
+    };
+    let mut edits = plan.preview_edits(&[0, 1], &request).unwrap();
+    edits.items[1].side = 2;
+    assert!(plan.apply_edits(&edits, &Progress::default()).is_err());
+    edits.items[1].side = 0;
+    edits.mode = EditMode::Rename;
+    assert!(plan.apply_edits(&edits, &Progress::default()).is_err());
+    assert_eq!(read(s.l.join("a")), "one");
+    assert_eq!(read(s.l.join("b")), "two");
+}

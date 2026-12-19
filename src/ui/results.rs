@@ -975,9 +975,18 @@ impl Desktop {
                             if ui
                                 .menu_item(tr("导出比较结果 CSV"))
                                 .icon(I::Download)
-                                .disabled(self.plan.is_none())
+                                .disabled(self.pending_csv.is_some())
                                 .clicked()
+                                && let Some(plan) = &self.plan
                             {
+                                match plan.prepare_csv() {
+                                    Ok(write) => self.pending_csv = Some(Box::new(write)),
+                                    Err(e) => {
+                                        ui.toast(tf("导出失败：{0}", &[&format_args!("{e:#}")]))
+                                            .danger();
+                                        return;
+                                    }
+                                }
                                 ui.show_file_dialog(
                                     "csv",
                                     FileDialog::save_file()
@@ -1208,7 +1217,14 @@ impl Desktop {
                                     v.confirm_scope(ui, plan, true);
                                 }
                             }
-                            if filtered && ui.button(tr("调整")).small().ghost().clicked() {
+                            if filtered
+                                && ui
+                                    .button(tr("调整"))
+                                    .small()
+                                    .ghost()
+                                    .disabled(self.work.is_some())
+                                    .clicked()
+                            {
                                 ui.open_dialog("view-options");
                             }
                             if v.scope.is_some() {
@@ -1372,6 +1388,7 @@ impl Desktop {
                             if plan.rows.is_empty() && !plan.excluded.is_empty() {
                                 if ui
                                     .button(tf("查看排除项（{0}）", &[&plan.excluded.len()]))
+                                    .disabled(self.work.is_some())
                                     .icon(I::Filter)
                                     .clicked()
                                 {

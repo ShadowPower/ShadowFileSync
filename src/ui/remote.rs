@@ -91,7 +91,7 @@ impl Editor {
     fn normalized(&self) -> Result<Address> {
         let addr = &self.address;
         anyhow::ensure!(
-            !addr.host.contains(['/', '@', '|'])
+            !addr.host.contains(['/', '\\', '@', '|'])
                 && !addr.user.contains(['/', '\\', '|'])
                 && !addr.folder.contains('|')
                 && !addr.key_file.contains('|'),
@@ -319,7 +319,9 @@ impl Desktop {
                                                 .ghost()
                                                 .clicked()
                                             {
-                                                a.host = dev.name.clone();
+                                                a.host = dev
+                                                    .selection_name(&editor.mtp_devices)
+                                                    .to_owned();
                                                 a.user.clear();
                                                 a.folder = "/".into();
                                             }
@@ -341,7 +343,9 @@ impl Desktop {
                                                     .w_fill()
                                                     .clicked()
                                                 {
-                                                    a.host = dev.name.clone();
+                                                    a.host = dev
+                                                        .selection_name(&editor.mtp_devices)
+                                                        .to_owned();
                                                     a.user = st.name.clone();
                                                     a.folder = "/".into();
                                                 }

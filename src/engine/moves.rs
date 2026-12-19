@@ -12,7 +12,7 @@ struct Candidate<'a> {
     original: Option<&'a Path>,
 }
 
-fn single(row: &Row) -> Option<usize> {
+fn single(row: &Row, state: &PairState) -> Option<usize> {
     let side = match row.diff {
         Diff::OnlyLeft => 0,
         Diff::OnlyRight => 1,
@@ -24,7 +24,7 @@ fn single(row: &Row) -> Option<usize> {
         && stamp.link.is_none()
         && stamp.document.is_none()
         && row.alternate.is_none()
-        && row.previous.is_none())
+        && (row.previous.is_none() || state.deferred.contains_key(row.old_name())))
     .then_some(side)
 }
 
@@ -476,7 +476,7 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     let mut present = [false; 2];
     let mut single_sided = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        if let Some(side) = single(row) {
+        if let Some(side) = single(row, state) {
             present[side] = true;
             single_sided.push((index, side));
         }
@@ -784,6 +784,20 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
         let Some((current, previous)) = confirmed else {
             continue;
         };
+        // An arrival at a deferred path is a conflict, even if it has the
+        // identity and content of a different synced file. Protect both
+        // endpoints, retaining their separate records until resolved.
+        if !state.deferred.is_empty()
+            && [new, old]
+                .iter()
+                .any(|&i| state.deferred.contains_key(rows[i].old_name()))
+        {
+            for i in [new, old] {
+                rows[i].suggested = Action::Conflict;
+                rows[i].choose(Action::Conflict);
+            }
+            continue;
+        }
         let t = 1 - side;
         let path = rows[old].rel.clone();
         let row = &mut rows[new];

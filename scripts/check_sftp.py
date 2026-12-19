@@ -56,6 +56,11 @@ async def test(binary, home, restore):
             return super().lstat(path)
 
         def readlink(self, path):
+            if path.startswith(b"/probe-replaced/") and path.endswith(b".sfs_tmp"):
+                probe = Path(os.fsdecode(self.map_path(path)))
+                probe.unlink()
+                probe.write_bytes(b"other writer")
+                raise asyncssh.SFTPPermissionDenied("Probe was replaced")
             if path in link_faults:
                 mode = link_faults.pop(path)
                 if mode == "retry":
@@ -64,6 +69,10 @@ async def test(binary, home, restore):
             return super().readlink(path)
 
         def open(self, path, pflags, attrs):
+            if path.startswith(b"/stage-collision/") and path.endswith(b".sfs_tmp"):
+                # A second writer won the race before EXCL. A failed create
+                # must not authorize unlinking that writer's file.
+                Path(os.fsdecode(self.map_path(path))).write_bytes(b"other writer")
             if path == b"/ffs-wait/sync.ffs_lock":
                 ffs_read.set()
             if path in denied:
@@ -156,6 +165,16 @@ async def test(binary, home, restore):
         for branch in branches:
             branch.rmdir()
         print("Passed SFTP traversal channel reuse and per-connection limit")
+        stage_dir = root / "stage-collision"
+        stage_dir.mkdir()
+        (local / "incoming").write_bytes(b"new file")
+        await sync("--apply", folder="/stage-collision", ok=False)
+        occupied, = stage_dir.glob("*.sfs_tmp")
+        assert occupied.read_bytes() == b"other writer"
+        assert not (stage_dir / "incoming").exists()
+        occupied.unlink()
+        (local / "incoming").unlink()
+        print("Passed SFTP exclusive staging collision preserves the other writer's file")
         tagged = remote / "generated"
         tagged.mkdir()
         marker = tagged / "CACHEDIR.TAG"
@@ -278,6 +297,15 @@ async def test(binary, home, restore):
             assert result["plannedMoves"] == 1 and not (dest / "item").is_symlink(), result
             assert os.readlink(dest / " item") == str(root / "absent")
         print("Passed SFTP direct link spelling after a lost reply and a verified retry")
+        replaced = root / "probe-replaced"
+        replaced.mkdir()
+        (local / "probe-link").symlink_to("/missing")
+        await sync("--apply", "--links", "direct", folder="/probe-replaced", ok=False)
+        occupied, = replaced.glob("*.sfs_tmp")
+        assert occupied.read_bytes() == b"other writer"
+        occupied.unlink()
+        (local / "probe-link").unlink()
+        print("Passed SFTP failed link probe preserves a replacement file")
         src = home / "unix-links"
         src.mkdir()
         (src / "item").symlink_to("/broken-one")

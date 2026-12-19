@@ -40,7 +40,7 @@ impl Plan {
     }
 
     // Snapshot the plan on the UI thread, then resolve and write on the I/O thread.
-    pub fn prepare_csv(&self, path: PathBuf) -> Result<impl FnOnce() -> Result<()> + use<>> {
+    pub fn prepare_csv(&self) -> Result<impl FnOnce(PathBuf) -> Result<()> + use<>> {
         let bytes = self.csv_bytes()?;
         let protected: Vec<_> = self
             .pairs
@@ -53,7 +53,7 @@ impl Plan {
             .collect();
         let monitored = self.job.monitor.directories.clone();
         let at = self.at;
-        Ok(move || {
+        Ok(move |path: PathBuf| {
             let name = path.file_name().context("请指定 CSV 文件名")?;
             let parent = path
                 .parent()
@@ -82,13 +82,30 @@ impl Plan {
     }
 
     pub fn export_csv(&self, path: &Path) -> Result<()> {
-        self.prepare_csv(path.to_owned())?()
+        self.prepare_csv()?(path.to_owned())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_snapshot_survives_plan_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left");
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("original"), "before").unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        let plan = compare(job, &temp.path().join("data"), &Progress::default()).unwrap();
+        let write = plan.prepare_csv().unwrap();
+        drop(plan);
+        fs::rename(left.join("original"), left.join("renamed")).unwrap();
+        let target = temp.path().join("export.csv");
+        write(target.clone()).unwrap();
+        assert!(fs::read_to_string(target).unwrap().contains("original"));
+    }
 
     fn fail_after_archive(vault: Option<&Path>, collision: bool) {
         let temp = tempfile::tempdir().unwrap();

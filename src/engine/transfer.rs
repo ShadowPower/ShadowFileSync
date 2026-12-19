@@ -130,7 +130,7 @@ pub(super) fn exact_row(
     }
     let read = |side: usize, f: &mut dyn FnMut(&mut (dyn Read + Send)) -> Result<[Digest; 2]>| {
         if let Some(server) = state.server(side) {
-            server.read_stream(rows[side].path(side), f)
+            server.read_stream_with_progress(rows[side].path(side), p, f)
         } else {
             f(&mut open_input(&rows[side].physical(state, side, false))?)
         }

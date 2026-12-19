@@ -11,6 +11,10 @@ pub(super) struct Snapshot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_pending: bool,
     pub deferred: History,
+    // Failed operations require explicit resolution even when both stamps
+    // still match. Only a deliberate exclusion can resume automatically.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub failed_updates: std::collections::BTreeSet<String>,
 }
 
 // The directory pair identifies a baseline independent of its display order.
@@ -53,6 +57,7 @@ impl Snapshot {
                 shared: None,
                 shared_pending: false,
                 deferred: History::new(),
+                failed_updates: Default::default(),
             });
         }
         let result: Self = serde_json::from_slice(bytes).context("无法读取同步历史")?;
@@ -73,14 +78,13 @@ impl Snapshot {
         }
         .context("保存同步历史失败")
     }
-    pub fn preserve(&mut self, row: &Row, state: &PairState, allow_defer: bool) {
+    pub fn preserve(&mut self, row: &Row, state: &PairState) {
         let old = row.old_name();
         if let Some(previous) = state.history.get(old) {
             self.synced.insert(old.to_owned(), previous.clone());
         } else if let Some(previous) = state.deferred.get(old) {
             self.deferred.insert(old.to_owned(), previous.clone());
-        } else if allow_defer
-            && state.revision.is_none()
+        } else if state.revision.is_none()
             && !state.imported_history()
             && matches!(row.diff, Diff::NewLeft | Diff::NewRight)
             && row.suggested.target().is_some()
@@ -128,12 +132,14 @@ impl Row {
         latest: SystemTime,
     ) {
         let pending = if before.is_none() && !pair.deferred.is_empty() {
-            pair.deferred.get(&self.rel)
+            pair.deferred.get(self.old_name())
         } else {
             None
         };
         let unchanged = pending.is_some_and(|pending| {
-            !self.changes_name()
+            !pair.failed_updates.contains(&names::key(self.old_name()))
+                && !self.changes_name()
+                && names::same_leaf(&self.rel, self.old_name())
                 && (0..2).all(|i| {
                     self.sides[i]
                         .as_ref()

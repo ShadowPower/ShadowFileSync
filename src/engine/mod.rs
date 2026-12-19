@@ -434,6 +434,13 @@ impl Row {
     pub fn is_dir(&self) -> bool {
         self.sides.iter().flatten().any(|s| s.dir)
     }
+    fn protect_incomplete_scan(&mut self) {
+        self.can_delete = false;
+        if self.action.deletes() || self.moves_only() {
+            self.suggested = Action::Skip;
+            self.choose(Action::Skip);
+        }
+    }
     pub fn choose(&mut self, action: Action) {
         if self.browse_only
             || (action.deletes() && !self.can_delete)
@@ -639,6 +646,7 @@ pub(crate) struct PairState {
     pub(crate) empty_side: Option<usize>,
     history: History,
     deferred: History,
+    failed_updates: std::collections::BTreeSet<String>,
     file: PathBuf,
     tracked: bool,
     reversed_history: bool,
@@ -1021,7 +1029,9 @@ impl Scanner<'_> {
                 .then(|| self.data.file_name())
                 .flatten();
             #[cfg(windows)]
-            let ids = (self.state.tracked && self.job.detect_moves)
+            // A mirror or a manual deletion also needs preview identities,
+            // even when this job does not track moves.
+            let ids = (!tag_only)
                 .then(|| file_id::directory(path, self.progress))
                 .flatten();
             #[cfg(any(windows, target_os = "macos"))]
@@ -1062,11 +1072,7 @@ impl Scanner<'_> {
                     Ok(stamp) => {
                         #[cfg(windows)]
                         let stamp = stamp.map(|mut s| {
-                            if self.state.tracked
-                                && self.job.detect_moves
-                                && !s.dir
-                                && s.link.is_none()
-                            {
+                            if !s.dir && s.link.is_none() {
                                 // A share may support ID queries on handles but
                                 // return no ID for some or all directory entries.
                                 s.file_id = ids
@@ -1425,7 +1431,7 @@ impl Scanner<'_> {
                 };
                 return Ok(());
             }
-            let before = self.index.previous(&self.state.history, row)?;
+            let before = self.index.previous(self.state, row)?;
             let comparable = matches!(&row.sides,[Some(l),Some(r)] if l.size==r.size);
             if self.job.compare_for(self.pair) == Compare::Content
                 && !row.is_dir()
@@ -1609,6 +1615,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                 foreign: None,
                 history: History::new(),
                 deferred: History::new(),
+                failed_updates: Default::default(),
                 file: PathBuf::new(),
             });
             continue;
@@ -1671,6 +1678,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                 );
                 snapshot.synced = history;
                 snapshot.deferred.clear();
+                snapshot.failed_updates.clear();
             }
             (portable || source.imported).then_some(source)
         } else {
@@ -1691,6 +1699,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
             roots,
             history,
             deferred,
+            failed_updates: snapshot.failed_updates,
             file,
             tracked,
             reversed_history,
@@ -1799,11 +1808,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
     if plan.scan_errors() != 0 {
         plan.register_errors(progress);
         for row in &mut plan.rows {
-            row.can_delete = false;
-            if row.action.deletes() || row.moves_only() {
-                row.suggested = Action::Skip;
-                row.choose(Action::Skip);
-            }
+            row.protect_incomplete_scan();
         }
     }
     Ok(plan)

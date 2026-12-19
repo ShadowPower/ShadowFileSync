@@ -237,6 +237,16 @@ pub(super) fn list(
     }
     Ok(entries)
 }
+// An exclusive create that did not return a handle gives us no
+// ownership of the requested name, even if the server now lists it.
+#[derive(Debug)]
+pub(super) struct UnownedStage;
+impl std::fmt::Display for UnownedStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("未能独占创建 SFTP 临时文件")
+    }
+}
+
 pub(super) fn upload(
     s: &Sftp,
     path: &str,
@@ -245,14 +255,17 @@ pub(super) fn upload(
     p: &Progress,
     counter: &AtomicU64,
 ) -> Result<(u64, Digest)> {
-    let time =
-        u32::try_from(timestamp::seconds(stamp.modified)).context("时间超出 SFTP v3 范围")? as u64;
-    let mut out = s.open_mode(
-        Path::new(path),
-        OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::WRITE,
-        0o644,
-        OpenType::File,
-    )?;
+    let time = u32::try_from(timestamp::seconds(stamp.modified))
+        .context("时间超出 SFTP v3 范围")
+        .context(UnownedStage)? as u64;
+    let mut out = s
+        .open_mode(
+            Path::new(path),
+            OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::WRITE,
+            0o644,
+            OpenType::File,
+        )
+        .context(UnownedStage)?;
     let result = pump(file, &mut out, stamp.size, p, counter)?;
     out.setstat(FileStat {
         size: None,
@@ -268,7 +281,7 @@ pub(super) fn upload(
 
 // SSH_FXP_SYMLINK argument order differs between SFTP v3 and OpenSSH.
 // Probe once per Remote with two fresh names in the staging directory
-// before sending any user-supplied target, and always clean up probe links.
+// before sending any user-supplied target. Only unlink a verified probe.
 pub(super) fn create_link(
     channel: &Channel,
     path: &str,
@@ -287,35 +300,20 @@ pub(super) fn create_link(
         let a = path.with_file_name(temporary_name()?);
         let b = path.with_file_name(temporary_name()?);
         s.symlink(&a, &b)?;
-        let probed = (|| -> Result<bool> {
-            let first = match s.lstat(&a) {
-                Ok(meta) if meta.file_type().is_symlink() => true,
-                Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => {
-                    ensure!(
-                        s.lstat(&b).is_ok_and(|m| m.file_type().is_symlink()),
-                        "SFTP 链接探测失败"
-                    );
-                    false
-                }
-                _ => bail!("无法确认 SFTP 链接参数顺序"),
-            };
-            let (probe, target) = if first { (&a, &b) } else { (&b, &a) };
-            let observed = s.readlink(probe);
-            s.unlink(probe)?;
-            ensure!(observed? == *target, "SFTP 服务器修改了链接目标");
-            Ok(first)
-        })();
-        match probed {
-            Ok(order) => {
-                let _ = symlink_first.set(order);
-                order
+        let first = match s.lstat(&a) {
+            Ok(meta) if meta.file_type().is_symlink() => true,
+            Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => {
+                ensure!(s.lstat(&b)?.file_type().is_symlink(), "SFTP 链接探测失败");
+                false
             }
-            Err(err) => {
-                let _ = s.unlink(&a);
-                let _ = s.unlink(&b);
-                return Err(err);
-            }
-        }
+            _ => bail!("无法确认 SFTP 链接参数顺序"),
+        };
+        let (probe, target) = if first { (&a, &b) } else { (&b, &a) };
+        // The other name is just link text and can belong to another writer.
+        ensure!(s.readlink(probe)? == *target, "SFTP 服务器修改了链接目标");
+        s.unlink(probe)?;
+        let _ = symlink_first.set(first);
+        first
     };
     if first {
         s.symlink(path, Path::new(text))?;

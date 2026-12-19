@@ -91,7 +91,7 @@ impl Plan {
         let dirs: HashSet<_> = ids
             .iter()
             .filter_map(|&id| {
-                let row = &self.rows[id];
+                let row = self.rows.get(id)?;
                 row.is_dir().then_some((row.pair, row.rel.as_path()))
             })
             .collect();
@@ -161,6 +161,62 @@ impl Plan {
             !request.destination.trim().is_empty(),
             crate::i18n::tr("请选择复制目标")
         );
+        // Type conflicts hide the whole directory subtree. Scan errors also
+        // remove descendants from the preview. Neither should look like a
+        // successful folder copy, even when the other side is readable.
+        let mut incomplete = HashMap::new();
+        for error in self.excluded.iter().filter(|e| e.scan_error) {
+            p.check()?;
+            for parent in error.path.ancestors() {
+                incomplete
+                    .entry((error.pair, names::key(parent)))
+                    .or_insert(error);
+            }
+        }
+        // Ambiguous entries are intentionally absent from copy_selection.
+        // A parent export must not silently claim to have copied them.
+        let mut ambiguous = HashSet::new();
+        for row in self
+            .rows
+            .iter()
+            .filter(|r| r.diff == Diff::Ambiguous && !r.omitted)
+        {
+            p.check()?;
+            for side in 0..2 {
+                if row.sides[side].is_some() {
+                    for parent in row.path(side).ancestors().skip(1) {
+                        ambiguous.insert((row.pair, side, parent));
+                    }
+                }
+            }
+        }
+        for &id in ids {
+            p.check()?;
+            let row = self.rows.get(id).context("复制选择已失效，请重新选择")?;
+            for side in request.sources(id) {
+                if row.sides[side].as_ref().is_some_and(|s| s.dir) {
+                    ensure!(
+                        row.diff != Diff::Type,
+                        "目录存在类型冲突，未扫描其内容，请单侧浏览后再复制：{}",
+                        row.path(side).display()
+                    );
+                    ensure!(
+                        !ambiguous.contains(&(row.pair, side, row.path(side))),
+                        "目录包含重名冲突，无法完整复制：{}",
+                        row.path(side).display()
+                    );
+                    if !incomplete.is_empty()
+                        && let Some(error) = incomplete.get(&(row.pair, names::key(&row.rel)))
+                    {
+                        bail!(
+                            "目录扫描不完整，未开始复制：{}：{}",
+                            error.path.display(),
+                            error.reason
+                        );
+                    }
+                }
+            }
+        }
         let (dst, anchor) = roots::Anchor::for_access(&request.destination, at, p)?;
 
         ensure!(
@@ -432,7 +488,8 @@ impl Plan {
                     reversed_history: false,
                     revision: None,
                     history: History::new(),
-                    deferred: History::new(),
+                    deferred: Default::default(),
+                    failed_updates: Default::default(),
                     file: PathBuf::new(),
                     foreign: None,
                     policy,

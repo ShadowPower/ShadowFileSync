@@ -126,6 +126,11 @@ pub(super) fn single(path: &Path) -> std::io::Result<bool> {
 }
 
 #[cfg(windows)]
+pub(super) fn exact_at(path: &Path) -> FileId {
+    exact_handle(&open_entry(path).ok()?)
+}
+
+#[cfg(windows)]
 pub(super) fn at(path: &Path) -> FileId {
     handle(&open_entry(path).ok()?)
 }

@@ -76,6 +76,9 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
             return super().ftp_RETR(path)
 
         def ftp_MLST(self, path):
+            if self.fault == "hidden-target" and Path(path).name == "collision" and Path(path).exists():
+                self.respond("550 Access denied.")
+                return
             if self.wait_for_peer("MLST", path, super().ftp_MLST):
                 return
             # Simulate a case-insensitive volume even on a Linux host.
@@ -274,6 +277,8 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
             return super().ftp_RNTO(path)
 
         def ftp_MFMT(self, path, timeval):
+            if self.fault == "hidden-target":
+                Path(path).with_name("collision").write_bytes(b"concurrent")
             if self.fault == "cancel":
                 staged.set()
                 resume.wait(10)
@@ -545,6 +550,18 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
                 raise SystemExit(0)
         # An FFS writer on a mounted share uses a v3 file instead of MKD.
         # Wait for the application itself to report waiting before release.
+        hidden = remote.parent / "hidden"
+        hidden.mkdir()
+        hidden_source = home / "hidden-source"
+        hidden_source.mkdir()
+        (hidden_source / "collision").write_bytes(b"initial")
+        Handler.fault = "hidden-target"
+        sync("--apply", "--mode", "mirror", paths=[hidden_source, f"ftp://{account}/hidden"], ok=False)
+        Handler.fault = None
+        assert (hidden / "collision").read_bytes() == b"concurrent"
+        assert not list(hidden.rglob("*.sfs_tmp"))
+        print("Passed: FTP MLST 550 cannot overwrite a concurrent visible target")
+
         ffs_dir = remote.parent / "ffs-wait"
         ffs_dir.mkdir()
         ffs_peer = home / "ffs-peer"

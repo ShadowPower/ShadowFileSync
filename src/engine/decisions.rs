@@ -302,6 +302,14 @@ impl Plan {
                 return Err(error);
             }
             if self.retry_or_skip(p, row.pair, &row.rel, row.label(row.action), error, true)? {
+                // A replaced root invalidates the entire plan. Check it outside
+                // the retryable per-file attempt before accessing the new tree.
+                for anchor in &self.pairs[row.pair].anchors {
+                    anchor.verify_local()?;
+                }
+                if let Some(destination) = &self.copy_destination {
+                    destination.verify_local()?;
+                }
                 retry = true;
                 continue;
             }

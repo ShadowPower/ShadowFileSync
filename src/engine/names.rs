@@ -269,9 +269,25 @@ impl Entries {
 type HistoryEntry<'a> = Option<(&'a Path, &'a [Stamp; 2])>;
 
 #[derive(Default)]
-pub(super) struct Index<'a>(OnceLock<HashMap<String, HistoryEntry<'a>>>);
+pub(super) struct Index<'a> {
+    synced: HistoryIndex<'a>,
+    deferred: HistoryIndex<'a>,
+}
+#[derive(Default)]
+struct HistoryIndex<'a>(OnceLock<HashMap<String, HistoryEntry<'a>>>);
 impl<'a> Index<'a> {
-    pub fn previous(&self, history: &'a History, row: &mut Row) -> Result<Option<&'a [Stamp; 2]>> {
+    pub fn previous(&self, state: &'a PairState, row: &mut Row) -> Result<Option<&'a [Stamp; 2]>> {
+        let before = self.synced.lookup(&state.history, row)?;
+        if before.is_none() && !state.deferred.is_empty() {
+            // Retain the original spelling for deferred records too, without
+            // treating either stamp as a synchronized baseline.
+            self.deferred.lookup(&state.deferred, row)?;
+        }
+        Ok(before)
+    }
+}
+impl<'a> HistoryIndex<'a> {
+    fn lookup(&self, history: &'a History, row: &mut Row) -> Result<Option<&'a [Stamp; 2]>> {
         if history.is_empty() {
             return Ok(None);
         }

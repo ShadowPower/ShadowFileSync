@@ -35,7 +35,9 @@ impl Plan {
         let backup = self.selection_backup();
         let mut omitted = vec![true; self.rows.len()];
         for &id in visible {
-            omitted[id] = self.rows[id].omitted;
+            if let Some(row) = self.rows.get(id) {
+                omitted[id] = row.omitted;
+            }
         }
         self.limited = true;
         self.set_omissions(omitted);
@@ -56,7 +58,7 @@ impl Plan {
             }
             return;
         }
-        if ids.is_empty() {
+        if ids.is_empty() && !matches!(mode, Selection::Only) {
             return;
         }
 
@@ -64,7 +66,9 @@ impl Plan {
         let mut dirs = HashSet::new();
         let mut extensions = HashSet::new();
         for &id in ids {
-            let row = &self.rows[id];
+            let Some(row) = self.rows.get(id) else {
+                continue;
+            };
             if row.is_dir() {
                 dirs.insert((row.pair, row.rel.as_path()));
             } else if matches!(mode, Selection::Extension)
@@ -161,6 +165,7 @@ impl Plan {
         let mut rules = Rules::global(&self.job, self.at)?;
         let mut workers = Workers::new(self.job.background_priority);
         let mut additions = Vec::with_capacity(ids.len());
+        let incomplete = self.scan_errors() != 0;
         for (pair, subset) in groups {
             let config = &self.job.pairs[pair];
             let state = &self.pairs[pair];
@@ -208,6 +213,9 @@ impl Plan {
             );
             // Revealing a row must never schedule a new write or deletion.
             for row in &mut rows {
+                if incomplete {
+                    row.protect_incomplete_scan();
+                }
                 row.selected = false;
             }
             additions.append(&mut rows);

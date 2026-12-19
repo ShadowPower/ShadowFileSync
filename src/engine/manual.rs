@@ -134,6 +134,10 @@ impl Plan {
     // The caller supplies visible IDs in display order. Both sides of one
     // row get the same sequence number. A deletion expands only on its side.
     pub fn preview_edits(&self, ids: &[usize], request: &EditRequest) -> Result<Edits> {
+        ensure!(
+            ids.iter().all(|&id| id < self.rows.len()),
+            "选择已失效，请重新比较"
+        );
         let mut edits = Edits {
             items: Vec::new(),
             bytes: 0,
@@ -312,7 +316,14 @@ impl Plan {
         let _local = apply::local_lock(&self.data)?;
         let mut roots = BTreeMap::new();
         for item in &edits.items {
-            let row = &self.rows[item.id];
+            let row = self.rows.get(item.id).context("选择已失效，请重新比较")?;
+            ensure!(
+                !row.omitted
+                    && row.diff != Diff::Ambiguous
+                    && row.sides.get(item.side).is_some_and(Option::is_some)
+                    && item.name.is_some() == (edits.mode == EditMode::Rename),
+                "编辑预览已失效，请重新比较"
+            );
             let root = &self.pairs[row.pair].roots[item.side];
             roots.insert(root, (row.pair, item.side));
         }

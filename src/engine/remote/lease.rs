@@ -107,7 +107,7 @@ impl Remote {
                         signature(&mut drive.open_marker(&self.address.folder, &name, p)?)
                     })
                 } else {
-                    self.read_stream(path, signature)
+                    self.read_stream_with_progress(path, p, signature)
                 }
             };
             let signature = match observation() {

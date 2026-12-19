@@ -86,10 +86,23 @@ impl PostSync {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             };
-            let stderr = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
             if !status.success() {
+                // A detached descendant may inherit stderr and keep the pipe
+                // open after the program we launched has already exited.
+                let stderr = stderr_handle
+                    .and_then(|h| {
+                        let start = Instant::now();
+                        while !h.is_finished() {
+                            if p.cancel.load(Relaxed)
+                                || start.elapsed() >= Duration::from_millis(150)
+                            {
+                                return None;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        h.join().ok()
+                    })
+                    .unwrap_or_default();
                 let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
                 if detail.is_empty() {
                     anyhow::bail!("程序返回 {status}");
@@ -129,6 +142,22 @@ impl PostSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn inherited_stderr_does_not_block_post_command_completion() {
+        for code in [0, 1] {
+            let post = PostSync {
+                enabled: true,
+                command: format!(r#"/bin/sh -c "sleep 3 & exit {code}""#),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let result = post.finish_blocking("test", &Progress::default(), Ok(()));
+            assert_eq!(result.is_ok(), code == 0);
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
     #[test]
     fn cancelled_and_unmatched_runs_do_not_start_the_command() {
         let p = Progress::default();

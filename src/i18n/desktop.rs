@@ -3,6 +3,9 @@ use super::Entry;
 
 #[rustfmt::skip]
 pub(super) const ENTRIES: &[Entry] = &[
+    ("正在等待后台任务完成", "Waiting for background tasks", "正在等待背景工作完成", "バックグラウンド処理の完了待ち"),
+    ("完成后将自动退出。立即退出可能导致导出或保存失败。", "The app will quit automatically when finished. Quitting now may interrupt exports or saves.", "完成後將自動退出。立即退出可能導致匯出或儲存失敗。", "処理後、自動的に終了します。今すぐ終了すると書き出しや保存が失敗する場合があります。"),
+    ("立即退出", "Quit now", "立即退出", "今すぐ終了"),
     ("保存配置线程异常退出", "Settings writer stopped unexpectedly", "儲存配置執行緒異常退出", "設定の保存処理が異常終了しました"),
     ("保存失败：{0}", "Save failed: {0}", "儲存失敗：{0}", "保存失敗：{0}"),
     ("复制到其他文件夹", "Copy to Folder", "複製到其他資料夾", "別のフォルダにコピー"),
@@ -321,6 +324,9 @@ pub(super) const ENTRIES: &[Entry] = &[
     ("ReFS 未保留 {0} 个备用数据流，包括 {1}", "ReFS omitted {0} alternate streams, including {1}", "ReFS 未保留 {0} 個備用資料流，包括 {1}", "ReFS で {1} など {0} 個の代替ストリームを保持できませんでした"),
     ("比较未完整完成：{0} 项读取失败（已暂停删除与更名）", "Incomplete comparison: {0} read errors. Deletions and renames suspended.", "比較未完整完成：{0} 項讀取失敗（已暫停刪除與更名）", "比較未完了。読込エラー {0} 件。削除・名前変更を停止中"),
     ("两侧文件夹差异过大，自动同步已暂停，请检查路径与方向", "Large differences. Auto-sync paused. Check paths and direction.", "兩側資料夾差異過大，自動同步已暫停，請檢查路徑與方向", "差異が大きいため自動同期を停止。パスと方向を確認してください"),
+    ("比较结果已过期，请重新比较后再同步", "Comparison results are out of date. Compare again before syncing.", "比較結果已過期，請重新比較後再同步", "比較結果が古くなっています。同期する前にもう一度比較してください"),
+    ("同步后重新比较发现 {0} 项冲突，请检查", "Review {0} conflicts found after sync.", "同步後重新比較發現 {0} 項衝突，請檢查", "同期後の再比較で競合が {0} 件見つかりました。確認してください"),
+    ("仍有任务或文件编辑未完成，已取消系统{0}", "System action ({0}) canceled because tasks or file edits are still in progress.", "仍有任務或檔案編輯未完成，已取消系統{0}", "タスクまたはファイルの編集が続いているため、システムの{0}を中止しました"),
     ("检测到文件冲突，自动同步已暂停", "Conflicts detected. Auto-sync paused.", "檢測到檔案衝突，自動同步已暫停", "競合のため自動同期を停止"),
     ("已跳过 {0} 项冲突，继续监视", "Skipped {0} conflicts. Monitoring continues.", "已跳過 {0} 項衝突，繼續監視", "競合 {0} 件をスキップし監視を続行"),
     ("自动同步中", "Auto-syncing", "自動同步中", "自動同期中"),

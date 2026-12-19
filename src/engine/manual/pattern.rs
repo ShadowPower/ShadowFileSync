@@ -119,7 +119,9 @@ impl Plan {
         let mut names = [Vec::new(), Vec::new()];
         let mut slots = Vec::new();
         for &id in ids {
-            let row = &self.rows[id];
+            let Some(row) = self.rows.get(id) else {
+                return Parts::default();
+            };
             if row.omitted || row.diff == Diff::Ambiguous {
                 continue;
             }

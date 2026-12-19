@@ -351,16 +351,15 @@ pub(super) struct TaskList {
     pub day: Option<NaiveDate>,
     pub query: String,
     has_stats: bool,
-    reveal: Option<usize>,
 }
 impl TaskList {
     pub(super) fn show(&mut self, ui: &mut Ui<'_>, settings: &Settings) -> Option<TaskCommand> {
         let today = Local::now().date_naive();
-        if self.day != Some(today) {
+        let reveal = self.day != Some(today);
+        if reveal {
             self.ids = order(settings, today);
             self.has_stats = settings.jobs.iter().any(|s| s.info.last.is_some());
             self.day = Some(today);
-            self.reveal = self.ids.iter().position(|i| *i == settings.selected);
         }
         let needle = self.query.trim().to_lowercase();
         let visible_ids: Vec<usize> = if needle.is_empty() {
@@ -512,7 +511,7 @@ impl TaskList {
                     }
                 });
             });
-        if let Some(pos) = self.reveal.take() {
+        if reveal && let Some(pos) = visible_ids.iter().position(|&i| i == settings.selected) {
             ui.scroll_to_row(&list, pos);
         }
         select

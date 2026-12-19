@@ -83,32 +83,32 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
         assert not state["jobs"][0].get("inherited_filter")
 
     with launched() as (process, window):
-        click(155, 96)  # New
+        click(150, 65)  # New
         event("type", "New")
         event("key", "Return")
         state = expect(["Source", "New"], 1)
         assert state["jobs"][1]["inherited_filter"] == state["default_filter"]
-        click(175, 190)
+        click(162, 132)
         click(715, 462)  # Cancel
         expect(["Source", "New"], 1)
-        click(175, 190)
+        click(162, 132)
         click(805, 462)
         expect(["Source"])
         click(766, 43)  # Undo
         expect(["Source", "New"])
         event("key", "F5")
         sleep(.8)
-        click(65, 190, 3)  # Remove the inactive task via context menu.
-        click(120, 273)
+        click(65, 132, 3)  # Remove the inactive task via context menu.
+        click(120, 215)
         click(805, 462)
         state = expect(["Source"])
         assert "比较完成" in state["records"][0]["message"]
         event("key", "F9")
         event("key", "Escape")
-        click(175, 144)
+        click(162, 100)
         event("key", "Escape")
         expect(["Source"])
-        click(175, 144)
+        click(162, 100)
         click(808, 491)  # This task has a folder pair shown in the confirmation.
         assert expect([])["records"] == state["records"]
         assert original.read_text() == "preserve" and not any(right.iterdir())
@@ -120,7 +120,7 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
         event("type", "Restarted")
         event("key", "Return")
         expect(["Restarted"])
-        click(381, 142)
+        click(381, 95)
         event("type", "--delay", 10, left)
         event("key", "Return")
         event("type", "--delay", 10, right)
@@ -145,13 +145,13 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
         before = json.loads(settings.read_bytes())["jobs"][0]["compare"]
         event("key", "F6")
         popup = focus_settings()
-        event("mousemove", "--window", popup, 545, 160, "click", 1)
+        event("mousemove", "--window", popup, 545, 105, "click", 1)
         event("key", "Escape")
         event("windowfocus", window)
         event("key", "ctrl+comma")
         popup = focus_settings()
         event("windowsize", popup, 750, 520)
-        event("mousemove", "--window", popup, 625, 350, "click", 1)  # Dark preview below the language selector
+        event("mousemove", "--window", popup, 625, 273, "click", 1)  # Dark preview below the language selector
         sleep(.8)
         state = json.loads(settings.read_bytes())
         assert state["dark"] and not state["follow_system"]
@@ -165,7 +165,7 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
         # testing the position of the native filters, leaving defaults intact.
         event("windowsize", popup, 900, 710)
         event("mousemove", "--window", popup, 272, 676, "click", 1)
-        event("mousemove", "--window", popup, 240, 184, "click", 1)
+        event("mousemove", "--window", popup, 205, 128, "click", 1)
         event("mousemove", "--window", popup, 834, 676, "click", 1)
         sleep(.8)
         state = json.loads(settings.read_bytes())

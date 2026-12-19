@@ -378,6 +378,29 @@ pub struct DeviceInfo {
     pub storages: Vec<StorageInfo>,
 }
 
+impl DeviceInfo {
+    pub(crate) fn selection_name(&self, devices: &[Self]) -> &str {
+        let unique = |value: &str| {
+            !value.trim().is_empty()
+                && !value.contains(['/', '\\', '@', '|'])
+                && devices
+                    .iter()
+                    .filter(|d| {
+                        [&d.name, &d.model, &d.serial]
+                            .into_iter()
+                            .any(|alias| alias.eq_ignore_ascii_case(value))
+                    })
+                    .count()
+                    == 1
+        };
+        if !unique(&self.name) && unique(&self.serial) {
+            &self.serial
+        } else {
+            &self.name
+        }
+    }
+}
+
 pub fn is_available() -> bool {
     cfg!(any(target_os = "linux", windows, target_os = "macos"))
 }
@@ -486,8 +509,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
         };
         let dev = inspect_usb_session(session, &c.product, &c.serial, c.vendor_id, c.product_id);
         let duplicate = devices.iter().any(|existing| {
-            existing.name.eq_ignore_ascii_case(&dev.name)
-                || (!dev.serial.is_empty() && existing.serial.contains(&dev.serial))
+            !dev.serial.is_empty() && existing.serial.eq_ignore_ascii_case(&dev.serial)
         });
         if !duplicate {
             devices.push(dev);
@@ -641,13 +663,27 @@ impl PtpMtp {
     }
 
     fn children(&mut self, parent_id: u32) -> Result<Vec<(u32, String, Stamp)>> {
+        self.read_children(parent_id, None)
+    }
+
+    fn read_children(
+        &mut self,
+        parent_id: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<(u32, String, Stamp)>> {
         let handles = self
             .session
             .get_object_handles(self.storage_id, parent_id)?;
         let mut out = Vec::with_capacity(handles.len());
         let mut seen = std::collections::HashSet::with_capacity(handles.len());
         for handle in handles {
+            ensure!(!cancel.is_some_and(|c| c.load(Relaxed)), "操作已取消");
             let info = self.session.get_object_info(handle)?;
+            ensure!(
+                info.storage_id == self.storage_id
+                    && (info.parent == parent_id || (parent_id == ROOT_HANDLE && info.parent == 0)),
+                "MTP 对象所在存储或父目录已改变，请重新比较"
+            );
             ensure!(valid_name(&info.filename), "MTP 设备返回了无效的文件名");
             ensure!(
                 seen.insert(names::canonical(&info.filename)),
@@ -662,10 +698,6 @@ impl PtpMtp {
 
     fn resolve_dir(&mut self, path: &str, allow_cache: bool) -> Result<Option<u32>> {
         let parts = clean_rel(path);
-        let key = names::canonical(&parts.join("/"));
-        if allow_cache && let Some(&id) = self.folders.get(&key) {
-            return Ok(Some(id));
-        }
         let mut cur_id = ROOT_HANDLE;
         let mut cur_key = String::new();
         for part in parts {
@@ -675,6 +707,16 @@ impl PtpMtp {
             }
             cur_key.push_str(&part_key);
             if allow_cache && let Some(&cached) = self.folders.get(&cur_key) {
+                // Sessions are pooled. A cached handle can survive a rename
+                // or be reassigned while a different comparison is running.
+                let info = self.session.get_object_info(cached)?;
+                ensure!(
+                    info.is_dir()
+                        && info.storage_id == self.storage_id
+                        && (info.parent == cur_id || (cur_id == ROOT_HANDLE && info.parent == 0))
+                        && names::canonical(&info.filename) == part_key,
+                    "MTP 缓存目录已改变，请重新比较：{path}"
+                );
                 cur_id = cached;
                 continue;
             }
@@ -730,7 +772,7 @@ impl PtpMtp {
         let Some(dir_id) = self.resolve_dir(path, true)? else {
             bail!("MTP 目录不存在：{path}");
         };
-        let entries = self.children(dir_id)?;
+        let entries = self.read_children(dir_id, Some(&p.cancel))?;
         let prefix = names::canonical(&clean_rel(path).join("/"));
         let mut out = Vec::with_capacity(entries.len());
         for (id, name, stamp) in entries {
@@ -833,6 +875,7 @@ impl PtpMtp {
         let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 目录不存在：{path}");
         };
+        ensure!(id != ROOT_HANDLE, "不能删除 MTP 存储根目录");
         ensure!(st.dir, "路径不是 MTP 目录：{path}");
         ensure!(
             self.children(id)?.is_empty(),
@@ -849,6 +892,7 @@ impl PtpMtp {
         let Some((id, from_parent, _)) = self.find_entry(from, false)? else {
             bail!("MTP 源路径不存在：{from}");
         };
+        ensure!(id != ROOT_HANDLE, "不能移动 MTP 存储根目录");
         let to_parts = clean_rel(to);
         let Some((to_leaf, to_parents)) = to_parts.split_last() else {
             bail!("MTP 目标路径无效：{to}");
@@ -951,6 +995,7 @@ impl Mtp {
         let want_device = addr.host.trim();
         let want_storage = addr.user.trim();
         let mut first_err: Option<anyhow::Error> = None;
+        let mut matched = None;
         for c in candidates {
             let usb = match usb_linux::LinuxUsb::open(&c) {
                 Ok(Some(u)) => u,
@@ -968,8 +1013,15 @@ impl Mtp {
             if let Some(ptp) =
                 PtpMtp::match_session(session, &c.product, &c.serial, want_device, want_storage)
             {
-                return Ok(Self(Backend::Ptp(ptp)));
+                ensure!(
+                    matched.is_none(),
+                    "找到多个匹配的 MTP 设备，请使用设备序列号：{want_device}"
+                );
+                matched = Some(ptp);
             }
+        }
+        if let Some(ptp) = matched {
+            return Ok(Self(Backend::Ptp(ptp)));
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -993,6 +1045,7 @@ impl Mtp {
         let want_device = addr.host.trim();
         let want_storage = addr.user.trim();
         let mut first_err: Option<anyhow::Error> = None;
+        let mut matched = None;
         for c in candidates {
             let usb = match usb_macos::MacUsb::open(&c) {
                 Ok(Some(u)) => u,
@@ -1010,8 +1063,15 @@ impl Mtp {
             if let Some(ptp) =
                 PtpMtp::match_session(session, &c.product, &c.serial, want_device, want_storage)
             {
-                return Ok(Self(Backend::Ptp(ptp)));
+                ensure!(
+                    matched.is_none(),
+                    "找到多个匹配的 MTP 设备，请使用设备序列号：{want_device}"
+                );
+                matched = Some(ptp);
             }
+        }
+        if let Some(ptp) = matched {
+            return Ok(Self(Backend::Ptp(ptp)));
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -1143,6 +1203,19 @@ impl Mtp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_device_names_select_distinct_serials() {
+        let devices = ["AB12", "AB123"].map(|serial| DeviceInfo {
+            name: "Phone".into(),
+            model: "Phone".into(),
+            serial: serial.into(),
+            storages: Vec::new(),
+        });
+        assert_eq!(devices[0].selection_name(&devices), "AB12");
+        assert_eq!(devices[1].selection_name(&devices), "AB123");
+        assert_eq!(devices[0].selection_name(&devices[..1]), "Phone");
+    }
 
     #[test]
     fn native_mtp_is_available_without_libmtp() {

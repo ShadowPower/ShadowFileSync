@@ -223,6 +223,14 @@ impl Remote {
                 "远程目标已存在：{dst}"
             );
             self.check_exact_spelling(from, &Progress::default())?;
+        } else if self.address.protocol == Protocol::Ftp {
+            // MLST 550 can mean permission denied. RNTO may still replace
+            // the visible target. For case-only moves expect just the source.
+            if spelling {
+                self.check_exact_spelling(from, &Progress::default())?;
+            } else {
+                self.check_listing_absent(to, &Progress::default())?;
+            }
         }
         // Some SFTP servers rewrite relative links on cross-folder
         // rename. Reject a changed target and put the original back.
@@ -593,7 +601,7 @@ impl Remote {
         Ok(true)
     }
     pub(in crate::engine) fn should_cleanup_stage(error: &anyhow::Error) -> bool {
-        !error.is::<mtp::StageOccupied>()
+        !error.is::<mtp::StageOccupied>() && !error.is::<sftp::UnownedStage>()
     }
 
     pub(in crate::engine) fn send_stream(
@@ -712,7 +720,7 @@ impl Remote {
             {
                 self.invalidate_verified_dir(parent);
             }
-            return Err(err);
+            return Err(err.context(sftp::UnownedStage));
         }
         let saved = self.stat(staging)?.context("远程链接未创建")?;
         ensure!(saved.link == stamp.link, "远程链接目标不一致");
@@ -810,7 +818,7 @@ impl Remote {
                     self.send_stream(&staging, file, stamp, p, &p.bytes)
                 };
                 let hash = if let Some(remote) = state.server(1 - t) {
-                    remote.read_stream(row.path(1 - t), send)?
+                    remote.read_stream_with_progress(row.path(1 - t), p, send)?
                 } else {
                     send(
                         &mut crate::safety::open_read_nofollow(src)

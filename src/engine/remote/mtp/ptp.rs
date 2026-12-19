@@ -88,6 +88,8 @@ pub(super) struct StorageInfoData {
 
 #[derive(Clone, Debug)]
 pub(super) struct ObjectInfoData {
+    pub storage_id: u32,
+    pub parent: u32,
     pub format: u16,
     pub size: u64,
     pub filename: String,
@@ -413,7 +415,10 @@ impl Session {
             ctype == CONTAINER_DATA,
             "期望 MTP Data 容器，收到类型 0x{ctype:04x}"
         );
-        ensure!(rx_tx == tx, "MTP 数据事务编号不匹配");
+        ensure!(
+            rx_tx == tx && code == opcode,
+            "MTP 数据事务编号或操作码不匹配"
+        );
         let data = self.finish_container(total_len, first, 64 * 1024 * 1024, tx)?;
         let resp = self.read_response(tx)?;
         ensure!(
@@ -500,13 +505,18 @@ impl Session {
 
     pub fn get_object_handles(&mut self, storage_id: u32, parent: u32) -> Result<Vec<u32>> {
         let data = self.command_get_data(OP_GET_OBJECT_HANDLES, &[storage_id, 0, parent])?;
-        Reader::new(&data).u32_array()
+        let handles = Reader::new(&data).u32_array()?;
+        ensure!(
+            handles.iter().all(|&id| !matches!(id, 0 | ROOT_HANDLE)),
+            "MTP 目录返回保留句柄"
+        );
+        Ok(handles)
     }
 
     pub fn get_object_info(&mut self, handle: u32) -> Result<ObjectInfoData> {
         let data = self.command_get_data(OP_GET_OBJECT_INFO, &[handle])?;
         let mut r = Reader::new(&data);
-        let _storage_id = r.u32()?;
+        let storage_id = r.u32()?;
         let format = r.u16()?;
         let _protection = r.u16()?;
         let compressed_size = r.u32()?;
@@ -517,7 +527,7 @@ impl Session {
         let _img_w = r.u32()?;
         let _img_h = r.u32()?;
         let _img_depth = r.u32()?;
-        let _parent = r.u32()?;
+        let parent = r.u32()?;
         let _assoc_type = r.u16()?;
         let _assoc_desc = r.u32()?;
         let _seq = r.u32()?;
@@ -536,6 +546,8 @@ impl Session {
             compressed_size as u64
         };
         Ok(ObjectInfoData {
+            storage_id,
+            parent,
             format,
             size,
             filename,
@@ -556,6 +568,7 @@ impl Session {
         dst: &mut dyn Write,
         cancel: &AtomicBool,
     ) -> Result<u64> {
+        ensure!(!cancel.load(Relaxed), "操作已取消");
         let tx = self.next_tx();
         self.send_command(OP_GET_OBJECT, &[handle], tx)?;
         let (total_len, ctype, code, rx_tx, first) = self.read_container_packet()?;
@@ -563,12 +576,22 @@ impl Session {
             let _ = self.finish_container(total_len, first, 4096, rx_tx)?;
             bail!("读取 MTP 文件失败：{}", response_name(code));
         }
-        ensure!(ctype == CONTAINER_DATA && rx_tx == tx, "MTP 文件数据头无效");
+        ensure!(
+            ctype == CONTAINER_DATA && rx_tx == tx && code == OP_GET_OBJECT,
+            "MTP 文件数据头无效"
+        );
         let mut written = 0u64;
         let known_want = if total_len == u32::MAX {
-            expected_size.filter(|&w| w > 0)
+            expected_size
         } else {
-            Some((total_len as u64).saturating_sub(HEADER_LEN as u64))
+            let size = u64::from(total_len)
+                .checked_sub(HEADER_LEN as u64)
+                .context("MTP 文件数据头长度无效")?;
+            ensure!(
+                expected_size.is_none_or(|expected| expected == size),
+                "MTP 文件大小已改变"
+            );
+            Some(size)
         };
         if let Some(want) = known_want {
             let initial = (first.len() as u64).min(want) as usize;
@@ -657,6 +680,7 @@ impl Session {
         cancel: &AtomicBool,
         counter: &AtomicU64,
     ) -> Result<(u32, u64, Digest)> {
+        ensure!(!cancel.load(Relaxed), "操作已取消");
         let new_handle = if size > MAX_PTP32_SEND_SIZE {
             let prop_list = encode_send_object_prop_list(name, modified)?;
             // Per MTP 1.1 SendObjectPropList (0x9808): Param 4 is high 32 bits, Param 5 is low 32 bits.
@@ -690,6 +714,10 @@ impl Session {
             resp.params.get(2).copied().unwrap_or(0)
         };
 
+        ensure!(
+            !matches!(new_handle, 0 | ROOT_HANDLE),
+            "MTP 设备未返回有效的新文件句柄"
+        );
         let tx = self.next_tx();
         self.send_command(OP_SEND_OBJECT, &[], tx)?;
         let header_len = if size > MAX_PTP32_SEND_SIZE {
@@ -760,9 +788,8 @@ impl Session {
         self.maybe_send_zlp(sent.saturating_add(HEADER_LEN as u64))?;
         let send_resp = self.read_response(tx)?;
         if source_grew {
-            if send_resp.code == RESP_OK && new_handle != 0 {
-                let _ = self.delete_object(new_handle);
-            }
+            // The caller cleans up the unique staging path. The handle
+            // returned by a device can refer to an unrelated existing file.
             bail!("上传源文件长度增长（预期 {size} 字节）");
         }
         ensure!(
@@ -785,11 +812,20 @@ impl Session {
         )?;
         let resp = self.command_send_data(OP_SEND_OBJECT_INFO, &[storage_id, parent], &info)?;
         let handle = resp.params.get(2).copied().unwrap_or(0);
-        ensure!(handle != 0, "MTP 设备未返回新目录句柄");
+        ensure!(
+            !matches!(handle, 0 | ROOT_HANDLE),
+            "MTP 设备未返回有效的新目录句柄"
+        );
         Ok(handle)
     }
 
     pub fn delete_object(&mut self, handle: u32) -> Result<()> {
+        // 0xffffffff means "all objects" for DeleteObject, including
+        // when a broken device returns it in a SendObjectInfo response.
+        ensure!(
+            !matches!(handle, 0 | ROOT_HANDLE),
+            "不能删除 MTP 根目录或保留句柄"
+        );
         self.command_only(OP_DELETE_OBJECT, &[handle])?;
         Ok(())
     }
@@ -870,7 +906,12 @@ impl<'a> Reader<'a> {
     }
     fn u32_array(&mut self) -> Result<Vec<u32>> {
         let len = self.u32()? as usize;
-        ensure!(len <= 4_000_000, "MTP u32 数组长度越界");
+        // A storage or handle list is the entire data payload. A short
+        // count must never turn a nonempty directory into an empty mirror.
+        ensure!(
+            len <= 4_000_000 && self.data.len() - self.pos == len * 4,
+            "MTP 标识列表长度异常"
+        );
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(self.u32()?);
@@ -1061,6 +1102,7 @@ mod tests {
         next_handle: u32,
         objects: HashMap<u32, MockObj>,
         session_already_open_once: bool,
+        reported_handle: Option<u32>,
     }
 
     impl MockMtp {
@@ -1104,6 +1146,7 @@ mod tests {
                 next_handle: 100,
                 objects,
                 session_already_open_once: true,
+                reported_handle: None,
             }
         }
 
@@ -1265,7 +1308,7 @@ mod tests {
                             },
                         );
                     }
-                    self.push_ok(tx, &[params[0], parent, id]);
+                    self.push_ok(tx, &[params[0], parent, self.reported_handle.unwrap_or(id)]);
                 }
                 OP_SEND_OBJECT => {
                     let raw = data.unwrap().to_vec();
@@ -1367,6 +1410,96 @@ mod tests {
         }
 
         fn clear_halt(&mut self) {}
+    }
+
+    #[test]
+    fn truncated_or_underreported_handle_counts_are_not_empty_directories() {
+        for count in [0u32, 2, 4_000_000] {
+            let mut data = count.to_le_bytes().to_vec();
+            data.extend_from_slice(&11u32.to_le_bytes());
+            assert!(Reader::new(&data).u32_array().is_err());
+        }
+    }
+
+    #[test]
+    fn ptp_changed_upload_does_not_delete_an_unrelated_reported_handle() {
+        let mut usb = MockMtp::new();
+        usb.reported_handle = Some(11);
+        let mut session = Session::open(Box::new(usb)).unwrap();
+        let p = Progress::default();
+        assert!(
+            session
+                .send_object(
+                    0x0001_0001,
+                    10,
+                    "new.sfs_tmp",
+                    3,
+                    SystemTime::UNIX_EPOCH,
+                    &mut &b"grew"[..],
+                    &p.cancel,
+                    &p.bytes
+                )
+                .is_err()
+        );
+        assert!(
+            session
+                .get_object_handles(0x0001_0001, 10)
+                .unwrap()
+                .contains(&11)
+        );
+    }
+
+    #[test]
+    fn ptp_cached_directory_must_still_match_the_requested_path() {
+        let session = Session::open(Box::new(MockMtp::new())).unwrap();
+        let mut device = PtpMtp::from_session(session, 0x0001_0001);
+        let p = Progress::default();
+        device.list("", &p).unwrap();
+        device.session.rename_object(10, "Other").unwrap();
+        assert!(device.list("DCIM", &p).is_err());
+    }
+
+    #[test]
+    fn ptp_rejects_reserved_handles_and_cross_storage_entries() {
+        let mut usb = MockMtp::new();
+        for handle in [0, ROOT_HANDLE] {
+            usb.objects.insert(
+                handle,
+                MockObj {
+                    parent: 10,
+                    format: FORMAT_UNDEFINED,
+                    name: format!("reserved-{handle}"),
+                    data: Vec::new(),
+                    fake_64_size: None,
+                },
+            );
+        }
+        let mut session = Session::open(Box::new(usb)).unwrap();
+        for handle in [0, ROOT_HANDLE] {
+            assert!(session.delete_object(handle).is_err());
+        }
+        assert!(session.get_object_handles(0x0001_0001, 10).is_err());
+        let mut wrong_storage = Mtp::from_session(session, 0x0001_0002);
+        assert!(wrong_storage.list("", &Progress::default()).is_err());
+    }
+
+    #[test]
+    fn ptp_rejects_cancelled_or_resized_download_before_writing() {
+        let mut session = Session::open(Box::new(MockMtp::new())).unwrap();
+        let mut dst = Vec::new();
+        let cancel = AtomicBool::new(true);
+        assert!(
+            session
+                .get_object_to_writer(11, Some(19), &mut dst, &cancel)
+                .is_err()
+        );
+        cancel.store(false, Relaxed);
+        assert!(
+            session
+                .get_object_to_writer(11, Some(1), &mut dst, &cancel)
+                .is_err()
+        );
+        assert!(dst.is_empty());
     }
 
     #[test]

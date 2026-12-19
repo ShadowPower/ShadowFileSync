@@ -183,7 +183,7 @@ impl Endpoint {
                     (saved.hash, saved)
                 } else {
                     let digest = if let Some(src) = &source.server {
-                        src.read_stream(from, send)?
+                        src.read_stream_with_progress(from, p, send)?
                     } else {
                         send(&mut read_nofollow(&source.root.join(from))?)?
                     };

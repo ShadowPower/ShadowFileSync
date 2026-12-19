@@ -391,7 +391,7 @@ impl Row {
                 .with_context(|| format!("请重新比较链接：{}", self.path(i).display()))?;
         }
         let (root, rel) = self.location(&state.roots[i], i, false);
-        apply::validate(
+        apply::validate_preview(
             root,
             rel,
             self.sides[i].as_ref(),

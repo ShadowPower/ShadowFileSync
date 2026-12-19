@@ -283,3 +283,63 @@ printf '%s\\n' "%change_path%" &gt;&gt; "$OUT"</Commandline></FreeFileSync>""")
             if child.poll() is None:
                 child.kill()
     print("Passed: failed command is not replayed, monitoring resumes and RTS path stays literal")
+
+# Changes queued before a post-command exits must survive. The monitor's
+# own writes must not run the same post-command again on an empty plan.
+with TemporaryDirectory(prefix="sfs-watch-post-") as directory:
+    base = Path(directory)
+    left, right = base / "left", base / "right"
+    left.mkdir()
+    right.mkdir()
+    (left / "first").write_text("first")
+    hook = base / "hook.sh"
+    hook.write_text('echo pass >> "$HOME/passes"\n'
+                    'test -f "$HOME/left/next" || echo next > "$HOME/left/next"\n')
+    env = {**os.environ, "HOME": directory, "SFS_DATA_DIR": str(base / "state")}
+    cmd = [args.bin.absolute(), left, right, "--json", "--ffs-exit-codes", "--mode", "mirror",
+           "--realtime", "1", "--apply", "--post-command", f'/bin/sh "{hook}"']
+    with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        try:
+            expect(child, '"syncResult":"success"')
+            expect(child, '"syncResult":"success"')
+            assert (right / "next").read_text() == "next\n"
+            sleep(1.8)
+            assert (base / "passes").read_text().splitlines() == ["pass", "pass"]
+            cancel(child)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print("Passed: concurrent change preserved and post-command runs only for real writes after sync")
+
+# A clean recheck can still contain a new history baseline. Establish a
+# matching pair while the first post-command is running, then delete one side.
+with TemporaryDirectory(prefix="sfs-watch-baseline-") as directory:
+    base = Path(directory)
+    left, right = base / "left", base / "right"
+    left.mkdir()
+    right.mkdir()
+    (left / "seed").write_text("seed")
+    hook = base / "hook.sh"
+    hook.write_text('if ! test -f "$HOME/ran"; then\n'
+                    '  touch "$HOME/ran"\n'
+                    '  echo paired > "$HOME/left/paired"\n'
+                    '  cp -p "$HOME/left/paired" "$HOME/right/paired"\n'
+                    'fi\n')
+    env = {**os.environ, "HOME": directory, "SFS_DATA_DIR": str(base / "state")}
+    cmd = [args.bin.absolute(), left, right, "--json", "--ffs-exit-codes", "--apply",
+           "--realtime", "1", "--post-command", f'/bin/sh "{hook}"']
+    with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        try:
+            expect(child, '"syncResult":"success"')
+            end = monotonic() + 8
+            while not any('"paired"' in f.read_text() for f in (base / "state/state").glob("*.json")):
+                assert child.poll() is None and monotonic() < end
+                sleep(.05)
+            (left / "paired").unlink()
+            expect(child, '"syncResult":"success"')
+            assert not (left / "paired").exists() and not (right / "paired").exists()
+            cancel(child)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    print("Passed: clean two-way recheck records a new pair and propagates subsequent deletion")

@@ -1102,7 +1102,7 @@ impl Remote {
         limit: u64,
         p: &Progress,
     ) -> Result<Digest> {
-        self.read_stream(rel, |stream| {
+        self.read_stream_with_progress(rel, p, |stream| {
             let (size, hash) = pump(stream, dst, limit, p, &p.read)?;
             ensure!(size == limit, "远程文件大小与预览不一致，请重新比较");
             Ok(hash)
@@ -1141,7 +1141,7 @@ impl Remote {
                 .read_exact(prefix)?;
             return Ok(());
         }
-        self.read_stream(&file, |stream| {
+        self.read_stream_with_progress(&file, p, |stream| {
             stream.read_exact(prefix)?;
             if ftp {
                 let tail = std::io::copy(&mut stream.take(MAX_POOLED + 1), &mut std::io::sink())?;
@@ -1151,20 +1151,13 @@ impl Remote {
         })
     }
 
-    pub(super) fn read_stream<T>(
-        &self,
-        rel: &Path,
-        f: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
-    ) -> Result<T> {
-        self.read_stream_with_progress(rel, &Progress::default(), f)
-    }
-
     pub(super) fn read_stream_with_progress<T>(
         &self,
         rel: &Path,
         p: &Progress,
         f: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
     ) -> Result<T> {
+        p.check()?;
         let path = self.path(rel)?;
         if self.address.protocol == Protocol::Mtp {
             // Release the single MTP transport permit before invoking `f`, so
@@ -1297,8 +1290,10 @@ fn parse_mlsx_line(line: &str, allow_nav_dir: bool) -> Result<Option<(String, Op
     for pair in facts.split(';').filter(|v| !v.is_empty()) {
         let (k, v) = pair.split_once('=').context("FTP 属性格式错误")?;
         if k.eq_ignore_ascii_case("type") {
+            ensure!(kind.is_none(), "FTP 返回重复的类型属性");
             kind = Some(v);
         } else if k.eq_ignore_ascii_case("size") {
+            ensure!(size.is_none(), "FTP 返回重复的大小属性");
             size = Some(v.parse::<u64>()?);
         } else if k.eq_ignore_ascii_case("unique") {
             if !v.is_empty() {
@@ -1306,9 +1301,11 @@ fn parse_mlsx_line(line: &str, allow_nav_dir: bool) -> Result<Option<(String, Op
                 id = remote_fingerprint(v);
             }
         } else if k.eq_ignore_ascii_case("modify") {
+            ensure!(modified.is_none(), "FTP 返回重复的时间属性");
             let dt = NaiveDateTime::parse_from_str(v, "%Y%m%d%H%M%S%.f")?.and_utc();
             let secs = dt.timestamp();
             let nanos = dt.timestamp_subsec_nanos();
+            ensure!(nanos < 1_000_000_000, "FTP 修改时间含不支持的闰秒");
             let time = if secs >= 0 {
                 SystemTime::UNIX_EPOCH
                     .checked_add(Duration::new(secs as u64, nanos))
@@ -1356,6 +1353,18 @@ fn parse_mlsx_line(line: &str, allow_nav_dir: bool) -> Result<Option<(String, Op
         stamp.file_id = id;
     }
     Ok(Some((name.into(), Some(stamp))))
+}
+
+#[test]
+fn ftp_rejects_ambiguous_facts_and_unsupported_leap_seconds() {
+    for facts in [
+        "type=cdir;type=file;size=1;modify=20240101000000;",
+        "type=file;size=1;Size=2;modify=20240101000000;",
+        "type=file;size=1;modify=20240101000000;Modify=20240101000001;",
+        "type=file;size=1;modify=19691231235960.5;",
+    ] {
+        assert!(parse_line(&format!("{facts} file")).is_err());
+    }
 }
 
 pub(super) fn remote_stamp(dir: bool, size: u64, modified: SystemTime) -> Stamp {

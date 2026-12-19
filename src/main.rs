@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod batch;
 mod command;
 mod engine;
@@ -249,7 +251,44 @@ struct Args {
     summary: bool,
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType},
+        System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+            STD_OUTPUT_HANDLE, SetStdHandle,
+        },
+    };
+    if std::env::args_os().len() <= 1 {
+        return;
+    }
+    // SAFETY: Win32 console handle queries/attachment using constant standard
+    // handle IDs and `ATTACH_PARENT_PROCESS`. Already-redirected handles are
+    // preserved so piped CLI invocations keep writing to their pipes/files.
+    unsafe {
+        let is_unattached = |h: HANDLE| {
+            h.is_null() || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN
+        };
+        let orig_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let orig_err = GetStdHandle(STD_ERROR_HANDLE);
+        let out_missing = is_unattached(orig_out);
+        let err_missing = is_unattached(orig_err);
+        if (out_missing || err_missing) && AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            if !out_missing {
+                SetStdHandle(STD_OUTPUT_HANDLE, orig_out);
+            }
+            if !err_missing {
+                SetStdHandle(STD_ERROR_HANDLE, orig_err);
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console();
     let args = command::arguments();
     let compatibility = args.ffs_exit_codes;
     let progress = Arc::new(Progress::default());
@@ -616,22 +655,21 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
         let at = monitor
             .as_mut()
             .map_or_else(chrono::Local::now, |w| w.pass_time());
-        let mut wrote_any = false;
         for (i, job) in jobs.iter().enumerate() {
             if jobs.len() > 1 && !args.json && !args.quiet {
                 println!("任务 {}/{}  {}", i + 1, jobs.len(), job.name);
             }
+            let rechecking = monitor.is_some()
+                && job.monitor.directories.is_empty()
+                && progress.done.load(Relaxed) > 0;
             progress.start_pass();
             ensure!(!progress.cancel.load(Relaxed), "操作已取消");
             let step = (|| -> Result<bool> {
                 if jobs.len() > 1 && job.log.enabled {
                     run_log::directory(job, &jobs, &data, at)?;
                 }
-                run.execute(job, &data, progress, at, monitor.as_mut())
+                run.execute(job, &data, progress, at, monitor.as_mut(), rechecking)
             })();
-            if progress.done.load(Relaxed) > 0 {
-                wrote_any = true;
-            }
             match step {
                 Ok(w) => warnings |= w,
                 Err(err) if progress.cancel.load(Relaxed) => return Err(err),
@@ -656,9 +694,8 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
             }
         }
         if let Some(watch) = &mut monitor {
-            if args.apply && wrote_any {
-                watch.settle(progress)?;
-            }
+            // Unlike the desktop, batch mode has no post-write comparison.
+            // Keep coalesced notifications, including edits made during sync.
             if !args.quiet {
                 eprintln!("正在监视文件变化，按 Ctrl+C 退出");
             }

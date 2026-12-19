@@ -167,9 +167,11 @@ impl Options {
         p: &Progress,
         at: paths::Instant,
         monitor: Option<&mut engine::watch::Monitor>,
+        rechecking: bool,
     ) -> Result<bool> {
         let start = Instant::now();
         let mut report = Report::new(self.apply);
+        let mut settled = false;
         let result = (|| -> Result<()> {
             report.prepare(job, data, at)?;
             let plan = engine::compare_at(job.clone(), data, p, at)?;
@@ -179,6 +181,13 @@ impl Options {
             let elapsed = start.elapsed();
             let total = Totals::calculate(&plan.rows);
 
+            // Our own writes can wake the watcher. A clean recheck should
+            // not replay post commands, send mail or replace the last report.
+            if rechecking && total.count == 0 && total.conflicts == 0 && plan.scan_errors() == 0 {
+                plan.record_settled_history(p)?;
+                settled = true;
+                return Ok(());
+            }
             let differences = plan.difference_warnings();
             p.difference_count.store(differences.len() as u64, Relaxed);
             report.total = total;
@@ -233,6 +242,9 @@ impl Options {
             }
             Ok(())
         })();
+        if settled {
+            return Ok(false);
+        }
         let result = if self.apply {
             self.post.finish_blocking(&job.name, p, result)
         } else {

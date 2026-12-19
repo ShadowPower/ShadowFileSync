@@ -61,7 +61,7 @@ impl Dialog {
 }
 
 impl Desktop {
-    pub(super) fn external_dialog(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn poll_editors(&mut self, ui: &mut Ui<'_>) {
         if std::mem::take(&mut self.editor_close_notice) {
             ui.toast(tr("仍有远程文件正在编辑，请先关闭编辑器待上传完成后再退出"));
         }
@@ -88,28 +88,33 @@ impl Desktop {
             }
             false
         });
-        if uploaded {
+        if uploaded || !failures.is_empty() {
             self.pending_plan_reset = true;
         }
-        let plan_modal = [
-            "confirm",
-            "manual",
-            "copy-to",
-            "append-rules",
-            "overview",
-            "file-properties",
-            "excluded",
-            "external",
-        ]
-        .iter()
-        .any(|k| ui.is_dialog_open(*k));
-        if self.pending_plan_reset && self.work.is_none() && !plan_modal {
-            self.pending_plan_reset = false;
+        if self.pending_plan_reset && self.work.is_none() {
+            // A failed edit may already have uploaded some files. Invalidate
+            // pending confirmations before handling keyboard or mouse input.
+            for key in [
+                "confirm",
+                "manual",
+                "copy-to",
+                "append-rules",
+                "overview",
+                "file-properties",
+                "excluded",
+                "external",
+            ] {
+                if ui.is_dialog_open(key) {
+                    ui.close_dialog(key);
+                }
+            }
             self.reset();
         }
         if !failures.is_empty() {
             self.fail(ui, failures.join("\n"));
         }
+    }
+    pub(super) fn external_dialog(&mut self, ui: &mut Ui<'_>) {
         if !ui.is_dialog_open("external") {
             self.results.external.pending = None;
             return;

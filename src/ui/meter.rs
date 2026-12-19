@@ -117,19 +117,8 @@ impl Meter {
         let lock_wait = p.lock_wait.lock_ok().clone();
         let checking_root = p.checking_root.lock_ok().clone();
         let current_path = p.current_path.lock_ok().clone();
-        let errors: Vec<String> = p
-            .file_errors
-            .lock_ok()
-            .iter()
-            .map(|((_, path), msg)| tf("错误：{0} — {1}", &[&path.display(), &msg]))
-            .collect();
-        let warnings: Vec<String> = p
-            .cleanup_warnings
-            .lock_ok()
-            .iter()
-            .map(|w| tf("警告：{0}", &[&w]))
-            .collect();
-        let issue_total = errors.len() + warnings.len();
+        let errors = p.file_errors.lock_ok().len();
+        let warnings = p.cleanup_warnings.lock_ok().len();
         let headline = if p.cancel.load(Relaxed) {
             tr("正在停止")
         } else if p.offline.lock_ok().is_some() {
@@ -270,15 +259,12 @@ impl Meter {
                             ui.checkbox(auto_close, tr("自动关闭"));
                         });
                 }
-                if issue_total > 0 {
+                if errors + warnings > 0 {
                     ui.row().w_fill().gap(8).children(|ui| {
                         ui.icon(I::Warning).size(14).text_color(orange(t));
-                        ui.text(tf(
-                            "{0} 项错误，{1} 项警告",
-                            &[&errors.len(), &warnings.len()],
-                        ))
-                        .text_size(12)
-                        .text_color(orange(t));
+                        ui.text(tf("{0} 项错误，{1} 项警告", &[&errors, &warnings]))
+                            .text_size(12)
+                            .text_color(orange(t));
                         ui.spacer();
                         if ui
                             .button(tr(if self.show_issues {
@@ -302,7 +288,7 @@ impl Meter {
                             .bg(t.muted)
                             .gap(4)
                             .children(|ui| {
-                                for line in errors.iter().chain(&warnings).take(50) {
+                                for line in &issue_lines(p) {
                                     ui.text(line)
                                         .text_size(12)
                                         .w_fill()
@@ -503,4 +489,43 @@ fn progress_combines_items_and_data_without_overflow() {
     t.bytes = u64::MAX;
     assert_eq!(fraction(t, u64::MAX, 4), 1.);
     assert_eq!(fraction(Totals::default(), 42, 2), 0.);
+}
+
+fn issue_lines(p: &Progress) -> Vec<String> {
+    const LIMIT: usize = 50;
+    let errors: Vec<_> = p
+        .file_errors
+        .lock_ok()
+        .iter()
+        .take(LIMIT)
+        .map(|((_, path), msg)| (path.clone(), msg.clone()))
+        .collect();
+    let warnings: Vec<_> = p
+        .cleanup_warnings
+        .lock_ok()
+        .iter()
+        .take(LIMIT - errors.len())
+        .cloned()
+        .collect();
+    errors
+        .iter()
+        .map(|(path, msg)| tf("错误：{0} — {1}", &[&path.display(), &msg]))
+        .chain(warnings.iter().map(|w| tf("警告：{0}", &[&w])))
+        .collect()
+}
+
+#[test]
+fn live_log_bounds_combined_errors_and_warnings() {
+    let p = Progress::default();
+    p.file_errors
+        .lock_ok()
+        .insert((0, "file".into()), "sample error".into());
+    p.cleanup_warnings
+        .lock_ok()
+        .extend((0..100).map(|i| format!("warning-{i}")));
+    let lines = issue_lines(&p);
+    assert_eq!(lines.len(), 50);
+    assert!(lines[0].contains("sample error"));
+    assert!(lines[49].contains("warning-48"));
+    assert_eq!(p.cleanup_warnings.lock_ok().len(), 100);
 }

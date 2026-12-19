@@ -341,12 +341,20 @@ impl Desktop {
                             wrote = true;
                             monitor.settle(&p)?;
                             plan = engine::compare_at(job.clone(), &data, &p, at)?;
+                            monitor.verify(&plan, &p)?;
                         }
                     }
                     let pending_after = Totals::calculate(&plan.rows);
                     let stop = apply
                         && (plan.stop_for_difference()
                             || !job.skip_conflicts && pending_after.conflicts > 0);
+                    if wrote
+                        && pending_after.count == 0
+                        && pending_after.conflicts == 0
+                        && plan.scan_errors() == 0
+                    {
+                        plan.record_settled_history(&p)?;
+                    }
                     let more_work = wrote && apply && !stop && pending_after.count > 0;
                     if tx.send(Ok(Outcome::Compared(plan, None))).is_err() || stop {
                         return Ok(());

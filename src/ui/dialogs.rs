@@ -34,7 +34,9 @@ impl Desktop {
                     if let Some(id) = self.editing_task {
                         if let Some(stored) = self.settings.jobs.get_mut(id) {
                             stored.job.name = name.clone();
-                            stored.info = self.task_draft.clone();
+                            // A batch may have published a newer run during editing.
+                            stored.info.color = self.task_draft.color;
+                            stored.info.overdue_days = self.task_draft.overdue_days;
                             if id == self.settings.selected
                                 && let Some(p) = &mut self.plan
                             {
@@ -85,6 +87,28 @@ impl Desktop {
                                     .filter(title, &[ext]),
                             );
                         }
+                    }
+                });
+            });
+        if ui.is_dialog_open("pending-exit") && self.bg_tasks.is_empty() {
+            ui.close_dialog("pending-exit");
+            if !ui.is_dialog_open("error") {
+                ui.request_close();
+            }
+        }
+        ui.dialog("pending-exit")
+            .title(tr("正在等待后台任务完成"))
+            .children(|ui| {
+                ui.text(tr("完成后将自动退出。立即退出可能导致导出或保存失败。"))
+                    .w_fill();
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui.button(tr("返回")).outline().clicked() {
+                        ui.close_dialog("pending-exit");
+                    }
+                    if ui.button(tr("立即退出")).danger().clicked() {
+                        self.bg_tasks.clear();
+                        ui.close_dialog("pending-exit");
+                        ui.request_close();
                     }
                 });
             });
@@ -328,11 +352,18 @@ impl Desktop {
                         });
                 }
                 if s.count == 0 && !creating {
-                    ui.text(if self.job().tracks_history() {
-                        tr("两侧文件已一致，可保存当前状态作为后续比较基准")
-                    } else {
-                        tr("当前没有勾选需要执行的操作")
-                    })
+                    ui.text(
+                        if self.job().tracks_history()
+                            && self.plan.as_ref().is_some_and(|p| {
+                                p.scan_errors() == 0
+                                    && p.rows.iter().all(|r| r.diff == engine::Diff::Equal)
+                            })
+                        {
+                            tr("两侧文件已一致，可保存当前状态作为后续比较基准")
+                        } else {
+                            tr("当前没有勾选需要执行的操作")
+                        },
+                    )
                     .muted()
                     .w_fill();
                 }
@@ -439,6 +470,7 @@ impl Desktop {
                         if ui.button(tr("取消")).outline().clicked() {
                             self.power_countdown = None;
                             ui.close_dialog("power-countdown");
+                            execute = false;
                             self.log(tf("已取消同步后{0}", &[&label]), RunResult::Stopped);
                         }
                         if ui.button(tf("立即{0}", &[&label])).primary().clicked() {

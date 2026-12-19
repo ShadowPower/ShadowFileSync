@@ -357,7 +357,7 @@ impl Desktop {
                             .outline()
                             .disabled(
                                 w.progress.cancel.load(Relaxed)
-                                    || w.progress.phase() == engine::Phase::Saving
+                                    || (!paused && w.progress.phase() == engine::Phase::Saving)
                                     || w.progress.file_issue().is_some(),
                             )
                             .tooltip(tr("暂停或继续任务"))
@@ -439,23 +439,36 @@ impl Desktop {
         line(ui);
     }
 
-    pub(super) fn file_events(&mut self, ui: &mut Ui<'_>) {
-        if let Some(paths) = ui.file_dialog_result("import") {
-            self.queue_import(paths)
+    // Monitoring can replace the plan while the native picker is open.
+    // Always write the snapshot captured when Export was clicked.
+    pub(super) fn csv_event(&mut self, ui: &mut Ui<'_>) {
+        if self.pending_csv.is_none() {
+            return;
         }
         if let Some(path) = ui
             .file_dialog_result("csv")
             .and_then(|p| p.first())
             .cloned()
-            && let Some(plan) = &self.plan
+            && let Some(write) = self.pending_csv.take()
         {
-            match plan.prepare_csv(path.clone()) {
-                Ok(write_csv) => self.spawn_bg(move || {
-                    write_csv()?;
-                    Ok(tf("已导出至 {0}", &[&path.display()]))
-                }),
-                Err(e) => self.fail(ui, tf("导出失败：{0}", &[&format_args!("{:#}", e)])),
+            self.spawn_bg(move || {
+                write(path.clone())?;
+                Ok(tf("已导出至 {0}", &[&path.display()]))
+            });
+        } else if let Some(outcome) = ui.file_dialog_outcome("csv") {
+            self.pending_csv = None;
+            if matches!(outcome, FileDialogOutcome::Unavailable) {
+                self.fail(
+                    ui,
+                    tr("无法打开系统文件选择器，可直接输入或拖入文件夹路径。").into(),
+                );
             }
+        }
+    }
+
+    pub(super) fn file_events(&mut self, ui: &mut Ui<'_>) {
+        if let Some(paths) = ui.file_dialog_result("import") {
+            self.queue_import(paths)
         }
         if let Some(paths) = ui.file_dialog_result("export")
             && let Some(path) = paths.first().cloned()
@@ -493,7 +506,7 @@ impl Desktop {
         ) {
             self.pending_ffs_job = None;
         }
-        for key in ["left", "right", "import", "export", "csv", "save-ffs"] {
+        for key in ["left", "right", "import", "export", "save-ffs"] {
             if matches!(
                 ui.file_dialog_outcome(key),
                 Some(FileDialogOutcome::Unavailable)
@@ -985,7 +998,7 @@ impl Desktop {
                 self.edit().pairs.remove(idx);
                 self.pending_dir_pick.clear();
                 changed = true;
-                i = i.min(self.job().pairs.len().saturating_sub(1));
+                i = (i - usize::from(idx < i)).min(self.job().pairs.len().saturating_sub(1));
                 if self.job().pairs.len() <= 1 {
                     self.show_all_pairs = false;
                 }

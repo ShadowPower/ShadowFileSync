@@ -13,6 +13,7 @@ from time import monotonic, sleep
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--bin", type=Path, default=Path("target/release/shadowfilesync"))
+parser.add_argument("--smoke", action="store_true", help="Run the comparison, rename, sync and report workflow only")
 args = parser.parse_args()
 
 with TemporaryDirectory(prefix="sfs-desktop-") as directory:
@@ -98,13 +99,12 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             sleep(.6)
             xdo("windowfocus", window, "key", "F5")
             await_record("比较完成")
-            click(310, 269)
-            click(360, 397)
-            click(780, 197)
+            click(930, 775)
+            click(750, 249)
             click(1150, 192)
             await_record("已纳入 1 项")
             # Newly included A sorts ahead of B. F2 must address the right B.
-            click(890, 389)
+            click(855, 269)
             xdo("key", "F2")
             sleep(.4)
             xdo("key", "ctrl+a")
@@ -121,13 +121,13 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             xdo("key", "F5")
             await_record("比较完成")
             # Saving trigger preferences must leave the open comparison valid.
-            click(80, 590)
+            click(80, 615)
             click(787, 115)
             click(1062, 745)
             sleep(.4)
             xdo("key", "F9")
             sleep(.5)
-            click(815, 504)
+            click(815, 569)
             await_record("同步完成")
             assert (right / "B-shared.txt").read_bytes() == b"x" * 2200
             assert (left / "changed.txt").read_bytes() == b"y" * 1500
@@ -144,6 +144,8 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             report = files[0].read_text()
             assert "B-shared.txt" in report and "changed.txt" in report and "A-small.txt" not in report
             print("Passed: temporary inclusion, right-side rename, F5 reset, monitor settings, F9 sync, HTML log and task history")
+            if args.smoke:
+                raise SystemExit(0)
             # Switch both comparison and link strategy with the segmented
             # controls. Confirming the settings must not itself sync files.
             target = base / "external"

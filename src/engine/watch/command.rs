@@ -245,7 +245,8 @@ fn prepare(line: &str) -> Result<std::process::Command> {
     let mut command = {
         use std::os::windows::process::CommandExt;
         let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/D", "/V:OFF", "/S", "/C"])
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .args(["/D", "/V:OFF", "/S", "/C"])
             .raw_arg(format!("\"{}\"", event_variables(&line)));
         cmd
     };

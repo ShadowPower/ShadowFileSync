@@ -497,6 +497,7 @@ impl WpdSession {
                 unsafe { co_create(&PortableDeviceKeyCollection) }?;
             unsafe {
                 item_keys.Add(&WPD_OBJECT_NAME)?;
+                item_keys.Add(&WPD_OBJECT_PARENT_ID)?;
                 item_keys.Add(&WPD_OBJECT_ORIGINAL_FILE_NAME)?;
                 item_keys.Add(&WPD_OBJECT_CONTENT_TYPE)?;
                 item_keys.Add(&WPD_OBJECT_SIZE)?;
@@ -519,9 +520,13 @@ impl WpdSession {
         )
     }
 
-    fn read_object_meta(&self, obj_id: &str) -> Result<(String, Stamp)> {
+    fn read_object_meta(&self, obj_id: &str, parent_id: &str) -> Result<(String, Stamp)> {
         let obj_w = Wide::new(obj_id);
         let vals = unsafe { self.props.GetValues(obj_w.pcwstr(), &self.item_keys) }?;
+        ensure!(
+            wpd_string(&vals, &WPD_OBJECT_PARENT_ID).as_deref() == Some(parent_id),
+            "WPD 对象父目录已改变，请重新比较"
+        );
         let name = wpd_string(&vals, &WPD_OBJECT_ORIGINAL_FILE_NAME)
             .or_else(|| wpd_string(&vals, &WPD_OBJECT_NAME));
         let name = name.context("WPD 设备未返回对象名称")?;
@@ -547,12 +552,24 @@ impl WpdSession {
     }
 
     fn children(&self, parent_id: &str) -> Result<Vec<(String, String, Stamp)>> {
+        self.read_children(parent_id, None)
+    }
+
+    fn read_children(
+        &self,
+        parent_id: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<(String, String, Stamp)>> {
         let parent_w = Wide::new(parent_id);
         let ids = enum_child_ids(&self.content, parent_w.pcwstr())?;
         let mut out = Vec::with_capacity(ids.len());
         let mut seen = std::collections::HashSet::with_capacity(ids.len());
         for id in ids {
-            let (name, stamp) = self.read_object_meta(&id)?;
+            ensure!(
+                !cancel.is_some_and(|c| c.load(Ordering::Relaxed)),
+                "操作已取消"
+            );
+            let (name, stamp) = self.read_object_meta(&id, parent_id)?;
             ensure!(
                 seen.insert(names::canonical(&name)),
                 "WPD 目录存在重名或仅大小写不同的条目：{name}"
@@ -564,10 +581,6 @@ impl WpdSession {
 
     fn resolve_dir(&mut self, path: &str, allow_cache: bool) -> Result<Option<String>> {
         let parts = clean_rel(path);
-        let key = names::canonical(&parts.join("/"));
-        if allow_cache && let Some(id) = self.folders.get(&key) {
-            return Ok(Some(id.clone()));
-        }
         let mut cur_id = self.storage_id.clone();
         let mut cur_key = String::new();
         for part in parts {
@@ -577,6 +590,11 @@ impl WpdSession {
             }
             cur_key.push_str(&part_key);
             if allow_cache && let Some(cached) = self.folders.get(&cur_key) {
+                let (name, stamp) = self.read_object_meta(cached, &cur_id)?;
+                ensure!(
+                    stamp.dir && names::canonical(&name) == part_key,
+                    "WPD 缓存目录已改变，请重新比较：{path}"
+                );
                 cur_id = cached.clone();
                 continue;
             }
@@ -635,7 +653,7 @@ impl WpdSession {
         let Some(dir_id) = self.resolve_dir(path, true)? else {
             bail!("MTP 目录不存在：{path}");
         };
-        let entries = self.children(&dir_id)?;
+        let entries = self.read_children(&dir_id, Some(cancel))?;
         let prefix = names::canonical(&clean_rel(path).join("/"));
         let mut out = Vec::with_capacity(entries.len());
         for (id, name, stamp) in entries {
@@ -872,6 +890,7 @@ impl WpdSession {
         let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 目录不存在：{path}");
         };
+        ensure!(id != self.storage_id, "不能删除 MTP 存储根目录");
         ensure!(st.dir, "路径不是 MTP 目录：{path}");
         ensure!(
             self.children(&id)?.is_empty(),
@@ -894,6 +913,7 @@ impl WpdSession {
         let Some((id, from_parent, _)) = self.find_entry(from, false)? else {
             bail!("MTP 源路径不存在：{from}");
         };
+        ensure!(id != self.storage_id, "不能移动 MTP 存储根目录");
         let to_parts = clean_rel(to);
         let Some((to_leaf, to_parents)) = to_parts.split_last() else {
             bail!("MTP 目标路径无效：{to}");
