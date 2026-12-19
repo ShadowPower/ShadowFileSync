@@ -386,7 +386,8 @@ impl Scanner<'_> {
                 reason: crate::i18n::tf(
                     "{0}失败：{1}",
                     &[&crate::i18n::tr(action), &format_args!("{error:#}")],
-                ),
+                )
+                .into(),
             });
             return Ok(None);
         }
@@ -405,7 +406,7 @@ impl Plan {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         for item in self.excluded.iter().filter(|item| item.scan_error) {
-            errors.insert((item.pair, item.path.clone()), item.reason.clone());
+            errors.insert((item.pair, item.path.clone()), item.reason.to_string());
             skipped
                 .entry(item.pair)
                 .or_default()

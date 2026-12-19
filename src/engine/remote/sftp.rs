@@ -150,7 +150,7 @@ fn stamp(
             ))
             .context("链接时间越界")?;
         let mut result = remote_stamp(false, 0, modified);
-        result.link = Some(Box::new(links::Link::remote(target)));
+        result.extra_mut().link = Some(links::Link::remote(target));
         return Ok(Some(result));
     }
     if !dir && !meta.is_file() {

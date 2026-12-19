@@ -172,7 +172,7 @@ impl Scanner<'_> {
             .map(|r| r.sides.clone())
             .unwrap_or_default();
         for i in 0..2 {
-            let Some(stamp) = sides[i].as_ref().filter(|m| m.link.is_some()) else {
+            let Some(stamp) = sides[i].as_ref().filter(|m| m.extra().link.is_some()) else {
                 continue;
             };
             let root = &self.state.roots[i];
@@ -252,7 +252,7 @@ impl Scanner<'_> {
             crate::storage::check_mount(&target)?;
             let meta = fs::symlink_metadata(&target)?;
             #[cfg(windows)]
-            if stamp.link.as_ref().unwrap().directory != meta.is_dir() {
+            if stamp.extra().link.as_ref().unwrap().directory != meta.is_dir() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(

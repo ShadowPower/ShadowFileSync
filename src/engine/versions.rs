@@ -124,7 +124,7 @@ impl Location {
             return Ok(false);
         }
         let path = self.base.join(rel);
-        let Some(m) = leaf_metadata(&path, item.file.link.is_some())? else {
+        let Some(m) = leaf_metadata(&path, item.file.extra().link.is_some())? else {
             return Ok(false);
         };
         Ok(Stamp::read_entry(&path, &m)?.same(&item.file))
@@ -596,7 +596,9 @@ impl Store {
         } else {
             None
         };
-        let old = if let Some(meta) = leaf_metadata(&dst, old.is_some_and(|f| f.link.is_some()))? {
+        let old = if let Some(meta) =
+            leaf_metadata(&dst, old.is_some_and(|f| f.extra().link.is_some()))?
+        {
             ensure!(
                 old.is_some(),
                 "存档位置存在未经登记的文件：{}",
@@ -607,7 +609,7 @@ impl Store {
             // original file ID may describe a different volume.
             let mut current = Stamp::read_entry(&dst, &meta)?;
             #[cfg(windows)]
-            if current.link.is_none() {
+            if current.extra().link.is_none() {
                 current.file_id = file_id::at(&dst);
             }
             current.hash = old.and_then(|v| v.hash);
@@ -655,7 +657,7 @@ impl Store {
                 if e.downcast_ref::<std::io::Error>()
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::CrossesDevices) =>
             {
-                if let Some(link) = &stamp.link {
+                if let Some(link) = &stamp.extra().link {
                     let tmp = link.stage(&dst, stamp.modified)?;
                     permissions::link(&src, &tmp.path, self.metadata)?;
                     saved.file.modified = tmp.modified;
@@ -910,7 +912,8 @@ impl Archives {
                         }) {
                             ensure!(
                                 !row.follows_links()
-                                    && (row.entry_stamp(side).link.is_none() || b.supports_links()),
+                                    && (row.entry_stamp(side).extra().link.is_none()
+                                        || b.supports_links()),
                                 "仅支持直接链接存档，两端需同为 Drive、同为 SFTP 或为 Unix 本地与 SFTP"
                             );
                         }
@@ -1255,7 +1258,7 @@ impl Archives {
             state.anchors[side].verify_local()?;
             row.validate_side(state, side, &progress, true)?;
             let mut expected = saved.file.clone();
-            if expected.link.is_none() {
+            if expected.extra().link.is_none() {
                 let live = row.physical(state, side, row.action.deletes());
                 let hash = fingerprint(&live, &progress, store.policy.buffer)?;
                 ensure!(
@@ -1348,7 +1351,7 @@ impl Version {
     pub fn kind(&self) -> Option<&'static str> {
         if self.saved.file.dir {
             Some("空目录")
-        } else if self.saved.file.link.is_some() {
+        } else if self.saved.file.extra().link.is_some() {
             Some("符号链接")
         } else {
             self.saved.file.document_label()
@@ -1597,7 +1600,7 @@ impl Version {
             fs::create_dir(&target)?;
             return Ok(target);
         }
-        if let Some(link) = &self.saved.file.link {
+        if let Some(link) = &self.saved.file.extra().link {
             let tmp = link.stage(&target, self.saved.file.modified)?;
             permissions::link(&src, &tmp.path, self.saved.metadata)?;
             validate(

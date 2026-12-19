@@ -327,7 +327,7 @@ impl Plan {
                 request.sources(id).any(|side| {
                     self.rows[id].sides[side]
                         .as_ref()
-                        .is_some_and(|s| s.link.is_some())
+                        .is_some_and(|s| s.extra().link.is_some())
                 })
             })
         {
@@ -397,7 +397,7 @@ impl Plan {
                 );
                 ensure!(!job.verify, "Google 在线文档不支持逐字节写后校验");
             }
-            if stamp.link.is_some() {
+            if stamp.extra().link.is_some() {
                 let supported = match (s.server(side), &target_anchor.server) {
                     (None, None) => true,
                     (Some(source), Some(target)) => {
@@ -510,7 +510,7 @@ impl Plan {
             } else if apply::check_parents(&base, &output, false)? {
                 // Only a direct-link source can replace another link.
                 // Record the target text for the normal pre-commit check.
-                apply::leaf_metadata(&path, stamp.link.is_some())?
+                apply::leaf_metadata(&path, stamp.extra().link.is_some())?
                     .as_ref()
                     .map(|meta| Stamp::read_entry(&path, meta))
                     .transpose()?
@@ -524,7 +524,7 @@ impl Plan {
                     !existing.dir
                         && !stamp.dir
                         && existing.document == stamp.document
-                        && existing.link.is_some() == stamp.link.is_some(),
+                        && existing.extra().link.is_some() == stamp.extra().link.is_some(),
                     "目标存在类型冲突：{}",
                     path.display()
                 );
@@ -539,8 +539,7 @@ impl Plan {
                 route: original.route.for_export(side, pairs[group].policy),
                 pair: group,
                 rel: source.to_owned(),
-                alternate: (source != output).then(|| Box::new((1, output))),
-                previous: None,
+                names: (source != output).then(|| RowNames::right(output)),
                 diff: if previous.is_none() {
                     Diff::OnlyLeft
                 } else {

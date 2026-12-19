@@ -198,7 +198,7 @@ impl Entry {
             // Different shortcuts can refer to the same file. Compare the
             // link text across sides, but bind mutations to this alias.
             stamp.file_id = remote_fingerprint(&self.id);
-            stamp.link = Some(Box::new(links::Link::remote(target.clone())));
+            stamp.extra_mut().link = Some(links::Link::remote(target.clone()));
             return Ok(Some(stamp));
         }
         let dir = self.mime_type == FOLDER;
@@ -231,10 +231,10 @@ impl Entry {
         if document.is_some() {
             stamp.seconds_only = false;
             if let Some(version) = &self.version {
-                stamp.drive_revision = Some(Box::new(DriveRevision {
+                stamp.extra_mut().drive_revision = Some(DriveRevision {
                     id: self.id.clone(),
                     version: version.parse().context("Drive 文档版本号无效")?,
-                }));
+                });
             }
         }
         stamp.file_id = remote_fingerprint(&self.id);
@@ -1000,7 +1000,7 @@ impl Drive {
                     // Like gdrive.cpp onSymlink, filter by alias before reading the target.
                     if defer && let Some(target) = target {
                         let mut stamp = remote_stamp(false, 0, SystemTime::UNIX_EPOCH);
-                        stamp.link = Some(Box::new(links::Link::remote(target)));
+                        stamp.extra_mut().link = Some(links::Link::remote(target));
                         return Ok((e.name, Some(stamp)));
                     }
                     let e = if let Some(target) = target {
@@ -1284,7 +1284,7 @@ impl Drive {
         }
         let tag = if actual.document.is_some() {
             ensure!(
-                actual.drive_revision.is_some(),
+                actual.extra().drive_revision.is_some(),
                 "缺少 Drive 文档版本号，已保留原件"
             );
             let parent = self.directory_fresh(path.rsplit_once('/').context("无效路径")?.0)?;
@@ -1683,7 +1683,7 @@ impl Drive {
             .query("supportsAllDrives", "true");
         if actual.document.is_some() {
             ensure!(
-                actual.drive_revision.is_some(),
+                actual.extra().drive_revision.is_some(),
                 "缺少 Drive 文档版本号，已保留原件"
             );
             req = req.header("If-Match", self.document_tag(&item, &actual, &old)?);
@@ -1743,7 +1743,7 @@ impl Drive {
             self.cache_invalidate(dst);
         }
         self.stages.lock_ok().remove(src);
-        if let Some(before) = actual.drive_revision.as_deref() {
+        if let Some(before) = actual.extra().drive_revision.as_ref() {
             let version: std::num::NonZeroU64 = result["version"]
                 .as_str()
                 .context("Drive 未确认存档文档版本")?
@@ -2147,7 +2147,7 @@ impl Address {
 impl Stamp {
     pub(super) fn matches_drive(&self, expected: &Self) -> bool {
         self.same(expected)
-            && self.drive_revision == expected.drive_revision
+            && self.extra().drive_revision == expected.extra().drive_revision
             && (expected.file_id.is_none() || self.file_id == expected.file_id)
     }
 
@@ -2155,10 +2155,10 @@ impl Stamp {
         if self.dir || self.foreign_link {
             return false;
         }
-        match (&self.document, &self.drive_revision) {
+        match (&self.document, &self.extra().drive_revision) {
             (Some(_), Some(rev)) => {
                 self.hash.is_none()
-                    && self.link.is_none()
+                    && self.extra().link.is_none()
                     && !self.seconds_only
                     && valid_id(&rev.id).is_ok()
                     && self.file_id.is_some()
@@ -2176,7 +2176,7 @@ impl Stamp {
     pub(in crate::engine) fn same_receipt(&self, other: &Self) -> bool {
         self.hash == other.hash
             && self.document == other.document
-            && self.drive_revision == other.drive_revision
+            && self.extra().drive_revision == other.extra().drive_revision
     }
 }
 
@@ -2226,7 +2226,14 @@ impl Remote {
             };
             d.rename_bound(&src, &dst, Some(saved))
         })?;
-        saved.drive_revision = revision.map(Box::new);
+        if let Some(revision) = revision {
+            saved.extra_mut().drive_revision = Some(revision);
+        } else if let Some(extra) = &mut saved.extra {
+            extra.drive_revision = None;
+            if extra.link.is_none() && extra.archived_utc.is_none() {
+                saved.extra = None;
+            }
+        }
         Ok(())
     }
 
@@ -2252,6 +2259,7 @@ impl Remote {
         p: &Progress,
     ) -> Result<bool> {
         let revision = saved
+            .extra()
             .drive_revision
             .as_ref()
             .context("缺少 Drive 版本记录")?;

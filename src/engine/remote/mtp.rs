@@ -645,7 +645,7 @@ impl Preview {
         };
         let actual = entries.get(&names::canonical(leaf));
         Ok(Some(match (actual, expected) {
-            (Some(a), Some(b)) => a.same(b) && a.drive_revision == b.drive_revision,
+            (Some(a), Some(b)) => a.same(b) && a.extra().drive_revision == b.extra().drive_revision,
             (None, None) => true,
             _ => false,
         }))

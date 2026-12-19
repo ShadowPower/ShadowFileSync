@@ -1384,13 +1384,11 @@ pub(super) fn remote_stamp(dir: bool, size: u64, modified: SystemTime) -> Stamp 
         modified,
         file_id: None,
         hash: None,
-        link: None,
+        extra: None,
         seconds_only: true,
         document: None,
-        drive_revision: None,
         foreign_link: false,
         compared_content: false,
-        archived_utc: None,
     }
 }
 
@@ -1422,7 +1420,7 @@ impl Snapshot {
             "Google 在线文档不能下载为普通文件，请使用同账号 Drive 云端复制"
         );
         ensure!(
-            !self.stamp.dir && self.stamp.link.is_none(),
+            !self.stamp.dir && self.stamp.extra().link.is_none(),
             "请用 Ctrl+T 复制远程目录，或选择文件打开"
         );
         self.server

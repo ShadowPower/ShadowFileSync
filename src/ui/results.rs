@@ -67,6 +67,20 @@ pub(super) struct ScopeConfirmation {
     pub visible_only: bool,
 }
 
+// Both search hits and temporary sort visibility use original row indices.
+struct RowMask(Vec<u64>);
+impl RowMask {
+    fn new(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+    fn insert(&mut self, i: usize) {
+        self.0[i / 64] |= 1u64 << (i % 64);
+    }
+    fn contains(&self, i: usize) -> bool {
+        self.0[i / 64] & (1u64 << (i % 64)) != 0
+    }
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub totals: Totals,
@@ -104,7 +118,7 @@ pub(super) struct View {
     sorted_as: Option<(usize, bool, PathFormat)>,
     // Only populated while filtering an already sorted full result.
     full_order: Vec<usize>,
-    path_matches: Option<(String, bool, Vec<bool>)>,
+    path_matches: Option<(String, bool, RowMask)>,
     pub(super) prefs: ViewPrefs,
     pub(super) scoped: Option<ScopeConfirmation>,
 }
@@ -560,7 +574,7 @@ impl View {
         let cached = self.cached_matches(&query);
         let rows = plan.rows.iter().enumerate().filter_map(|(i, r)| {
             let category = if let Some(matches) = cached {
-                if !matches[i] {
+                if !matches.contains(i) {
                     return None;
                 }
                 self.category_for(r, "", true)
@@ -582,9 +596,9 @@ impl View {
         (q, ascii)
     }
 
-    fn cached_matches(&self, query: &str) -> Option<&[bool]> {
+    fn cached_matches(&self, query: &str) -> Option<&RowMask> {
         self.path_matches.as_ref().and_then(|(key, case, matches)| {
-            (key == query && *case == self.prefs.case_sensitive).then_some(matches.as_slice())
+            (key == query && *case == self.prefs.case_sensitive).then_some(matches)
         })
     }
 
@@ -671,13 +685,13 @@ impl View {
     }
 
     pub fn refresh(&mut self, plan: &Plan) {
-        self.prepare_plan(Totals::calculate(&plan.rows));
+        self.prepare_plan(Totals::calculate(&plan.rows), plan.rows.len());
         self.refilter(plan);
     }
 
     // A hidden monitor only needs totals for tray progress and conflict checks.
     // Build the newest plan's display indexes when the main window paints.
-    pub fn prepare_plan(&mut self, totals: Totals) {
+    pub fn prepare_plan(&mut self, totals: Totals, row_count: usize) {
         self.external_dirs.take();
         self.differences.take();
         self.totals = totals;
@@ -685,8 +699,22 @@ impl View {
         self.has_alt_left = None;
         self.path_matches = None;
         self.sorted_as = None;
-        self.full_order.clear();
-        self.indices.clear();
+        // A hidden monitor can replace a large plan with a much smaller one
+        // without ever refiltering. Retain modest capacity for similar passes.
+        let limit = row_count.saturating_mul(4).max(4096);
+        for index in [&mut self.full_order, &mut self.indices] {
+            index.clear();
+            if index.capacity() > limit {
+                *index = Vec::new();
+            }
+        }
+        self.clear_marked();
+        if self.marked.capacity() > 4096 {
+            self.marked = Default::default();
+        }
+        if self.marked_sides.capacity() > 4096 {
+            self.marked_sides = Default::default();
+        }
         self.dock = None;
         self.pending_refilter = true;
     }
@@ -722,21 +750,18 @@ impl View {
         if self.cached_matches(&query).is_none() {
             self.path_matches =
                 if !query.is_empty() && (self.prefs.tree.docked || self.scope.is_none()) {
-                    let hits = plan
-                        .rows
-                        .iter()
-                        .map(|r| self.matches_path(r, &query, query_ascii))
-                        .collect();
+                    let mut hits = RowMask::new(plan.rows.len());
+                    for (i, row) in plan.rows.iter().enumerate() {
+                        if self.matches_path(row, &query, query_ascii) {
+                            hits.insert(i);
+                        }
+                    }
                     Some((query.clone(), self.prefs.case_sensitive, hits))
                 } else {
                     None
                 };
         }
-        let mut visible_rows = if self.full_order.is_empty() {
-            Vec::new()
-        } else {
-            vec![false; plan.rows.len()]
-        };
+        let mut visible_rows = (!self.full_order.is_empty()).then(|| RowMask::new(plan.rows.len()));
         for (i, r) in plan.rows.iter().enumerate() {
             if compute_alt {
                 has_alt_left |= r.path(0) != r.rel;
@@ -745,7 +770,7 @@ impl View {
                 continue;
             }
             let category = if let Some((_, _, hits)) = &self.path_matches {
-                if !hits[i] {
+                if !hits.contains(i) {
                     continue;
                 }
                 self.category_for(r, "", true)
@@ -763,10 +788,10 @@ impl View {
                 self.category == 0 || self.category == category
             };
             if visible {
-                if visible_rows.is_empty() {
-                    self.indices.push(i);
+                if let Some(mask) = &mut visible_rows {
+                    mask.insert(i);
                 } else {
-                    visible_rows[i] = true;
+                    self.indices.push(i);
                 }
                 self.selected += r.active() as usize;
                 self.selectable += (!r.omitted && r.action.target().is_some()) as usize;
@@ -775,9 +800,13 @@ impl View {
         if compute_alt {
             self.has_alt_left = Some(has_alt_left);
         }
-        if !visible_rows.is_empty() {
-            self.indices
-                .extend(self.full_order.iter().copied().filter(|&i| visible_rows[i]));
+        if let Some(mask) = visible_rows {
+            self.indices.extend(
+                self.full_order
+                    .iter()
+                    .copied()
+                    .filter(|&i| mask.contains(i)),
+            );
         } else {
             self.sort_indices(plan, true);
         }
@@ -2686,6 +2715,25 @@ mod tests {
     }
 
     #[test]
+    fn search_mask_and_hidden_replacement_release_old_indexes() {
+        let mut mask = RowMask::new(129);
+        for i in [0, 63, 64, 128] {
+            mask.insert(i);
+        }
+        for i in 0..129 {
+            assert_eq!(mask.contains(i), matches!(i, 0 | 63 | 64 | 128));
+        }
+        let mut view = View::default();
+        view.indices.reserve(10000);
+        view.full_order.reserve(10000);
+        view.marked.extend(0..10000);
+        view.marked_sides.extend((0..10000).map(|n| (n, 1)));
+        view.prepare_plan(Totals::default(), 10);
+        assert_eq!(view.indices.capacity() + view.full_order.capacity(), 0);
+        assert_eq!(view.marked.capacity() + view.marked_sides.capacity(), 0);
+    }
+
+    #[test]
     fn search_cache_and_reused_sort_follow_query_case_and_plan_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let left = tmp.path().join("left");
@@ -2722,7 +2770,7 @@ mod tests {
         drop(plan);
         fs::rename(left.join("文件.txt"), left.join("renamed.txt")).unwrap();
         let replacement = get();
-        v.prepare_plan(Totals::calculate(&replacement.rows));
+        v.prepare_plan(Totals::calculate(&replacement.rows), replacement.rows.len());
         assert!(v.indices.is_empty());
         assert!(v.path_matches.is_none());
         v.ensure_filtered(&replacement);

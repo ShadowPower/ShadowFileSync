@@ -69,7 +69,7 @@ impl Scanner<'_> {
                         scan_error: false,
                         pair: self.pair,
                         path: rel[0].to_owned(),
-                        reason: format!("{label}侧 CACHEDIR.TAG 缓存目录"),
+                        reason: format!("{label}侧 CACHEDIR.TAG 缓存目录").into(),
                         can_include: false,
                     });
                     return Ok(true);
@@ -197,10 +197,13 @@ impl Rules {
                     let mut bytes = Vec::new();
                     if let Some(remote) = state.server(side) {
                         let stamp = remote.stat(&file)?.context("远程忽略文件已改变")?;
-                        if listed.link.is_some() && stamp.dir {
+                        if listed.extra().link.is_some() && stamp.dir {
                             continue;
                         }
-                        ensure!(!stamp.dir && stamp.link.is_none(), "远程忽略文件类型已改变");
+                        ensure!(
+                            !stamp.dir && stamp.extra().link.is_none(),
+                            "远程忽略文件类型已改变"
+                        );
                         ensure!(stamp.size <= 16 * 1024 * 1024, "远程忽略文件过大");
                         bytes.reserve(stamp.size as usize);
                         remote.download(&file, &mut bytes, stamp.size, progress)?;

@@ -154,7 +154,10 @@ fn read_remote(
         let path = Path::new(name);
         if let Some(stamp) = server.stat(path)? {
             ensure!(
-                chosen.is_none() && !stamp.dir && stamp.link.is_none() && stamp.size <= FILE_LIMIT,
+                chosen.is_none()
+                    && !stamp.dir
+                    && stamp.extra().link.is_none()
+                    && stamp.size <= FILE_LIMIT,
                 "远程历史重复、类型错误或过大"
             );
             chosen = Some((path, stamp));
@@ -489,13 +492,11 @@ impl<'a> Table<'a> {
             file_id,
             dir: false,
             hash: None,
-            link: None,
+            extra: None,
             seconds_only: true,
             document: None,
-            drive_revision: None,
             foreign_link: false,
             compared_content: false,
-            archived_utc: None,
         })
     }
 
@@ -574,13 +575,11 @@ impl<'a> Table<'a> {
                 file_id: None,
                 modified: UNIX_EPOCH,
                 hash: None,
-                link: None,
+                extra: None,
                 seconds_only: true,
                 document: None,
-                drive_revision: None,
                 foreign_link: false,
                 compared_content: false,
-                archived_utc: None,
             });
             ensure!(
                 out.insert(parent.clone(), dirs).is_none(),

@@ -98,7 +98,7 @@ fn tree<'a>(history: &'a History, p: &Progress) -> Result<Vec<Folder<'a>>> {
                 "路径不能写入 FreeFileSync 历史：{}",
                 rel.display()
             );
-            if stamps[0].foreign_link || stamps[0].link.is_some() {
+            if stamps[0].foreign_link || stamps[0].extra().link.is_some() {
                 folders[dir].links.push((name, stamps));
             } else {
                 folders[dir].files.push((name, stamps));
@@ -137,9 +137,10 @@ impl Columns {
             if left.foreign_link && right.foreign_link {
                 shared_hash
             } else {
-                left.link
-                    .as_deref()
-                    .filter(|_| left.link == right.link)
+                left.extra()
+                    .link
+                    .as_ref()
+                    .filter(|_| left.extra().link == right.extra().link)
                     .map(links::Link::history_digest)
             }
         } else {

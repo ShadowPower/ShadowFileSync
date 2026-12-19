@@ -57,7 +57,8 @@ impl Remote {
             })
         } else {
             ensure!(
-                self.stat(dir)?.is_some_and(|s| s.dir && s.link.is_none()),
+                self.stat(dir)?
+                    .is_some_and(|s| s.dir && s.extra().link.is_none()),
                 "无法确认远程目录创建成功"
             );
             Ok(())

@@ -7483,3 +7483,89 @@ fn wide_directory_batches_keep_order_identity_and_errors() {
     p.cancel.store(true, Relaxed);
     assert!(batch_metadata(fs::read_dir(root).unwrap(), &p, |_, _| panic!()).is_err());
 }
+
+#[test]
+fn compact_stamp_preserves_flat_history_and_archive_fields() {
+    let plain = r#"{"dir":false,"size":42,"modified":{"secs_since_epoch":-1,"nanos_since_epoch":250000000},"file_id":13,"hash":null}"#;
+    let stamp: Stamp = serde_json::from_str(plain).unwrap();
+    assert!(stamp.extra.is_none());
+    assert_eq!(serde_json::to_string(&stamp).unwrap(), plain);
+    let mut full = stamp.clone();
+    full.document = Some(DriveDocument::Document);
+    full.extra_mut().drive_revision = Some(DriveRevision {
+        id: "saved".into(),
+        version: 7.try_into().unwrap(),
+    });
+    full.extra_mut().archived_utc = Some(-10);
+    full.extra_mut().link = Some(links::Link::remote("target".into()));
+    full.hash = Some(transfer::digest(b"target"));
+    full.seconds_only = true;
+    full.foreign_link = true;
+    full.compared_content = true;
+    let value = serde_json::to_value(&full).unwrap();
+    assert_eq!(value["link"]["text"], "target");
+    assert_eq!(value["archived_utc"], -10);
+    assert_eq!(value["drive_revision"]["version"], 7);
+    assert_eq!(serde_json::from_value::<Stamp>(value).unwrap(), full);
+    assert!(stamp.extra.is_none());
+}
+
+#[test]
+fn large_directory_pairs_across_blocks_and_suppresses_failed_aliases() {
+    let mut entries = names::Entries::default();
+    let stamp = Stamp::local(false, 1, UNIX_EPOCH, None);
+    for n in 0..3100 {
+        entries.add(format!("file{n}").into(), 0, Some(stamp.clone()));
+    }
+    for n in (0..3100).rev() {
+        entries.add(format!("FILE{n}").into(), 1, Some(stamp.clone()));
+    }
+    assert!(entries.ignore_file("FILE2048", 1, false).unwrap().is_some());
+    for n in [1023, 1024] {
+        entries.add(format!("File{n}").into(), 0, Some(stamp.clone()));
+    }
+    entries.unreadable("fILe1023".into());
+    let items: Vec<_> = entries.items().collect();
+    assert_eq!(items.len(), 3101);
+    assert_eq!(items.iter().filter(|e| e.ambiguous).count(), 3);
+    for item in items {
+        let key = names::canonical(item.name.to_str().unwrap());
+        assert_ne!(key, "FILE1023");
+        assert_eq!(item.ambiguous, key == "FILE1024");
+        if !item.ambiguous {
+            assert_eq!(item.right.unwrap(), std::ffi::OsString::from(key));
+            assert!(item.sides.iter().all(Option::is_some));
+        }
+    }
+}
+
+#[test]
+fn repeated_filter_reasons_share_storage_without_losing_paths() {
+    let mut s = Sandbox::new();
+    s.job.filters.exclude = "*.tmp".into();
+    for name in ["a.tmp", "b.tmp", "c.tmp"] {
+        put(s.l.join(name), "excluded", 1);
+    }
+    let plan = s.plan();
+    assert_eq!(plan.excluded.len(), 3);
+    assert_eq!(plan.excluded[2].path, Path::new("c.tmp"));
+    assert!(std::sync::Arc::ptr_eq(
+        &plan.excluded[0].reason,
+        &plan.excluded[2].reason
+    ));
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn scan_record_size_budget() {
+    use std::mem::size_of;
+    eprintln!(
+        "Stamp {} Row {} Entry {} Excluded {}",
+        size_of::<Stamp>(),
+        size_of::<Row>(),
+        size_of::<names::Entry>(),
+        size_of::<Excluded>()
+    );
+    assert!(size_of::<Stamp>() <= 64);
+    assert!(size_of::<Row>() <= 184);
+}

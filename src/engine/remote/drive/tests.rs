@@ -501,7 +501,7 @@ fn workspace_archive_binds_rename_to_revision_and_records_result() {
             });
         assert_eq!(result.is_ok(), case == "saved", "{case} {result:?}");
         assert_eq!(
-            stamp.drive_revision.unwrap().version.get(),
+            stamp.extra().drive_revision.as_ref().unwrap().version.get(),
             if case == "saved" { 10 } else { 9 }
         );
         worker.join().unwrap();
@@ -1078,7 +1078,7 @@ fn direct_alias_creation_scopes_the_resource_to_one_same_account_post() {
             )
             .unwrap();
         assert_eq!(saved.file_id, remote_fingerprint("created_alias"));
-        assert_eq!(saved.link, expected.link);
+        assert_eq!(saved.extra().link, expected.extra().link);
         assert!(
             !serde_json::to_string(&saved)
                 .unwrap()

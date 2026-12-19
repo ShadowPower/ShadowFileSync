@@ -106,7 +106,7 @@ impl Report {
                         plan.excluded
                             .iter()
                             .map(|entry| json!({
-                                "pair":entry.pair+1,"path":entry.display_path().to_string_lossy(),"reason":entry.reason
+                                "pair":entry.pair+1,"path":entry.display_path().to_string_lossy(),"reason":entry.reason.as_ref()
                             }))
                             .collect::<Vec<_>>()
                     );

@@ -69,7 +69,11 @@ impl Plan {
             && stamp.document.is_none();
         // Avoid downloading files for an ordinary server-side rename.
         // Automatic retries require evidence from before the first attempt.
-        if replayable && self.job.retry_count > 0 && saved.hash.is_none() && saved.link.is_none() {
+        if replayable
+            && self.job.retry_count > 0
+            && saved.hash.is_none()
+            && saved.extra().link.is_none()
+        {
             saved.hash = Some(retry::run(&self.job, p, || {
                 row.content_hash(state, side, p)
             })?);
@@ -78,7 +82,7 @@ impl Plan {
         // A local file may be replaced by another copy with identical bytes
         // while the dialog is open. Hold the original identity across waits.
         let pin = || -> Result<Option<same_file::Handle>> {
-            if server.is_none() && replayable && stamp.link.is_none() {
+            if server.is_none() && replayable && stamp.extra().link.is_none() {
                 return Ok(Some(same_file::Handle::from_path(&path)?));
             }
             Ok(None)
@@ -192,7 +196,7 @@ impl Plan {
             }
             // With automatic retries off, pin the content across the dialog.
             let can_retry = can_retry
-                && (saved.hash.is_some() || saved.link.is_some() || {
+                && (saved.hash.is_some() || saved.extra().link.is_some() || {
                     saved.hash = row.content_hash(state, side, p).ok();
                     saved.hash.is_some()
                 });
@@ -215,7 +219,7 @@ impl Plan {
         if let Some(remote) = self.pairs[row.pair].server(item.side) {
             let rel = row.path(item.side);
             let to = rel.with_file_name(target.file_name().unwrap());
-            if saved.hash.is_some() || saved.link.is_some() {
+            if saved.hash.is_some() || saved.extra().link.is_some() {
                 return remote.publish_verified(rel, &to, saved, || remote.check_writer());
             }
             remote.check_writer()?;

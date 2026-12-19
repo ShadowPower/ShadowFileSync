@@ -84,7 +84,7 @@ impl Retention<'_> {
                     writers.verify_root(root)?;
                 }
                 if saved.hash.is_none()
-                    && saved.link.is_none()
+                    && saved.extra().link.is_none()
                     && (automatic || again && interactive)
                 {
                     validate(root, path, Some(stamp), self.p, false, buffer)?;

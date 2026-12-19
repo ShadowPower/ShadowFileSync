@@ -73,7 +73,7 @@ impl Endpoint {
     fn validate(&self, path: &Path, stamp: &Stamp, p: &Progress) -> Result<()> {
         self.verify()?;
         ensure!(
-            !stamp.dir && (stamp.link.is_none() || self.direct),
+            !stamp.dir && (stamp.extra().link.is_none() || self.direct),
             "存档端不支持该链接类型"
         );
         if let Some(server) = &self.server {
@@ -114,7 +114,7 @@ impl Endpoint {
             let current = self.stat(path)?.context("存档目录已消失")?;
             ensure!(
                 current.dir
-                    && current.link.is_none()
+                    && current.extra().link.is_none()
                     && current.file_id == expected.file_id
                     && current.modified == expected.modified,
                 "存档目录已改变，请重新读取"
@@ -235,7 +235,7 @@ impl Endpoint {
                     }
                     return Err(e);
                 }
-                Ok((hash, saved.drive_revision, previous))
+                Ok((hash, saved.extra.and_then(|e| e.drive_revision), previous))
             })();
             if staged
                 .as_ref()
@@ -244,7 +244,7 @@ impl Endpoint {
                 let _ = server.remove_file(&temp);
             }
             staged?
-        } else if let Some(link) = &stamp.link {
+        } else if let Some(link) = &stamp.extra().link {
             ensure!(self.direct && cfg!(unix), "此平台不能无损保存 SFTP 链接");
             let hash = transfer::digest(link.text.as_bytes());
             check_parents(&self.root, dest, true)?;
@@ -312,9 +312,9 @@ impl Endpoint {
         ensure!(
             result.size == stamp.size
                 && result.document == stamp.document
-                && result.drive_revision == revision
-                && result.link == stamp.link
-                && (stamp.link.is_some()
+                && result.extra().drive_revision == revision
+                && result.extra().link == stamp.extra().link
+                && (stamp.extra().link.is_some()
                     || is_mtp
                     || timestamp::seconds(result.modified) == timestamp::seconds(stamp.modified)),
             "存档文件大小或时间不一致"
@@ -456,7 +456,7 @@ impl Bridge {
                 };
                 if !old_stat.same(current)
                     || old_stat.file_id != current.file_id
-                    || old_stat.drive_revision != current.drive_revision
+                    || old_stat.extra().drive_revision != current.extra().drive_revision
                 {
                     continue;
                 }
@@ -677,18 +677,16 @@ impl Bridge {
         for item in all {
             p.check()?;
             if item.style == Style::Replace
-                || (item.file.link.is_some() && !links)
+                || (item.file.extra().link.is_some() && !links)
                 || (item.file.document.is_some() && !documents)
             {
                 keep.push(item);
                 continue;
             }
             let path = self.prefix.join(item.archived()?);
-            if !self
-                .vault
-                .stat(&path)?
-                .is_some_and(|m| m.same(&item.file) && m.drive_revision == item.file.drive_revision)
-            {
+            if !self.vault.stat(&path)?.is_some_and(|m| {
+                m.same(&item.file) && m.extra().drive_revision == item.file.extra().drive_revision
+            }) {
                 continue;
             }
             if limits.excess(&item) {
@@ -739,17 +737,15 @@ impl Bridge {
         };
         for item in &self.initial {
             p.check()?;
-            if item.file.link.is_some() && !self.supports_links()
+            if item.file.extra().link.is_some() && !self.supports_links()
                 || item.file.document.is_some() && !documents
             {
                 continue;
             }
             let path = self.prefix.join(item.archived()?);
-            if self
-                .vault
-                .stat(&path)?
-                .is_some_and(|m| m.same(&item.file) && m.drive_revision == item.file.drive_revision)
-            {
+            if self.vault.stat(&path)?.is_some_and(|m| {
+                m.same(&item.file) && m.extra().drive_revision == item.file.extra().drive_revision
+            }) {
                 add(item.clone(), path.clone());
             }
             known.insert(path);
@@ -936,7 +932,7 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
         .copy_from(&src, &item, Path::new("archive"), None, &guard, &p)
         .unwrap();
     assert!(result.verified_receipt());
-    let revision = result.drive_revision.as_ref().unwrap();
+    let revision = result.extra().drive_revision.as_ref().unwrap();
     assert_eq!(revision.id, "copied");
     assert_eq!(revision.version.get(), 10);
     reader.join().unwrap();

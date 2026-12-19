@@ -21,10 +21,10 @@ fn single(row: &Row, state: &PairState) -> Option<usize> {
     let stamp = row.sides[side].as_ref()?;
     (!row.follows_links()
         && !stamp.dir
-        && stamp.link.is_none()
+        && stamp.extra().link.is_none()
         && stamp.document.is_none()
-        && row.alternate.is_none()
-        && (row.previous.is_none() || state.deferred.contains_key(row.old_name())))
+        && row.alternate().is_none()
+        && (row.previous().is_none() || state.deferred.contains_key(row.old_name())))
     .then_some(side)
 }
 
@@ -507,7 +507,7 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
         ShareIds::default()
     };
     let mut by_stamp = HashMap::new();
-    for &(index, side) in &single_sided {
+    for (index, side) in single_sided {
         p.check()?;
         let row = &rows[index];
         let stamp = row.sides[side].as_ref().unwrap();
@@ -674,6 +674,8 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
             break;
         }
     }
+    drop(matched);
+    drop(share_ids);
     if candidates.is_empty() && removed.is_empty() {
         return Ok(());
     }
@@ -785,7 +787,8 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
                     reason: format!(
                         "移动配对核对失败，已保留原记录：{}",
                         rows[new].rel.display()
-                    ),
+                    )
+                    .into(),
                 });
             }
             continue;
@@ -811,8 +814,10 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
         let path = rows[old].rel.clone();
         let row = &mut rows[new];
         row.diff = Diff::Moved;
-        row.previous = Some(Box::from(original.unwrap_or(&path)));
-        row.alternate = Some(Box::new((t, path)));
+        row.names = Some(Box::new(RowNames {
+            previous: Some(Box::from(original.unwrap_or(&path))),
+            alternate: Some((t, path)),
+        }));
         row.sides[side] = Some(current);
         row.sides[t] = Some(previous);
         // A move modifies the name. It obeys the update rule even when

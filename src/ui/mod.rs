@@ -678,7 +678,7 @@ impl Desktop {
                 .actions
                 .unwrap_or_else(|| plan.job.migration.as_ref().is_some_and(|m| m.action_view));
         }
-        self.results.prepare_plan(totals);
+        self.results.prepare_plan(totals, plan.rows.len());
         let rechecked = w.syncing && !w.live;
         let unresolved = if rechecked || (w.live && self.monitor_apply) {
             self.results.totals.conflicts

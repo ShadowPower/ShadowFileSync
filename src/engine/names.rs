@@ -121,13 +121,29 @@ pub(super) struct Entry {
 #[derive(Default)]
 pub(super) struct Entries {
     pub cache_tag_sizes: [u64; 2],
-    by_name: HashMap<OsString, Entry>,
+    by_name: HashMap<OsString, usize>,
+    // Keep large values out of the hash table. Blocks have stable indices
+    // during pairing and can be freed as rows are produced.
+    blocks: Vec<Vec<Entry>>,
     conflicts: Vec<Entry>,
     failed: std::collections::HashSet<OsString>,
 }
 impl Entries {
-    pub fn reserve(&mut self, count: usize) {
-        self.by_name.reserve(count);
+    const BLOCK: usize = 1024;
+
+    fn insert(&mut self, key: OsString, item: Entry) {
+        let index = self.by_name.len();
+        if index.is_multiple_of(Self::BLOCK) {
+            self.blocks
+                .push(Vec::with_capacity(if index == 0 { 0 } else { Self::BLOCK }));
+        }
+        self.blocks[index / Self::BLOCK].push(item);
+        self.by_name.insert(key, index);
+    }
+
+    fn merge(&mut self, index: usize, item: Entry, side: usize) {
+        let first = &mut self.blocks[index / Self::BLOCK][index % Self::BLOCK];
+        Self::merge_entry(first, item, side, &mut self.conflicts);
     }
 
     fn entry_key(name: &std::ffi::OsStr) -> OsString {
@@ -177,7 +193,7 @@ impl Entries {
         if name == filter::CACHE_TAG
             && let Some(s) = &stamp
             && !s.dir
-            && s.link.is_none()
+            && s.extra().link.is_none()
             && s.document.is_none()
         {
             self.cache_tag_sizes[side] = s.size;
@@ -195,27 +211,19 @@ impl Entries {
             let mut buf = [0u8; 256];
             if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
                 let key_ref = std::ffi::OsStr::new(folded);
-                if let Some(first) = self.by_name.get_mut(key_ref) {
-                    Self::merge_entry(first, single, side, &mut self.conflicts);
+                if let Some(&index) = self.by_name.get(key_ref) {
+                    self.merge(index, single, side);
                 } else {
-                    self.by_name.insert(OsString::from(folded), single);
+                    self.insert(OsString::from(folded), single);
                 }
                 return;
             }
-            let key = OsString::from(canonical(trimmed));
-            match self.by_name.entry(key) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(single);
-                }
-                std::collections::hash_map::Entry::Occupied(slot) => {
-                    Self::merge_entry(slot.into_mut(), single, side, &mut self.conflicts);
-                }
-            }
-        } else if let Some(first) = self.by_name.get_mut(&single.name) {
-            Self::merge_entry(first, single, side, &mut self.conflicts);
+        }
+        let key = Self::entry_key(&single.name);
+        if let Some(&index) = self.by_name.get(&key) {
+            self.merge(index, single, side);
         } else {
-            let key = single.name.clone();
-            self.by_name.insert(key, single);
+            self.insert(key, single);
         }
     }
     pub fn unreadable(&mut self, name: OsString) {
@@ -229,9 +237,10 @@ impl Entries {
         follow_drive: bool,
     ) -> Result<Option<&Stamp>> {
         ensure!(!self.failed.contains(key), "无法确认忽略文件：{name}");
-        let Some(item) = self.by_name.get(key) else {
+        let Some(&index) = self.by_name.get(key) else {
             return Ok(None);
         };
+        let item = &self.blocks[index / Self::BLOCK][index % Self::BLOCK];
         ensure!(!item.ambiguous, "忽略文件存在多个同名候选：{name}");
         let actual = if side == 1 {
             item.right.as_ref().unwrap_or(&item.name)
@@ -240,7 +249,7 @@ impl Entries {
         };
         Ok(item.sides[side]
             .as_ref()
-            .filter(|m| actual == name && !m.dir && (follow_drive || m.link.is_none())))
+            .filter(|m| actual == name && !m.dir && (follow_drive || m.extra().link.is_none())))
     }
     #[allow(dead_code)]
     pub fn ignore_file(
@@ -256,15 +265,14 @@ impl Entries {
         self.by_name.len() + self.conflicts.len()
     }
     pub fn items(self) -> impl Iterator<Item = Entry> {
-        let mut entries = self.by_name;
-        let mut conflicts = self.conflicts;
-        if !self.failed.is_empty() {
-            for key in &self.failed {
-                entries.remove(key);
-            }
-            conflicts.retain(|entry| !self.failed.contains(&Self::entry_key(&entry.name)));
-        }
-        entries.into_values().chain(conflicts)
+        // Drop all lookup keys before constructing the first result row.
+        // A failed canonical name suppresses both the primary and conflicts.
+        let failed = self.failed;
+        self.blocks
+            .into_iter()
+            .flatten()
+            .chain(self.conflicts)
+            .filter(move |item| failed.is_empty() || !failed.contains(&Self::entry_key(&item.name)))
     }
 }
 
@@ -316,18 +324,18 @@ impl<'a> HistoryIndex<'a> {
         };
         let (old, stamps) =
             found.with_context(|| format!("同步历史中存在重名路径：{}", row.rel.display()))?;
-        row.previous = Some(Box::from(old));
+        row.names.get_or_insert_with(Default::default).previous = Some(Box::from(old));
         Ok(Some(stamps))
     }
 }
 
 impl Row {
     pub(super) fn old_name(&self) -> &Path {
-        self.previous.as_deref().unwrap_or(&self.rel)
+        self.previous().unwrap_or(&self.rel)
     }
     pub(super) fn changes_name(&self) -> bool {
         self.diff != Diff::Moved
-            && self.alternate.is_some()
+            && self.alternate().is_some()
             && !same_leaf(self.path(0), self.path(1))
     }
     pub(super) fn fix_name(&self, root: &Path) -> Result<()> {

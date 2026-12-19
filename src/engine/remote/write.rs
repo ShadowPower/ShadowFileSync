@@ -110,7 +110,7 @@ impl Remote {
                     return Ok(false);
                 };
                 ensure!(
-                    meta.dir && meta.link.is_none(),
+                    meta.dir && meta.extra().link.is_none(),
                     "SFTP 父目录已改变：{}",
                     dir.display()
                 );
@@ -123,7 +123,7 @@ impl Remote {
         ensure!(self.sftp_parents(path)?, "SFTP 链接父目录已消失");
         let actual = self.stat(path)?.context("SFTP 链接已消失")?;
         ensure!(
-            actual.link.is_some() && actual.modified == modified,
+            actual.extra().link.is_some() && actual.modified == modified,
             "读取期间 SFTP 链接已改变"
         );
         Ok(actual)
@@ -146,7 +146,8 @@ impl Remote {
             match (&actual, expected) {
                 (Some(a), Some(b)) if self.address.protocol == Protocol::Drive =>
                     a.matches_drive(b),
-                (Some(a), Some(b)) => a.same(b) && a.drive_revision == b.drive_revision,
+                (Some(a), Some(b)) =>
+                    a.same(b) && a.extra().drive_revision == b.extra().drive_revision,
                 (None, None) => true,
                 _ => false,
             },
@@ -238,7 +239,8 @@ impl Remote {
             && self.address.protocol == Protocol::Sftp
             && from.parent() != to.parent()
         {
-            self.stat(from)?.and_then(|stamp| stamp.link)
+            self.stat(from)?
+                .and_then(|stamp| stamp.extra.and_then(|e| e.link))
         } else {
             None
         };
@@ -266,15 +268,15 @@ impl Remote {
         }
         if let Some(link) = expected {
             let actual = self.stat(to)?.context("移动后 SFTP 链接不存在")?;
-            if actual.link.as_ref() != Some(&link) {
+            if actual.extra().link.as_ref() != Some(&link) {
                 ensure!(
-                    actual.link.is_some() && self.stat(from)?.is_none(),
+                    actual.extra().link.is_some() && self.stat(from)?.is_none(),
                     "移动后 SFTP 链接发生变化，请检查 {dst}"
                 );
                 self.with(|ftp| ftp.rename(&dst, &src))
                     .context("SFTP 链接回滚失败")?;
                 ensure!(
-                    self.stat(from)?.and_then(|s| s.link) == Some(link),
+                    self.stat(from)?.and_then(|s| s.extra.and_then(|e| e.link)) == Some(link),
                     "SFTP 链接回滚后目标已改变"
                 );
                 bail!("服务器更改了相对链接目标，已还原原链接");
@@ -368,7 +370,7 @@ impl Remote {
             }
             verify_lock()?;
             self.confirm_renamed(from, to, &p)?;
-            let check_hash = saved.hash.is_some() || saved.link.is_some();
+            let check_hash = saved.hash.is_some() || saved.extra().link.is_some();
             self.validate(to, Some(saved), check_hash, &p)?;
             self.validate(to, Some(saved), false, &p)?;
             self.confirm_renamed(from, to, &p)?;
@@ -384,7 +386,10 @@ impl Remote {
         digest: Digest,
     ) -> Result<()> {
         let mut stamp = self.stat(path)?.context("远程记录已消失")?;
-        ensure!(!stamp.dir && stamp.link.is_none(), "远程记录已被替换");
+        ensure!(
+            !stamp.dir && stamp.extra().link.is_none(),
+            "远程记录已被替换"
+        );
         stamp.hash = Some(digest);
         self.publish_verified(path, backup, &stamp, || self.check_writer())
     }
@@ -544,7 +549,7 @@ impl Remote {
             offset += 1;
             ensure!(offset < 3600, "找不到可用的 远程版本名称");
         };
-        saved.archived_utc = Some(chosen_at.timestamp());
+        saved.extra_mut().archived_utc = Some(chosen_at.timestamp());
         self.ensure_dir(backup.parent().unwrap())?;
         if rule.style == Style::Replace
             && let Some(existing) = self.stat(&backup)?
@@ -661,7 +666,7 @@ impl Remote {
         let time_ok = self.address.protocol == Protocol::Mtp
             || timestamp::seconds(saved.modified) == timestamp::seconds(stamp.modified);
         ensure!(
-            !saved.dir && saved.link.is_none() && saved.size == stamp.size && time_ok,
+            !saved.dir && saved.extra().link.is_none() && saved.size == stamp.size && time_ok,
             "远程暂存文件大小或修改时间不一致"
         );
         if verify {
@@ -682,11 +687,14 @@ impl Remote {
         target: &Path,
         saved: &Stamp,
     ) -> Result<Option<SystemTime>> {
-        if self.address.protocol != Protocol::Sftp || saved.link.is_none() {
+        if self.address.protocol != Protocol::Sftp || saved.extra().link.is_none() {
             return Ok(None);
         }
         let actual = self.stat(target)?.context("提交后 SFTP 链接已消失")?;
-        ensure!(actual.link == saved.link, "提交后 SFTP 链接目标已改变");
+        ensure!(
+            actual.extra().link == saved.extra().link,
+            "提交后 SFTP 链接目标已改变"
+        );
         self.check_writer()?;
         Ok(Some(actual.modified))
     }
@@ -723,7 +731,10 @@ impl Remote {
             return Err(err.context(sftp::UnownedStage));
         }
         let saved = self.stat(staging)?.context("远程链接未创建")?;
-        ensure!(saved.link == stamp.link, "远程链接目标不一致");
+        ensure!(
+            saved.extra().link == stamp.extra().link,
+            "远程链接目标不一致"
+        );
         Ok(saved)
     }
     pub(in crate::engine) fn restore_version(
@@ -752,7 +763,7 @@ impl Remote {
         self.ensure_dir(target.parent().unwrap())?;
         let staging = rel.with_file_name(random_name()?);
         let result = (|| {
-            if stamp.link.is_some() {
+            if stamp.extra().link.is_some() {
                 let saved = self.stage_link(Some(self), source, &staging, stamp)?;
                 self.validate(source, Some(stamp), false, p)?;
                 self.check_writer()?;
@@ -797,7 +808,7 @@ impl Remote {
         self.ensure_dir(rel.parent().unwrap())?;
         let staging = rel.with_file_name(random_name()?);
         let result: Result<Stamp> = (|| {
-            let saved = if stamp.link.is_some() {
+            let saved = if stamp.extra().link.is_some() {
                 self.stage_link(state.server(1 - t), row.path(1 - t), &staging, stamp)?
             } else if let Some(source) = state.server(1 - t)
                 && self.can_copy_drive(source)

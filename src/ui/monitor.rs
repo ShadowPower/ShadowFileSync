@@ -311,7 +311,8 @@ impl Desktop {
         let apply = self.monitor_apply;
         let delay = Duration::from_secs(job.monitor.delay.into());
         let p = Arc::new(Progress::default());
-        let (tx, receiver) = mpsc::sync_channel(16);
+        // Backpressure limits queued full plans when the UI is busy.
+        let (tx, receiver) = mpsc::sync_channel(1);
         self.work = Some(Work {
             meter: Default::default(),
             live: true,
@@ -338,6 +339,7 @@ impl Desktop {
                         if p.done.load(Relaxed) > 0 {
                             wrote = true;
                             monitor.settle(&p)?;
+                            drop(plan);
                             plan = engine::compare_at(job.clone(), &data, &p, at)?;
                             monitor.verify(&plan, &p)?;
                             pending_after = Totals::calculate(&plan.rows);

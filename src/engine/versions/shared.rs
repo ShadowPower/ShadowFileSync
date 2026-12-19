@@ -44,7 +44,7 @@ fn payload(server: &remote::Remote, path: &Path, p: &Progress) -> Result<Option<
         return Ok(None);
     };
     ensure!(
-        !stamp.dir && stamp.link.is_none() && stamp.size <= LIMIT,
+        !stamp.dir && stamp.extra().link.is_none() && stamp.size <= LIMIT,
         "无效或过大的远程保留记录"
     );
     let mut bytes = Vec::new();
@@ -353,10 +353,10 @@ fn workspace_receipts_round_trip_in_both_archive_layouts() {
     stamp.document = Some(DriveDocument::Document);
     stamp.seconds_only = false;
     stamp.file_id = remote::remote_fingerprint("marker");
-    stamp.drive_revision = Some(Box::new(DriveRevision {
+    stamp.extra_mut().drive_revision = Some(DriveRevision {
         id: "marker".into(),
         version: 9.try_into().unwrap(),
-    }));
+    });
     for (custom, path) in [
         (false, ".shadowfilesync/versions/2025-04-01 020304/test"),
         (true, "20250401-020304-000000000-42/test"),
@@ -368,9 +368,9 @@ fn workspace_receipts_round_trip_in_both_archive_layouts() {
         bad.hash = Some(transfer::digest(b""));
         assert!(read(&bad).is_err());
         bad = stamp.clone();
-        bad.drive_revision.as_mut().unwrap().id = "other".into();
+        bad.extra_mut().drive_revision.as_mut().unwrap().id = "other".into();
         assert!(read(&bad).is_err());
-        bad.drive_revision = None;
+        bad.extra_mut().drive_revision = None;
         assert!(read(&bad).is_err());
         bad = stamp.clone();
         bad.document = None;
@@ -419,7 +419,9 @@ impl EmptyDirs {
                         if !server.archive_parents(&dir)? {
                             return Ok(());
                         }
-                        let Some(folder) = server.stat(&dir)?.filter(|m| m.dir && m.link.is_none())
+                        let Some(folder) = server
+                            .stat(&dir)?
+                            .filter(|m| m.dir && m.extra().link.is_none())
                         else {
                             return Ok(());
                         };

@@ -82,7 +82,7 @@ impl Imported {
         self.exclude.matches(name, dir) || (!dir && !self.include.matches(name, false))
     }
     pub fn matches_limits(&self, stamp: &Stamp) -> bool {
-        (stamp.link.is_some() || (self.min..=self.max).contains(&stamp.size))
+        (stamp.extra().link.is_some() || (self.min..=self.max).contains(&stamp.size))
             && self.since.is_none_or(|t| stamp.modified >= t)
     }
     pub fn has_limits(&self) -> bool {

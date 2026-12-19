@@ -207,7 +207,11 @@ pub(super) fn publish_entry(
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
-        if _old.link.as_ref().is_some_and(|link| link.directory)
+        if _old
+            .extra()
+            .link
+            .as_ref()
+            .is_some_and(|link| link.directory)
             || fs::symlink_metadata(src)?.file_type().is_symlink_dir()
         {
             return replace_link(dest, _old, _p, || moves::rename(src, dest));
@@ -230,7 +234,7 @@ fn replace_link(
     let verify = |path: &Path| -> Result<()> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
-            old.link.is_some() == meta.is_symlink(),
+            old.extra().link.is_some() == meta.is_symlink(),
             "旧条目已改变：{}",
             path.display()
         );
@@ -238,7 +242,7 @@ fn replace_link(
         ensure!(
             !current.dir
                 && current.same(old)
-                && (old.link.is_none() || current.modified == old.modified),
+                && (old.extra().link.is_none() || current.modified == old.modified),
             "旧条目已改变：{}",
             path.display()
         );
@@ -263,7 +267,7 @@ impl Stamp {
     pub(super) fn read_entry(path: &Path, meta: &Metadata) -> Result<Self> {
         let mut stamp = Self::read(meta)?;
         if meta.is_symlink() {
-            stamp.link = Some(Box::new(Link::read(path, meta)?));
+            stamp.extra_mut().link = Some(Link::read(path, meta)?);
             stamp.dir = false;
             stamp.size = 0;
         } else {
@@ -272,17 +276,17 @@ impl Stamp {
         Ok(stamp)
     }
     pub fn link_target(&self) -> Option<&str> {
-        self.link.as_ref().map(|v| v.text.as_str())
+        self.extra().link.as_ref().map(|v| v.text.as_str())
     }
     pub(super) fn unlink(&self, path: &Path) -> Result<()> {
         #[cfg(windows)]
-        if self.link.as_ref().is_some_and(|v| v.directory) {
+        if self.extra().link.as_ref().is_some_and(|v| v.directory) {
             ensure!(fs::symlink_metadata(path)?.is_symlink(), "链接已被替换");
             fs::remove_dir(path)?;
             return Ok(());
         }
         #[cfg(windows)]
-        if self.link.is_none() {
+        if self.extra().link.is_none() {
             transfer::clear_readonly(path);
         }
         fs::remove_file(path)?;
@@ -308,7 +312,7 @@ fn native_ntfs_junction_read_without_following() {
     );
     fs::remove_dir(target).unwrap();
     let stamp = Stamp::read_entry(&path, &fs::symlink_metadata(&path).unwrap()).unwrap();
-    assert!(stamp.link.as_ref().unwrap().directory);
+    assert!(stamp.extra().link.as_ref().unwrap().directory);
     assert!(Path::new(stamp.link_target().unwrap()).ends_with("target"));
     stamp.unlink(&path).unwrap();
 }

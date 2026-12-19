@@ -102,25 +102,23 @@ impl Snapshot {
 fn eq_ignoring_file_id(a: &Stamp, b: &Stamp) -> bool {
     let Stamp {
         document,
-        drive_revision,
+        extra: _,
         dir,
         size,
         modified,
         file_id: _,
         hash,
-        link,
         seconds_only,
         foreign_link,
         compared_content,
-        archived_utc: _,
     } = a;
     *document == b.document
-        && *drive_revision == b.drive_revision
+        && a.extra().drive_revision == b.extra().drive_revision
         && *dir == b.dir
         && *size == b.size
         && *modified == b.modified
         && *hash == b.hash
-        && *link == b.link
+        && a.extra().link == b.extra().link
         && *seconds_only == b.seconds_only
         && *foreign_link == b.foreign_link
         && *compared_content == b.compared_content

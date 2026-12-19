@@ -289,6 +289,18 @@ fn attach_parent_console() {
 }
 
 fn main() -> ExitCode {
+    // glibc otherwise raises the mmap threshold after freeing a large scan,
+    // stranding subsequent result buffers in different worker arenas.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none()
+        && !std::env::var_os("GLIBC_TUNABLES")
+            .is_some_and(|v| v.to_string_lossy().contains("glibc.malloc.mmap_threshold="))
+    {
+        // SAFETY: process startup, before any application worker threads.
+        unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        }
+    }
     #[cfg(all(windows, not(debug_assertions)))]
     attach_parent_console();
     let args = command::arguments();
@@ -691,6 +703,12 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
                 }
                 Err(err) => return Err(err),
             }
+        }
+        // CLI monitors discard the entire plan, including all path strings,
+        // before sleeping. This is later than the desktop's preview cleanup.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if monitor.is_some() || args.watch.is_some() {
+            engine::release_scan_memory();
         }
         if let Some(watch) = &mut monitor {
             // Unlike the desktop, batch mode has no post-write comparison.

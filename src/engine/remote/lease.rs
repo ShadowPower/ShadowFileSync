@@ -87,7 +87,7 @@ impl Remote {
                 let meta = stamp.context("远程目录锁不是普通文件")?;
                 ensure!(
                     !meta.dir
-                        && meta.link.is_none()
+                        && meta.extra().link.is_none()
                         && meta.document.is_none()
                         && meta.size <= dir_lock::MAX_BYTES,
                     "无法安全读取远程目录锁"
@@ -213,7 +213,7 @@ pub(super) fn acquire_with_timing(
                 pause(true, None)?;
                 continue;
             }
-            Some(meta) if meta.dir && meta.link.is_none() => (),
+            Some(meta) if meta.dir && meta.extra().link.is_none() => (),
             _ => return Err(error).context("无法取得远程写入锁，请检查写入权限或其他同步任务"),
         }
         let entries = match server.list(root, p) {
@@ -241,7 +241,7 @@ pub(super) fn acquire_with_timing(
         let renewable = drive && name.starts_with(DRIVE_PREFIX);
         ensure!(
             meta.dir
-                && meta.link.is_none()
+                && meta.extra().link.is_none()
                 && name
                     .strip_prefix(if renewable { DRIVE_PREFIX } else { PREFIX })
                     .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -488,7 +488,7 @@ impl Remote {
                 .is_ok();
         }
         self.list(Path::new(LOCK), p).is_ok_and(|entries|
-            matches!(entries.as_slice(), [(name, Some(meta))] if name == next && meta.dir && meta.link.is_none()))
+            matches!(entries.as_slice(), [(name, Some(meta))] if name == next && meta.dir && meta.extra().link.is_none()))
     }
 
     pub fn check_writer(&self) -> Result<()> {
@@ -519,7 +519,7 @@ impl Remote {
         }
         ensure!(
             self.stat(&Path::new(LOCK).join(token))?
-                .is_some_and(|s| s.dir && s.link.is_none()),
+                .is_some_and(|s| s.dir && s.extra().link.is_none()),
             "远程写入锁已丢失"
         );
         Ok(())

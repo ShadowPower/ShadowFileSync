@@ -205,12 +205,36 @@ struct DriveRevision {
     version: std::num::NonZeroU64,
 }
 
+// Keep the on-disk layout independent of the in-memory scan representation.
+// Content comparisons still store their digest inline, even for large trees.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredStamp", into = "StoredStamp")]
 pub struct Stamp {
+    document: Option<DriveDocument>,
+    pub dir: bool,
+    pub size: u64,
+    pub modified: SystemTime,
+    file_id: FileId,
+    hash: Option<Digest>,
+    seconds_only: bool,
+    foreign_link: bool,
+    compared_content: bool,
+    extra: Option<Box<StampExtra>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct StampExtra {
+    drive_revision: Option<DriveRevision>,
+    link: Option<links::Link>,
+    archived_utc: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredStamp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     document: Option<DriveDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    drive_revision: Option<Box<DriveRevision>>,
+    drive_revision: Option<DriveRevision>,
     pub dir: bool,
     pub size: u64,
     #[serde(with = "timestamp")]
@@ -221,7 +245,7 @@ pub struct Stamp {
     file_id: FileId,
     hash: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    link: Option<Box<links::Link>>,
+    link: Option<links::Link>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     seconds_only: bool,
     // FreeFileSync stores a link timestamp, without its target text.
@@ -236,7 +260,62 @@ pub struct Stamp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived_utc: Option<i64>,
 }
+
+impl From<StoredStamp> for Stamp {
+    fn from(s: StoredStamp) -> Self {
+        let extra = (s.drive_revision.is_some() || s.link.is_some() || s.archived_utc.is_some())
+            .then(|| {
+                Box::new(StampExtra {
+                    drive_revision: s.drive_revision,
+                    link: s.link,
+                    archived_utc: s.archived_utc,
+                })
+            });
+        Self {
+            document: s.document,
+            dir: s.dir,
+            size: s.size,
+            modified: s.modified,
+            file_id: s.file_id,
+            hash: s.hash,
+            seconds_only: s.seconds_only,
+            foreign_link: s.foreign_link,
+            compared_content: s.compared_content,
+            extra,
+        }
+    }
+}
+impl From<Stamp> for StoredStamp {
+    fn from(s: Stamp) -> Self {
+        let extra = s.extra.map(|e| *e).unwrap_or_default();
+        Self {
+            document: s.document,
+            drive_revision: extra.drive_revision,
+            dir: s.dir,
+            size: s.size,
+            modified: s.modified,
+            file_id: s.file_id,
+            hash: s.hash,
+            link: extra.link,
+            seconds_only: s.seconds_only,
+            foreign_link: s.foreign_link,
+            compared_content: s.compared_content,
+            archived_utc: extra.archived_utc,
+        }
+    }
+}
+
 impl Stamp {
+    fn extra(&self) -> &StampExtra {
+        self.extra.as_deref().unwrap_or(&StampExtra {
+            drive_revision: None,
+            link: None,
+            archived_utc: None,
+        })
+    }
+    fn extra_mut(&mut self) -> &mut StampExtra {
+        self.extra.get_or_insert_with(Default::default)
+    }
     pub fn document_label(&self) -> Option<&'static str> {
         Some(match self.document? {
             DriveDocument::Document => "文档",
@@ -265,13 +344,11 @@ impl Stamp {
             modified,
             file_id,
             hash: None,
-            link: None,
+            extra: None,
             seconds_only: false,
             document: None,
-            drive_revision: None,
             foreign_link: false,
             compared_content: false,
-            archived_utc: None,
         }
     }
     fn matches_history(&self, old: &Self) -> bool {
@@ -279,6 +356,7 @@ impl Stamp {
             && let Some(hash) = old.hash
         {
             return self
+                .extra()
                 .link
                 .as_ref()
                 .is_some_and(|link| link.history_digest() == hash);
@@ -303,13 +381,13 @@ impl Stamp {
             return false;
         }
         if self.foreign_link || other.foreign_link {
-            if !(self.link.is_some() || self.foreign_link)
-                || !(other.link.is_some() || other.foreign_link)
+            if !(self.extra().link.is_some() || self.foreign_link)
+                || !(other.extra().link.is_some() || other.foreign_link)
             {
                 return false;
             }
-        } else if self.link.is_some() || other.link.is_some() {
-            return self.link == other.link;
+        } else if self.extra().link.is_some() || other.extra().link.is_some() {
+            return self.extra().link == other.extra().link;
         }
         if self.dir || other.dir {
             return self.dir == other.dir;
@@ -372,13 +450,27 @@ impl Action {
     }
 }
 
+// Most rows use the same spelling on both sides and in history.
+#[derive(Default)]
+struct RowNames {
+    alternate: Option<(usize, PathBuf)>,
+    previous: Option<Box<Path>>,
+}
+impl RowNames {
+    fn right(path: PathBuf) -> Box<Self> {
+        Box::new(Self {
+            alternate: Some((1, path)),
+            previous: None,
+        })
+    }
+}
+
 pub struct Row {
     pub browse_only: bool,
     route: follow::Route,
     pub pair: usize,
     pub rel: PathBuf,
-    alternate: Option<Box<(usize, PathBuf)>>,
-    previous: Option<Box<Path>>,
+    names: Option<Box<RowNames>>,
     pub sides: [Option<Stamp>; 2],
     pub diff: Diff,
     pub action: Action,
@@ -389,8 +481,14 @@ pub struct Row {
     pub can_delete: bool,
 }
 impl Row {
+    fn alternate(&self) -> Option<&(usize, PathBuf)> {
+        self.names.as_ref()?.alternate.as_ref()
+    }
+    fn previous(&self) -> Option<&Path> {
+        self.names.as_ref()?.previous.as_deref()
+    }
     pub fn path(&self, side: usize) -> &Path {
-        match self.alternate.as_deref() {
+        match self.alternate() {
             Some((s, path)) if *s == side => path,
             _ => &self.rel,
         }
@@ -523,10 +621,10 @@ impl Row {
                     || (job.compare_for(self.pair) == Compare::Time
                         && self.close_time(job, left, right)));
         }
-        if left.link.is_some() || right.link.is_some() {
-            return left.link.is_some()
-                && right.link.is_some()
-                && (left.link == right.link
+        if left.extra().link.is_some() || right.extra().link.is_some() {
+            return left.extra().link.is_some()
+                && right.extra().link.is_some()
+                && (left.extra().link == right.extra().link
                     || (self.link_time(job) && self.close_time(job, left, right)));
         }
         if left.dir && right.dir {
@@ -550,46 +648,49 @@ impl Row {
         use Action::*;
         use Diff::*;
         use Direction::{Left, Right};
-        self.diff =
-            match &self.sides {
-                [Some(_), None] => OnlyLeft,
-                [None, Some(_)] => OnlyRight,
-                [Some(l), Some(r)]
-                    if l.dir != r.dir
-                        || l.document != r.document
-                        || l.link.is_some() != r.link.is_some() =>
+        self.diff = match &self.sides {
+            [Some(_), None] => OnlyLeft,
+            [None, Some(_)] => OnlyRight,
+            [Some(l), Some(r)]
+                if l.dir != r.dir
+                    || l.document != r.document
+                    || l.extra().link.is_some() != r.extra().link.is_some() =>
+            {
+                Type
+            }
+            [Some(l), Some(r)] if l.extra().link.is_some() && !self.link_time(job) => {
+                if l.extra().link == r.extra().link {
+                    Equal
+                } else {
+                    Different
+                }
+            }
+            [Some(l), Some(_)] if l.dir => Equal,
+            [Some(l), Some(r)] => {
+                let close = self.close_time(job, l, r);
+                let equal = l.size == r.size
+                    && match job.compare_for(self.pair) {
+                        Compare::Time => close,
+                        Compare::Size => true,
+                        Compare::Content => l.hash == r.hash,
+                    };
+                if equal {
+                    Equal
+                } else if close
+                    || job.compare_for(self.pair) != Compare::Time
+                    || [l.modified, r.modified]
+                        .iter()
+                        .any(|t| *t < SystemTime::UNIX_EPOCH || *t > latest)
                 {
-                    Type
+                    Different
+                } else if l.modified > r.modified {
+                    NewLeft
+                } else {
+                    NewRight
                 }
-                [Some(l), Some(r)] if l.link.is_some() && !self.link_time(job) => {
-                    if l.link == r.link { Equal } else { Different }
-                }
-                [Some(l), Some(_)] if l.dir => Equal,
-                [Some(l), Some(r)] => {
-                    let close = self.close_time(job, l, r);
-                    let equal = l.size == r.size
-                        && match job.compare_for(self.pair) {
-                            Compare::Time => close,
-                            Compare::Size => true,
-                            Compare::Content => l.hash == r.hash,
-                        };
-                    if equal {
-                        Equal
-                    } else if close
-                        || job.compare_for(self.pair) != Compare::Time
-                        || [l.modified, r.modified]
-                            .iter()
-                            .any(|t| *t < SystemTime::UNIX_EPOCH || *t > latest)
-                    {
-                        Different
-                    } else if l.modified > r.modified {
-                        NewLeft
-                    } else {
-                        NewRight
-                    }
-                }
-                _ => unreachable!(),
-            };
+            }
+            _ => unreachable!(),
+        };
         if self.diff == Equal && self.changes_name() {
             self.diff = Rename;
         }
@@ -626,7 +727,7 @@ impl Row {
                         (Some(_), None) => Some(rules[i][0]),
                         (Some(now), Some(old))
                             if !now.matches_history(&old[i])
-                                || (now.link.is_some()
+                                || (now.extra().link.is_some()
                                     && self.link_time(job)
                                     && !self.close_time(job, now, &old[i]))
                                 || !names::same_leaf(self.path(i), self.old_name()) =>
@@ -692,7 +793,7 @@ pub struct Excluded {
     scan_error: bool,
     pub pair: usize,
     pub path: PathBuf,
-    pub reason: String,
+    pub reason: std::sync::Arc<str>,
     pub can_include: bool,
 }
 impl Excluded {
@@ -1167,7 +1268,7 @@ impl Scanner<'_> {
                         Ok(stamp) => {
                             #[cfg(windows)]
                             let stamp = stamp.map(|mut s| {
-                                if !s.dir && s.link.is_none() {
+                                if !s.dir && s.extra().link.is_none() {
                                     // A share may support ID queries on handles but
                                     // return no ID for some or all directory entries.
                                     s.file_id = listing
@@ -1221,29 +1322,32 @@ impl Scanner<'_> {
             let mut unreadable = Vec::new();
             let mut entries = names::Entries::default();
             if parallel_sides {
-                let collect_side = |i: usize| -> Result<_> {
-                    let mut items = Vec::new();
-                    let mut bad = Vec::new();
-                    list_side(
-                        i,
-                        &mut |name, stamp| items.push((name, stamp)),
-                        &mut |name, err| bad.push((i, name, err)),
-                    )?;
-                    Ok((items, bad))
-                };
-                let (left, right) = rayon::join(|| collect_side(0), || collect_side(1));
-                let (l_items, l_bad) = left?;
+                // Build the left index while the right listing is in flight.
+                // Both stay local to this attempt until both reads succeed.
+                let (left, right) = rayon::join(
+                    || {
+                        list_side(
+                            0,
+                            &mut |name, stamp| entries.add(name, 0, stamp),
+                            &mut |name, err| unreadable.push((0, name, err)),
+                        )
+                    },
+                    || -> Result<_> {
+                        let mut items = Vec::new();
+                        let mut bad = Vec::new();
+                        list_side(
+                            1,
+                            &mut |name, stamp| items.push((name, stamp)),
+                            &mut |name, err| bad.push((1, name, err)),
+                        )?;
+                        Ok((items, bad))
+                    },
+                );
+                left?;
                 let (r_items, r_bad) = right?;
-                // Usually both sides contain the same names. Reserve the larger
-                // side once instead of repeatedly moving the paired stamps.
-                entries.reserve(l_items.len().max(r_items.len()));
-                for (name, stamp) in l_items {
-                    entries.add(name, 0, stamp);
-                }
                 for (name, stamp) in r_items {
                     entries.add(name, 1, stamp);
                 }
-                unreadable.extend(l_bad);
                 unreadable.extend(r_bad);
             } else {
                 for (i, &present) in exists.iter().enumerate() {
@@ -1304,21 +1408,38 @@ impl Scanner<'_> {
         let mut rows = Vec::with_capacity(entries.len());
         let mut children = Vec::new();
         let mut skipped = Vec::new();
+        // Share recurring labels within a folder. Never keep a process-wide
+        // cache of user-provided ignore patterns or per-file errors.
+        let mut reasons = std::collections::HashSet::<std::sync::Arc<str>>::new();
+        let mut share_reason = |text: &str| {
+            if let Some(reason) = reasons.get(text) {
+                return reason.clone();
+            }
+            let reason = std::sync::Arc::<str>::from(text);
+            if reasons.len() < 64 {
+                reasons.insert(reason.clone());
+            }
+            reason
+        };
         let mut local_scanned = 0u64;
         'items: for item in entries.items() {
             self.progress.check()?;
-            let sub = rel[0].join(&item.name);
+            let right = (rel[0] != rel[1] || item.right.is_some())
+                .then(|| rel[1].join(item.right.as_ref().unwrap_or(&item.name)));
+            let sub = if rel[0].as_os_str().is_empty() {
+                PathBuf::from(item.name)
+            } else {
+                rel[0].join(item.name)
+            };
             if self.subset.is_some_and(|only| !only.visits(&sub)) {
                 continue;
             }
-            let right = (rel[0] != rel[1] || item.right.is_some())
-                .then(|| rel[1].join(item.right.as_ref().unwrap_or(&item.name)));
             if item.special.contains(&true) {
                 skipped.push(Excluded {
                     scan_error: false,
                     pair: self.pair,
                     path: sub,
-                    reason: "链接、特殊文件或应用数据".into(),
+                    reason: share_reason("链接、特殊文件或应用数据"),
                     can_include: false,
                 });
                 continue;
@@ -1333,7 +1454,7 @@ impl Scanner<'_> {
             let follows_drive = |i| self.state.server(i).filter(|r| r.address.shortcuts);
             if !item.ambiguous
                 && sides.iter().enumerate().any(|(i, side)| {
-                    side.as_ref().is_some_and(|s| s.link.is_some())
+                    side.as_ref().is_some_and(|s| s.extra().link.is_some())
                         && (mode == LinkMode::Follow || follows_drive(i).is_some())
                 })
             {
@@ -1341,7 +1462,11 @@ impl Scanner<'_> {
                 // is excluded as both must never resolve a broken target.
                 let possible_dir = || {
                     let mut dirs = sides.clone();
-                    for stamp in dirs.iter_mut().flatten().filter(|s| s.link.is_some()) {
+                    for stamp in dirs
+                        .iter_mut()
+                        .flatten()
+                        .filter(|s| s.extra().link.is_some())
+                    {
                         stamp.dir = true;
                     }
                     reason(&dirs).map(|r| r.is_none_or(|block| block.descend))
@@ -1391,7 +1516,7 @@ impl Scanner<'_> {
                                         scan_error: false,
                                         pair: self.pair,
                                         path: sub,
-                                        reason: "未启用或不支持的 Drive 快捷方式目标".into(),
+                                        reason: share_reason("未启用或不支持的 Drive 快捷方式目标"),
                                         can_include: false,
                                     });
                                     continue 'items;
@@ -1427,7 +1552,7 @@ impl Scanner<'_> {
                     scan_error: false,
                     pair: self.pair,
                     path: sub,
-                    reason,
+                    reason: share_reason(&reason),
                     can_include: false,
                 });
                 continue;
@@ -1443,7 +1568,7 @@ impl Scanner<'_> {
                     scan_error: false,
                     pair: self.pair,
                     path: sub,
-                    reason,
+                    reason: share_reason(&reason),
                     can_include: file,
                 });
                 continue;
@@ -1454,7 +1579,7 @@ impl Scanner<'_> {
                 sub.display()
             );
             for (i, side) in sides.iter_mut().enumerate() {
-                let Some(stamp) = side.as_ref().filter(|s| s.link.is_some()) else {
+                let Some(stamp) = side.as_ref().filter(|s| s.extra().link.is_some()) else {
                     continue;
                 };
                 let Some(server) = self
@@ -1520,8 +1645,7 @@ impl Scanner<'_> {
                 pair: self.pair,
                 included_by_user: self.subset.is_some(),
                 rel: sub,
-                alternate: right.map(|path| Box::new((1, path))),
-                previous: None,
+                names: right.map(RowNames::right),
                 sides,
                 diff: if item.ambiguous {
                     Diff::Ambiguous
@@ -1544,7 +1668,12 @@ impl Scanner<'_> {
             self.progress.scanned.fetch_add(local_scanned, Relaxed);
         }
         if !skipped.is_empty() {
-            self.excluded.lock_ok().append(&mut skipped);
+            let mut excluded = self.excluded.lock_ok();
+            if excluded.is_empty() {
+                *excluded = skipped;
+            } else {
+                excluded.append(&mut skipped);
+            }
         }
         rows.par_iter_mut().try_for_each(|row| -> Result<()> {
             self.progress.check()?;
@@ -1565,7 +1694,7 @@ impl Scanner<'_> {
             let comparable = matches!(&row.sides,[Some(l),Some(r)] if l.size==r.size);
             if self.job.compare_for(self.pair) == Compare::Content
                 && !row.is_dir()
-                && !row.sides.iter().flatten().any(|v| v.link.is_some())
+                && !row.sides.iter().flatten().any(|v| v.extra().link.is_some())
                 && (comparable || self.state.tracked)
             {
                 let policy = row.policy(self.state);
@@ -1641,15 +1770,35 @@ pub(crate) fn compare_at(
         progress.read.store(0, Relaxed);
         progress.set_phase(Phase::Rechecking);
     }
-    if job.retry_count == 0 {
-        return scan(job, data, progress, at);
+    let result = if job.retry_count == 0 {
+        scan(job, data, progress, at)
+    } else {
+        let scanned = progress.scanned.load(Relaxed);
+        retry::run(&job, progress, || {
+            progress.scanned.store(scanned, Relaxed);
+            scan(job.clone(), data, progress, at)
+        })
+    };
+    // Worker arenas can retain freed pairing buffers across passes. Reclaim
+    // whole free pages once the workers and all temporary indexes are gone.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if result
+        .as_ref()
+        .map_or(true, |plan| plan.rows.len() + plan.excluded.len() >= 16384)
+    {
+        release_scan_memory();
     }
-    let scanned = progress.scanned.load(Relaxed);
-    retry::run(&job, progress, || {
-        progress.scanned.store(scanned, Relaxed);
-        scan(job.clone(), data, progress, at)
-    })
+    result
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn release_scan_memory() {
+    // SAFETY: glibc's thread-safe allocator operation takes only a padding size.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -> Result<Plan> {
     progress.check()?;
     permissions::supported(job.metadata)?;
@@ -1912,17 +2061,31 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                 .collect::<Result<Vec<_>>>()
         },
     )?;
+    // Size the combined arrays once, keeping the first nonempty allocation.
+    let (row_count, excluded_count) =
+        scans
+            .iter()
+            .flatten()
+            .fold((0, 0), |(rows, excluded), (_, found, omitted, _, _)| {
+                (rows + found.len(), excluded + omitted.len())
+            });
     for results in scans {
         for (pair, mut found, mut omitted, dirs, mut targets) in results {
             skipped_dirs.extend(dirs.into_iter().map(|d| (pair, d)));
             // Reuse a single pair's allocations, including large flat listings.
             if rows.is_empty() {
                 rows = found;
+                if !rows.is_empty() {
+                    rows.reserve_exact(row_count - rows.len());
+                }
             } else {
                 rows.append(&mut found);
             }
             if excluded.is_empty() {
                 excluded = omitted;
+                if !excluded.is_empty() {
+                    excluded.reserve_exact(excluded_count - excluded.len());
+                }
             } else {
                 excluded.append(&mut omitted);
             }

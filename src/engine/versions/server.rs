@@ -69,6 +69,7 @@ pub(super) fn decode_with_label(path: &Path, stamp: &Stamp) -> Option<(Saved, St
         return None;
     }
     let time = stamp
+        .extra()
         .archived_utc
         .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
         .map(DateTime::<Local>::from)
@@ -187,12 +188,12 @@ impl ReceiptListing {
             return false;
         };
         !expected.dir
-            && expected.link.is_none()
+            && expected.extra().link.is_none()
             && expected.document.is_none()
             && self.files.remove(name).flatten().is_some_and(|actual| {
-                actual.link.is_none()
+                actual.extra().link.is_none()
                     && actual.same(expected)
-                    && actual.drive_revision == expected.drive_revision
+                    && actual.extra().drive_revision == expected.extra().drive_revision
             })
     }
 }
@@ -286,7 +287,7 @@ impl remote::Remote {
             let Some(entry) = decode(&path, &stamp) else {
                 continue;
             };
-            if stamp.link.is_some() && !self.direct
+            if stamp.extra().link.is_some() && !self.direct
                 || stamp.document.is_some() && !self.address.documents
             {
                 // A later job may have disabled direct link handling.
@@ -327,7 +328,8 @@ impl remote::Remote {
             if !listing.matches(&path, &item.file)
                 && (!self.archive_parents(&path)?
                     || !self.stat(&path)?.is_some_and(|meta| {
-                        meta.same(&item.file) && meta.drive_revision == item.file.drive_revision
+                        meta.same(&item.file)
+                            && meta.extra().drive_revision == item.file.extra().drive_revision
                     }))
             {
                 continue;

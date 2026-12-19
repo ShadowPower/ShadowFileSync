@@ -529,7 +529,7 @@ fn validate_with_parents(
         return Ok(());
     }
     let path = root.join(rel);
-    let actual = leaf_metadata(&path, expected.is_some_and(|s| s.link.is_some()))?;
+    let actual = leaf_metadata(&path, expected.is_some_and(|s| s.extra().link.is_some()))?;
     let same = match (actual, expected) {
         (None, None) => true,
         (Some(m), Some(stamp)) => {
@@ -554,7 +554,7 @@ fn validate_with_parents(
             }
             if hash && stamp.hash.is_some() {
                 ensure!(
-                    now.link.is_some() == stamp.link.is_some() && !now.dir,
+                    now.extra().link.is_some() == stamp.extra().link.is_some() && !now.dir,
                     "路径类型已改变"
                 );
                 now.hash = Some(match now.link_target() {
@@ -567,7 +567,7 @@ fn validate_with_parents(
                     path.display()
                 );
             }
-            now.same(stamp) && (stamp.link.is_none() || now.modified == stamp.modified)
+            now.same(stamp) && (stamp.extra().link.is_none() || now.modified == stamp.modified)
         }
         _ => false,
     };
@@ -817,8 +817,7 @@ impl Plan {
     pub(super) fn check_visible(&self, action: &Row) -> Result<()> {
         for path in std::iter::once(action.rel.as_path()).chain(
             action
-                .alternate
-                .as_deref()
+                .alternate()
                 .filter(|_| action.diff == Diff::Moved)
                 .map(|(_, path)| path.as_path()),
         ) {
@@ -1816,7 +1815,7 @@ impl Plan {
             && self.job.retry_count > 0
             && stamp.document.is_none()
             && !stamp.dir
-            && stamp.link.is_none()
+            && stamp.extra().link.is_none()
             && stamp.hash.is_none()
         {
             let hash = retry::run(&self.job, p, digest)?;
@@ -1825,8 +1824,11 @@ impl Plan {
         } else {
             None
         };
-        let replay =
-            plain && (stamp.dir || stamp.link.is_some() || stamp.hash.is_some() || extra.is_some());
+        let replay = plain
+            && (stamp.dir
+                || stamp.extra().link.is_some()
+                || stamp.hash.is_some()
+                || extra.is_some());
         let recheck = |after_failure: bool| -> Result<()> {
             p.check()?;
             writers.verify()?;
@@ -1977,14 +1979,14 @@ impl Plan {
             && simple
             && self.job.retry_count > 0
             && saved.hash.is_none()
-            && saved.link.is_none()
+            && saved.extra().link.is_none()
         {
             saved.hash = Some(retry::run(&self.job, p, || {
                 row.content_hash(state, target, p)
             })?);
         }
         let replay = simple
-            && (directory.is_some() || saved.hash.is_some() || saved.link.is_some())
+            && (directory.is_some() || saved.hash.is_some() || saved.extra().link.is_some())
             && (spelling
                 || row
                     .sides
@@ -2124,7 +2126,7 @@ impl Plan {
             let to = target.join(row.path(1 - t));
             if self.job.verify
                 && state.server(1 - t).is_none()
-                && row.sides[t].as_ref().unwrap().link.is_none()
+                && row.sides[t].as_ref().unwrap().extra().link.is_none()
             {
                 transfer::verify_bytes(
                     &mut crate::safety::open_read_nofollow(&from)?,
@@ -2147,7 +2149,7 @@ impl Plan {
             row.finish(p, None);
             return Ok(());
         }
-        if let Some(link) = &row.sides[1 - t].as_ref().unwrap().link {
+        if let Some(link) = &row.sides[1 - t].as_ref().unwrap().extra().link {
             let dst = target.join(row.path(t));
             let source = row.physical(&self.pairs[row.pair], 1 - t, false);
             let Some(tmp) = self.file_step(row, p, |_| {
@@ -2231,7 +2233,7 @@ impl Plan {
             && !row.follows_links()
             && !row.moves_only()
             && !row.action.deletes()
-            && !row.sides.iter().flatten().any(|m| m.link.is_some())
+            && !row.sides.iter().flatten().any(|m| m.extra().link.is_some())
             && !self.job.pairs[row.pair].local.io.per_file_flush
             && row.sides[1 - t].as_ref().unwrap().size <= limit
     }
