@@ -2636,7 +2636,8 @@ mod tests {
     #[test]
     fn preview_rejects_replacement_by_an_unrelated_hard_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+        // Use the same canonical root that the scanner passes to validation.
+        let root = &tmp.path().canonicalize().unwrap();
         let original = root.join("target");
         let other = root.join("other");
         fs::write(&original, b"old").unwrap();

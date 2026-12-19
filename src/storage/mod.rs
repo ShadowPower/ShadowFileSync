@@ -8,7 +8,7 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::{check_mount, is_smb, smb_path};
+pub(crate) use macos::{check_mount, is_smb, local_apfs, smb_path};
 
 // Only the first component below the system mount directory is a
 // volume. Its descendants may legitimately be new sync destinations.

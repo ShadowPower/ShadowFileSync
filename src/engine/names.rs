@@ -126,6 +126,10 @@ pub(super) struct Entries {
     failed: std::collections::HashSet<OsString>,
 }
 impl Entries {
+    pub fn reserve(&mut self, count: usize) {
+        self.by_name.reserve(count);
+    }
+
     fn entry_key(name: &std::ffi::OsStr) -> OsString {
         name.to_str()
             .map_or_else(|| name.to_owned(), |s| canonical(s).into())

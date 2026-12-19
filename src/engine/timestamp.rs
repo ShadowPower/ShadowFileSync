@@ -4,6 +4,20 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
+pub(super) const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+#[cfg(windows)]
+pub(super) fn from_windows_ticks(ticks: u64) -> Option<SystemTime> {
+    let delta = ticks.abs_diff(WINDOWS_EPOCH_DIFF_100NS);
+    let duration = Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32);
+    if ticks < WINDOWS_EPOCH_DIFF_100NS {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Parts {
     secs_since_epoch: i64,

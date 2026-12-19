@@ -98,7 +98,7 @@ fn mount_info(path: &Path) -> std::io::Result<(PathBuf, bool)> {
     mount_info_from_stat(&mount_stat(path)?)
 }
 
-pub(crate) fn is_smb(file: &std::fs::File) -> std::io::Result<bool> {
+fn file_mount(file: &std::fs::File) -> std::io::Result<libc::statfs> {
     use std::os::fd::AsRawFd;
     let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: the descriptor remains open and fstatfs initializes on success.
@@ -108,7 +108,17 @@ pub(crate) fn is_smb(file: &std::fs::File) -> std::io::Result<bool> {
         }
         buf.assume_init()
     };
-    Ok(bytes(&stat.f_fstypename) == b"smbfs")
+    Ok(stat)
+}
+
+pub(crate) fn is_smb(file: &std::fs::File) -> std::io::Result<bool> {
+    Ok(bytes(&file_mount(file)?.f_fstypename) == b"smbfs")
+}
+
+pub(crate) fn local_apfs(file: &std::fs::File) -> bool {
+    file_mount(file).is_ok_and(|stat| {
+        stat.f_flags & libc::MNT_LOCAL as u32 != 0 && bytes(&stat.f_fstypename) == b"apfs"
+    })
 }
 
 // A disconnected SMB share may leave an ordinary directory on the

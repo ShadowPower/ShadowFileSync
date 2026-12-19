@@ -6938,7 +6938,9 @@ fn unrenamed_directory_casing_does_not_corrupt_portable_ffs_db() {
     s.sync();
 
     // Rename directory on Left while .DS_Store keeps directory rename suppressed.
-    fs::rename(s.l.join("work"), s.l.join("WORK")).unwrap();
+    fs::rename(s.l.join("work"), s.l.join("temp-name")).unwrap();
+    fs::rename(s.l.join("temp-name"), s.l.join("WORK")).unwrap();
+    assert!(has_name(&s.l, "WORK"));
     put(s.l.join("WORK/doc.txt"), "v2", 2);
     s.sync();
 
@@ -7046,11 +7048,11 @@ fn local_replace_version_rollback_preserves_previous_backup() {
         &p,
     )
     .unwrap();
-    let dst = s.r.join("doc.txt");
+    let dst = row.physical(&plan.pairs[row.pair], 1, false);
     let err = plan
         .publish(row, &archives, &p, &dst, |_| bail!("injected write error"))
         .unwrap_err();
-    assert!(format!("{err:#}").contains("injected write error"));
+    assert_eq!(err.to_string(), "injected write error");
     // Both live v2 AND previous archived backup v1 must be intact!
     assert_eq!(read(dst), "v2");
     archives
@@ -7327,7 +7329,9 @@ fn deferred_history_survives_spelling_changes_and_excludes_move_candidates() {
     plan.apply(&Progress::default()).unwrap();
 
     fs::remove_file(s.r.join("pending")).unwrap();
-    fs::rename(s.l.join("pending"), s.l.join("Pending")).unwrap();
+    fs::rename(s.l.join("pending"), s.l.join("temp-name")).unwrap();
+    fs::rename(s.l.join("temp-name"), s.l.join("Pending")).unwrap();
+    assert!(has_name(&s.l, "Pending"));
     let alias = s.plan();
     assert_eq!(alias.rows[0].action, Action::Conflict);
     alias.apply(&Progress::default()).unwrap();
@@ -7426,4 +7430,56 @@ fn desktop_batch_skips_changed_source_and_blocks_mirror_deletion() {
             .extension()
             .is_some_and(|ext| ext == "sfs_tmp")
     }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wide_directory_batches_keep_order_identity_and_errors() {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for n in 0..2700 {
+        fs::write(root.join(format!("item-{n}")), n.to_string()).unwrap();
+    }
+    fs::create_dir(root.join("target")).unwrap();
+    fs::hard_link(root.join("item-0"), root.join("hard-link")).unwrap();
+    fs::write(root.join(std::ffi::OsString::from_vec(vec![0xff])), "raw").unwrap();
+    symlink("missing", root.join("link")).unwrap();
+    let expected: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name(),
+                Stamp::read(&entry.metadata().unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    let mut found = Vec::new();
+    let p = Progress::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        batch_metadata(fs::read_dir(root).unwrap(), &p, |name, m| {
+            found.push((name, Stamp::read(&m?)?));
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(found, expected);
+    let mut seen = 0;
+    let error = batch_metadata(fs::read_dir(root).unwrap(), &p, |_, _| {
+        seen += 1;
+        if seen == 514 {
+            bail!("stop");
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(seen, 514);
+    assert_eq!(error.to_string(), "stop");
+    p.cancel.store(true, Relaxed);
+    assert!(batch_metadata(fs::read_dir(root).unwrap(), &p, |_, _| panic!()).is_err());
 }

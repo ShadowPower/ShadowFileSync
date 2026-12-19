@@ -16,6 +16,8 @@ type Volumes = [PathBuf; 2];
 #[derive(Default)]
 pub(super) struct ScanCache {
     pub(super) targets: Mutex<Targets>,
+    #[cfg(windows)]
+    pub(super) local_drive: [std::sync::OnceLock<bool>; 2],
     policies: Mutex<HashMap<Volumes, Policy>>,
 }
 
@@ -114,6 +116,11 @@ pub(super) struct Route(Option<Arc<Routes>>);
 impl Route {
     fn hop(&self, i: usize) -> Option<&Hop> {
         self.0.as_ref()?.sides[i].as_deref()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn redirected(&self, side: usize) -> bool {
+        self.hop(side).is_some()
     }
 
     pub(super) fn path(&self, root: &Path, i: usize, rel: &Path) -> PathBuf {

@@ -135,15 +135,62 @@ pub(super) fn at(path: &Path) -> FileId {
     handle(&open_entry(path).ok()?)
 }
 
-// Windows DirEntry metadata lacks an index. Read all IDs for the directory
-// in blocks, avoiding an extra file open for each entry on network shares.
-// Some filesystems do not implement this class. The main scan stays usable.
+// A missing device probe also reports network_volume=false. Require a
+// positively identified local drive before relying on batch metadata.
 #[cfg(windows)]
-pub(super) fn directory(
-    path: &Path,
-    p: &Progress,
-) -> Option<HashMap<std::ffi::OsString, NonZeroU64>> {
-    enumerate(path, p, true).or_else(|| enumerate(path, p, false))
+pub(super) fn local_drive(path: &Path) -> bool {
+    use std::path::Prefix;
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+    let Some(Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) =
+        crate::storage::share::prefix(path)
+    else {
+        return false;
+    };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a NUL-terminated UTF-16 drive root.
+    matches!(
+        unsafe { GetDriveTypeW(root.as_ptr()) },
+        DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE
+    )
+}
+
+// Keep only the fields used by a local stamp while validating a whole
+// directory. Never emit a partial page to the scanner before EOF.
+#[cfg(windows)]
+pub(super) struct Directory {
+    pub entries: HashMap<std::ffi::OsString, DirectoryEntry>,
+    pub plain: bool,
+}
+
+#[cfg(windows)]
+pub(super) struct DirectoryEntry {
+    pub id: FileId,
+    dir: bool,
+    size: u64,
+    modified: SystemTime,
+}
+
+#[cfg(windows)]
+impl DirectoryEntry {
+    pub fn stamp(self, parent: &Path, name: &std::ffi::OsStr) -> Stamp {
+        let id = if self.dir {
+            None
+        } else {
+            self.id.or_else(|| at(&parent.join(name)))
+        };
+        Stamp::local(self.dir, self.size, self.modified, id)
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn directory(path: &Path, p: &Progress, local: bool) -> Option<Directory> {
+    enumerate(path, p, true, local).or_else(|| {
+        p.check().ok()?;
+        enumerate(path, p, false, local)
+    })
 }
 
 #[cfg(windows)]
@@ -153,21 +200,12 @@ std::thread_local! {
 }
 
 #[cfg(windows)]
-fn enumerate(
-    path: &Path,
-    p: &Progress,
-    extended: bool,
-) -> Option<HashMap<std::ffi::OsString, NonZeroU64>> {
-    use std::{
-        ffi::OsString,
-        mem::offset_of,
-        os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
-    };
+fn enumerate(path: &Path, p: &Progress, extended: bool, local: bool) -> Option<Directory> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::{
         Foundation::ERROR_NO_MORE_FILES,
         Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO as Info,
-            FILE_ID_EXTD_DIR_INFO as Wide, FILE_LIST_DIRECTORY, FileIdBothDirectoryInfo,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FileIdBothDirectoryInfo,
             FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
         },
     };
@@ -179,29 +217,15 @@ fn enumerate(
     if !extended && on_refs(&dir) {
         return None;
     }
-    let mut ids = HashMap::new();
-    let (class, name_offset, length, id_offset, width) = if extended {
-        (
-            FileIdExtdDirectoryInfo,
-            offset_of!(Wide, FileName),
-            offset_of!(Wide, FileNameLength),
-            offset_of!(Wide, FileId),
-            16,
-        )
-    } else {
-        (
-            FileIdBothDirectoryInfo,
-            offset_of!(Info, FileName),
-            offset_of!(Info, FileNameLength),
-            offset_of!(Info, FileId),
-            8,
-        )
+    let mut batch = Directory {
+        entries: HashMap::new(),
+        plain: local,
     };
-    // Some SMB implementations repeat a page of invalid IDs forever.
-    // Track entries without usable IDs too, and fall back to the normal
-    // scan if enumeration makes no progress.
-    let mut missing = std::collections::HashSet::new();
-    let mut any_id = false;
+    let class = if extended {
+        FileIdExtdDirectoryInfo
+    } else {
+        FileIdBothDirectoryInfo
+    };
     ENUM_BUF.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (buf, name_buf) = &mut *guard;
@@ -221,48 +245,105 @@ fn enumerate(
                 )
             };
             if ok == 0 {
-                return (std::io::Error::last_os_error().raw_os_error()
-                    == Some(ERROR_NO_MORE_FILES as i32)
-                    && (!extended || any_id))
-                    .then_some(ids);
-            }
-            let mut data = buf.as_slice();
-            loop {
-                let next = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
-                let bytes =
-                    u32::from_le_bytes(data.get(length..length + 4)?.try_into().ok()?) as usize;
-                let end = name_offset.checked_add(bytes)?;
-                if bytes == 0 || !bytes.is_multiple_of(2) || (next != 0 && next < end) {
+                if std::io::Error::last_os_error().raw_os_error()
+                    != Some(ERROR_NO_MORE_FILES as i32)
+                {
                     return None;
                 }
-                let mut raw = [0; 16];
-                raw[..width].copy_from_slice(data.get(id_offset..id_offset + width)?);
-                name_buf.clear();
-                let chunks = data.get(name_offset..end)?.as_chunks::<2>().0;
-                name_buf.reserve(chunks.len());
-                for s in chunks {
-                    let unit = u16::from_le_bytes([s[0], s[1]]);
-                    if unit == 0 {
-                        return None;
-                    }
-                    name_buf.push(unit);
-                }
-                let name = OsString::from_wide(name_buf);
-                if let Some(id) = windows_print(raw) {
-                    any_id = true;
-                    if missing.contains(&name) || ids.insert(name, id).is_some() {
-                        return None;
-                    }
-                } else if ids.contains_key(&name) || !missing.insert(name) {
+                batch.entries.remove(std::ffi::OsStr::new("."));
+                batch.entries.remove(std::ffi::OsStr::new(".."));
+                // Confirm empty results with read_dir before inferring deletions.
+                if batch.entries.is_empty() {
+                    batch.plain = false;
+                } else if !batch.entries.values().any(|item| item.id.is_some()) {
                     return None;
                 }
-                if next == 0 {
-                    break;
-                }
-                data = data.get(next..)?;
+                return Some(batch);
             }
+            batch.add_page(buf, name_buf, extended)?;
         }
     })
+}
+
+#[cfg(windows)]
+impl Directory {
+    fn add_page(&mut self, mut data: &[u8], name_buf: &mut Vec<u16>, extended: bool) -> Option<()> {
+        use std::{ffi::OsString, mem::offset_of, os::windows::ffi::OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO as Info,
+            FILE_ID_EXTD_DIR_INFO as Wide,
+        };
+        // The two layouts share the prefix up to and including EaSize.
+        const {
+            assert!(offset_of!(Info, LastWriteTime) == offset_of!(Wide, LastWriteTime));
+            assert!(offset_of!(Info, EndOfFile) == offset_of!(Wide, EndOfFile));
+            assert!(offset_of!(Info, FileAttributes) == offset_of!(Wide, FileAttributes));
+        }
+        let (name_offset, length, id_offset, width) = if extended {
+            (
+                offset_of!(Wide, FileName),
+                offset_of!(Wide, FileNameLength),
+                offset_of!(Wide, FileId),
+                16,
+            )
+        } else {
+            (
+                offset_of!(Info, FileName),
+                offset_of!(Info, FileNameLength),
+                offset_of!(Info, FileId),
+                8,
+            )
+        };
+        loop {
+            let next = u32::from_le_bytes(data.get(..4)?.try_into().ok()?) as usize;
+            let bytes = u32::from_le_bytes(data.get(length..length + 4)?.try_into().ok()?) as usize;
+            let end = name_offset.checked_add(bytes)?;
+            if bytes == 0
+                || !bytes.is_multiple_of(2)
+                || (next != 0 && (next < end || !next.is_multiple_of(8)))
+            {
+                return None;
+            }
+            let mut raw = [0; 16];
+            raw[..width].copy_from_slice(data.get(id_offset..id_offset + width)?);
+            name_buf.clear();
+            let chunks = data.get(name_offset..end)?.as_chunks::<2>().0;
+            name_buf.reserve(chunks.len());
+            for s in chunks {
+                let unit = u16::from_le_bytes([s[0], s[1]]);
+                if matches!(unit, 0 | 47 | 92) {
+                    return None;
+                }
+                name_buf.push(unit);
+            }
+            let name = OsString::from_wide(name_buf);
+            let id = windows_print(raw);
+
+            let attrs = offset_of!(Info, FileAttributes);
+            let attrs = u32::from_le_bytes(data.get(attrs..attrs + 4)?.try_into().ok()?);
+            // Reparse points need the existing link-aware metadata checks.
+            // On shares only use IDs as hints, as before.
+            self.plain &= attrs != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+            let size = offset_of!(Info, EndOfFile);
+            let size = i64::from_le_bytes(data.get(size..size + 8)?.try_into().ok()?);
+            let time = offset_of!(Info, LastWriteTime);
+            let time = i64::from_le_bytes(data.get(time..time + 8)?.try_into().ok()?);
+            let item = DirectoryEntry {
+                id,
+                dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+                size: size.try_into().ok()?,
+                modified: timestamp::from_windows_ticks(time.try_into().ok()?)?,
+            };
+            // Reject duplicates, including a stalled SMB server repeating a page.
+            if self.entries.insert(name, item).is_some() {
+                return None;
+            }
+            if next == 0 {
+                return Some(());
+            }
+            data = data.get(next..)?;
+        }
+    }
 }
 
 #[test]
@@ -285,9 +366,10 @@ fn directory_and_open_file_agree_for_move_detection() {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("École 文件.txt");
     fs::write(&file, b"fingerprint").unwrap();
-    let ids = directory(root.path(), &Progress::default()).unwrap();
+    let ids = directory(root.path(), &Progress::default(), true).unwrap();
+    assert!(ids.plain);
     let id = at(&file).unwrap();
-    assert_eq!(ids.get(file.file_name().unwrap()), Some(&id));
+    assert_eq!(ids.entries[file.file_name().unwrap()].id, Some(id));
     let renamed = root.path().join("moved.txt");
     fs::rename(&file, &renamed).unwrap();
     assert_eq!(at(&renamed), Some(id));
@@ -333,4 +415,103 @@ pub(super) fn refs_index(path: &Path) -> bool {
             && wide(&file).is_some_and(|(_, id)| u128::from_le_bytes(id) >> 64 != 0)
             && on_refs(&file)
     })
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_matches_read_dir_across_pages_and_file_types() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let progress = Progress::default();
+    assert!(!directory(root, &progress, true).is_some_and(|d| d.plain));
+    fs::create_dir(root.join("target")).unwrap();
+    let original = root.join("原文件.dat");
+    fs::write(&original, b"contents").unwrap();
+    fs::hard_link(&original, root.join("also.dat")).unwrap();
+    for i in 0..1100 {
+        let file = root.join(format!("编译缓存-{i:04}-🦀.rs"));
+        fs::write(&file, i.to_string()).unwrap();
+        if i == 0 {
+            File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700))
+                .unwrap();
+        }
+    }
+    let reference: HashMap<_, _> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let mut stamp = Stamp::read(&entry.metadata().unwrap()).unwrap();
+            if !stamp.dir {
+                stamp.file_id = exact_at(&entry.path());
+            }
+            (entry.file_name(), stamp)
+        })
+        .collect();
+    assert_eq!(reference.len(), 1103);
+    let mut checked = 0;
+    for extended in [true, false] {
+        // Some drivers support only one of the two information classes.
+        let Some(batch) = enumerate(root, &progress, extended, true) else {
+            continue;
+        };
+        assert!(batch.plain);
+        assert_eq!(batch.entries.len(), reference.len());
+        for (name, entry) in batch.entries {
+            assert_eq!(entry.stamp(root, &name), reference[&name], "{name:?}");
+        }
+        checked += 1;
+    }
+    assert!(checked > 0);
+    let shared = directory(root, &progress, false).unwrap();
+    assert!(!shared.plain);
+    assert_eq!(shared.entries.len(), reference.len());
+    progress.cancel.store(true, Relaxed);
+    assert!(directory(root, &progress, true).is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn batch_rejects_malformed_pages_and_falls_back_for_links() {
+    use std::mem::offset_of;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_EXTD_DIR_INFO as Info,
+    };
+    let mut record = [0u8; offset_of!(Info, FileName) + 2];
+    record[offset_of!(Info, FileNameLength)] = 2;
+    record[offset_of!(Info, FileName)] = b'x';
+    record[offset_of!(Info, FileId)] = 1;
+    record[offset_of!(Info, FileAttributes)] = 0x20;
+    let fresh = || Directory {
+        entries: HashMap::new(),
+        plain: true,
+    };
+    let mut name = Vec::new();
+    let mut batch = fresh();
+    batch.add_page(&record, &mut name, true).unwrap();
+    assert!(batch.plain);
+    assert!(batch.add_page(&record, &mut name, true).is_none());
+    for (offset, byte) in [
+        (0, 8),
+        (0, 248),
+        (offset_of!(Info, FileNameLength), 1),
+        (offset_of!(Info, FileNameLength), 4),
+        (offset_of!(Info, FileName), 0),
+        (offset_of!(Info, FileName), b'\\'),
+        (offset_of!(Info, FileName), b'/'),
+    ] {
+        let mut bad = record;
+        bad[offset] = byte;
+        assert!(fresh().add_page(&bad, &mut name, true).is_none());
+    }
+    let mut links = fresh();
+    let attr = offset_of!(Info, FileAttributes);
+    record[attr..attr + 4].copy_from_slice(&FILE_ATTRIBUTE_REPARSE_POINT.to_le_bytes());
+    links.add_page(&record, &mut name, true).unwrap();
+    assert!(!links.plain);
+    assert!(!local_drive(Path::new(r"\\?\UNC\server\share\docs")));
+    assert!(!local_drive(Path::new(r"\\server\share")));
 }

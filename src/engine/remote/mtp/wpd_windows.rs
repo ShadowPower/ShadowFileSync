@@ -11,6 +11,7 @@ use super::{DeviceInfo, Digest, StorageInfo, clean_rel};
 use crate::engine::{
     names,
     remote::{Address, Progress, Stamp, remote_stamp},
+    timestamp::{WINDOWS_EPOCH_DIFF_100NS, from_windows_ticks},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
@@ -61,7 +62,6 @@ use windows::{
 };
 
 const IO_BUF: usize = 64 * 1024;
-const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
 struct Wide(Vec<u16>);
 
@@ -109,14 +109,7 @@ unsafe fn take_cotask_pwstr(pw: PWSTR) -> String {
 
 fn filetime_to_system_time(ft: FILETIME) -> SystemTime {
     let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-    let delta = ticks.abs_diff(WINDOWS_EPOCH_DIFF_100NS);
-    let duration = Duration::new(delta / 10_000_000, ((delta % 10_000_000) * 100) as u32);
-    if ticks < WINDOWS_EPOCH_DIFF_100NS {
-        UNIX_EPOCH.checked_sub(duration)
-    } else {
-        UNIX_EPOCH.checked_add(duration)
-    }
-    .unwrap_or(UNIX_EPOCH)
+    from_windows_ticks(ticks).unwrap_or(UNIX_EPOCH)
 }
 
 fn system_time_to_filetime(t: SystemTime) -> Option<FILETIME> {

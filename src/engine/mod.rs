@@ -14,6 +14,8 @@ mod filter;
 mod follow;
 mod history;
 mod links;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod macos_scan;
 mod manual;
 pub(crate) mod remote;
 pub use manual::{EditMode, EditRequest, Edits};
@@ -249,11 +251,19 @@ impl Stamp {
             .map(|t| t.with_timezone(&chrono::Local))
     }
     fn read(m: &Metadata) -> Result<Self> {
-        Ok(Self {
-            dir: m.is_dir(),
-            size: if m.is_dir() { 0 } else { m.len() },
-            modified: m.modified()?,
-            file_id: file_id::metadata(m),
+        Ok(Self::local(
+            m.is_dir(),
+            m.len(),
+            m.modified()?,
+            file_id::metadata(m),
+        ))
+    }
+    fn local(dir: bool, size: u64, modified: SystemTime, file_id: FileId) -> Self {
+        Self {
+            dir,
+            size: if dir { 0 } else { size },
+            modified,
+            file_id,
             hash: None,
             link: None,
             seconds_only: false,
@@ -262,7 +272,7 @@ impl Stamp {
             foreign_link: false,
             compared_content: false,
             archived_utc: None,
-        })
+        }
     }
     fn matches_history(&self, old: &Self) -> bool {
         if old.foreign_link
@@ -857,6 +867,45 @@ fn special(meta: &Metadata) -> bool {
     !(meta.is_dir() || meta.is_file())
 }
 
+// Let small directories use folder-level parallelism. For a wide directory
+// keep readdir sequential and share only independent, no-follow stat calls
+// across the existing bounded pool. Commit results in enumeration order.
+#[cfg(target_os = "linux")]
+fn batch_metadata(
+    mut entries: fs::ReadDir,
+    progress: &Progress,
+    mut visit: impl FnMut(std::ffi::OsString, std::io::Result<Metadata>) -> Result<()>,
+) -> Result<()> {
+    // Avoid allocating buffers or scheduling jobs for small directories.
+    for entry in entries.by_ref().take(512) {
+        progress.check()?;
+        let entry = entry?;
+        visit(entry.file_name(), entry.metadata())?;
+    }
+    const BATCH: usize = 2048;
+    let mut batch = Vec::new();
+    let mut results = Vec::new();
+    loop {
+        progress.check()?;
+        for entry in entries.by_ref().take(BATCH) {
+            progress.check()?;
+            batch.push(entry?);
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        batch
+            .par_iter()
+            .with_min_len(128)
+            .map(|entry| progress.check().map(|()| entry.metadata()))
+            .collect_into_vec(&mut results);
+        for (entry, metadata) in batch.drain(..).zip(results.drain(..)) {
+            progress.check()?;
+            visit(entry.file_name(), metadata?)?;
+        }
+    }
+}
+
 struct Scanner<'a> {
     cache: follow::ScanCache,
     job: &'a Job,
@@ -1050,63 +1099,117 @@ impl Scanner<'_> {
             #[cfg(windows)]
             // A mirror or a manual deletion also needs preview identities,
             // even when this job does not track moves.
-            let ids = (!tag_only)
-                .then(|| file_id::directory(path, self.progress))
-                .flatten();
+            let listing = if tag_only {
+                None
+            } else {
+                let local = !route.redirected(i)
+                    && !self.state.policy.network_volume[i]
+                    && *self.cache.local_drive[i]
+                        .get_or_init(|| file_id::local_drive(&self.state.roots[i]));
+                let listing = file_id::directory(path, self.progress, local);
+                self.progress.check()?;
+                if let Some(file_id::Directory {
+                    entries,
+                    plain: true,
+                }) = listing
+                {
+                    for (name, item) in entries {
+                        self.progress.check()?;
+                        let stamp =
+                            (data_name != Some(name.as_os_str())).then(|| item.stamp(path, &name));
+                        on_item(name, stamp);
+                    }
+                    return Ok(());
+                }
+                listing
+            };
+            #[cfg(target_os = "macos")]
+            if !tag_only && !self.state.policy.network_volume[i] {
+                let batch = macos_scan::directory(path, self.progress);
+                self.progress.check()?;
+                if let Some(entries) = batch {
+                    for (name, stamp) in entries {
+                        self.progress.check()?;
+                        let visible = data_name != Some(name.as_os_str());
+                        on_item(name, visible.then_some(stamp));
+                    }
+                    return Ok(());
+                }
+            }
             #[cfg(any(windows, target_os = "macos"))]
             let mut listed = std::collections::HashSet::new();
-            for entry in
-                fs::read_dir(path).with_context(|| format!("无法读取 {}", path.display()))?
-            {
-                self.progress.check()?;
-                let entry = entry?;
-                let name = entry.file_name();
-                if tag_only && name != filter::CACHE_TAG {
-                    continue;
-                }
-                #[cfg(any(windows, target_os = "macos"))]
-                ensure!(
-                    !name.is_empty() && listed.insert(name.clone()),
-                    "目录返回空名称或重复项目，无法确认目录清单：{}",
-                    path.display()
-                );
-                let stamp = entry.metadata().map_err(anyhow::Error::from).and_then(|m| {
-                    if data_name.is_some_and(|d| d == name.as_os_str()) {
-                        return Ok(None);
-                    }
-                    if !special(&m) {
-                        Stamp::read(&m).map(Some)
-                    } else if mode != LinkMode::Exclude {
-                        let full = path.join(&name);
-                        if links::supported(&full, &m)? {
-                            Stamp::read_entry(&full, &m).map(Some)
+            let mut visit =
+                |name: std::ffi::OsString, metadata: std::io::Result<Metadata>| -> Result<()> {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    ensure!(
+                        !name.is_empty() && listed.insert(name.clone()),
+                        "目录返回空名称或重复项目，无法确认目录清单：{}",
+                        path.display()
+                    );
+                    let stamp = metadata.map_err(anyhow::Error::from).and_then(|m| {
+                        if data_name.is_some_and(|d| d == name.as_os_str()) {
+                            return Ok(None);
+                        }
+                        if !special(&m) {
+                            Stamp::read(&m).map(Some)
+                        } else if mode != LinkMode::Exclude {
+                            let full = path.join(&name);
+                            if links::supported(&full, &m)? {
+                                Stamp::read_entry(&full, &m).map(Some)
+                            } else {
+                                Ok(None)
+                            }
                         } else {
                             Ok(None)
                         }
-                    } else {
-                        Ok(None)
+                    });
+                    match stamp {
+                        Ok(stamp) => {
+                            #[cfg(windows)]
+                            let stamp = stamp.map(|mut s| {
+                                if !s.dir && s.link.is_none() {
+                                    // A share may support ID queries on handles but
+                                    // return no ID for some or all directory entries.
+                                    s.file_id = listing
+                                        .as_ref()
+                                        .and_then(|v| v.entries.get(&name)?.id)
+                                        .or_else(|| file_id::at(&path.join(&name)));
+                                }
+                                s
+                            });
+                            on_item(name, stamp);
+                        }
+                        Err(e) if decisions::io_failure(&e) => on_bad(name, e),
+                        Err(e) => {
+                            return Err(e).with_context(|| path.join(&name).display().to_string());
+                        }
                     }
-                });
-                match stamp {
-                    Ok(stamp) => {
-                        #[cfg(windows)]
-                        let stamp = stamp.map(|mut s| {
-                            if !s.dir && s.link.is_none() {
-                                // A share may support ID queries on handles but
-                                // return no ID for some or all directory entries.
-                                s.file_id = ids
-                                    .as_ref()
-                                    .and_then(|v| v.get(&name).copied())
-                                    .or_else(|| file_id::at(&path.join(&name)));
-                            }
-                            s
-                        });
-                        on_item(name, stamp);
-                    }
-                    Err(e) if decisions::io_failure(&e) => on_bad(name, e),
-                    Err(e) => {
-                        return Err(e).with_context(|| path.join(&name).display().to_string());
-                    }
+                    Ok(())
+                };
+            let entries =
+                fs::read_dir(path).with_context(|| format!("无法读取 {}", path.display()))?;
+            #[cfg(target_os = "linux")]
+            let parallel = {
+                use crate::storage::Medium;
+                let policy = self.state.policy;
+                !tag_only
+                    && policy.workers > 1
+                    && !policy.network_volume[i]
+                    && matches!(
+                        [policy.left, policy.right][i],
+                        Medium::Ssd | Medium::Nvme | Medium::Ram
+                    )
+            };
+            #[cfg(target_os = "linux")]
+            if parallel {
+                return batch_metadata(entries, self.progress, visit);
+            }
+            for entry in entries {
+                self.progress.check()?;
+                let entry = entry?;
+                let name = entry.file_name();
+                if !tag_only || name == filter::CACHE_TAG {
+                    visit(name, entry.metadata())?;
                 }
             }
             Ok(())
@@ -1131,6 +1234,9 @@ impl Scanner<'_> {
                 let (left, right) = rayon::join(|| collect_side(0), || collect_side(1));
                 let (l_items, l_bad) = left?;
                 let (r_items, r_bad) = right?;
+                // Usually both sides contain the same names. Reserve the larger
+                // side once instead of repeatedly moving the paired stamps.
+                entries.reserve(l_items.len().max(r_items.len()));
                 for (name, stamp) in l_items {
                     entries.add(name, 0, stamp);
                 }
