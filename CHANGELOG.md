@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-19
+
+### Changed
+- Windows now reads file IDs, sizes and modification times together when scanning ordinary local folders, avoiding a second directory listing.
+- Linux uses the existing worker pool to read metadata in batches for large directories on SSDs, NVMe drives and RAM disks.
+- macOS now uses `getattrlistbulk` for local APFS directories. Special entries and incomplete results trigger a fresh standard directory scan.
+- All platforms still scan the selected folders on every comparison. These changes require no persistent file index or administrator privileges.
+
 ## [0.1.9] - 2026-12-19
 
 ### Fixed
