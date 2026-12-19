@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-19
+
+### Changed
+- Reduced repeated directory checks for jobs with many folder pairs and sped up portable history writes for large directory trees.
+- Two-way sync skips rewriting unchanged local history. Detailed reports use less memory, and restoring large selections of versions takes less preparation.
+- Linux desktop sync now batches eligible small file writes. MTP transfers can stream directly to the destination, and SFTP version cleanup batches directory checks while retaining individual checks before deletion.
+- Moved task imports, report listing, CSV writing and manual saves to background workers. Reused search and sort results when filtering large comparisons.
+
 ## [0.1.6] - 2026-12-19
 
 ### Changed
