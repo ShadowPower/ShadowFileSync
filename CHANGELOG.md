@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-19
+
+### Fixed
+- Preserved unresolved updates and rename conflicts across partial two-way syncs. Real-time checks now record identical additions on both sides so later deletions propagate correctly.
+- Rejected stale selections and files replaced after comparison, including replacements through hard links. Improved handling of incomplete directory copies and scan errors.
+- Protected other writers' files during failed SFTP uploads and link probes. Improved FTP retry handling, mobile device enumeration, transfer validation and cancellation.
+- Fixed desktop selection changes, pause and resume, stale remote edit previews and slow live logs. Prevented automatic exit or power actions when edits, errors or conflicts need attention.
+- Avoided extra console windows in Windows release builds and preserved redirected command-line output.
+
 ## [0.1.4] - 2026-12-19
 
 ### Fixed
