@@ -63,7 +63,7 @@ impl Desktop {
                 &[&done, &bytes(p.bytes.load(Relaxed))],
             )
         } else if w.live {
-            self.status.clone()
+            message_text(&self.status).into_owned()
         } else {
             tf("已扫描 {0} 项", &[&p.scanned.load(Relaxed)])
         };

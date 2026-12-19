@@ -99,12 +99,12 @@ impl Desktop {
             b.reset();
         }
         ui.row().w_fill().gap(6).children(|ui| {
-            if ui
-                .text_input(&mut b.folder)
-                .clearable()
-                .w_fill()
-                .placeholder(tr("FreeFileSync 存档的本地路径或远程地址"))
-                .changed()
+            if path_input(
+                ui,
+                &mut b.folder,
+                tr("FreeFileSync 存档的本地路径或远程地址"),
+            )
+            .changed()
             {
                 b.folder = engine::remote::redact(&b.folder).into_owned();
                 b.reset();
@@ -143,7 +143,7 @@ impl Desktop {
         let side = b.side;
         let pair = &self.job().pairs[self.pair];
         let target = [&pair.left, &pair.right][side];
-        let message = tf("恢复到  {0}", &[&target]);
+        let message = tf("恢复到  {0}", &[&path_label(target)]);
         ui.text(&message)
             .truncate()
             .w_fill()
@@ -207,7 +207,7 @@ impl Desktop {
                 ui.text(if parent.as_os_str().is_empty() {
                     tr("同步根目录").into()
                 } else {
-                    parent.display().to_string()
+                    path_text(parent).into_owned()
                 })
                 .w_fill()
                 .truncate();
@@ -299,7 +299,10 @@ impl Desktop {
             }
             if !b.error.is_empty() {
                 ui.scroll().w_fill().h(72).pr(6).children(|ui| {
-                    ui.text(&b.error).w_fill().text_color(t.danger).selectable();
+                    ui.text(message_text(&b.error))
+                        .w_fill()
+                        .text_color(t.danger)
+                        .selectable();
                 });
             }
             if !b.error.is_empty() {
@@ -362,8 +365,7 @@ impl Desktop {
                                     && icon_btn(ui, I::FolderOpen, "打开存档文件夹").clicked()
                                     && let Err(e) = crate::safety::open_detached_clean(dir)
                                 {
-                                    ui.toast(tf("无法打开目录：{0}", &[&format_args!("{:#}", e)]))
-                                        .danger();
+                                    ui.toast(error_text("无法打开目录：{0}", &e)).danger();
                                 }
                                 if ui.button(tr("所在目录")).small().outline().clicked() {
                                     b.folder_choice = Some((

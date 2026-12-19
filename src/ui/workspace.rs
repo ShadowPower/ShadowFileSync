@@ -453,7 +453,7 @@ impl Desktop {
         {
             self.spawn_bg(move || {
                 write(path.clone())?;
-                Ok(tf("已导出至 {0}", &[&path.display()]))
+                Ok(tf("已导出至 {0}", &[&path_text(&path)]))
             });
         } else if let Some(outcome) = ui.file_dialog_outcome("csv") {
             self.pending_csv = None;
@@ -479,7 +479,7 @@ impl Desktop {
                 .unwrap_or_else(|| self.job().clone());
             self.spawn_bg(move || {
                 write_json_limited(&path, &job, crate::safety::MAX_CONFIG_BYTES)?;
-                Ok(tf("已导出至 {0}", &[&path.display()]))
+                Ok(tf("已导出至 {0}", &[&path_text(&path)]))
             });
         } else if matches!(
             ui.file_dialog_outcome("export"),
@@ -498,7 +498,7 @@ impl Desktop {
                 .unwrap_or_else(|| self.job().clone());
             self.spawn_bg(move || {
                 crate::migration::export::save(&job, &path)?;
-                Ok(tf("已导出至 {0}", &[&path.display()]))
+                Ok(tf("已导出至 {0}", &[&path_text(&path)]))
             });
         } else if matches!(
             ui.file_dialog_outcome("save-ffs"),
@@ -944,27 +944,29 @@ impl Desktop {
                                     .text_size(12)
                                     .font_semibold()
                                     .text_color(if active { t.accent } else { t.muted_foreground });
-                                ui.text(if pair.left.is_empty() {
+                                let left = path_label(&pair.left);
+                                ui.text(if left.is_empty() {
                                     tr("（未选左侧）")
                                 } else {
-                                    &pair.left
+                                    &left
                                 })
                                 .text_size(12)
                                 .truncate()
                                 .w_fill()
-                                .tooltip(&pair.left);
+                                .tooltip(&left);
                                 ui.icon(I::ArrowLeftRight)
                                     .size(12)
                                     .text_color(t.muted_foreground);
-                                ui.text(if pair.right.is_empty() {
+                                let right = path_label(&pair.right);
+                                ui.text(if right.is_empty() {
                                     tr("（未选右侧）")
                                 } else {
-                                    &pair.right
+                                    &right
                                 })
                                 .text_size(12)
                                 .truncate()
                                 .w_fill()
-                                .tooltip(&pair.right);
+                                .tooltip(&right);
                                 if has_cmp {
                                     ui.badge(tr("比较"));
                                 }
@@ -1041,7 +1043,7 @@ impl Desktop {
             .gap(7)
             .text_size(12)
             .children(|ui| {
-                let status = offline.as_ref().unwrap_or(&self.status);
+                let status = message_text(offline.as_ref().unwrap_or(&self.status));
                 let (icon, color) = if offline.is_some() {
                     (I::Warning, orange(t))
                 } else if paused {
@@ -1064,7 +1066,7 @@ impl Desktop {
                         .font_medium()
                         .tooltip(tr("系统监听不可用，已切换为定时检查文件变化"));
                 }
-                ui.text(tr_str(if paused { "暂停中" } else { status }))
+                ui.text(tr_str(if paused { "暂停中" } else { &status }))
                     .muted()
                     .w_fill()
                     .truncate()
@@ -1180,12 +1182,12 @@ fn path_box(
             if crate::paths::dynamic(value)
                 && let Some(path) = resolved
             {
-                ui.text(path.display())
+                ui.text(path_text(path))
                     .text_size(12)
                     .w_fill()
                     .muted()
                     .truncate()
-                    .tooltip(path.display());
+                    .tooltip(path_text(path));
             } else {
                 ui.spacer();
             }
@@ -1226,19 +1228,14 @@ fn path_box(
             } else {
                 tr("输入路径，或拖入文件夹")
             };
-            let input = ui
-                .text_input(value)
-                .w_fill()
-                .placeholder(prompt)
-                .clearable()
-                .response();
+            let input = path_input(ui, value, prompt);
             if let std::borrow::Cow::Owned(safe) = engine::remote::redact(value) {
                 *value = safe;
                 ui.toast(tr("出于安全考虑已移除路径中的密码，请在「远程」面板中输入"))
                     .danger();
             }
             if !value.is_empty() && !input.focused() {
-                ui.tooltip(&input, &*value);
+                ui.tooltip(&input, path_label(value));
             }
             if ui
                 .button(tr("浏览"))
@@ -1294,21 +1291,22 @@ pub(super) fn recent_folders(ui: &mut Ui<'_>, value: &mut String, history: &[Str
                                     .size(15)
                                     .text_color(t.accent);
                                 ui.column().w_fill().gap(2).children(|ui| {
+                                    let shown = path_label(path);
                                     let label = Path::new(path)
                                         .file_name()
                                         .and_then(|v| v.to_str())
-                                        .unwrap_or(path);
+                                        .unwrap_or(&shown);
                                     ui.text(label)
                                         .w_fill()
                                         .text_size(13)
                                         .font_medium()
                                         .truncate();
-                                    ui.text(path)
+                                    ui.text(&shown)
                                         .w_fill()
                                         .text_size(12)
                                         .muted()
                                         .truncate()
-                                        .tooltip(path);
+                                        .tooltip(&shown);
                                 });
                             });
                         if hit.clicked() {

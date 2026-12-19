@@ -133,8 +133,7 @@ impl Desktop {
                         ui.toast(tr("已启用内置默认提示音")).success();
                     }
                     Err(e) => {
-                        ui.toast(tf("生成内置提示音失败：{0}", &[&format_args!("{:#}", e)]))
-                            .danger();
+                        ui.toast(error_text("生成内置提示音失败：{0}", &e)).danger();
                     }
                 }
             }
@@ -167,10 +166,7 @@ impl Desktop {
             ui.row().w_fill().gap(6).children(|ui| {
                 ui.text(tr(label)).text_size(13);
                 let before = path.clone();
-                ui.text_input(path)
-                    .w_fill()
-                    .placeholder(tr("静音"))
-                    .clearable();
+                path_input(ui, path, tr("静音"));
                 changed |= before != *path;
                 if icon_btn(ui, I::FolderOpen, "选择 WAV 文件").clicked() {
                     ui.show_file_dialog(

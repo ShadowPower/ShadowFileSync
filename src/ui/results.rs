@@ -1073,8 +1073,7 @@ impl Desktop {
                                 match plan.prepare_csv() {
                                     Ok(write) => self.pending_csv = Some(Box::new(write)),
                                     Err(e) => {
-                                        ui.toast(tf("导出失败：{0}", &[&format_args!("{e:#}")]))
-                                            .danger();
+                                        ui.toast(error_text("导出失败：{0}", &e)).danger();
                                         return;
                                     }
                                 }
@@ -1721,11 +1720,8 @@ impl Desktop {
                                                 }) {
                                                     Ok(()) => (),
                                                     Err(e) => {
-                                                        ui.toast(tf(
-                                                            "启动失败：{0}",
-                                                            &[&format_args!("{:#}", e)],
-                                                        ))
-                                                        .danger();
+                                                        ui.toast(error_text("启动失败：{0}", &e))
+                                                            .danger();
                                                     }
                                                 }
                                             }
@@ -1764,11 +1760,7 @@ impl Desktop {
                                 )
                                 .and_then(|prep| prep.launch(&mut self.external_cache))
                                 {
-                                    ui.toast(tf(
-                                        "启动对比工具失败：{0}",
-                                        &[&format_args!("{:#}", e)],
-                                    ))
-                                    .danger();
+                                    ui.toast(error_text("启动对比工具失败：{0}", &e)).danger();
                                 }
                             } else {
                                 let side = if r.sides[clicked_side].is_some() {
@@ -1787,7 +1779,7 @@ impl Desktop {
                                         let target = roots[side].join(r.path(side));
                                         if let Err(e) = crate::safety::open_detached_clean(&target)
                                         {
-                                            ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                                            ui.toast(error_text("打开失败：{0}", &e)).danger();
                                         }
                                     }
                                 }
@@ -1857,14 +1849,14 @@ impl Desktop {
                                             ui.text(tr(title)).font_semibold().text_size(13);
                                             if let Some(m) = &r.sides[side] {
                                                 let full = roots[side].join(r.path(side));
-                                                let full_str = full.display().to_string();
+                                                let full_str = path_text(&full);
                                                 ui.text(&full_str)
                                                     .text_size(12)
                                                     .w_fill()
                                                     .truncate()
                                                     .tooltip(&full_str);
                                                 let kind = if let Some(target) = m.link_target() {
-                                                    tf("符号链接 → {0}", &[&target])
+                                                    tf("符号链接 → {0}", &[&path_label(target)])
                                                 } else if m.dir {
                                                     tr("文件夹").into()
                                                 } else {
@@ -2241,7 +2233,7 @@ fn show_row(
             {
                 let path = Path::new(root).join(r.path(side));
                 if let Err(e) = crate::safety::open_detached_clean(&path) {
-                    ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                    ui.toast(error_text("打开失败：{0}", &e)).danger();
                 }
             }
         }
@@ -2279,7 +2271,7 @@ fn show_row(
                     path.parent().unwrap_or(path.as_path())
                 };
                 if let Err(e) = crate::safety::open_detached_clean(folder) {
-                    ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                    ui.toast(error_text("打开失败：{0}", &e)).danger();
                 }
             }
         }
@@ -2299,7 +2291,7 @@ fn show_row(
         .enumerate()
         {
             if r.sides[side].is_some() && ui.menu_item(*label).icon(I::Copy).clicked() {
-                ui.copy_text(Path::new(root).join(r.path(side)).display())
+                ui.copy_text(path_text(&root.join(r.path(side))))
             }
         }
         if ui
@@ -2371,17 +2363,20 @@ fn show_file_tooltip(
     if let Some(target) = row.followed_path(side) {
         ui.tooltip(
             resp,
-            format_args!("{} → {}", full.display(), target.display()),
+            format_args!("{} → {}", path_text(full), path_text(&target)),
         );
     } else if let Some(label) = m.document_label() {
         ui.tooltip(
             resp,
-            format_args!("Google {} · {}", tr(label), full.display()),
+            format_args!("Google {} · {}", tr(label), path_text(full)),
         );
     } else if let Some(target) = m.link_target() {
-        ui.tooltip(resp, format_args!("{} → {target}", full.display()));
+        ui.tooltip(
+            resp,
+            format_args!("{} → {}", path_text(full), path_label(target)),
+        );
     } else {
-        ui.tooltip(resp, full.display());
+        ui.tooltip(resp, path_text(full));
     }
 }
 
@@ -2452,7 +2447,7 @@ fn file_cell(
                         if col.path == PathFormat::Full {
                             let full = root.join(relative);
                             let resp = ui
-                                .text(full.display())
+                                .text(path_text(&full))
                                 .text_color(color)
                                 .text_size(13)
                                 .w_fill()

@@ -71,7 +71,7 @@ impl Desktop {
                             format!("{} {} --apply", shell_quote(&exe), shell_quote(&path_str));
                     }
                     Err(e) => {
-                        ui.toast(format!("{e:#}")).danger();
+                        ui.toast(message_text(&format!("{e:#}"))).danger();
                     }
                 }
             }
@@ -84,7 +84,7 @@ impl Desktop {
                         editor.dir_pick = None;
                     }
                     Err(e) => {
-                        ui.toast(format!("{e:#}")).danger();
+                        ui.toast(message_text(&format!("{e:#}"))).danger();
                     }
                 }
             }
@@ -109,13 +109,7 @@ impl Desktop {
                 let single = editor.options.directories.len() == 1;
                 for (i, path) in editor.options.directories.iter_mut().enumerate() {
                     ui.row().w_fill().gap(5).children(|ui| {
-                        if ui
-                            .text_input(path)
-                            .w_fill()
-                            .clearable()
-                            .placeholder(tr("输入或选择本地目录"))
-                            .changed()
-                        {
+                        if path_input(ui, path, tr("输入或选择本地目录")).changed() {
                             editor.reviewed = false;
                         }
                         if icon_btn(ui, I::FolderOpen, "选择目录").clicked() {
@@ -195,7 +189,7 @@ impl Desktop {
                         ui.toast(tr("已保存 RealTimeSync 配置")).success();
                     }
                     Err(e) => {
-                        ui.toast(format!("{e:#}")).danger();
+                        ui.toast(message_text(&format!("{e:#}"))).danger();
                     }
                 }
             }

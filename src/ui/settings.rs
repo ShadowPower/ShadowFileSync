@@ -351,7 +351,7 @@ impl Desktop {
 
                 caption(ui, tr("任务数据"));
                 help(ui, tr("任务配置、同步记录与日志的本地存储目录"));
-                ui.text(self.data.display()).muted().w_fill().selectable();
+                ui.text(path_text(&self.data)).muted().w_fill().selectable();
                 if ui
                     .button(tr("打开数据目录"))
                     .ghost()
@@ -360,8 +360,7 @@ impl Desktop {
                 {
                     let _ = fs::create_dir_all(&self.data);
                     if let Err(e) = crate::safety::open_detached_clean(&self.data) {
-                        ui.toast(tf("无法打开数据目录：{0}", &[&format_args!("{:#}", e)]))
-                            .danger();
+                        ui.toast(error_text("无法打开数据目录：{0}", &e)).danger();
                     }
                 }
             }
@@ -492,7 +491,7 @@ impl Desktop {
                         .try_for_each(|i| self.draft.protection_for(i).validate())
                 })
             {
-                ui.toast(format!("{e:#}")).danger();
+                ui.toast(message_text(&format!("{e:#}"))).danger();
             } else {
                 if self.task_draft.post != self.post() {
                     self.settings.jobs[self.settings.selected].info.post =
@@ -1014,7 +1013,7 @@ fn post_options(ui: &mut Ui<'_>, post: &mut PostSync) {
         match crate::migration::post_sync(path) {
             Ok(value) => *post = value,
             Err(e) => {
-                ui.toast(format!("{e:#}")).danger();
+                ui.toast(message_text(&format!("{e:#}"))).danger();
             }
         }
     }
@@ -1082,10 +1081,7 @@ fn log_options(ui: &mut Ui<'_>, log: &mut LogOptions) {
         log.folder = path.display().to_string();
     }
     ui.row().w_fill().gap(7).children(|ui| {
-        ui.text_input(&mut log.folder)
-            .clearable()
-            .w_fill()
-            .placeholder(tr("留空保存到默认 Logs 目录"));
+        path_input(ui, &mut log.folder, tr("留空保存到默认 Logs 目录"));
         if icon_btn(ui, I::FolderOpen, "选择日志目录").clicked() {
             ui.show_file_dialog(
                 "log-folder",
@@ -1197,10 +1193,11 @@ fn protection(
         ),
         Deletion::Versions => {
             ui.row().w_fill().gap(6).children(|ui| {
-                ui.text_input(&mut rule.folder)
-                    .placeholder(tr("存档目录或远程地址，留空使用内置目录"))
-                    .clearable()
-                    .w_fill();
+                path_input(
+                    ui,
+                    &mut rule.folder,
+                    tr("存档目录或远程地址，留空使用内置目录"),
+                );
                 if let std::borrow::Cow::Owned(clean) = engine::remote::redact(&rule.folder) {
                     rule.folder = clean;
                     ui.toast(tr("出于安全考虑已移除路径中的密码，请在「远程」面板中输入"));

@@ -156,7 +156,9 @@ impl Meter {
                     } else {
                         ui.spinner();
                     }
-                    ui.text(tr_str(headline)).font_semibold().text_size(17);
+                    ui.text(message_text(&tr_str(headline)))
+                        .font_semibold()
+                        .text_size(17);
                     ui.spacer();
                     ui.text(duration(elapsed)).text_size(13).muted();
                 });
@@ -165,12 +167,13 @@ impl Meter {
                     .or(checking_root.as_ref())
                     .or(current_path.as_ref())
                 {
-                    ui.text(path)
+                    let shown = message_text(path);
+                    ui.text(&shown)
                         .w_fill()
                         .truncate()
                         .muted()
                         .text_size(12)
-                        .tooltip(path);
+                        .tooltip(shown);
                 }
                 if transfer {
                     ui.progress(pct).w_fill();
@@ -289,11 +292,12 @@ impl Meter {
                             .gap(4)
                             .children(|ui| {
                                 for line in &issue_lines(p) {
-                                    ui.text(line)
+                                    let shown = message_text(line);
+                                    ui.text(&shown)
                                         .text_size(12)
                                         .w_fill()
                                         .truncate()
-                                        .tooltip(line);
+                                        .tooltip(shown);
                                 }
                             });
                     }
@@ -379,7 +383,7 @@ impl Meter {
 fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64) {
     use engine::Decision;
     let t = ui.theme();
-    let path = issue.path.display().to_string();
+    let path = path_text(&issue.path);
     ui.column().fill().center().children(|ui| {
         ui.column().w(552).gap(9).children(|ui| {
             ui.row().w_fill().gap(9).children(|ui| {
@@ -423,12 +427,15 @@ fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64) {
                             .font_medium()
                             .tooltip(&path);
                         if icon_btn(ui, I::Copy, "复制错误详情").clicked() {
-                            ui.copy_text(format!("{path}\n{}", issue.reason));
+                            ui.copy_text(format!("{path}\n{}", message_text(&issue.reason)));
                             ui.toast(tr("已复制错误详情"));
                         }
                     });
                     ui.scroll().w_fill().h(52).pr(5).children(|ui| {
-                        ui.text(&issue.reason).text_size(13).w_fill().muted();
+                        ui.text(message_text(&issue.reason))
+                            .text_size(13)
+                            .w_fill()
+                            .muted();
                     });
                 });
             ui.text(if issue.scanning {

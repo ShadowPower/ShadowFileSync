@@ -166,10 +166,10 @@ impl Node {
             return name.to_string_lossy();
         }
         let pair = self.location.pair;
-        let [left, right] = plan.pairs[pair]
-            .roots
-            .each_ref()
-            .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy());
+        let [left, right] = plan.pairs[pair].roots.each_ref().map(|p| {
+            p.file_name()
+                .map_or_else(|| path_text(p), |name| name.to_string_lossy())
+        });
         std::borrow::Cow::Owned(match plan.pairs[pair].empty_side {
             Some(0) => tf("第 {0} 组   右侧   {1}", &[&(pair + 1), &right]),
             Some(_) => tf("第 {0} 组   左侧   {1}", &[&(pair + 1), &left]),

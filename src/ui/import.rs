@@ -180,7 +180,8 @@ impl Desktop {
                         self.incoming.merge = None;
                     }
                     if let Some(p) = task.pairs.first() {
-                        let paths = format!("{}   ↔   {}", p.left, p.right);
+                        let paths =
+                            format!("{}   ↔   {}", path_label(&p.left), path_label(&p.right));
                         ui.text(&paths)
                             .text_size(12)
                             .muted()
@@ -193,7 +194,10 @@ impl Desktop {
         });
         if let Some(Err(error)) = &self.incoming.merge {
             let danger = ui.theme().danger;
-            ui.text(error).text_color(danger).w_fill().text_size(13);
+            ui.text(message_text(error))
+                .text_color(danger)
+                .w_fill()
+                .text_size(13);
         }
         line(ui);
         ui.row().w_fill().gap(8).children(|ui| {
@@ -390,12 +394,12 @@ impl Desktop {
                                     on,
                                     path.file_name().unwrap_or_default().to_string_lossy(),
                                 );
-                                ui.text(path.display())
+                                ui.text(path_text(path))
                                     .text_size(12)
                                     .muted()
                                     .truncate()
                                     .w_fill()
-                                    .tooltip(path.display());
+                                    .tooltip(path_text(path));
                             });
                         });
                     let settings_only = selected == 0 && n == 0;
@@ -450,7 +454,10 @@ impl Desktop {
                 let merged = matches!(self.incoming.merge, Some(Ok(_)));
                 let failed = matches!(self.incoming.merge, Some(Err(_)));
                 if let Some(Err(error)) = &self.incoming.merge {
-                    ui.text(error).text_color(t.danger).w_fill().text_size(13);
+                    ui.text(message_text(error))
+                        .text_color(t.danger)
+                        .w_fill()
+                        .text_size(13);
                 } else {
                     ui.text(if merged {
                         tr("将创建一个合并后的新任务，原有任务不受影响。")
@@ -470,7 +477,10 @@ impl Desktop {
                         }
                     }
                     for error in &self.incoming.errors {
-                        ui.text(error).text_color(t.danger).w_fill().selectable();
+                        ui.text(message_text(error))
+                            .text_color(t.danger)
+                            .w_fill()
+                            .selectable();
                     }
                 });
                 line(ui);
@@ -594,7 +604,7 @@ fn details(ui: &mut Ui<'_>, job: &Job) {
                         green(t)
                     });
                 for (side, root) in [(tr("左"), &pair.left), (tr("右"), &pair.right)] {
-                    ui.text(format!("{side}    {root}"))
+                    ui.text(format!("{side}    {}", path_label(root)))
                         .w_fill()
                         .text_size(13)
                         .selectable();
@@ -612,7 +622,7 @@ fn details(ui: &mut Ui<'_>, job: &Job) {
                 } else {
                     &job.log.folder
                 };
-                ui.text(tf("保存日志{0}   {1}", &[&status, &folder]))
+                ui.text(tf("保存日志{0}   {1}", &[&status, &path_label(folder)]))
                     .muted()
                     .w_fill()
                     .text_size(13);

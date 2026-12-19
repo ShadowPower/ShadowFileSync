@@ -14,12 +14,14 @@ mod meter;
 mod monitor;
 mod notifications;
 mod overview;
+mod path_display;
 mod remote;
 mod results;
 mod rules;
 mod screens;
 mod settings;
 mod shortcuts;
+use path_display::{error_text, message_text, path_input, path_label, path_text};
 use settings::Page;
 use shortcuts::Cmd;
 #[cfg(any(windows, target_os = "macos"))]
@@ -375,7 +377,7 @@ impl Desktop {
                 .get_or_init(|| {
                     plan.external_writes()
                         .into_iter()
-                        .map(|p| p.display().to_string())
+                        .map(|p| path_text(p).into_owned())
                         .collect()
                 })
                 .is_empty();
@@ -728,7 +730,7 @@ impl Desktop {
                 ],
             )
         } else if let Some(path) = restored {
-            tf("已恢复至 {0}", &[&path.display()])
+            tf("已恢复至 {0}", &[&path_text(&path)])
         } else if w.syncing {
             tf(
                 "同步完成   {0} 项   {1} 秒",
@@ -795,7 +797,7 @@ impl Desktop {
                 Ok(Outcome::CommandNotice(error)) => {
                     if let Some(message) = error {
                         notifications::play(&self.settings.sounds[2]);
-                        ui.toast(&message).danger();
+                        ui.toast(message_text(&message)).danger();
                         self.log(message, RunResult::Error);
                     } else {
                         self.status = tr("命令监视已恢复，等待目录变动").into();
@@ -869,7 +871,7 @@ impl Desktop {
                                     "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
                                     &[&message, &streams.len(), &streams[0]],
                                 );
-                                ui.toast(&warning);
+                                ui.toast(message_text(&warning));
                                 self.log(warning, RunResult::Error);
                             }
                         }
@@ -922,7 +924,7 @@ impl Desktop {
                                     "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
                                     &[&message, &streams.len(), &streams[0]],
                                 );
-                                ui.toast(&warning);
+                                ui.toast(message_text(&warning));
                                 self.log(warning, RunResult::Error);
                             }
                         }
@@ -948,7 +950,7 @@ impl Desktop {
                     self.reset();
                     ui.toast(tr("已恢复历史版本")).success();
                     let status = match path {
-                        Some(path) => tf("已恢复至 {0}", &[&path.display()]),
+                        Some(path) => tf("已恢复至 {0}", &[&path_text(&path)]),
                         None => tr("已恢复历史版本").into(),
                     };
                     self.log(status, RunResult::Success);
@@ -1184,7 +1186,7 @@ impl Desktop {
                     self.pending_toasts
                         .push((tr("已恢复历史版本").into(), false));
                     let status = match path {
-                        Some(path) => tf("已恢复至 {0}", &[&path.display()]),
+                        Some(path) => tf("已恢复至 {0}", &[&path_text(&path)]),
                         None => tr("已恢复历史版本").into(),
                     };
                     self.log(status, RunResult::Success);
@@ -1294,7 +1296,7 @@ impl Desktop {
         for res in bg_done {
             match res {
                 Ok(msg) if !msg.is_empty() => {
-                    ui.toast(&msg).success();
+                    ui.toast(message_text(&msg)).success();
                     self.log(msg, RunResult::Success);
                 }
                 Ok(_) => (),
@@ -1303,7 +1305,7 @@ impl Desktop {
                         self.fail(ui, format!("{e:#}"));
                     } else {
                         let msg = format!("{e:#}");
-                        ui.toast(&msg).danger();
+                        ui.toast(message_text(&msg)).danger();
                         self.log(msg, RunResult::Error);
                     }
                 }
@@ -1376,9 +1378,9 @@ impl App for Desktop {
         self.csv_event(ui);
         for (msg, danger) in self.pending_toasts.drain(..) {
             if danger {
-                ui.toast(&msg).danger();
+                ui.toast(message_text(&msg)).danger();
             } else {
-                ui.toast(&msg).success();
+                ui.toast(message_text(&msg)).success();
             }
         }
         if !ui.is_dialog_open("error")
@@ -1428,7 +1430,7 @@ impl App for Desktop {
             self.sidebar = false;
         }
         if let Some(message) = self.tray.error.take() {
-            ui.toast(&message);
+            ui.toast(message_text(&message));
         }
         if !ui.is_dialog_open("confirm") {
             if let Some(plan) = &mut self.plan {

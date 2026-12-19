@@ -150,7 +150,7 @@ impl Desktop {
                     }) {
                         Ok(()) => ui.close_dialog("external"),
                         Err(e) => {
-                            ui.toast(format!("{e:#}")).danger();
+                            ui.toast(message_text(&format!("{e:#}"))).danger();
                         }
                     }
                 }
@@ -177,7 +177,7 @@ impl Desktop {
             return false;
         };
         let count = dialog.items.len();
-        let path = first[0].display().to_string();
+        let path = path_text(&first[0]);
         ui.row().w_fill().gap(8).children(|ui| {
             let accent = ui.theme().accent;
             ui.icon(I::Layers).text_color(accent).size(16);
@@ -200,7 +200,7 @@ impl Desktop {
                     }
                 }
                 Err(e) => {
-                    ui.toast(format!("{e:#}")).danger();
+                    ui.toast(message_text(&format!("{e:#}"))).danger();
                 }
             }
         }

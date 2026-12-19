@@ -255,15 +255,16 @@ impl Desktop {
                         ] {
                             ui.row().w_fill().gap(9).children(|ui| {
                                 ui.text(side).text_size(12).text_color(color);
-                                ui.text(if path.is_empty() {
+                                let shown = path_label(path);
+                                ui.text(if shown.is_empty() {
                                     tr("未选择文件夹")
                                 } else {
-                                    path
+                                    &shown
                                 })
                                 .text_size(13)
                                 .w_fill()
                                 .truncate()
-                                .tooltip(path);
+                                .tooltip(shown);
                             });
                         }
                     }

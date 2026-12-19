@@ -118,10 +118,7 @@ impl Desktop {
                 if custom {
                     for (i, path) in opts.directories.iter_mut().enumerate() {
                         ui.row().w_fill().gap(5).children(|ui| {
-                            ui.text_input(path)
-                                .w_fill()
-                                .clearable()
-                                .placeholder(tr("输入或选择目录"));
+                            path_input(ui, path, tr("输入或选择目录"));
                             if icon_btn(ui, I::FolderOpen, "选择监视目录").clicked() {
                                 pick = Some(i);
                             }
@@ -150,15 +147,16 @@ impl Desktop {
                                 ))
                                 .muted()
                                 .text_size(12);
-                                ui.text(if path.is_empty() {
+                                let shown = path_label(path);
+                                ui.text(if shown.is_empty() {
                                     tr("尚未选择目录")
                                 } else {
-                                    path
+                                    &shown
                                 })
                                 .text_size(13)
                                 .truncate()
                                 .w_fill()
-                                .tooltip(*path);
+                                .tooltip(shown);
                             });
                     }
                 }

@@ -241,18 +241,15 @@ impl Desktop {
                                     .text_size(12);
                                 ui.column().w_fill().gap(2).children(|ui| {
                                     let actual = row.link_ancestor(item.side).is_some();
-                                    ui.text(
-                                        if actual {
-                                            path.as_path()
-                                        } else {
-                                            row.path(item.side)
-                                        }
-                                        .display(),
-                                    )
+                                    ui.text(path_text(if actual {
+                                        path.as_path()
+                                    } else {
+                                        row.path(item.side)
+                                    }))
                                     .text_size(13)
                                     .truncate()
                                     .w_fill()
-                                    .tooltip(path.display());
+                                    .tooltip(path_text(&path));
                                     if let Some(name) = &item.name {
                                         ui.text(format!("→  {name}"))
                                             .font_medium()
@@ -267,7 +264,7 @@ impl Desktop {
                         });
                 } else {
                     ui.scroll().fill().pr(8).children(|ui| {
-                        ui.text(&editor.error)
+                        ui.text(message_text(&editor.error))
                             .text_color(t.danger)
                             .w_fill()
                             .selectable();

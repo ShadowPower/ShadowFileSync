@@ -86,8 +86,7 @@ impl Desktop {
                 // Don't append save failures to the settings being retried.
                 self.autosave.due = Some(Instant::now() + Duration::from_secs(5));
                 ui.request_repaint_after(Duration::from_secs(5));
-                ui.toast(tf("保存失败：{0}", &[&format_args!("{:#}", e)]))
-                    .danger();
+                ui.toast(error_text("保存失败：{0}", &e)).danger();
             }
         }
     }

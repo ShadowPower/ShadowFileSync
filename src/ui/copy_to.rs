@@ -142,10 +142,11 @@ impl Desktop {
                     dialog.last_selected.clone_from(&dialog.request.destination);
                 }
                 ui.row().gap(6).w_fill().children(|ui| {
-                    ui.text_input(&mut dialog.request.destination)
-                        .w_fill()
-                        .clearable()
-                        .placeholder(tr("输入或选择目标文件夹路径"));
+                    path_input(
+                        ui,
+                        &mut dialog.request.destination,
+                        tr("输入或选择目标文件夹路径"),
+                    );
                     if let std::borrow::Cow::Owned(clean) =
                         engine::remote::redact(&dialog.request.destination)
                     {

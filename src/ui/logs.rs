@@ -86,7 +86,7 @@ impl LogFilter {
                     && (!self.errors || r.error)
                     && self.outcome.is_none_or(|o| r.outcome() == o)
                     && (key.is_empty()
-                        || [&r.job, &r.message, &r.time]
+                        || [r.job.as_str(), &message_text(&r.message), &r.time]
                             .iter()
                             .any(|v| v.to_lowercase().contains(&key)))
             })
@@ -173,7 +173,7 @@ impl Desktop {
                     match folder {
                         Ok(path) if path.is_dir() => {
                             if let Err(e) = crate::safety::open_detached_clean(path) {
-                                ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                                ui.toast(error_text("打开失败：{0}", &e)).danger();
                             }
                         }
                         _ => {
@@ -253,8 +253,7 @@ impl Desktop {
                                         && let Err(e) = check_report(path)
                                             .and_then(|_| crate::safety::open_detached_clean(path))
                                     {
-                                        ui.toast(tf("打开失败：{0}", &[&format_args!("{:#}", e)]))
-                                            .danger();
+                                        ui.toast(error_text("打开失败：{0}", &e)).danger();
                                     }
                                 });
                         }
@@ -345,13 +344,15 @@ impl Desktop {
                                     if icon_btn(ui, I::Copy, "复制记录").clicked() {
                                         ui.copy_text(format!(
                                             "{}   {}\n{}",
-                                            rec.time, rec.job, rec.message
+                                            rec.time,
+                                            rec.job,
+                                            message_text(&rec.message)
                                         ));
                                         ui.toast(tr("已复制记录"));
                                     }
                                 });
                                 // Older builds used a spaced separator in status messages.
-                                ui.text(rec.message.replace(" \u{b7} ", "   "))
+                                ui.text(message_text(&rec.message).replace(" \u{b7} ", "   "))
                                     .w_fill()
                                     .selectable()
                                     .muted()
@@ -403,8 +404,7 @@ impl Desktop {
                         ui.toast(tr("已导出筛选结果")).success();
                     }
                     Err(e) => {
-                        ui.toast(tf("保存失败：{0}", &[&format_args!("{:#}", e)]))
-                            .danger();
+                        ui.toast(error_text("保存失败：{0}", &e)).danger();
                     }
                 }
             }
@@ -476,9 +476,9 @@ impl Desktop {
                     .bg(t.muted)
                     .children(|ui| {
                         ui.icon(I::FileText).size(20).text_color(t.accent);
-                        ui.text(path.display()).w_fill().text_size(13).selectable();
+                        ui.text(path_text(path)).w_fill().text_size(13).selectable();
                         if icon_btn(ui, I::Copy, "复制报告路径").clicked() {
-                            ui.copy_text(path.display());
+                            ui.copy_text(path_text(path));
                             ui.toast(tr("已复制报告路径")).success();
                         }
                     });
@@ -501,8 +501,7 @@ impl Desktop {
                         {
                             Ok(()) => ui.close_dialog("task-report"),
                             Err(e) => {
-                                ui.toast(tf("打开失败，{0}", &[&format_args!("{:#}", e)]))
-                                    .danger();
+                                ui.toast(error_text("打开失败，{0}", &e)).danger();
                             }
                         }
                     }

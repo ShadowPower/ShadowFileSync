@@ -115,7 +115,9 @@ impl Desktop {
         ui.dialog("exit-unsaved")
             .title(tr("任务配置尚未保存"))
             .children(|ui| {
-                ui.text(&self.exit_message).selectable().w_fill();
+                ui.text(message_text(&self.exit_message))
+                    .selectable()
+                    .w_fill();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
                     if ui.button(tr("返回")).outline().clicked() {
                         ui.close_dialog("exit-unsaved");
@@ -131,7 +133,7 @@ impl Desktop {
                 });
             });
         ui.dialog("error").title(tr("操作未能完成")).children(|ui| {
-            ui.text(&self.error).selectable().w_fill();
+            ui.text(message_text(&self.error)).selectable().w_fill();
             ui.row().w_fill().justify_end().children(|ui| {
                 if ui.button(tr("知道了")).primary().clicked() {
                     ui.close_dialog("error")
@@ -206,11 +208,11 @@ impl Desktop {
                             .row_height(24)
                             .h((warnings.len().min(3) * 24) as f32)
                             .show(|ui, i| {
-                                ui.text(&warnings[i])
+                                ui.text(message_text(&warnings[i]))
                                     .text_size(13)
                                     .w_fill()
                                     .truncate()
-                                    .tooltip(&warnings[i]);
+                                    .tooltip(message_text(&warnings[i]));
                             });
                     }
                 }
@@ -238,7 +240,7 @@ impl Desktop {
                     let paths = self.results.external_dirs.get_or_init(|| {
                         plan.external_writes()
                             .into_iter()
-                            .map(|path| path.display().to_string())
+                            .map(|path| path_text(path).into_owned())
                             .collect()
                     });
                     if !paths.is_empty() {
@@ -328,10 +330,10 @@ impl Desktop {
                 {
                     let paths = plan
                         .new_targets()
-                        .map(|p| tf("同步目标  {0}", &[&p.display()]))
+                        .map(|p| tf("同步目标  {0}", &[&path_text(p)]))
                         .chain(
                             plan.new_vaults()
-                                .map(|p| tf("版本目录  {0}", &[&p.display()])),
+                                .map(|p| tf("版本目录  {0}", &[&path_text(p)])),
                         )
                         .collect::<Vec<_>>();
                     ui.text(tf("将自动创建 {0} 个尚不存在的目录", &[&paths.len()]))
@@ -382,7 +384,7 @@ impl Desktop {
                             for (i, pair) in pairs.iter().take(4).enumerate() {
                                 let line_text = tf(
                                     "第 {0} 组：{1}  ↔  {2}",
-                                    &[&(i + 1), &pair.left, &pair.right],
+                                    &[&(i + 1), &path_label(&pair.left), &path_label(&pair.right)],
                                 );
                                 ui.text(&line_text)
                                     .text_size(12)

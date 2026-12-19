@@ -375,9 +375,7 @@ impl Desktop {
                             ui.switch(&mut a.compress, tr("压缩"));
                         });
                         if a.auth == Auth::Key {
-                            ui.text_input(&mut a.key_file)
-                                .w_fill()
-                                .placeholder(tr("本机私钥文件绝对路径"));
+                            path_input(ui, &mut a.key_file, tr("本机私钥文件绝对路径"));
                         }
                     }
                     if !drive && !mtp {
@@ -559,7 +557,7 @@ impl Desktop {
                     } else if editor.pending.is_some() {
                         ui.text(tr("正在连接服务器…")).muted();
                     } else if !editor.message.is_empty() {
-                        ui.text(&editor.message)
+                        ui.text(message_text(&editor.message))
                             .w_fill()
                             .text_size(13)
                             .text_color(if editor.failed { t.danger } else { green(t) });
@@ -702,7 +700,7 @@ impl Desktop {
                                 ui.close_dialog("remote");
                             }
                             Err(err) => {
-                                ui.toast(format!("{err:#}")).danger();
+                                ui.toast(message_text(&format!("{err:#}"))).danger();
                             }
                         }
                     }

@@ -672,7 +672,7 @@ fn tree_row(
                         && ui.menu_item(tr(label)).icon(I::FolderOpen).clicked()
                         && let Err(e) = crate::safety::open_detached_clean(&target)
                     {
-                        ui.toast(tf("打开失败：{0}", &[&e])).danger();
+                        ui.toast(error_text("打开失败：{0}", &e)).danger();
                     }
                 }
             }
