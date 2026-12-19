@@ -3,12 +3,22 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Autosave {
     due: Option<Instant>,
+    manual: bool,
     pending: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
 impl Autosave {
     pub fn changed(&mut self) {
-        self.due = Some(Instant::now() + Duration::from_millis(500));
+        if !self.manual || self.due.is_none() {
+            self.due = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
+    // Use the single writer for explicit saves too. An outstanding snapshot
+    // may predate the shortcut, so queue the current state behind it.
+    pub fn save_now(&mut self) {
+        self.manual = true;
+        self.due = Some(Instant::now());
     }
 
     fn start(&mut self, settings: &Settings, path: PathBuf) -> Result<()> {
@@ -66,8 +76,13 @@ impl Desktop {
     pub(super) fn poll_save(&mut self, ui: &mut Ui<'_>) {
         match self.autosave.poll(&self.settings, &self.data) {
             Ok(Some(delay)) => ui.request_repaint_after(delay),
-            Ok(None) => (),
+            Ok(None) => {
+                if std::mem::take(&mut self.autosave.manual) {
+                    ui.toast(tr("任务已保存")).success();
+                }
+            }
             Err(e) => {
+                self.autosave.manual = false;
                 // Don't append save failures to the settings being retried.
                 self.autosave.due = Some(Instant::now() + Duration::from_secs(5));
                 ui.request_repaint_after(Duration::from_secs(5));
@@ -94,6 +109,23 @@ mod tests {
         saves.flush(&settings, &path, false).unwrap();
         assert!(saves.pending.is_none());
         assert_eq!(Settings::load(&path).unwrap().jobs[0].job.name, "latest");
+    }
+
+    #[test]
+    fn explicit_save_waits_for_the_newest_snapshot_without_joining_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut settings = Settings::default();
+        let mut saves = Autosave::default();
+        saves.start(&settings, path.clone()).unwrap();
+        settings.jobs[0].job.name = "manual".into();
+        saves.save_now();
+        saves.changed();
+        saves.finish().unwrap();
+        assert!(saves.poll(&settings, dir.path()).unwrap().is_some());
+        assert!(saves.pending.is_some());
+        saves.finish().unwrap();
+        assert_eq!(Settings::load(&path).unwrap().jobs[0].job.name, "manual");
     }
 
     #[test]

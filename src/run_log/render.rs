@@ -64,8 +64,8 @@ fn num(value: &Value) -> u64 {
 fn label(value: &Value) -> &str {
     value.as_str().unwrap_or("—")
 }
-fn status(value: &Value) -> &str {
-    match value.as_str().unwrap_or("—") {
+fn status(value: &str) -> &str {
+    match value {
         "success" => "成功",
         "warning" => "有警告",
         "error" => "出错",
@@ -82,12 +82,17 @@ fn list(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-pub(super) fn write(out: &mut dyn Write, r: &Value, format: LogFormat) -> Result<()> {
+pub(super) fn write(
+    out: &mut dyn Write,
+    doc: report::Document<'_>,
+    format: LogFormat,
+) -> Result<()> {
     if format == LogFormat::Json {
-        serde_json::to_writer_pretty(out, r)?;
+        serde_json::to_writer_pretty(out, &doc)?;
         return Ok(());
     }
     let mut page = Page::start(out, format)?;
+    let r = doc.values;
     page.line("h1", label(&r["job"]))?;
     let mode = if r["preview"] == true {
         "比较预览"
@@ -98,7 +103,7 @@ pub(super) fn write(out: &mut dyn Write, r: &Value, format: LogFormat) -> Result
         "p",
         &format!(
             "{mode}　{}　{}　{:.3} 秒",
-            status(&r["syncResult"]),
+            status(label(&r["syncResult"])),
             label(&r["startTime"]),
             r["totalTimeSec"].as_f64().unwrap_or_default()
         ),
@@ -148,36 +153,48 @@ pub(super) fn write(out: &mut dyn Write, r: &Value, format: LogFormat) -> Result
         }
         page.line("p", label(&pair["io"]))?;
     }
-    for (key, name) in [
-        ("fileErrors", "文件错误"),
-        ("items", "逐项结果"),
-        ("excluded", "已排除"),
-    ] {
-        if !list(&r[key]).is_empty() {
-            page.line("h2", name)?;
-        }
-        for entry in list(&r[key]) {
-            let pair = num(&entry["pair"]);
-            let text = match key {
-                "items" => format!(
-                    "[{pair}]  {}　{}　{}　│　{}",
-                    status(&entry["status"]),
-                    label(&entry["operation"]),
-                    label(&entry["left"]["path"]),
-                    label(&entry["right"]["path"])
-                ),
-                "excluded" => format!(
-                    "[{pair}]  {}　{}",
-                    label(&entry["path"]),
-                    label(&entry["reason"])
-                ),
-                _ => format!(
-                    "[{pair}]  {}　{}",
+    if !list(&r["fileErrors"]).is_empty() {
+        page.line("h2", "文件错误")?;
+        for entry in list(&r["fileErrors"]) {
+            page.line(
+                "strong",
+                &format!(
+                    "[{}]  {}　{}",
+                    num(&entry["pair"]),
                     label(&entry["path"]),
                     label(&entry["error"])
                 ),
-            };
-            page.line(if key == "fileErrors" { "strong" } else { "p" }, &text)?;
+            )?;
+        }
+    }
+    if let Some(items) = doc.items.filter(|items| !items.is_empty()) {
+        page.line("h2", "逐项结果")?;
+        for entry in items {
+            page.line(
+                "p",
+                &format!(
+                    "[{}]  {}　{}　{}　│　{}",
+                    entry.pair,
+                    status(entry.status),
+                    entry.operation,
+                    entry.left.as_ref().map_or("—", |s| s.path.as_str()),
+                    entry.right.as_ref().map_or("—", |s| s.path.as_str())
+                ),
+            )?;
+        }
+    }
+    if !list(&r["excluded"]).is_empty() {
+        page.line("h2", "已排除")?;
+        for entry in list(&r["excluded"]) {
+            page.line(
+                "p",
+                &format!(
+                    "[{}]  {}　{}",
+                    num(&entry["pair"]),
+                    label(&entry["path"]),
+                    label(&entry["reason"])
+                ),
+            )?;
         }
     }
     page.end()

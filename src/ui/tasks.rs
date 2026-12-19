@@ -351,6 +351,8 @@ pub(super) struct TaskList {
     pub day: Option<NaiveDate>,
     pub query: String,
     has_stats: bool,
+    applied_query: String,
+    filtered: Vec<usize>,
 }
 impl TaskList {
     pub(super) fn show(&mut self, ui: &mut Ui<'_>, settings: &Settings) -> Option<TaskCommand> {
@@ -361,22 +363,25 @@ impl TaskList {
             self.has_stats = settings.jobs.iter().any(|s| s.info.last.is_some());
             self.day = Some(today);
         }
-        let needle = self.query.trim().to_lowercase();
-        let visible_ids: Vec<usize> = if needle.is_empty() {
-            self.ids.clone()
-        } else {
-            self.ids
-                .iter()
-                .copied()
-                .filter(|&i| {
+        if reveal || self.query != self.applied_query {
+            self.applied_query.clone_from(&self.query);
+            self.filtered.clear();
+            let needle = self.query.trim().to_lowercase();
+            if !needle.is_empty() {
+                self.filtered.extend(self.ids.iter().copied().filter(|&i| {
                     let job = &settings.jobs[i].job;
                     job.name.to_lowercase().contains(&needle)
                         || job.pairs.iter().any(|p| {
                             p.left.to_lowercase().contains(&needle)
                                 || p.right.to_lowercase().contains(&needle)
                         })
-                })
-                .collect()
+                }));
+            }
+        }
+        let visible_ids = if self.query.trim().is_empty() {
+            &self.ids
+        } else {
+            &self.filtered
         };
         let t = ui.theme();
         let mut select = None;

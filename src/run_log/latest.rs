@@ -102,13 +102,47 @@ fn read(path: &Path) -> Option<Latest> {
     serde_json::from_slice(&crate::safety::read_limited(path, 65536).ok()?).ok()
 }
 
+struct Snapshot {
+    jobs: Vec<Job>,
+    updates: Vec<(usize, Latest)>,
+}
+
+impl Snapshot {
+    fn load(dir: &Path, jobs: Vec<Job>) -> Self {
+        let mut ids = std::collections::HashMap::new();
+        for (index, job) in jobs.iter().enumerate() {
+            if let Ok(id) = key(job) {
+                ids.entry(id)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(index));
+            }
+        }
+        let updates = ids
+            .into_iter()
+            .filter_map(|(id, index)| Some((index?, read(&dir.join(id))?)))
+            .collect();
+        Self { jobs, updates }
+    }
+}
+
 #[derive(Default)]
 pub struct Reader {
     checked: Option<Instant>,
     modified: Option<SystemTime>,
+    pending: Option<std::thread::JoinHandle<Snapshot>>,
 }
 impl Reader {
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn refresh(&mut self, data: &Path, settings: &mut Settings) -> bool {
+        if let Some(worker) = &self.pending {
+            if !worker.is_finished() {
+                return false;
+            }
+            return self.finish(settings);
+        }
         if self
             .checked
             .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
@@ -121,22 +155,46 @@ impl Reader {
         if modified == self.modified {
             return false;
         }
-        self.modified = modified;
-        let mut changed = false;
-        let mut ids = std::collections::HashMap::new();
-        for (index, entry) in settings.jobs.iter().enumerate() {
-            if let Ok(id) = key(&entry.job) {
-                ids.entry(id)
-                    .and_modify(|v| *v = None)
-                    .or_insert(Some(index));
-            }
+        if modified.is_none() {
+            self.modified = None;
+            return false;
         }
-        for (id, index) in ids {
-            let Some(index) = index else { continue };
+        let jobs = settings
+            .jobs
+            .iter()
+            .map(|entry| entry.job.clone())
+            .collect();
+        if let Ok(worker) = std::thread::Builder::new()
+            .name("last-runs".into())
+            .spawn(move || Snapshot::load(&dir, jobs))
+        {
+            self.pending = Some(worker);
+            self.modified = modified;
+        }
+        false
+    }
+
+    fn finish(&mut self, settings: &mut Settings) -> bool {
+        let Some(worker) = self.pending.take() else {
+            return false;
+        };
+        let Ok(snapshot) = worker.join() else {
+            self.modified = None;
+            return false;
+        };
+        // A rename, reordering or new duplicate can invalidate even an unchanged
+        // job's index. Retry the entire snapshot instead of applying stale IDs.
+        if !snapshot
+            .jobs
+            .iter()
+            .eq(settings.jobs.iter().map(|entry| &entry.job))
+        {
+            self.modified = None;
+            return false;
+        }
+        let mut changed = false;
+        for (index, latest) in snapshot.updates {
             let info = &mut settings.jobs[index].info;
-            let Some(latest) = read(&dir.join(id)) else {
-                continue;
-            };
             if info.last.is_some_and(|old| {
                 old.finished_ns.max(old.time.saturating_mul(1_000_000_000))
                     >= latest.run.finished_ns
@@ -175,14 +233,26 @@ mod tests {
         save(data, &job, run, Some(data.join("test.html"))).unwrap();
         assert_eq!(fs::read(&path).unwrap(), before);
         settings.jobs.push(crate::model::StoredJob::default());
-        assert!(!Reader::default().refresh(data, &mut settings));
+        let mut reader = Reader::default();
+        assert!(!reader.refresh(data, &mut settings));
+        assert!(!reader.finish(&mut settings));
         settings.jobs.pop();
-        assert!(Reader::default().refresh(data, &mut settings));
+        let mut reader = Reader::default();
+        assert!(!reader.refresh(data, &mut settings));
+        settings.jobs[0].job.name.push('!');
+        assert!(!reader.finish(&mut settings));
+        assert!(settings.jobs[0].info.last.is_none());
+        settings.jobs[0].job.name.pop();
+        let mut reader = Reader::default();
+        assert!(!reader.refresh(data, &mut settings));
+        assert!(reader.finish(&mut settings));
         assert_eq!(
             settings.jobs[0].info.report.as_deref(),
             Some(data.join("test.html").as_path())
         );
-        assert!(!Reader::default().refresh(data, &mut settings));
+        let mut reader = Reader::default();
+        assert!(!reader.refresh(data, &mut settings));
+        assert!(!reader.finish(&mut settings));
     }
 }
 

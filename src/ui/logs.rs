@@ -18,31 +18,62 @@ pub(super) struct LogFilter {
     outcome: Option<crate::model::RunResult>,
     show_files: bool,
     disk_reports_cache: Option<DiskReportsCache>,
+    pending: Option<mpsc::Receiver<DiskReportsCache>>,
+    discard_pending: bool,
 }
 impl LogFilter {
     pub(super) fn invalidate_disk_reports(&mut self) {
         self.disk_reports_cache = None;
+        self.discard_pending = true;
     }
 
-    fn disk_reports(&mut self, dir: &Path) -> &[DiskReportEntry] {
+    fn collect_reports(&mut self, dir: &Path) {
+        let Some(rx) = &self.pending else { return };
+        match rx.try_recv() {
+            Ok(cache) if !self.discard_pending && cache.dir == dir => {
+                self.disk_reports_cache = Some(cache);
+            }
+            Err(mpsc::TryRecvError::Empty) => return,
+            _ => {}
+        }
+        self.pending = None;
+    }
+
+    fn disk_reports(&mut self, dir: &Path, ui: &mut Ui<'_>) -> &[DiskReportEntry] {
+        self.collect_reports(dir);
         let fresh = self
             .disk_reports_cache
             .as_ref()
             .is_some_and(|cache| cache.dir == dir && cache.at.elapsed() < DISK_REPORTS_TTL);
-        if !fresh {
-            let files = if dir.is_dir() {
-                list_disk_reports(dir)
-            } else {
-                Vec::new()
-            };
-            self.disk_reports_cache = Some(DiskReportsCache {
-                dir: dir.to_path_buf(),
-                at: Instant::now(),
-                files,
-            });
+        // One outstanding scan, even across repeated close/reopen or directory changes.
+        if !fresh && self.pending.is_none() {
+            let dir = dir.to_owned();
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("list-reports".into())
+                .spawn(move || {
+                    let files = list_disk_reports(&dir);
+                    let _ = tx.send(DiskReportsCache {
+                        dir,
+                        files,
+                        at: Instant::now(),
+                    });
+                }) {
+                Ok(_) => {
+                    self.pending = Some(rx);
+                    self.discard_pending = false;
+                }
+                Err(e) => {
+                    ui.toast(e.to_string()).danger();
+                }
+            }
+        }
+        if self.pending.is_some() {
+            ui.request_repaint_after(Duration::from_millis(80));
         }
         self.disk_reports_cache
             .as_ref()
+            .filter(|cache| cache.dir == dir)
             .map_or(&[], |cache| cache.files.as_slice())
     }
 
@@ -67,26 +98,35 @@ fn list_disk_reports(dir: &Path) -> Vec<(PathBuf, String, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
+    use chrono::Timelike;
+    use std::{cmp::Reverse, collections::BinaryHeap};
+    // Equal timestamps retain read_dir order, as with a stable descending sort.
+    let mut files = BinaryHeap::with_capacity(101);
+    for (i, entry) in entries.flatten().enumerate() {
         let path = entry.path();
         let Ok(meta) = check_report_meta(&path) else {
             continue;
         };
-        let modified = meta
-            .modified()
-            .ok()
-            .map(|t| {
-                chrono::DateTime::<chrono::Local>::from(t)
-                    .format("%Y-%m-%d %H:%M:%S")
-                    .to_string()
-            })
-            .unwrap_or_default();
-        files.push((path, modified, meta.len()));
+        let modified = meta.modified().ok().and_then(|t| {
+            chrono::DateTime::<chrono::Local>::from(t)
+                .naive_local()
+                .with_nanosecond(0)
+        });
+        files.push(Reverse((modified, Reverse(i), path, meta.len())));
+        if files.len() > 100 {
+            files.pop();
+        }
     }
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-    files.truncate(100);
     files
+        .into_sorted_vec()
+        .into_iter()
+        .map(|Reverse((modified, _, path, len))| {
+            let time = modified
+                .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default();
+            (path, time, len)
+        })
+        .collect()
 }
 impl Desktop {
     pub(super) fn logs(&mut self, ui: &mut Ui<'_>) {
@@ -162,7 +202,7 @@ impl Desktop {
                 let filtered_files: Vec<_> = match folder {
                     Ok(path) => self
                         .log_filter
-                        .disk_reports(&path)
+                        .disk_reports(&path, ui)
                         .iter()
                         .filter(|(p, time, _)| {
                             key.is_empty()
@@ -181,7 +221,11 @@ impl Desktop {
                 if filtered_files.is_empty() {
                     ui.column().fill().center().gap(10).children(|ui| {
                         ui.icon(I::FileText).size(32).text_color(t.muted_foreground);
-                        ui.text(tr("暂无磁盘报告文件")).muted();
+                        if self.log_filter.pending.is_some() {
+                            ui.text("…").muted();
+                        } else {
+                            ui.text(tr("暂无磁盘报告文件")).muted();
+                        }
                     });
                 } else {
                     ui.scroll().fill().gap(2).pr(4).children(|ui| {
@@ -518,6 +562,34 @@ mod tests {
         let listed = list_disk_reports(temp.path());
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0, valid);
+    }
+
+    #[test]
+    fn report_scan_is_bounded_sorted_and_rejects_stale_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..105 {
+            let file = fs::File::create(tmp.path().join(format!("{i}.txt"))).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + 10 * i))
+                .unwrap();
+        }
+        let files = list_disk_reports(tmp.path());
+        assert_eq!(files.len(), 100);
+        assert!(files[0].0.ends_with("104.txt"));
+        assert!(files[99].0.ends_with("5.txt"));
+
+        let mut filter = LogFilter::default();
+        let (tx, rx) = mpsc::channel();
+        filter.pending = Some(rx);
+        filter.invalidate_disk_reports();
+        tx.send(DiskReportsCache {
+            dir: tmp.path().to_owned(),
+            at: Instant::now(),
+            files,
+        })
+        .unwrap();
+        filter.collect_reports(tmp.path());
+        assert!(filter.pending.is_none());
+        assert!(filter.disk_reports_cache.is_none());
     }
 
     #[test]

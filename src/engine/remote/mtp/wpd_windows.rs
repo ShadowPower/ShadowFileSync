@@ -676,7 +676,12 @@ impl WpdSession {
         Ok(self.find_entry(path, false)?.map(|(_, _, st)| st))
     }
 
-    fn open(&mut self, path: &str, cancel: &AtomicBool) -> Result<File> {
+    fn read_into(
+        &mut self,
+        path: &str,
+        cancel: &AtomicBool,
+        mut write: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 文件不存在：{path}");
         };
@@ -698,7 +703,7 @@ impl WpdSession {
         let stream = stream_opt.context("WPD 未返回可读数据流")?;
         let buf_len = (opt_buf as usize).clamp(16 * 1024, 256 * 1024);
         let mut buf = vec![0u8; buf_len];
-        let mut temp = tempfile::tempfile()?;
+        let mut remaining = st.size;
         loop {
             ensure!(!cancel.load(Ordering::Relaxed), "操作已取消");
             let mut read_bytes = 0u32;
@@ -714,12 +719,18 @@ impl WpdSession {
             if read_bytes == 0 {
                 break;
             }
-            temp.write_all(&buf[..read_bytes as usize])?;
+            remaining = remaining
+                .checked_sub(u64::from(read_bytes))
+                .context("WPD 文件大小已改变")?;
+            write(&buf[..read_bytes as usize])?;
         }
-        ensure!(
-            temp.stream_position()? == st.size,
-            "WPD 文件下载长度与设备报告不一致：{path}"
-        );
+        ensure!(remaining == 0, "WPD 文件下载长度与设备报告不一致：{path}");
+        Ok(())
+    }
+
+    fn open(&mut self, path: &str, cancel: &AtomicBool) -> Result<File> {
+        let mut temp = tempfile::tempfile()?;
+        self.read_into(path, cancel, |chunk| Ok(temp.write_all(chunk)?))?;
         temp.seek(SeekFrom::Start(0))?;
         Ok(temp)
     }
@@ -1017,6 +1028,11 @@ enum Cmd {
         cancel: Arc<AtomicBool>,
         reply: mpsc::Sender<Result<DirectoryEntries>>,
     },
+    Preview {
+        path: String,
+        cancel: Arc<AtomicBool>,
+        reply: mpsc::Sender<Result<super::Entries>>,
+    },
     Stat {
         path: String,
         reply: mpsc::Sender<Result<Option<Stamp>>>,
@@ -1025,6 +1041,12 @@ enum Cmd {
         path: String,
         cancel: Arc<AtomicBool>,
         reply: mpsc::Sender<Result<File>>,
+    },
+    Download {
+        path: String,
+        cancel: Arc<AtomicBool>,
+        chunks: mpsc::SyncSender<Vec<u8>>,
+        reply: mpsc::Sender<Result<()>>,
     },
     Upload {
         path: String,
@@ -1093,6 +1115,23 @@ impl WpdMtp {
                     } => {
                         let _ = reply.send(session.list(&path, &cancel));
                     }
+                    Cmd::Preview {
+                        path,
+                        cancel,
+                        reply,
+                    } => {
+                        let result = session.resolve_dir(&path, false).and_then(|parent| {
+                            let Some(parent) = parent else {
+                                return Ok(HashMap::new());
+                            };
+                            let entries = session.read_children(&parent, Some(&cancel))?;
+                            Ok(entries
+                                .into_iter()
+                                .map(|(_, name, stamp)| (names::canonical(&name), stamp))
+                                .collect())
+                        });
+                        let _ = reply.send(result);
+                    }
                     Cmd::Stat { path, reply } => {
                         let _ = reply.send(session.stat(&path));
                     }
@@ -1102,6 +1141,20 @@ impl WpdMtp {
                         reply,
                     } => {
                         let _ = reply.send(session.open(&path, &cancel));
+                    }
+                    Cmd::Download {
+                        path,
+                        cancel,
+                        chunks,
+                        reply,
+                    } => {
+                        let result = session.read_into(&path, &cancel, |bytes| {
+                            chunks
+                                .send(bytes.to_vec())
+                                .map_err(|_| anyhow!("WPD 下载已中止"))
+                        });
+                        drop(chunks);
+                        let _ = reply.send(result);
                     }
                     Cmd::Upload {
                         path,
@@ -1175,6 +1228,18 @@ impl WpdMtp {
         Self::wait_cancellable(&rx, &cancel, p)
     }
 
+    pub(super) fn preview(&mut self, path: &str, p: &Progress) -> Result<super::Entries> {
+        p.check()?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (reply, rx) = mpsc::channel();
+        self.send(Cmd::Preview {
+            path: path.to_owned(),
+            cancel: Arc::clone(&cancel),
+            reply,
+        })?;
+        Self::wait_cancellable(&rx, &cancel, p)
+    }
+
     pub(super) fn stat(&mut self, path: &str) -> Result<Option<Stamp>> {
         let (reply, rx) = mpsc::channel();
         self.send(Cmd::Stat {
@@ -1182,6 +1247,31 @@ impl WpdMtp {
             reply,
         })?;
         rx.recv().map_err(|_| anyhow!("WPD 会话意外中断"))?
+    }
+
+    pub(super) fn download(&mut self, path: &str, dst: &mut dyn Write, p: &Progress) -> Result<()> {
+        p.check()?;
+        // Keep COM on its owning thread. Bound queued data to two chunks.
+        let (chunks, data) = mpsc::sync_channel(2);
+        let (reply, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.send(Cmd::Download {
+            path: path.to_owned(),
+            cancel: Arc::clone(&cancel),
+            chunks,
+            reply,
+        })?;
+        loop {
+            if p.cancel.load(Ordering::Relaxed) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            match data.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => dst.write_all(&chunk)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Self::wait_cancellable(&rx, &cancel, p)
     }
 
     pub(super) fn open(&mut self, path: &str, p: &Progress) -> Result<File> {

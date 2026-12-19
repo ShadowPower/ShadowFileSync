@@ -581,6 +581,77 @@ impl std::fmt::Display for StageOccupied {
 }
 impl std::error::Error for StageOccupied {}
 
+// One fresh directory listing per preflight group. Never use this snapshot
+// for a retry, a transfer, or a destructive operation. Both USB backends
+// reject ambiguous canonical names before returning the directory.
+type Entries = HashMap<String, Stamp>;
+
+#[derive(Default)]
+pub(in crate::engine) struct Preview {
+    dirs: Mutex<HashMap<(usize, PathBuf), Option<Entries>>>,
+}
+
+impl Preview {
+    pub(in crate::engine) fn validate(
+        &self,
+        server: &Remote,
+        rel: &Path,
+        expected: Option<&Stamp>,
+        p: &Progress,
+    ) -> Result<()> {
+        p.check()?;
+        let parent = rel.parent().context("MTP 路径无效")?;
+        let Some(matches) =
+            self.matches(std::ptr::from_ref(server) as usize, rel, expected, || {
+                let path = server.path(parent)?;
+                server.with(|client| {
+                    let Client::Mtp(device) = client else {
+                        bail!("MTP 协议不一致")
+                    };
+                    device.preview(&path, p)
+                })
+            })?
+        else {
+            // GVFS has a direct stat operation and native filename semantics.
+            return server.validate(rel, expected, false, p);
+        };
+        ensure!(matches, "远程文件已改变，请重新比较：{}", rel.display());
+        Ok(())
+    }
+
+    fn matches(
+        &self,
+        root: usize,
+        rel: &Path,
+        expected: Option<&Stamp>,
+        read: impl FnOnce() -> Result<Option<Entries>>,
+    ) -> Result<Option<bool>> {
+        let parent = rel.parent().context("MTP 路径无效")?;
+        let leaf = rel
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| valid_name(s))
+            .context("MTP 文件名无效")?;
+        // The plan owns all servers for this cache's lifetime. Distinguish
+        // roots even when both endpoints share a device and relative path.
+        let key = (root, parent.to_owned());
+        let mut dirs = self.dirs.lock_ok();
+        let snapshot = match dirs.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(read()?),
+        };
+        let Some(entries) = snapshot else {
+            return Ok(None);
+        };
+        let actual = entries.get(&names::canonical(leaf));
+        Ok(Some(match (actual, expected) {
+            (Some(a), Some(b)) => a.same(b) && a.drive_revision == b.drive_revision,
+            (None, None) => true,
+            _ => false,
+        }))
+    }
+}
+
 pub(super) fn clean_rel(path: &str) -> Vec<&str> {
     path.split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != ".")
@@ -794,20 +865,31 @@ impl PtpMtp {
         Ok(self.find_entry(path, false)?.map(|(_, _, st)| st))
     }
 
-    fn open(&mut self, path: &str, p: &Progress) -> Result<File> {
+    fn read_into(
+        &mut self,
+        path: &str,
+        dst: &mut dyn Write,
+        limit: Option<u64>,
+        p: &Progress,
+    ) -> Result<()> {
         let Some((id, _, st)) = self.find_entry(path, false)? else {
             bail!("MTP 文件不存在：{path}");
         };
         ensure!(!st.dir, "不能按文件读取 MTP 目录：{path}");
-        let mut temp = tempfile::tempfile()?;
-        let received =
-            self.session
-                .get_object_to_writer(id, Some(st.size), &mut temp, &p.cancel)?;
+        ensure!(limit.is_none_or(|n| n == st.size), "MTP 文件大小已改变");
+        let received = self
+            .session
+            .get_object_to_writer(id, Some(st.size), dst, &p.cancel)?;
         ensure!(
             received == st.size,
             "MTP 文件下载长度与设备报告不一致：{path}"
         );
-        p.check()?;
+        p.check()
+    }
+
+    fn open(&mut self, path: &str, p: &Progress) -> Result<File> {
+        let mut temp = tempfile::tempfile()?;
+        self.read_into(path, &mut temp, None, p)?;
         temp.seek(SeekFrom::Start(0))?;
         Ok(temp)
     }
@@ -980,6 +1062,34 @@ enum Backend {
     Wpd(wpd_windows::WpdMtp),
 }
 
+// Only direct downloads to local sinks use this writer. A callback that
+// may re-enter the same device must still run outside the transport lease.
+struct Download<'a> {
+    dst: &'a mut dyn Write,
+    remaining: u64,
+    hash: twox_hash::XxHash3_128,
+    progress: &'a Progress,
+}
+
+impl Write for Download<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "传输中文件长度改变",
+            ));
+        }
+        let n = self.dst.write(bytes)?;
+        self.hash.write(&bytes[..n]);
+        self.remaining -= n as u64;
+        self.progress.read.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.dst.flush()
+    }
+}
+
 pub(super) struct Mtp(Backend);
 
 impl Mtp {
@@ -1115,6 +1225,28 @@ impl Mtp {
         }
     }
 
+    fn preview(&mut self, path: &str, p: &Progress) -> Result<Option<Entries>> {
+        match &mut self.0 {
+            #[cfg(target_os = "linux")]
+            Backend::Gvfs(_) => Ok(None),
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            Backend::Ptp(m) => {
+                let Some(parent) = m.resolve_dir(path, false)? else {
+                    return Ok(Some(Entries::new()));
+                };
+                let entries = m.read_children(parent, Some(&p.cancel))?;
+                Ok(Some(
+                    entries
+                        .into_iter()
+                        .map(|(_, name, stamp)| (names::canonical(&name), stamp))
+                        .collect(),
+                ))
+            }
+            #[cfg(windows)]
+            Backend::Wpd(w) => w.preview(path, p).map(Some),
+        }
+    }
+
     pub fn stat(&mut self, path: &str) -> Result<Option<Stamp>> {
         match &mut self.0 {
             #[cfg(target_os = "linux")]
@@ -1124,6 +1256,37 @@ impl Mtp {
             #[cfg(windows)]
             Backend::Wpd(w) => w.stat(path),
         }
+    }
+
+    pub(super) fn download(
+        &mut self,
+        path: &str,
+        dst: &mut impl Write,
+        limit: u64,
+        p: &Progress,
+    ) -> Result<Digest> {
+        let mut sink = Download {
+            dst,
+            remaining: limit,
+            hash: twox_hash::XxHash3_128::new(),
+            progress: p,
+        };
+        match &mut self.0 {
+            #[cfg(target_os = "linux")]
+            Backend::Gvfs(g) => {
+                let mut file = g.open(path, p)?;
+                let (size, hash) = pump(&mut file, dst, limit, p, &p.read)?;
+                ensure!(size == limit, "远程文件大小与预览不一致，请重新比较");
+                return Ok(hash);
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", test))]
+            Backend::Ptp(m) => m.read_into(path, &mut sink, Some(limit), p)?,
+            #[cfg(windows)]
+            Backend::Wpd(w) => w.download(path, &mut sink, p)?,
+        }
+        p.check()?;
+        ensure!(sink.remaining == 0, "远程文件大小与预览不一致，请重新比较");
+        Ok(sink.hash.finish_128().to_le_bytes())
     }
 
     pub fn open(&mut self, path: &str, p: &Progress) -> Result<File> {

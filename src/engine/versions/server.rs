@@ -162,6 +162,41 @@ fn server_archive_names() {
     }
 }
 
+// Use one READDIR pass for runs of sibling SFTP receipts. A listing is
+// only a positive hint for regular files. Misses, links and unexpected
+// metadata use the original per-path check. Deletions always perform a
+// fresh parent, file, digest and writer check in Retention::remote.
+#[derive(Default)]
+struct ReceiptListing {
+    files: HashMap<String, Option<Stamp>>,
+}
+
+impl ReceiptListing {
+    fn new(entries: Vec<(String, Option<Stamp>)>) -> Self {
+        let mut files = HashMap::with_capacity(entries.len());
+        for (name, stamp) in entries {
+            if files.insert(name, stamp).is_some() {
+                return Self::default();
+            }
+        }
+        Self { files }
+    }
+
+    fn matches(&mut self, path: &Path, expected: &Stamp) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        !expected.dir
+            && expected.link.is_none()
+            && expected.document.is_none()
+            && self.files.remove(name).flatten().is_some_and(|actual| {
+                actual.link.is_none()
+                    && actual.same(expected)
+                    && actual.drive_revision == expected.drive_revision
+            })
+    }
+}
+
 impl remote::Remote {
     pub(in crate::engine) fn archive_parents(&self, path: &Path) -> Result<bool> {
         let mut dir = PathBuf::new();
@@ -266,16 +301,41 @@ impl remote::Remote {
         candidates.sort_by_key(|(_, item)| std::cmp::Reverse(item.time));
         let mut limits = Limits::new(rule, Local::now());
         let mut dirs = shared::EmptyDirs::default();
-        for (path, item) in candidates {
+        let mut candidates = candidates.into_iter();
+        let mut current_dir = None;
+        let mut listing = ReceiptListing::default();
+        while let Some((path, item)) = candidates.next() {
             p.check()?;
-            if !self.archive_parents(&path)?
-                || !self.stat(&path)?.is_some_and(|meta| {
-                    meta.same(&item.file) && meta.drive_revision == item.file.drive_revision
-                })
+            if self.address.protocol == remote::Protocol::Sftp
+                && current_dir.as_deref() != path.parent()
+            {
+                const MIN_SIBLINGS: usize = 16;
+                current_dir = path.parent().map(Path::to_owned);
+                listing = ReceiptListing::default();
+                if let Some(dir) = &current_dir
+                    && let Some(next) = candidates.as_slice().get(..MIN_SIBLINGS - 1)
+                    && next.iter().all(|(other, _)| other.parent() == Some(dir))
+                    && self.archive_parents(&path)?
+                {
+                    // Some SFTP accounts allow lstat but not READDIR.
+                    if let Ok(entries) = self.list_for_scan(dir, p) {
+                        listing = ReceiptListing::new(entries);
+                    }
+                    p.check()?;
+                }
+            }
+            if !listing.matches(&path, &item.file)
+                && (!self.archive_parents(&path)?
+                    || !self.stat(&path)?.is_some_and(|meta| {
+                        meta.same(&item.file) && meta.drive_revision == item.file.drive_revision
+                    }))
             {
                 continue;
             }
             if limits.excess(&item) {
+                // A removal can trigger an interactive wait. Do not reuse
+                // any directory observations after it.
+                listing = ReceiptListing::default();
                 if !cleanup.remote(self, self, &path, &item.file)? {
                     keep.push((path, item.file));
                     continue;
@@ -300,4 +360,21 @@ impl remote::Remote {
         write_json(&file, &keep)?;
         dirs.prune(shared::Vault::Remote(self), p)
     }
+}
+
+#[test]
+fn receipt_listing_is_exact_single_use_and_rejects_ambiguity() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let stamp = Stamp::read(&tmp.as_file().metadata().unwrap()).unwrap();
+    let entry = ("file.txt".to_owned(), Some(stamp.clone()));
+    let mut files = ReceiptListing::new(vec![entry.clone()]);
+    assert!(!files.matches(Path::new("File.txt"), &stamp));
+    assert!(files.matches(Path::new("file.txt"), &stamp));
+    assert!(!files.matches(Path::new("file.txt"), &stamp));
+    let mut dup = ReceiptListing::new(vec![entry.clone(), entry.clone()]);
+    assert!(!dup.matches(Path::new("file.txt"), &stamp));
+    let mut files = ReceiptListing::new(vec![entry]);
+    let mut changed = stamp;
+    changed.size += 1;
+    assert!(!files.matches(Path::new("file.txt"), &changed));
 }

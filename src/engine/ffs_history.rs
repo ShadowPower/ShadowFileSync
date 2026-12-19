@@ -24,31 +24,37 @@ struct Database {
 }
 
 impl Database {
-    fn current(&self, p: &Progress) -> Result<Option<Vec<u8>>> {
+    // Keep the bytes only when rebuilding a container. Verification still
+    // reads the complete database at each lock and publication boundary.
+    fn check(&self, p: &Progress, capture: Option<&mut Vec<u8>>) -> Result<()> {
         if let Some(server) = &self.server {
-            let (path, raw) = read_remote(server, p)?;
+            let (path, revision) = read_remote(server, p, capture)?;
             ensure!(
-                path.as_ref().is_none_or(|v| v == &self.path)
-                    && raw.as_deref().map(transfer::digest) == self.revision,
+                path.as_ref().is_none_or(|v| v == &self.path) && revision == self.revision,
                 "远程配对历史已变化，请重新比较"
             );
-            return Ok(raw);
+            return Ok(());
         }
         let path = locate(self.path.parent().unwrap())?;
-        let raw = path.as_deref().map(read_db).transpose()?;
+        let revision = path
+            .as_deref()
+            .map(|file| read_db(file, p, capture))
+            .transpose()?;
         ensure!(
-            path.as_ref().is_none_or(|p| p == &self.path)
-                && raw.as_deref().map(transfer::digest) == self.revision,
+            path.as_ref().is_none_or(|v| v == &self.path) && revision == self.revision,
             "FreeFileSync 同步历史已变化，请重新比较：{}",
             self.path.display()
         );
-        Ok(raw)
+        Ok(())
     }
 }
 
 impl Source {
     pub fn verify(&self, p: &Progress) -> Result<()> {
-        let (r0, r1) = rayon::join(|| self.files[0].current(p), || self.files[1].current(p));
+        let (r0, r1) = rayon::join(
+            || self.files[0].check(p, None),
+            || self.files[1].check(p, None),
+        );
         r0?;
         r1?;
         Ok(())
@@ -89,19 +95,22 @@ fn shared_token(base: Digest, hashes: [&[u8]; 2]) -> Digest {
     revision
 }
 
-fn read_db(path: &Path) -> Result<Vec<u8>> {
+fn read_db(path: &Path, p: &Progress, capture: Option<&mut Vec<u8>>) -> Result<Digest> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() && !special(&meta) && meta.len() <= FILE_LIMIT,
         "不支持的历史文件或文件过大：{}",
         path.display()
     );
-    let mut raw = Vec::with_capacity(meta.len() as usize);
+    let Some(raw) = capture else {
+        return digest_file(path, meta.len(), p);
+    };
+    raw.reserve(meta.len() as usize + 1);
     crate::safety::open_read_nofollow(path)?
         .take(FILE_LIMIT + 1)
-        .read_to_end(&mut raw)?;
+        .read_to_end(raw)?;
     ensure!(raw.len() as u64 == meta.len(), "读取期间历史文件长度改变");
-    Ok(raw)
+    Ok(transfer::digest(raw))
 }
 
 fn locate(root: &Path) -> Result<Option<PathBuf>> {
@@ -129,7 +138,8 @@ fn locate(root: &Path) -> Result<Option<PathBuf>> {
 fn read_remote(
     server: &remote::Remote,
     p: &Progress,
-) -> Result<(Option<PathBuf>, Option<Vec<u8>>)> {
+    capture: Option<&mut Vec<u8>>,
+) -> Result<(Option<PathBuf>, Option<Digest>)> {
     // MLST 550 can mean either a missing file or a permissions failure.
     // A visible database must never be replaced on the latter response.
     let entries = if server.address.protocol == remote::Protocol::Ftp
@@ -158,10 +168,14 @@ fn read_remote(
     let Some((path, stamp)) = chosen else {
         return Ok((None, None));
     };
-    let mut bytes = Vec::with_capacity(stamp.size as usize);
-    server.download(path, &mut bytes, stamp.size, p)?;
+    let revision = if let Some(bytes) = capture {
+        bytes.reserve(stamp.size as usize);
+        server.download(path, bytes, stamp.size, p)?
+    } else {
+        server.download(path, &mut std::io::sink(), stamp.size, p)?
+    };
     server.validate(path, Some(&stamp), false, p)?;
-    Ok((Some(path.to_owned()), Some(bytes)))
+    Ok((Some(path.to_owned()), Some(revision)))
 }
 
 pub(super) fn load(
@@ -173,14 +187,18 @@ pub(super) fn load(
 ) -> Result<(Option<History>, Source)> {
     let read = |i: usize| -> Result<_> {
         let server = anchors[i].server.clone();
-        let (path, raw) = if roots[i] != anchors[i].path() {
+        let mut bytes = Vec::new();
+        let (path, revision) = if roots[i] != anchors[i].path() {
             (None, None)
         } else if let Some(remote) = &server {
-            read_remote(remote, p)?
+            read_remote(remote, p, Some(&mut bytes))?
         } else {
             let path = locate(&roots[i])?;
-            let raw = path.as_deref().map(read_db).transpose()?;
-            (path, raw)
+            let digest = path
+                .as_deref()
+                .map(|file| read_db(file, p, Some(&mut bytes)))
+                .transpose()?;
+            (path, digest)
         };
         let path = path.unwrap_or_else(|| {
             let base = if server.is_some() {
@@ -198,9 +216,9 @@ pub(super) fn load(
             Database {
                 path,
                 server,
-                revision: raw.as_deref().map(transfer::digest),
+                revision,
             },
-            raw,
+            revision.map(|_| bytes),
         ))
     };
     let (r0, r1) = rayon::join(|| read(0), || read(1));
@@ -568,6 +586,33 @@ impl<'a> Table<'a> {
                 out.insert(parent.clone(), dirs).is_none(),
                 "历史记录存在重复路径"
             );
+        }
+    }
+}
+
+#[test]
+fn streaming_verification_covers_the_entire_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sync.ffs_db");
+    let p = Progress::default();
+    for len in [0, 1, 256 * 1024, 256 * 1024 + 13] {
+        let bytes = (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        fs::write(&path, &bytes).unwrap();
+        let mut captured = Vec::new();
+        let revision = read_db(&path, &p, Some(&mut captured)).unwrap();
+        assert_eq!(captured, bytes);
+        assert_eq!(read_db(&path, &p, None).unwrap(), revision);
+        assert!(digest_file(&path, len as u64 + 1, &p).is_err());
+        if len != 0 {
+            assert!(digest_file(&path, len as u64 - 1, &p).is_err());
+            let db = Database {
+                server: None,
+                path: path.clone(),
+                revision: Some(revision),
+            };
+            captured[len - 1] ^= 1;
+            fs::write(&path, captured).unwrap();
+            assert!(db.check(&p, None).is_err());
         }
     }
 }

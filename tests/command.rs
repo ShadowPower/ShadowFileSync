@@ -263,6 +263,12 @@ fn detailed_status_reflects_commits_on_partial_failure_and_blocked_runs() {
     fs::write(occupied.join("z"), "foreign").unwrap();
     let (preview, ok) = run(&home, &logs, &["--details", "--mode", "mirror"]);
     assert!(ok);
+    let saved = fs::read(preview["logFile"].as_str().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), preview);
+    assert_eq!(
+        preview["items"][0]["followedPaths"],
+        serde_json::json!([null, null])
+    );
     assert_eq!(preview["items"][0]["status"], "planned");
     assert_eq!(preview["items"][0]["difference"], "onlyLeft");
     assert_eq!(preview["items"][0]["left"]["path"], "a");

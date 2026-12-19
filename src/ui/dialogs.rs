@@ -355,8 +355,10 @@ impl Desktop {
                     ui.text(
                         if self.job().tracks_history()
                             && self.plan.as_ref().is_some_and(|p| {
-                                p.scan_errors() == 0
-                                    && p.rows.iter().all(|r| r.diff == engine::Diff::Equal)
+                                *self.results.all_equal.get_or_init(|| {
+                                    p.scan_errors() == 0
+                                        && p.rows.iter().all(|r| r.diff == engine::Diff::Equal)
+                                })
                             })
                         {
                             tr("两侧文件已一致，可保存当前状态作为后续比较基准")
@@ -369,7 +371,7 @@ impl Desktop {
                 }
                 let disabled = !creating && s.count == 0 && !self.job().tracks_history();
                 if !self.job().pairs.is_empty() {
-                    let pairs = self.job().pairs.clone();
+                    let pairs = &self.job().pairs;
                     ui.column()
                         .w_fill()
                         .p(8)

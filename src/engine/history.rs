@@ -35,9 +35,12 @@ pub(super) fn location(data: &Path, roots: &[PathBuf; 2]) -> Result<(PathBuf, bo
     Ok((reverse, true))
 }
 
-pub(super) fn read_file(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_file(path: &Path, size: u64) -> Result<Vec<u8>> {
+    let mut file = read_nofollow(path)?;
     let mut bytes = Vec::new();
-    read_nofollow(path)?.read_to_end(&mut bytes)?;
+    // Size is only a hint. Bound the initial allocation for sparse files.
+    bytes.try_reserve_exact(size.min(64 * 1024 * 1024) as usize)?;
+    file.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

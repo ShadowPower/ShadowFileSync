@@ -1102,6 +1102,16 @@ impl Remote {
         limit: u64,
         p: &Progress,
     ) -> Result<Digest> {
+        if self.address.protocol == Protocol::Mtp {
+            p.check()?;
+            let path = self.path(rel)?;
+            return self.with(|client| {
+                let Client::Mtp(device) = client else {
+                    bail!("MTP 客户端类型不匹配")
+                };
+                device.download(&path, dst, limit, p)
+            });
+        }
         self.read_stream_with_progress(rel, p, |stream| {
             let (size, hash) = pump(stream, dst, limit, p, &p.read)?;
             ensure!(size == limit, "远程文件大小与预览不一致，请重新比较");

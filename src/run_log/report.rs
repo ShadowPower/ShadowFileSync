@@ -6,7 +6,36 @@ use crate::{
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::atomic::Ordering::Relaxed, time::Instant};
 
+#[derive(Serialize)]
+pub(super) struct Side {
+    pub path: String,
+    bytes: u64,
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Detail {
+    pub pair: usize,
+    pub left: Option<Side>,
+    pub right: Option<Side>,
+    followed_paths: [Option<String>; 2],
+    difference: engine::Diff,
+    action: engine::Action,
+    pub operation: &'static str,
+    pub status: &'static str,
+}
+
+#[derive(Serialize)]
+pub(super) struct Document<'a> {
+    #[serde(flatten)]
+    pub values: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items: Option<&'a [Detail]>,
+}
+
 pub struct Report {
+    items: Option<Vec<Detail>>,
     started: paths::Instant,
     start: Instant,
     pub values: Value,
@@ -21,6 +50,7 @@ impl Report {
             started: Local::now(),
             start: Instant::now(),
             values: json!({}),
+            items: None,
             total: Totals::default(),
             file: None,
             apply,
@@ -57,7 +87,7 @@ impl Report {
                 .map(|path| path.to_string_lossy())
                 .collect::<Vec<_>>()
         );
-        report["pairs"] = json!(
+        report["pairs"] = Value::Array(
                     (0..plan.pairs.len())
                         .map(|i| json!({
                             "roots":([0,1].map(|side| (plan.pairs[i].empty_side != Some(side))
@@ -72,7 +102,7 @@ impl Report {
                         .collect::<Vec<_>>()
                 );
         if show_excluded {
-            report["excluded"] = json!(
+            report["excluded"] = Value::Array(
                         plan.excluded
                             .iter()
                             .map(|entry| json!({
@@ -84,32 +114,63 @@ impl Report {
     }
 
     pub fn items(&mut self, plan: &Plan, completed: &HashSet<(usize, &Path)>) {
-        let report = &mut self.values;
-        report["items"] = serde_json::Value::Array(plan.rows.iter()
-                    .filter(|r|r.diff != engine::Diff::Equal)
-                    .map(|r| {
-                        let status = if r.action == engine::Action::Conflict {
-                            "conflict"
-                        } else if !r.active() {
-                            "skipped"
-                        } else if !self.apply {
-                            "planned"
-                        } else if completed.contains(&(r.pair, r.rel.as_path())) {
-                            "completed"
-                        } else {
-                            "notCompleted"
-                        };
-                        let side = |i: usize| r.sides[i].as_ref().map(|s|json!({
-                            "path":r.path(i).to_string_lossy(),"bytes":s.size,
-                            "kind":if s.dir {"directory"} else if s.link_target().is_some() {"link"} else {"file"}
-                        }));
-                        json!({"pair":r.pair+1,"left":side(0),"right":side(1),
-                           "followedPaths":[
-                               r.followed_path(0).map(|p| p.to_string_lossy().into_owned()),
-                               r.followed_path(1).map(|p| p.to_string_lossy().into_owned()),
-                           ],
-                           "difference":r.diff,"action":r.action,"operation":r.label(r.action),"status":status})
-                    }).collect());
+        self.items = Some(
+            plan.rows
+                .iter()
+                .filter(|r| r.diff != engine::Diff::Equal)
+                .map(|r| {
+                    let status = if r.action == engine::Action::Conflict {
+                        "conflict"
+                    } else if !r.active() {
+                        "skipped"
+                    } else if !self.apply {
+                        "planned"
+                    } else if completed.contains(&(r.pair, r.rel.as_path())) {
+                        "completed"
+                    } else {
+                        "notCompleted"
+                    };
+                    let side = |i: usize| {
+                        r.sides[i].as_ref().map(|s| Side {
+                            path: r.path(i).to_string_lossy().into_owned(),
+                            bytes: s.size,
+                            kind: if s.dir {
+                                "directory"
+                            } else if s.link_target().is_some() {
+                                "link"
+                            } else {
+                                "file"
+                            },
+                        })
+                    };
+                    Detail {
+                        pair: r.pair + 1,
+                        left: side(0),
+                        right: side(1),
+                        followed_paths: [0, 1]
+                            .map(|i| r.followed_path(i).map(|p| p.to_string_lossy().into_owned())),
+                        difference: r.diff,
+                        action: r.action,
+                        operation: r.label(r.action),
+                        status,
+                    }
+                })
+                .collect(),
+        );
+    }
+
+    pub fn write_json(&self) -> Result<()> {
+        let mut writer = BufWriter::with_capacity(65536, std::io::stdout().lock());
+        serde_json::to_writer(
+            &mut writer,
+            &Document {
+                values: &self.values,
+                items: self.items.as_deref(),
+            },
+        )?;
+        writeln!(writer)?;
+        writer.flush()?;
+        Ok(())
     }
 
     pub fn finish(&mut self, job: &Job, p: &Progress, result: &Result<()>) -> Result<()> {
@@ -163,7 +224,7 @@ impl Report {
 
         drop(failures);
         if let Some(out) = self.file.take()
-            && let Err(e) = out.save(report)
+            && let Err(e) = out.save(report, self.items.as_deref())
         {
             report["syncResult"] = json!("error");
             report["errors"] = json!(report["errors"].as_u64().unwrap_or_default() + 1);

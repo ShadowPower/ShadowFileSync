@@ -38,10 +38,8 @@ fn component_overlap_icase(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn is_potentially_case_insensitive(dir: &Path) -> bool {
-    let Ok(stat) = rustix::fs::statfs(dir) else {
-        return false;
-    };
+fn is_potentially_case_insensitive(dir: &Path) -> Option<bool> {
+    let stat = rustix::fs::statfs(dir).ok()?;
     const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
     const EXFAT_SUPER_MAGIC: i64 = 0x2011_bab0;
     const NTFS_SB_MAGIC: i64 = 0x5346_544e;
@@ -50,7 +48,7 @@ fn is_potentially_case_insensitive(dir: &Path) -> bool {
     const CIFS_SUPER_MAGIC: i64 = 0xff53_4d42;
     const SMB2_SUPER_MAGIC: i64 = 0xfe53_4d42;
     const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
-    matches!(
+    Some(matches!(
         stat.f_type,
         MSDOS_SUPER_MAGIC
             | EXFAT_SUPER_MAGIC
@@ -60,7 +58,7 @@ fn is_potentially_case_insensitive(dir: &Path) -> bool {
             | CIFS_SUPER_MAGIC
             | SMB2_SUPER_MAGIC
             | FUSE_SUPER_MAGIC
-    )
+    ))
 }
 
 fn component_overlap(a: &Path, b: &Path) -> bool {
@@ -83,6 +81,72 @@ pub(crate) struct Anchor {
     wide: Option<(u64, [u8; 16])>,
     drive: Option<std::sync::Arc<remote::DrivePath>>,
     pub(crate) server: Option<std::sync::Arc<remote::Remote>>,
+}
+
+// Only reuse successful probes while comparing roots in one scan. Keep
+// identifiers instead of handles so a large job cannot exhaust descriptors.
+#[derive(Default)]
+pub(super) struct ProbeCache {
+    #[cfg(target_os = "linux")]
+    icase: HashMap<PathBuf, bool>,
+    #[cfg(unix)]
+    ancestors: HashMap<PathBuf, (u64, u64)>,
+    #[cfg(windows)]
+    ancestors: HashMap<PathBuf, (u64, [u8; 16])>,
+}
+
+impl ProbeCache {
+    #[cfg(target_os = "linux")]
+    fn icase(&mut self, path: &Path) -> bool {
+        if let Some(value) = self.icase.get(path) {
+            return *value;
+        }
+        let Some(value) = is_potentially_case_insensitive(path) else {
+            return false;
+        };
+        self.icase.insert(path.to_owned(), value);
+        value
+    }
+
+    #[cfg(unix)]
+    fn same(&mut self, root: &Anchor, path: &Path) -> bool {
+        let Some(identity) = &root.identity else {
+            return false;
+        };
+        let expected = (identity.dev(), identity.ino());
+        if let Some(id) = self.ancestors.get(path) {
+            return *id == expected;
+        }
+        let Ok(handle) = same_file::Handle::from_path(path) else {
+            return false;
+        };
+        let id = (handle.dev(), handle.ino());
+        self.ancestors.insert(path.to_owned(), id);
+        id == expected
+    }
+
+    #[cfg(windows)]
+    fn same(&mut self, root: &Anchor, path: &Path) -> bool {
+        if let Some(expected) = root.wide {
+            if let Some(id) = self.ancestors.get(path) {
+                return *id == expected;
+            }
+            let Ok(handle) = same_file::Handle::from_path(path) else {
+                return false;
+            };
+            if let Some(id) = file_id::wide(handle.as_file()) {
+                self.ancestors.insert(path.to_owned(), id);
+                return id == expected;
+            }
+            return root.identity.as_deref() == Some(&handle);
+        }
+        root.same_path(path)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn same(&mut self, root: &Anchor, path: &Path) -> bool {
+        root.same_path(path)
+    }
 }
 
 impl Anchor {
@@ -110,10 +174,18 @@ impl Anchor {
     // compare the relative suffixes. Independent siblings can share an
     // ancestor and its lock.
     pub(super) fn alias_overlap(&self, root: &Path, other: &Self, peer: &Path) -> bool {
+        self.cached_overlap(root, other, peer, &mut ProbeCache::default())
+    }
+    pub(super) fn cached_overlap(
+        &self,
+        root: &Path,
+        other: &Self,
+        peer: &Path,
+        cache: &mut ProbeCache,
+    ) -> bool {
         if self.identity.is_some() && other.identity.is_some() {
             #[cfg(target_os = "linux")]
-            let icase = is_potentially_case_insensitive(&self.existing)
-                || is_potentially_case_insensitive(&other.existing);
+            let icase = cache.icase(&self.existing) || cache.icase(&other.existing);
             #[cfg(not(target_os = "linux"))]
             let icase = false;
             let suffix_overlap = |left: &Path, right: &Path| {
@@ -142,7 +214,7 @@ impl Anchor {
                 };
             }
             for anc in other.existing.ancestors().skip(1) {
-                if anc != self.existing && self.same_path(anc) {
+                if anc != self.existing && cache.same(self, anc) {
                     return match (root.strip_prefix(self.path()), peer.strip_prefix(anc)) {
                         (Ok(left), Ok(right)) => suffix_overlap(left, right),
                         _ => true,
@@ -150,7 +222,7 @@ impl Anchor {
                 }
             }
             for anc in self.existing.ancestors().skip(1) {
-                if anc != other.existing && other.same_path(anc) {
+                if anc != other.existing && cache.same(other, anc) {
                     return match (root.strip_prefix(anc), peer.strip_prefix(other.path())) {
                         (Ok(left), Ok(right)) => suffix_overlap(left, right),
                         _ => true,
@@ -519,4 +591,28 @@ fn aliases_detect_subdirectory_under_second_mount() {
     assert!(first.alias_overlap(&real, &second, &alias_sub));
     assert!(second.alias_overlap(&alias_sub, &first, &real));
     assert!(!first.alias_overlap(&real.join("other"), &second, &alias_sub));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn cached_ancestor_probes_compare_each_root_and_retry_missing_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = Anchor::local(tmp.path().canonicalize().unwrap()).unwrap();
+    let child = first.path().join("new");
+    let mut cache = ProbeCache::default();
+    assert!(!cache.same(&first, &child));
+    fs::create_dir(&child).unwrap();
+    let second = Anchor::local(child.clone()).unwrap();
+    assert!(cache.same(&second, &child));
+    assert!(!cache.same(&first, &child));
+    assert!(cache.same(&second, &child));
+    #[cfg(windows)]
+    if let Some((volume, mut id)) = second.wide {
+        let mut second = second;
+        id[15] ^= 1;
+        second.wide = Some((volume, id));
+        assert!(!cache.same(&second, &child));
+        second.wide = None;
+        assert!(cache.same(&second, &child));
+    }
 }

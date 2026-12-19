@@ -471,6 +471,12 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     if !job.detect_moves || mode == Mode::Custom {
         return Ok(());
     }
+    // Without a baseline both sides contain only arrivals. The fallback
+    // requires an old path for change-based rules, unlike a pure mirror.
+    let rules = job.changes_for(first.pair);
+    if rules.is_some() && state.history.is_empty() {
+        return Ok(());
+    }
     // Clean comparisons and one-sided imports are common. Collect single-sided
     // indices once so subsequent passes don't rescan the entire row list.
     let mut present = [false; 2];
@@ -484,7 +490,6 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     if present != [true, true] {
         return Ok(());
     }
-    let rules = job.changes_for(first.pair);
     let mut candidates = by_identity(rows, &single_sided, scanner, incomplete)?;
     let matched: HashSet<_> = candidates.iter().flat_map(|c| [c.new, c.old]).collect();
 
@@ -492,7 +497,11 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     // RFC 3659 unique is only guaranteed for the lifetime of one connection.
     // A new FTP session may therefore need the byte-verified fallback.
     let shared_precision = state.remote() || state.imported_history();
-    let share_ids = if rules.is_some() {
+    if rules.is_some() && matched.len() == single_sided.len() {
+        // Every possible fallback is already in the confirmation batch.
+        single_sided.clear();
+    }
+    let share_ids = if !single_sided.is_empty() && rules.is_some() {
         ShareIds::collect(state, rows, &single_sided, p)?
     } else {
         ShareIds::default()

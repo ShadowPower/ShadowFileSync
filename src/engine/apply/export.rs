@@ -1,47 +1,42 @@
 use super::*;
 
+// Keep path text contiguous, without a separate allocation for every row.
+// The picker can outlive the plan. Only copy the values needed for export.
+struct CsvRow {
+    end: usize,
+    pair: usize,
+    sizes: [Option<u64>; 2],
+    label: &'static str,
+    active: bool,
+}
+
 impl Plan {
-    fn csv_bytes(&self) -> Result<Vec<u8>> {
-        let mut csv = Vec::with_capacity(self.rows.len().saturating_mul(64));
-        writeln!(
-            csv,
-            "\u{feff}文件夹对,相对路径,左侧字节,右侧字节,操作,已选\r"
-        )?;
+    pub fn prepare_csv(&self) -> Result<impl FnOnce(PathBuf) -> Result<()> + use<>> {
+        let mut names = String::with_capacity(self.rows.len().saturating_mul(32));
+        let mut rows = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
-            let mut name = row.path_label().replace('"', "\"\"");
-            if name.trim_start().starts_with(['=', '+', '-', '@']) {
-                name.insert(0, '\'');
+            if row.diff == Diff::Moved || row.changes_name() {
+                names.push_str(&row.path_label());
+            } else {
+                names.push_str(&row.rel.to_string_lossy());
             }
-            let size = |i: usize| {
-                row.sides[i]
-                    .as_ref()
-                    .filter(|m| !m.dir)
-                    .map(|m| m.size.to_string())
-                    .unwrap_or_default()
-            };
-            writeln!(
-                csv,
-                "{},\"{}\",{},{},{},{}\r",
-                row.pair + 1,
-                name,
-                size(0),
-                size(1),
-                if row.omitted {
+            rows.push(CsvRow {
+                end: names.len(),
+                pair: row.pair,
+                sizes: row
+                    .sides
+                    .each_ref()
+                    .map(|side| side.as_ref().filter(|s| !s.dir).map(|s| s.size)),
+                label: if row.omitted {
                     "临时排除"
                 } else if row.diff == Diff::Equal {
                     "相同"
                 } else {
                     row.label(row.action)
                 },
-                row.active()
-            )?;
+                active: row.active(),
+            });
         }
-        Ok(csv)
-    }
-
-    // Snapshot the plan on the UI thread, then resolve and write on the I/O thread.
-    pub fn prepare_csv(&self) -> Result<impl FnOnce(PathBuf) -> Result<()> + use<>> {
-        let bytes = self.csv_bytes()?;
         let protected: Vec<_> = self
             .pairs
             .iter()
@@ -73,7 +68,37 @@ impl Plan {
                 );
             }
             let mut out = tempfile::NamedTempFile::new_in(&parent)?;
-            out.write_all(&bytes)?;
+            {
+                let mut csv = std::io::BufWriter::new(out.as_file_mut());
+                writeln!(
+                    csv,
+                    "\u{feff}文件夹对,相对路径,左侧字节,右侧字节,操作,已选\r"
+                )?;
+                let mut start = 0;
+                for row in rows {
+                    let name = &names[start..row.end];
+                    start = row.end;
+                    write!(csv, "{},\"", row.pair + 1)?;
+                    if name.trim_start().starts_with(['=', '+', '-', '@']) {
+                        csv.write_all(b"'")?;
+                    }
+                    for part in name.split_inclusive('"') {
+                        csv.write_all(part.as_bytes())?;
+                        if part.ends_with('"') {
+                            csv.write_all(b"\"")?;
+                        }
+                    }
+                    csv.write_all(b"\"")?;
+                    for size in row.sizes {
+                        csv.write_all(b",")?;
+                        if let Some(size) = size {
+                            write!(csv, "{size}")?;
+                        }
+                    }
+                    writeln!(csv, ",{},{}\r", row.label, row.active)?;
+                }
+                csv.flush()?;
+            }
             out.as_file().sync_all()?;
             out.persist(&target)?;
             crate::safety::sync_parent_dir(&target);
@@ -105,6 +130,29 @@ mod tests {
         let target = temp.path().join("export.csv");
         write(target.clone()).unwrap();
         assert!(fs::read_to_string(target).unwrap().contains("original"));
+    }
+
+    #[test]
+    fn csv_escapes_quotes_formula_and_empty_side_in_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("entry"), "abc").unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        let mut plan = compare(job, &tmp.path().join("data"), &Progress::default()).unwrap();
+        plan.rows[0].rel = " =\"字\"".into();
+        plan.rows[0].omitted = true;
+        let write = plan.prepare_csv().unwrap();
+        plan.rows[0].omitted = false;
+        let path = tmp.path().join("out.csv");
+        write(path.clone()).unwrap();
+        let csv = fs::read_to_string(path).unwrap();
+        assert!(csv.starts_with('\u{feff}'));
+        assert!(
+            csv.ends_with("\r\n1,\"' =\"\"字\"\"\",3,,临时排除,false\r\n"),
+            "{csv}"
+        );
     }
 
     fn fail_after_archive(vault: Option<&Path>, collision: bool) {

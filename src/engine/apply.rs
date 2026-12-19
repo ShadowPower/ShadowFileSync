@@ -342,6 +342,7 @@ pub(super) fn check_parents(root: &Path, rel: &Path, create: bool) -> Result<boo
 // back to uncached `check_parents` so error handling and retries stay identical.
 #[derive(Default)]
 struct CheckedParents {
+    mtp: remote::mtp::Preview,
     by_root: HashMap<PathBuf, HashMap<PathBuf, bool>>,
 }
 
@@ -620,6 +621,17 @@ impl Plan {
         hash: bool,
         parents: Option<&CheckedParents>,
     ) -> Result<()> {
+        if hash
+            && p.phase() == Phase::Preflight
+            && let Some(cache) = parents
+            && let Some(server) = state.server(i)
+            && server.address.protocol == remote::Protocol::Mtp
+            && row.sides[i].as_ref().is_none_or(|s| s.hash.is_none())
+        {
+            return cache
+                .mtp
+                .validate(server, row.path(i), row.sides[i].as_ref(), p);
+        }
         if let Some(cache) = parents
             && state.server(i).is_none()
             && !row.follows_links()
@@ -915,8 +927,8 @@ impl Plan {
                     file == state.file && reversed == state.reversed_history,
                     "另一方向的任务更新了同步历史，请重新比较"
                 );
-                let revision = if apply::metadata(&state.file)?.is_some() {
-                    Some(transfer::digest(&history::read_file(&state.file)?))
+                let revision = if let Some(meta) = apply::metadata(&state.file)? {
+                    Some(digest_file(&state.file, meta.len(), p)?)
                 } else {
                     None
                 };
@@ -1132,10 +1144,16 @@ impl Plan {
         } else {
             &actions
         };
-        retry::run(&self.job, p, || names::check_spelling(self, visible, p))?;
+        retry::run(&self.job, p, || {
+            names::check_spelling(self, visible, p, Some(&mut workers))
+        })?;
         // Root creation, writer locks and interactive retries can all wait.
         // Never authorize file operations with a scan made before that wait.
-        if let Some(fresh) = self.recheck_ignores(p)? {
+        // With no file operations there are no paths to authorize. Root
+        // markers still protect directory creation and shared history writes.
+        if (!visible.is_empty() || self.job.filters.cache_tag)
+            && let Some(fresh) = self.recheck_ignores(p)?
+        {
             for action in visible {
                 fresh.check_visible(action)?;
             }
@@ -1294,6 +1312,7 @@ impl Plan {
         }
 
         let mut next = vec![history::Snapshot::default(); self.pairs.len()];
+        let mut unchanged = vec![false; self.pairs.len()];
         // Temporarily excluded trees must keep their baseline, otherwise
         // turning the filter off could resurrect a deleted file.
         for (i, state) in self.pairs.iter().enumerate() {
@@ -1303,31 +1322,48 @@ impl Plan {
             {
                 continue;
             }
-            let hidden: std::collections::HashSet<String> = self
-                .excluded
+            let first = self.rows.partition_point(|r| r.pair < i);
+            let rows = &self.rows[first..self.rows.partition_point(|r| r.pair <= i)];
+            // Exact equality includes IDs, both timestamps and comparison
+            // strength. Never skip a pending portable write or a deferred row.
+            if state.plain_history
+                && success
+                && !self.limited
+                && rows.len() == state.history.len()
+                && rows.iter().all(|r| {
+                    !r.active()
+                        && !r.omitted
+                        && r.diff == Diff::Equal
+                        && state.history.get(&r.rel).is_some_and(|old| {
+                            r.sides[0].as_ref() == Some(&old[0])
+                                && r.sides[1].as_ref() == Some(&old[1])
+                        })
+                })
+            {
+                unchanged[i] = true;
+                continue;
+            }
+            let excluded = &self.excluded[self.excluded.partition_point(|e| e.pair < i)
+                ..self.excluded.partition_point(|e| e.pair <= i)];
+            let hidden: std::collections::HashSet<String> = excluded
                 .iter()
-                .filter(|e| e.pair == i)
                 .map(|e| names::key(&e.path))
                 .chain(
-                    self.rows
-                        .iter()
-                        .filter(|r| r.pair == i && r.locked())
+                    rows.iter()
+                        .filter(|r| r.locked())
                         .map(|r| names::key(&r.rel)),
                 )
                 .collect();
-            let hidden_parents: std::collections::HashSet<String> = self
-                .excluded
+            // Skipped directories are appended in pair order by compare_at.
+            let skipped =
+                &self.skipped_dirs[self.skipped_dirs.partition_point(|(pair, _)| *pair < i)
+                    ..self.skipped_dirs.partition_point(|(pair, _)| *pair <= i)];
+            let hidden_parents: std::collections::HashSet<String> = excluded
                 .iter()
-                .filter(|e| e.pair == i)
                 .flat_map(|e| e.path.ancestors().skip(1))
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(names::key)
-                .chain(
-                    self.skipped_dirs
-                        .iter()
-                        .filter(|(pair, _)| *pair == i)
-                        .map(|(_, path)| names::key(path)),
-                )
+                .chain(skipped.iter().map(|(_, path)| names::key(path)))
                 .collect();
             if !hidden.is_empty() || !hidden_parents.is_empty() {
                 let next = &mut next[i];
@@ -1352,8 +1388,7 @@ impl Plan {
                 // handling below, including retiring deleted files and moving
                 // deferred entries to synced.
                 if !next.synced.is_empty() || !next.deferred.is_empty() {
-                    let start = self.rows.partition_point(|r| r.pair < i);
-                    for row in self.rows[start..].iter().take_while(|r| r.pair == i) {
+                    for row in rows {
                         next.synced.remove(row.old_name());
                         next.deferred.remove(row.old_name());
                     }
@@ -1361,7 +1396,7 @@ impl Plan {
             }
         }
         for r in &self.rows {
-            if r.active() || !self.pairs[r.pair].tracked {
+            if unchanged[r.pair] || r.active() || !self.pairs[r.pair].tracked {
                 continue;
             }
             if r.diff == Diff::Equal && !r.omitted {
@@ -1438,7 +1473,8 @@ impl Plan {
         }
         let mut errors = Vec::new();
         for (i, (pair, mut snapshot)) in self.pairs.iter().zip(next).enumerate() {
-            if !pair.tracked
+            if unchanged[i]
+                || !pair.tracked
                 || self.root_excluded(i)
                 || ((self.limited || !success) && !touched[i])
                 || ((!pair.exists(0) || !pair.exists(1)) && !self.wants_root(i))
@@ -1642,9 +1678,12 @@ impl Plan {
                     #[cfg(target_os = "linux")]
                     let group = {
                         let eligible = group.partition_point(|r| self.can_batch(r));
-                        if eligible >= BATCH_MIN && !p.can_prompt() {
+                        if eligible >= BATCH_MIN
+                            && (!p.can_prompt()
+                                || group[..eligible].iter().all(|r| r.independent_copy()))
+                        {
                             for chunk in batches(&group[..eligible]) {
-                                self.batch(chunk, archives, p)?;
+                                self.batch(chunk, archives, writers, p)?;
                             }
                             &group[eligible..]
                         } else {
@@ -1658,27 +1697,7 @@ impl Plan {
                         let Err(error) = self.transfer_file(row, archives, p) else {
                             return Ok(());
                         };
-                        // Do not replay a failed publication. Continue only if
-                        // both original paths are intact and guards still hold.
-                        if !(self.job.continue_on_error || p.can_prompt())
-                            || !row.independent_copy()
-                            || row.completed.get().is_some()
-                        {
-                            return Err(error);
-                        }
-                        p.check()?;
-                        let t = row.action.target().unwrap();
-                        if let Some(server) = self.pairs[row.pair].server(t) {
-                            server.check_writer()?;
-                        }
-                        writers.verify()?;
-                        archives.verify()?;
-                        if let Err(changed) = self.validate(row, p, true) {
-                            return Err(error)
-                                .context(format!("无法确认提交后的文件状态：{changed:#}"));
-                        }
-                        self.retry_or_skip(p, row.pair, &row.rel, "提交或存档", error, false)?;
-                        Ok(())
+                        self.publication_error(row, archives, writers, p, error)
                     })
                 })
             },
@@ -1769,6 +1788,36 @@ impl Plan {
         }
         p.check()?;
         Ok(totals)
+    }
+
+    fn publication_error(
+        &self,
+        row: &Operation<'_>,
+        archives: &Archives,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        // Do not replay a failed publication. Continue only if
+        // both original paths are intact and guards still hold.
+        if !(self.job.continue_on_error || p.can_prompt())
+            || !row.independent_copy()
+            || row.completed.get().is_some()
+        {
+            return Err(error);
+        }
+        p.check()?;
+        let t = row.action.target().unwrap();
+        if let Some(server) = self.pairs[row.pair].server(t) {
+            server.check_writer()?;
+        }
+        writers.verify()?;
+        archives.verify()?;
+        if let Err(changed) = self.validate(row, p, true) {
+            return Err(error).context(format!("无法确认提交后的文件状态：{changed:#}"));
+        }
+        self.retry_or_skip(p, row.pair, &row.rel, "提交或存档", error, false)?;
+        Ok(())
     }
 
     fn delete_one(
@@ -2000,7 +2049,7 @@ impl Plan {
                 original.verify_local()?;
             }
             if spelling {
-                names::check_spelling(self, &[row.row], p)?;
+                names::check_spelling(self, &[row.row], p, None)?;
                 if row.entry_stamp(target).hash.is_none()
                     && let Some(hash) = saved.hash
                 {
@@ -2231,8 +2280,17 @@ impl Plan {
     // Keep the old targets live until all staged data reaches the filesystem.
     // Close individual handles to stay below small descriptor limits.
     #[cfg(target_os = "linux")]
-    fn batch(&self, rows: &[Operation<'_>], archives: &Archives, p: &Progress) -> Result<()> {
-        let stage_parents = CheckedParents::prepare_rows(&self.pairs, rows);
+    fn batch(
+        &self,
+        rows: &[Operation<'_>],
+        archives: &Archives,
+        writers: &dir_lock::Writers,
+        p: &Progress,
+    ) -> Result<()> {
+        // An interactive decision can leave a batch waiting indefinitely.
+        // Resolve paths afresh on both sides of that wait.
+        let cache = !p.can_prompt();
+        let stage_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
         let staged: Result<Vec<_>> = rows
             .par_iter()
             .map(|row| {
@@ -2240,11 +2298,11 @@ impl Plan {
                     let t = row.action.target().unwrap();
                     let state = &self.pairs[row.pair];
                     let target = &state.roots[t];
-                    if retry {
-                        self.validate(row, p, true)?;
+                    let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
+                        self.validate(row, p, retry)?;
                         check_parents(target, row.path(t), true)?;
                         return self.prepare(row, false, false, false, p);
-                    }
+                    };
                     stage_parents.check_parents(target, row.path(t), true)?;
                     if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true) {
                         self.validate(row, p, false)?;
@@ -2263,7 +2321,7 @@ impl Plan {
                 rustix::fs::syncfs(handle).context("批量落盘失败，尚未提交这批文件")?;
             }
         }
-        let commit_parents = CheckedParents::prepare_rows(&self.pairs, rows);
+        let commit_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
         rows.par_iter()
             .zip(staged)
             .try_for_each(|(row, tmp)| -> Result<()> {
@@ -2271,7 +2329,11 @@ impl Plan {
                     return Ok(());
                 };
                 let published = tmp.published();
-                self.commit_with_parents(row, tmp, archives, p, Some(&commit_parents))?;
+                if let Err(error) =
+                    self.commit_with_parents(row, tmp, archives, p, commit_parents.as_ref())
+                {
+                    return self.publication_error(row, archives, writers, p, error);
+                }
                 row.finish(p, Some(published));
                 let t = row.action.target().unwrap();
                 row.fix_name(&self.pairs[row.pair].roots[t])?;
@@ -2522,22 +2584,34 @@ fn normalize_history_parents(
             dirs.entry(key).or_insert(leaf);
         }
     }
-    let mut implicit: Vec<&Path> = synced
+    // Siblings have the same ancestors. Preserve the original sorted
+    // first-spelling choice, including for implicit ancestors.
+    let parents: std::collections::HashSet<&Path> = synced
         .keys()
         .chain(deferred.keys())
-        .map(PathBuf::as_path)
+        .filter_map(|path| path.parent())
+        .filter(|dir| !dir.as_os_str().is_empty())
         .collect();
+    let mut implicit: Vec<_> = parents.into_iter().collect();
     implicit.sort_unstable();
+    let mut needs_rewrite = false;
     for path in implicit {
-        for anc in path.ancestors().skip(1) {
+        for anc in path.ancestors() {
             if anc.as_os_str().is_empty() {
                 break;
             }
             if let Some(leaf) = anc.file_name() {
-                dirs.entry(names::key(anc))
+                let spelling = dirs
+                    .entry(names::key(anc))
                     .or_insert_with(|| leaf.to_owned());
+                needs_rewrite |= spelling.as_os_str() != leaf;
             }
         }
+    }
+    // Explicit directory leaves already match their entry or are ambiguous.
+    // Only an ancestor spelling change can require rebuilding either table.
+    if !needs_rewrite {
+        return;
     }
     for key in ambiguous {
         dirs.remove(&key);

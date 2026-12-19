@@ -36,7 +36,9 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str, needle_ascii: bool) 
         }
         false
     } else {
-        haystack.to_lowercase().contains(needle_lower)
+        // For uncased scripts a literal hit needs no Unicode allocation.
+        !haystack.is_ascii()
+            && (haystack.contains(needle_lower) || haystack.to_lowercase().contains(needle_lower))
     }
 }
 
@@ -68,8 +70,10 @@ pub(super) struct ScopeConfirmation {
 #[derive(Default)]
 pub(super) struct View {
     pub totals: Totals,
+    pending_refilter: bool,
     resizing: Option<columns::Resizing>,
     column_edit: Option<columns::Edit>,
+    pub(super) all_equal: std::cell::OnceCell<bool>,
     pub(super) differences: std::cell::OnceCell<Vec<String>>,
     pub(super) external_dirs: std::cell::OnceCell<Vec<String>>,
     pub(super) marked: std::collections::HashSet<usize>,
@@ -98,6 +102,9 @@ pub(super) struct View {
     selectable: usize,
     has_alt_left: Option<bool>,
     sorted_as: Option<(usize, bool, PathFormat)>,
+    // Only populated while filtering an already sorted full result.
+    full_order: Vec<usize>,
+    path_matches: Option<(String, bool, Vec<bool>)>,
     pub(super) prefs: ViewPrefs,
     pub(super) scoped: Option<ScopeConfirmation>,
 }
@@ -550,9 +557,17 @@ impl View {
     }
     pub fn build_tree(&self, plan: &Plan) -> overview::Overview {
         let (query, query_ascii) = self.search_query();
-        let rows = plan.rows.iter().filter(|r| {
-            self.category_for(r, &query, query_ascii)
-                .is_some_and(|c| self.matches_category(c))
+        let cached = self.cached_matches(&query);
+        let rows = plan.rows.iter().enumerate().filter_map(|(i, r)| {
+            let category = if let Some(matches) = cached {
+                if !matches[i] {
+                    return None;
+                }
+                self.category_for(r, "", true)
+            } else {
+                self.category_for(r, &query, query_ascii)
+            }?;
+            self.matches_category(category).then_some(r)
         });
         overview::Overview::new(rows, self.prefs.tree, self.scope.as_ref())
     }
@@ -567,6 +582,27 @@ impl View {
         (q, ascii)
     }
 
+    fn cached_matches(&self, query: &str) -> Option<&[bool]> {
+        self.path_matches.as_ref().and_then(|(key, case, matches)| {
+            (key == query && *case == self.prefs.case_sensitive).then_some(matches.as_slice())
+        })
+    }
+
+    fn matches_path(&self, r: &Row, query: &str, query_ascii: bool) -> bool {
+        let matches_path = |path: &Path| {
+            let name = path.to_string_lossy();
+            if self.prefs.case_sensitive {
+                name.contains(query)
+            } else {
+                contains_ignore_case(&name, query, query_ascii)
+            }
+        };
+        let p0 = r.path(0);
+        let p1 = r.path(1);
+        matches_path(p0)
+            || (!std::ptr::eq(p0.as_os_str(), p1.as_os_str()) && p0 != p1 && matches_path(p1))
+    }
+
     fn category_for(&self, r: &Row, query: &str, query_ascii: bool) -> Option<usize> {
         if r.omitted && self.prefs.hidden[2] {
             return None;
@@ -574,22 +610,8 @@ impl View {
         if !r.browse_only && self.prefs.hidden[self.prefs.category(self.actions, r)] {
             return None;
         }
-        if !query.is_empty() {
-            let matches_path = |path: &Path| {
-                let name = path.to_string_lossy();
-                if self.prefs.case_sensitive {
-                    name.contains(query)
-                } else {
-                    contains_ignore_case(&name, query, query_ascii)
-                }
-            };
-            let p0 = r.path(0);
-            let p1 = r.path(1);
-            if !matches_path(p0)
-                && (std::ptr::eq(p0.as_os_str(), p1.as_os_str()) || p0 == p1 || !matches_path(p1))
-            {
-                return None;
-            }
+        if !query.is_empty() && !self.matches_path(r, query, query_ascii) {
+            return None;
         }
         let category = if r.browse_only {
             if r.omitted {
@@ -649,17 +671,45 @@ impl View {
     }
 
     pub fn refresh(&mut self, plan: &Plan) {
-        self.external_dirs.take();
-        self.differences.take();
-        self.totals = Totals::calculate(&plan.rows);
-        self.has_alt_left = None;
+        self.prepare_plan(Totals::calculate(&plan.rows));
         self.refilter(plan);
     }
 
+    // A hidden monitor only needs totals for tray progress and conflict checks.
+    // Build the newest plan's display indexes when the main window paints.
+    pub fn prepare_plan(&mut self, totals: Totals) {
+        self.external_dirs.take();
+        self.differences.take();
+        self.totals = totals;
+        self.all_equal.take();
+        self.has_alt_left = None;
+        self.path_matches = None;
+        self.sorted_as = None;
+        self.full_order.clear();
+        self.indices.clear();
+        self.dock = None;
+        self.pending_refilter = true;
+    }
+
+    pub fn ensure_filtered(&mut self, plan: &Plan) {
+        if self.pending_refilter {
+            self.refilter(plan);
+        }
+    }
+
     pub fn refilter(&mut self, plan: &Plan) {
+        self.pending_refilter = false;
         self.dock = None;
         self.search_dirty_at = None;
         self.clear_marked();
+        let key = self.sort_key();
+        let reuse_order = self.sorted_as == Some(key)
+            && (key.0 != 0 || key.2 != PathFormat::Relative || self.has_alt_left == Some(true));
+        if !reuse_order {
+            self.full_order.clear();
+        } else if self.indices.len() == plan.rows.len() && self.full_order.is_empty() {
+            std::mem::swap(&mut self.indices, &mut self.full_order);
+        }
         self.indices.clear();
         self.counts = [0; 6];
         self.selected = 0;
@@ -667,6 +717,26 @@ impl View {
         let (query, query_ascii) = self.search_query();
         let compute_alt = self.has_alt_left.is_none();
         let mut has_alt_left = false;
+        // A docked overview ignores the list scope. Cache path matches before
+        // applying that scope so its next rebuild can share this search.
+        if self.cached_matches(&query).is_none() {
+            self.path_matches =
+                if !query.is_empty() && (self.prefs.tree.docked || self.scope.is_none()) {
+                    let hits = plan
+                        .rows
+                        .iter()
+                        .map(|r| self.matches_path(r, &query, query_ascii))
+                        .collect();
+                    Some((query.clone(), self.prefs.case_sensitive, hits))
+                } else {
+                    None
+                };
+        }
+        let mut visible_rows = if self.full_order.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; plan.rows.len()]
+        };
         for (i, r) in plan.rows.iter().enumerate() {
             if compute_alt {
                 has_alt_left |= r.path(0) != r.rel;
@@ -674,7 +744,15 @@ impl View {
             if self.scope.as_ref().is_some_and(|scope| !scope.contains(r)) {
                 continue;
             }
-            let Some(category) = self.category_for(r, &query, query_ascii) else {
+            let category = if let Some((_, _, hits)) = &self.path_matches {
+                if !hits[i] {
+                    continue;
+                }
+                self.category_for(r, "", true)
+            } else {
+                self.category_for(r, &query, query_ascii)
+            };
+            let Some(category) = category else {
                 continue;
             };
             self.counts[0] += 1;
@@ -685,7 +763,11 @@ impl View {
                 self.category == 0 || self.category == category
             };
             if visible {
-                self.indices.push(i);
+                if visible_rows.is_empty() {
+                    self.indices.push(i);
+                } else {
+                    visible_rows[i] = true;
+                }
                 self.selected += r.active() as usize;
                 self.selectable += (!r.omitted && r.action.target().is_some()) as usize;
             }
@@ -693,8 +775,12 @@ impl View {
         if compute_alt {
             self.has_alt_left = Some(has_alt_left);
         }
-        self.sorted_as = None;
-        self.sort_indices(plan, true);
+        if !visible_rows.is_empty() {
+            self.indices
+                .extend(self.full_order.iter().copied().filter(|&i| visible_rows[i]));
+        } else {
+            self.sort_indices(plan, true);
+        }
     }
 
     pub fn resort(&mut self, plan: &Plan) {
@@ -705,10 +791,12 @@ impl View {
             return;
         }
         if self.sorted_as == Some((key.0, !key.1, key.2)) {
+            self.full_order.reverse();
             self.indices.reverse();
             self.sorted_as = Some(key);
             return;
         }
+        self.full_order.clear();
         self.sort_indices(plan, false);
     }
 
@@ -831,6 +919,9 @@ impl View {
             _ => {}
         }
 
+        if self.prefs.sort == 3 && old_action != new_action {
+            self.full_order.clear();
+        }
         if stays_visible {
             self.selected =
                 self.selected.saturating_sub(usize::from(old_active)) + usize::from(new_active);
@@ -2597,6 +2688,51 @@ mod tests {
         assert!(contains_ignore_case("设计规范.md", "规范", false));
         assert!(contains_ignore_case("Über.txt", "über", false));
         assert!(!contains_ignore_case("设计规范.md", "日志", false));
+    }
+
+    #[test]
+    fn search_cache_and_reused_sort_follow_query_case_and_plan_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        fs::create_dir_all(&left).unwrap();
+        for (name, data) in [("Aa.txt", "12"), ("Ab.txt", "1"), ("文件.txt", "123")] {
+            fs::write(left.join(name), data).unwrap();
+        }
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        let get = || {
+            engine::compare(job.clone(), &tmp.path().join("state"), &Progress::default()).unwrap()
+        };
+        let plan = get();
+        let mut v = View::default();
+        v.prefs.tree.docked = true;
+        v.prefs.sort = 1;
+        v.refresh(&plan);
+        v.query = "a".into();
+        v.refilter(&plan);
+        assert_eq!(v.full_order.len(), 3);
+        assert_eq!(v.indices, [1, 0]);
+        v.prefs.desc = true;
+        v.resort(&plan);
+        v.prefs.case_sensitive = true;
+        v.refilter(&plan);
+        assert_eq!(v.indices, [0]);
+        let _ = v.build_tree(&plan);
+        v.query.clear();
+        v.refilter(&plan);
+        assert_eq!(v.indices, [2, 0, 1]);
+        v.query = "文件".into();
+        v.refilter(&plan);
+        assert_eq!(v.indices, [2]);
+        drop(plan);
+        fs::rename(left.join("文件.txt"), left.join("renamed.txt")).unwrap();
+        let replacement = get();
+        v.prepare_plan(Totals::calculate(&replacement.rows));
+        assert!(v.indices.is_empty());
+        assert!(v.path_matches.is_none());
+        v.ensure_filtered(&replacement);
+        assert!(v.indices.is_empty());
+        assert!(!v.pending_refilter);
     }
 
     #[test]

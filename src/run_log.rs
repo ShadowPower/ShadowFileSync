@@ -139,9 +139,21 @@ impl Output {
         })
     }
 
-    fn save(mut self, report: &mut serde_json::Value) -> Result<()> {
+    fn save(
+        mut self,
+        report: &mut serde_json::Value,
+        items: Option<&[report::Detail]>,
+    ) -> Result<()> {
         let retention = self.retention.take();
-        let written = Self::publish(&mut self.tmp, report, self.format).and_then(|_| {
+        let written = Self::publish(
+            &mut self.tmp,
+            report::Document {
+                values: report,
+                items,
+            },
+            self.format,
+        )
+        .and_then(|_| {
             self.tmp
                 .persist_noclobber(&self.path)
                 .context("无法保存日志")?;
@@ -162,7 +174,7 @@ impl Output {
 
     fn publish(
         tmp: &mut tempfile::NamedTempFile,
-        report: &serde_json::Value,
+        report: report::Document<'_>,
         format: LogFormat,
     ) -> Result<()> {
         let mut writer = BufWriter::new(tmp.as_file_mut());

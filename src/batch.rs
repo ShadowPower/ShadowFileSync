@@ -265,7 +265,11 @@ impl Options {
                 .then(|| cancelled_snapshot(p));
             let saved = report.finish(job, snap.as_ref().unwrap_or(p), &result);
             if self.json {
-                println!("{}", report.values);
+                if let Err(error) = report.write_json()
+                    && result.is_ok()
+                {
+                    result = Err(error);
+                }
             } else if !self.quiet
                 && let Some(path) = report.values["logFile"].as_str()
             {

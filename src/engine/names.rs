@@ -296,24 +296,14 @@ impl<'a> HistoryIndex<'a> {
         }
         let index = self.0.get_or_init(|| {
             let mut index = HashMap::with_capacity(history.len());
-            if history.len() >= 4096 {
-                let pairs: Vec<_> = history
-                    .par_iter()
-                    .map(|(name, stamps)| (key(name), name.as_path(), stamps))
-                    .collect();
-                for (k, path, stamps) in pairs {
-                    index
-                        .entry(k)
-                        .and_modify(|v| *v = None)
-                        .or_insert(Some((path, stamps)));
-                }
-            } else {
-                for (name, stamps) in history {
-                    index
-                        .entry(key(name))
-                        .and_modify(|v| *v = None)
-                        .or_insert(Some((name.as_path(), stamps)));
-                }
+            // Other scanner workers may already be waiting on this OnceLock.
+            // Build in place without scheduling nested work or a full-sized
+            // intermediate vector of names and stamps.
+            for (name, stamps) in history {
+                index
+                    .entry(key(name))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some((name.as_path(), stamps)));
             }
             index
         });
@@ -351,9 +341,14 @@ impl Row {
 
 // Avoid quadratic I/O for a folder full of spelling changes. The normal
 // metadata preflight has already verified each parent component.
-pub(super) fn check_spelling(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<()> {
+pub(super) fn check_spelling(
+    plan: &Plan,
+    actions: &[&Row],
+    p: &Progress,
+    workers: Option<&mut Workers>,
+) -> Result<()> {
     if plan.pairs.iter().any(PairState::remote) {
-        check_remote_entries(plan, actions, p)?;
+        check_remote_entries(plan, actions, p, workers)?;
     }
     let mut directories = HashMap::<PathBuf, HashMap<String, &std::ffi::OsStr>>::new();
     for row in actions.iter().filter(|r| r.changes_name()) {
@@ -407,7 +402,12 @@ pub(super) fn check_spelling(plan: &Plan, actions: &[&Row], p: &Progress) -> Res
 type RemoteDirKey<'a> = (usize, usize, &'a Path);
 type ExpectedEntries<'a> = Vec<(&'a str, bool)>;
 
-fn check_remote_entries(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<()> {
+fn check_remote_entries(
+    plan: &Plan,
+    actions: &[&Row],
+    p: &Progress,
+    workers: Option<&mut Workers>,
+) -> Result<()> {
     let mut directories: HashMap<RemoteDirKey<'_>, ExpectedEntries<'_>> = HashMap::new();
     for row in actions {
         let state = &plan.pairs[row.pair];
@@ -440,54 +440,67 @@ fn check_remote_entries(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<(
         }
     }
     let pairs = &plan.pairs;
-    let check_dir =
-        |((pair, side, parent), expected): (RemoteDirKey<'_>, ExpectedEntries<'_>)| -> Result<()> {
-            p.check()?;
-            let remote = pairs[pair].server(side).unwrap();
-            if !parent.as_os_str().is_empty() && remote.stat(parent)?.is_none() {
-                ensure!(
-                    expected.iter().all(|(_, exists)| !*exists),
-                    "远程目录已改变，请重新比较"
-                );
-                return Ok(());
-            }
-            let listed = remote.list_for_scan(parent, p)?;
-            let mut entries = HashMap::with_capacity(listed.len());
-            for (name, stamp) in listed {
-                entries
-                    .entry(canonical(&name))
-                    .and_modify(|v| *v = None)
-                    .or_insert(stamp.map(|_| name));
-            }
-            let mut buf = [0u8; 256];
-            for (name, exists) in expected {
-                let trimmed = trim_canonical(name);
-                let actual = if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
-                    entries.get(folded)
+    let check_dir = |&((pair, side, parent), ref expected): &(
+        RemoteDirKey<'_>,
+        ExpectedEntries<'_>,
+    )|
+     -> Result<()> {
+        p.check()?;
+        let remote = pairs[pair].server(side).unwrap();
+        if !parent.as_os_str().is_empty() && remote.stat(parent)?.is_none() {
+            ensure!(
+                expected.iter().all(|(_, exists)| !*exists),
+                "远程目录已改变，请重新比较"
+            );
+            return Ok(());
+        }
+        let listed = remote.list_for_scan(parent, p)?;
+        let mut entries = HashMap::with_capacity(listed.len());
+        for (name, stamp) in listed {
+            entries
+                .entry(canonical(&name))
+                .and_modify(|v| *v = None)
+                .or_insert(stamp.map(|_| name));
+        }
+        let mut buf = [0u8; 256];
+        for &(name, exists) in expected {
+            let trimmed = trim_canonical(name);
+            let actual = if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
+                entries.get(folded)
+            } else {
+                entries.get(&canonical(trimmed))
+            };
+            ensure!(
+                if exists {
+                    actual.is_some_and(|v| v.as_deref() == Some(name))
                 } else {
-                    entries.get(&canonical(trimmed))
-                };
-                ensure!(
-                    if exists {
-                        actual.is_some_and(|v| v.as_deref() == Some(name))
-                    } else {
-                        actual.is_none()
-                    },
-                    "远程名称已改变或出现同名项目，请重新比较：{}",
-                    parent.join(name).display()
-                );
-            }
-            Ok(())
-        };
-    if directories.len() <= 1 {
-        for item in directories {
-            check_dir(item)?;
+                    actual.is_none()
+                },
+                "远程名称已改变或出现同名项目，请重新比较：{}",
+                parent.join(name).display()
+            );
         }
         Ok(())
+    };
+    if let Some(workers) = workers
+        && directories.len() > 1
+    {
+        let mut dirs: Vec<_> = directories.into_iter().collect();
+        dirs.sort_unstable_by_key(|((pair, _, _), _)| *pair);
+        parallel::run(
+            &plan.job,
+            pairs,
+            workers,
+            &dirs,
+            |_, ((pair, _, _), _)| (*pair, plan.policy(*pair)),
+            |_, wave| wave.par_iter().try_for_each(check_dir),
+        )?;
     } else {
-        let dirs: Vec<_> = directories.into_iter().collect();
-        dirs.into_par_iter().try_for_each(check_dir)
+        for item in directories {
+            check_dir(&item)?;
+        }
     }
+    Ok(())
 }
 
 pub(super) fn rename_case(from: &Path, to: &Path) -> Result<()> {

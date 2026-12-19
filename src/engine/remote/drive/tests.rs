@@ -1205,6 +1205,7 @@ fn shortcut_scan_filters_before_lookup_and_isolates_missing_targets() {
             history: Default::default(),
             deferred: Default::default(),
             failed_updates: Default::default(),
+            plain_history: false,
             file: PathBuf::new(),
             tracked: false,
             reversed_history: false,

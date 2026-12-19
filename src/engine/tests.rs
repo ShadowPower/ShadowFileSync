@@ -4587,6 +4587,23 @@ fn recovery_group_scopes_archive_run_and_protects_nested_paths() {
         .unwrap()
         .folder_group(&items);
     assert_eq!(group.len(), 2);
+    let other =
+        versions::legacy_versions(&s.job, 0, &s.data, 1, archive.to_str().unwrap(), false, &p)
+            .unwrap();
+    let selection = [
+        group[0].clone(),
+        other[0].clone(),
+        group[0].clone(),
+        group[1].clone(),
+        group[1].clone(),
+    ];
+    let batches = versions::Version::restore_batches(&selection, &p).unwrap();
+    assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1, 2]);
+    for (batch, expected) in batches.iter().zip([&[0, 3][..], &[1], &[2, 4]]) {
+        for (item, index) in batch.iter().zip(expected) {
+            assert!(std::ptr::eq(*item, &selection[*index]));
+        }
+    }
     let paths = versions::Version::restore_group(&group, &s.data, &p).unwrap();
     assert_eq!(read(s.r.join("reports/a")), "current");
     assert_eq!(read(s.r.join("reports/sub/b")), "second");
@@ -7351,4 +7368,62 @@ fn invalid_edit_selection_aborts_before_mutating_any_file() {
     assert!(plan.apply_edits(&edits, &Progress::default()).is_err());
     assert_eq!(read(s.l.join("a")), "one");
     assert_eq!(read(s.l.join("b")), "two");
+}
+
+#[test]
+fn unchanged_local_history_skips_write_and_equal_edits_update_baseline() {
+    let s = Sandbox::new();
+    put(s.l.join("item"), "old", 1);
+    s.sync();
+    let plan = s.plan();
+    let path = plan.pairs[0].file.clone();
+    let past = UNIX_EPOCH + Duration::from_secs(1700000000);
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    plan.apply(&Progress::default()).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), past);
+    for root in [&s.l, &s.r] {
+        put(root.join("item"), "updated", 42);
+    }
+    s.sync();
+    fs::remove_file(s.l.join("item")).unwrap();
+    assert_eq!(s.plan().rows[0].action, Action::DeleteRight);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_batch_skips_changed_source_and_blocks_mirror_deletion() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.pairs[0].local.io.right = crate::storage::Medium::Ssd;
+    for i in 0..80 {
+        put(s.l.join(i.to_string()), "new", 7);
+    }
+    put(s.r.join("obsolete"), "preserve", 1);
+    let plan = s.plan();
+    assert_eq!(plan.rows.iter().filter(|r| plan.can_batch(r)).count(), 80);
+    fs::remove_file(s.l.join("17")).unwrap();
+    let p = Progress::default();
+    p.enable_questions();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| plan.apply(&p));
+        let issue = answer_issue(&p, None, |_| Decision::Skip);
+        assert_eq!(issue.path, Path::new("17"));
+        assert!(run.join().unwrap().is_err());
+    });
+    assert!(s.r.join("obsolete").exists());
+    assert!(!s.r.join("17").exists());
+    for i in (0..80).filter(|i| *i != 17) {
+        assert_eq!(read(s.r.join(i.to_string())), "new");
+    }
+    assert!(!fs::read_dir(&s.r).unwrap().any(|item| {
+        item.unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "sfs_tmp")
+    }));
 }

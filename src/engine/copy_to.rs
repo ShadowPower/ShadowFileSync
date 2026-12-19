@@ -490,6 +490,7 @@ impl Plan {
                     history: History::new(),
                     deferred: Default::default(),
                     failed_updates: Default::default(),
+                    plain_history: false,
                     file: PathBuf::new(),
                     foreign: None,
                     policy,

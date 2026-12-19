@@ -1450,6 +1450,85 @@ mod tests {
     }
 
     #[test]
+    fn ptp_download_streams_and_enforces_the_preview_size() {
+        let session = Session::open(Box::new(MockMtp::new())).unwrap();
+        let mut device = Mtp::from_session(session, 0x0001_0001);
+        let p = Progress::default();
+        let mut data = Vec::new();
+        let file = "DCIM/photo.jpg";
+        assert!(device.download(file, &mut data, 18, &p).is_err());
+        assert!(data.is_empty());
+        assert_eq!(p.read.load(Relaxed), 0);
+        let hash = device.download(file, &mut data, 19, &p).unwrap();
+        assert_eq!(data, b"hello-mtp-pure-rust");
+        assert_eq!(hash, transfer::digest(&data));
+        assert_eq!(p.read.load(Relaxed), 19);
+        let mut short = [0u8; 3];
+        assert!(device.download(file, &mut &mut short[..], 19, &p).is_err());
+    }
+
+    #[test]
+    fn ptp_preflight_reads_siblings_once_per_root_and_phase() {
+        let session = Session::open(Box::new(MockMtp::new())).unwrap();
+        let mut device = Mtp::from_session(session, 0x0001_0001);
+        let p = Progress::default();
+        let photo = device.stat("DCIM/photo.jpg").unwrap().unwrap();
+        let mut calls = 0;
+        let mut read = || {
+            calls += 1;
+            device.preview("DCIM", &p)
+        };
+        let cache = Preview::default();
+        let path = Path::new("DCIM/photo.jpg");
+        let absent = Path::new("DCIM/absent");
+        assert!(cache.matches(0, path, None, || bail!("offline")).is_err());
+        assert_eq!(
+            cache.matches(0, path, Some(&photo), &mut read).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            cache.matches(0, absent, None, &mut read).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            cache
+                .matches(0, Path::new("DCIM/huge.mkv"), None, &mut read)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            cache.matches(1, path, Some(&photo), &mut read).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            Preview::default()
+                .matches(0, path, Some(&photo), &mut read)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn ptp_preview_checks_names_and_revalidates_ancestors() {
+        let p = Progress::default();
+        let session = Session::open(Box::new(MockMtp::new())).unwrap();
+        let mut device = Mtp::from_session(session, 0x0001_0001);
+        let entries = device.preview("DCIM", &p).unwrap().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[&names::canonical("PHOTO.JPG")].size, 19);
+        assert!(device.preview("absent", &p).unwrap().unwrap().is_empty());
+        device.rename("DCIM", "Other").unwrap();
+        assert!(device.preview("DCIM", &p).unwrap().unwrap().is_empty());
+        assert!(device.stat("DCIM/photo.jpg").unwrap().is_none());
+        let mut usb = MockMtp::new();
+        usb.objects.get_mut(&12).unwrap().name = "PHOTO.JPG".into();
+        let session = Session::open(Box::new(usb)).unwrap();
+        let mut ambiguous = Mtp::from_session(session, 0x0001_0001);
+        assert!(ambiguous.preview("DCIM", &p).is_err());
+    }
+
+    #[test]
     fn ptp_cached_directory_must_still_match_the_requested_path() {
         let session = Session::open(Box::new(MockMtp::new())).unwrap();
         let mut device = PtpMtp::from_session(session, 0x0001_0001);

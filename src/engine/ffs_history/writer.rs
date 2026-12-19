@@ -22,6 +22,7 @@ fn ensure_dir<'a>(
     rel: &Path,
     folders: &mut Vec<Folder<'a>>,
     dir_ids: &mut HashMap<&'a Path, usize>,
+    seen: &mut std::collections::HashSet<(usize, String)>,
 ) -> Result<usize> {
     if let Some(&id) = dir_ids.get(dir_path) {
         return Ok(id);
@@ -50,10 +51,7 @@ fn ensure_dir<'a>(
         } else {
             let key = names::canonical(name);
             ensure!(
-                !folders[dir]
-                    .dirs
-                    .keys()
-                    .any(|existing| names::canonical(existing) == key),
+                seen.insert((dir, key)),
                 "同步历史中存在大小写冲突的重复目录：{}",
                 rel.display()
             );
@@ -73,6 +71,7 @@ fn tree<'a>(history: &'a History, p: &Progress) -> Result<Vec<Folder<'a>>> {
     folders.push(Folder::default());
     let mut dir_ids: HashMap<&'a Path, usize> = HashMap::with_capacity(estimated_dirs);
     dir_ids.insert(Path::new(""), 0);
+    let mut seen = std::collections::HashSet::new();
     let mut path_budget = EXPANDED_LIMIT;
     for (rel, stamps) in history {
         path_budget = path_budget
@@ -84,10 +83,10 @@ fn tree<'a>(history: &'a History, p: &Progress) -> Result<Vec<Folder<'a>>> {
             "历史路径无效"
         );
         if stamps[0].dir {
-            ensure_dir(rel.as_path(), rel, &mut folders, &mut dir_ids)?;
+            ensure_dir(rel.as_path(), rel, &mut folders, &mut dir_ids, &mut seen)?;
         } else {
             let parent = rel.parent().context("历史路径无效")?;
-            let dir = ensure_dir(parent, rel, &mut folders, &mut dir_ids)?;
+            let dir = ensure_dir(parent, rel, &mut folders, &mut dir_ids, &mut seen)?;
             let Some(part) = rel.file_name() else {
                 bail!("路径不能写入 FreeFileSync 历史：{}", rel.display());
             };
@@ -411,7 +410,7 @@ impl Published<'_> {
                     .map(|file| file.keep().map(|(_, path)| path))
                     .transpose()?;
                 ensure!(
-                    transfer::digest(&read_db(path)?) == digest,
+                    read_db(path, &Progress::default(), None)? == digest,
                     "首侧数据库又被修改，保留备份 {recovery:?}"
                 );
                 if let Some(saved) = recovery {
@@ -429,10 +428,9 @@ impl Published<'_> {
                 backup,
             } => {
                 server.check_writer()?;
-                let (actual, data) = read_remote(server, &Progress::default())?;
+                let (actual, revision) = read_remote(server, &Progress::default(), None)?;
                 ensure!(
-                    actual.as_deref() == Some(path)
-                        && data.as_deref().map(transfer::digest) == Some(digest),
+                    actual.as_deref() == Some(path) && revision == Some(digest),
                     "远程数据库已改变，保留备份 {backup:?}"
                 );
                 server.remove_file(path)?;
@@ -509,9 +507,10 @@ impl Source {
         p: &Progress,
     ) -> Result<Pending<'_>> {
         let file = &self.files[side];
-        let old = file.current(p)?;
+        let mut old = Vec::new();
+        file.check(p, Some(&mut old))?;
         let bytes = container(
-            old.as_deref(),
+            file.revision.map(|_| old.as_slice()),
             self.common.as_deref(),
             key,
             side == 0,
@@ -519,6 +518,7 @@ impl Source {
             extra,
         )?;
         if let Some(server) = &file.server {
+            drop(old);
             server.check_writer()?;
             let staged = PathBuf::from(remote::temporary_name()?);
             ensure!(server.stat(&staged)?.is_none(), "远程临时路径已占用");
@@ -545,10 +545,8 @@ impl Source {
             return Ok(Pending::Remote(stage));
         }
         let staged = stage(&file.path, &bytes)?;
-        let backup = if side == 0
-            && let Some(raw) = old
-        {
-            Some(stage(&file.path, &raw)?)
+        let backup = if side == 0 && file.revision.is_some() {
+            Some(stage(&file.path, &old)?)
         } else {
             None
         };
@@ -631,5 +629,23 @@ impl Source {
             }
         }
         Ok(revision)
+    }
+}
+
+#[test]
+fn canonical_siblings_are_unique_within_each_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Stamp::read(&tmp.path().metadata().unwrap()).unwrap();
+    let p = Progress::default();
+    let mut history = History::new();
+    for name in ["a/Café/one", "a/Café/two", "b/CAFÉ"] {
+        history.insert(PathBuf::from(name), [dir.clone(), dir.clone()]);
+    }
+    assert_eq!(tree(&history, &p).unwrap().len(), 7);
+    for name in ["a/CAFÉ", "a/Cafe\u{301}", "a/ Café "] {
+        let path = PathBuf::from(name);
+        history.insert(path.clone(), [dir.clone(), dir.clone()]);
+        assert!(tree(&history, &p).is_err());
+        history.remove(&path);
     }
 }

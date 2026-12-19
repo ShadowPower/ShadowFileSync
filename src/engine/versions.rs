@@ -1342,13 +1342,19 @@ impl Version {
             .collect()
     }
 
+    // All origins stay alive throughout grouping. Match Arc identity, even
+    // when two independent archive sessions have the same on-disk path.
+    fn store_key(&self) -> (std::mem::Discriminant<Origin>, *const ()) {
+        let ptr = match &self.origin {
+            Origin::Bridge(a, _) => std::sync::Arc::as_ptr(a).cast(),
+            Origin::Remote(a, _) => std::sync::Arc::as_ptr(a).cast(),
+            Origin::Local(a, _) => std::sync::Arc::as_ptr(a).cast(),
+        };
+        (std::mem::discriminant(&self.origin), ptr)
+    }
+
     fn same_store(&self, other: &Self) -> bool {
-        match (&self.origin, &other.origin) {
-            (Origin::Bridge(a, _), Origin::Bridge(b, _)) => std::sync::Arc::ptr_eq(a, b),
-            (Origin::Remote(a, _), Origin::Remote(b, _)) => std::sync::Arc::ptr_eq(a, b),
-            (Origin::Local(a, _), Origin::Local(b, _)) => std::sync::Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        self.store_key() == other.store_key()
     }
 
     #[cfg(test)]
@@ -1356,27 +1362,51 @@ impl Version {
         Ok(Self::restore_group(std::slice::from_ref(self), data, p)?.remove(0))
     }
 
+    pub(super) fn restore_batches<'a>(
+        items: &'a [Self],
+        p: &Progress,
+    ) -> Result<Vec<Vec<&'a Self>>> {
+        #[derive(Default)]
+        struct Store<'a> {
+            occurrences: HashMap<&'a Path, usize>,
+            indices: Vec<usize>,
+        }
+        let mut stores = HashMap::new();
+        let mut batches = Vec::new();
+        for item in items {
+            p.check()?;
+            let store = stores
+                .entry(item.store_key())
+                .or_insert_with(Store::default);
+            // The kth occurrence belongs in this store's kth batch.
+            // Create batches lazily to preserve cross-store ordering.
+            let count = store.occurrences.entry(item.name()).or_default();
+            if *count == store.indices.len() {
+                store.indices.push(batches.len());
+                batches.push(Vec::new());
+            }
+            batches[store.indices[*count]].push(item);
+            *count += 1;
+        }
+        Ok(batches)
+    }
+
     pub fn restore_batch(items: &[Self], data: &Path, p: &Progress) -> Result<Vec<PathBuf>> {
         ensure!(!items.is_empty(), "没有选择版本");
-        let mut batches: Vec<Vec<Self>> = Vec::new();
-        for item in items {
-            if let Some(batch) = batches.iter_mut().find(|b| {
-                b[0].same_store(item) && b.iter().all(|existing| existing.name() != item.name())
-            }) {
-                batch.push(item.clone());
-            } else {
-                batches.push(vec![item.clone()]);
-            }
-        }
         let mut restored = Vec::with_capacity(items.len());
-        for batch in &batches {
+        for batch in Self::restore_batches(items, p)? {
             p.check()?;
-            restored.extend(Self::restore_group(batch, data, p)?);
+            restored.extend(Self::restore_refs(&batch, data, p)?);
         }
         Ok(restored)
     }
 
+    #[cfg(test)]
     pub fn restore_group(items: &[Self], data: &Path, p: &Progress) -> Result<Vec<PathBuf>> {
+        Self::restore_refs(&items.iter().collect::<Vec<_>>(), data, p)
+    }
+
+    fn restore_refs(items: &[&Self], data: &Path, p: &Progress) -> Result<Vec<PathBuf>> {
         let first = items.first().context("没有选择版本")?;
         let mut seen = std::collections::HashSet::new();
         for item in items {

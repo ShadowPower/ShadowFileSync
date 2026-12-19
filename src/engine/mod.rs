@@ -638,6 +638,24 @@ impl Row {
     }
 }
 
+// Verification needs the revision only. Preserve the length check even
+// when the file grows after the caller inspected it.
+fn digest_file(path: &Path, expected: u64, p: &Progress) -> Result<Digest> {
+    let mut file = read_nofollow(path)?;
+    let mut hash = twox_hash::XxHash3_128::new();
+    let mut buffer = vec![0u8; expected.min(256 * 1024) as usize];
+    let mut remaining = expected;
+    while remaining != 0 {
+        p.check()?;
+        let n = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n])?;
+        hash.write(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    ensure!(file.read(&mut [0])? == 0, "读取期间历史文件长度改变");
+    Ok(hash.finish_128().to_le_bytes())
+}
+
 type History = HashMap<PathBuf, [Stamp; 2]>;
 pub(crate) struct PairState {
     archive_workers: Option<usize>,
@@ -650,6 +668,7 @@ pub(crate) struct PairState {
     file: PathBuf,
     tracked: bool,
     reversed_history: bool,
+    plain_history: bool,
     revision: Option<Digest>,
     foreign: Option<ffs_history::Source>,
     policy: Policy,
@@ -1410,6 +1429,11 @@ impl Scanner<'_> {
                 can_delete: self.state.exists(0) && self.state.exists(1),
             });
         }
+        // Excluded entries also counted towards the directory reservation.
+        // Avoid retaining a mostly empty allocation until all scans finish.
+        if rows.capacity() > 256 && rows.len() < rows.capacity() / 2 {
+            rows.shrink_to_fit();
+        }
         if local_scanned != 0 {
             self.progress.scanned.fetch_add(local_scanned, Relaxed);
         }
@@ -1527,6 +1551,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
     let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
     let mut pairs = Vec::new();
     let mut devices = crate::storage::Devices::default();
+    let mut probes = roots::ProbeCache::default();
     let mut seen: Vec<(PathBuf, bool, roots::Anchor)> = Vec::new();
     let browse = job.browse_only();
     ensure!(
@@ -1586,7 +1611,9 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                 if *reader && source && !portable && old == &root {
                     continue;
                 }
-                if roots::overlap(old, &root) || anchor.alias_overlap(&root, original, old) {
+                if roots::overlap(old, &root)
+                    || anchor.cached_overlap(&root, original, old, &mut probes)
+                {
                     bail!(crate::i18n::tf("目录不能相同或相互嵌套：{0}", &[&path]))
                 }
             }
@@ -1612,6 +1639,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                 policy,
                 revision: None,
                 reversed_history: false,
+                plain_history: false,
                 foreign: None,
                 history: History::new(),
                 deferred: History::new(),
@@ -1641,20 +1669,26 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
             (PathBuf::new(), false)
         };
         let mut snapshot = history::Snapshot::default();
-        let revision = if tracked && apply::metadata(&file)?.is_some() {
+        let revision = if tracked && let Some(meta) = apply::metadata(&file)? {
             ensure!(
                 !absent,
                 crate::i18n::tr(
                     "已有同步历史，但其中一侧目录缺失。请检查挂载或手动重新建立目标目录"
                 )
             );
-            let raw = history::read_file(&file)?;
+            let raw = history::read_file(&file, meta.len())?;
             snapshot = history::Snapshot::read(&raw)?;
             snapshot.orient(reversed_history);
             Some(transfer::digest(&raw))
         } else {
             None
         };
+        let plain_history = revision.is_some()
+            && snapshot.shared.is_none()
+            && !snapshot.shared_pending
+            && snapshot.failed_updates.is_empty()
+            && snapshot.deferred.is_empty()
+            && !portable;
         let foreign = if portable
             || (tracked && !absent && revision.is_none() && job.read_ffs_history)
         {
@@ -1703,10 +1737,13 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
             file,
             tracked,
             reversed_history,
+            plain_history,
             revision,
             foreign,
         });
     }
+    drop(probes);
+    drop(seen);
     parallel::configure(&job, &mut pairs, &mut devices, at);
     let mut rows = Vec::new();
     let mut excluded = Vec::new();
@@ -1772,8 +1809,17 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
     for results in scans {
         for (pair, mut found, mut omitted, dirs, mut targets) in results {
             skipped_dirs.extend(dirs.into_iter().map(|d| (pair, d)));
-            rows.append(&mut found);
-            excluded.append(&mut omitted);
+            // Reuse a single pair's allocations, including large flat listings.
+            if rows.is_empty() {
+                rows = found;
+            } else {
+                rows.append(&mut found);
+            }
+            if excluded.is_empty() {
+                excluded = omitted;
+            } else {
+                excluded.append(&mut omitted);
+            }
             external_targets.append(&mut targets);
         }
     }
@@ -1827,6 +1873,9 @@ pub fn validate_filters(filters: &crate::model::Filters) -> Result<()> {
 // deletion to creation on the target side so Phase 1 creates it cleanly and
 // Phase 3 never crashes validating the already-created directory.
 fn reconcile_parent_deletes(rows: &mut [Row]) {
+    if !rows.iter().any(|row| row.action.deletes() && row.is_dir()) {
+        return;
+    }
     let mut created_ancestors = std::collections::HashSet::new();
     for row in rows.iter() {
         if !row.active() || row.action.deletes() {

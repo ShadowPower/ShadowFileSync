@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Incoming {
     pub jobs: Vec<Job>,
+    pending: Option<std::thread::JoinHandle<Incoming>>,
     errors: Vec<String>,
     history: Vec<(PathBuf, bool, crate::migration::GlobalDefaults, TaskInfo)>,
     info: std::collections::HashMap<usize, TaskInfo>,
@@ -25,6 +26,92 @@ pub(super) struct Incoming {
     pub show: bool,
     pub command: bool,
 }
+impl Incoming {
+    // Keep the handle with the preview. Replacing it cannot deliver a late
+    // result to a different import. Only one worker reads a batch, in order.
+    fn start(&mut self, load: impl FnOnce(&mut Self) + Send + 'static) {
+        let mut draft = std::mem::take(self);
+        match std::thread::Builder::new()
+            .name("import-tasks".into())
+            .spawn(move || {
+                load(&mut draft);
+                draft
+            }) {
+            Ok(worker) => self.pending = Some(worker),
+            Err(e) => self.errors.push(e.to_string()),
+        }
+    }
+
+    fn finish(&mut self) {
+        let Some(worker) = self.pending.take() else {
+            return;
+        };
+        match worker.join() {
+            Ok(mut draft) => {
+                // Startup and Finder may append extra tasks during the read.
+                draft.jobs.append(&mut self.jobs);
+                *self = draft;
+            }
+            Err(_) => self.errors.push(tr("后台线程意外结束").into()),
+        }
+    }
+
+    fn load_history(&mut self, inherit: bool) {
+        for (path, on, defaults, info) in std::mem::take(&mut self.history) {
+            if !on {
+                continue;
+            }
+            match Job::load(&path) {
+                Ok(mut job) => {
+                    if inherit {
+                        defaults.apply(&mut job);
+                        self.info.insert(self.jobs.len(), info);
+                    }
+                    self.jobs.push(job);
+                }
+                Err(e) => self.errors.push(format!("{}，{e:#}", path.display())),
+            }
+        }
+    }
+
+    fn load_tasks(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+            {
+                match crate::migration::recent(path) {
+                    Ok(recent) => {
+                        self.globals = true;
+                        if recent.default_filter.is_some() {
+                            self.default_filter = recent.default_filter;
+                        }
+                        if recent.copy_to.is_some() {
+                            self.copy_to = recent.copy_to;
+                        }
+                        self.sounds = recent.sounds;
+                        self.window = recent.window;
+                        self.folders.merge(&recent.folders);
+                        self.color_mode = recent.color_mode.or(self.color_mode);
+                        self.history.extend(recent.paths.into_iter().map(|p| {
+                            let info = recent.items.get(&p).cloned().unwrap_or_default();
+                            (p, true, recent.defaults.clone(), info)
+                        }));
+                    }
+                    Err(e) => self.errors.push(format!("{e:#}")),
+                }
+                continue;
+            }
+            match Job::load(path) {
+                Ok(job) => self.jobs.push(job),
+                Err(e) => self.errors.push(format!(
+                    "{}，{e:#}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )),
+            }
+        }
+    }
+}
 impl Desktop {
     pub(super) fn choose_tasks(ui: &mut Ui<'_>) {
         ui.show_file_dialog(
@@ -40,7 +127,14 @@ impl Desktop {
 
     pub(super) fn queue_import(&mut self, paths: &[PathBuf]) {
         self.incoming = Incoming::default();
-        self.load_tasks(paths);
+        // A standalone command document selects a different dialog immediately.
+        if matches!(paths, [path] if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ffs_real")))
+        {
+            self.incoming.load_tasks(paths);
+        } else if !paths.is_empty() {
+            let paths = paths.to_vec();
+            self.incoming.start(move |draft| draft.load_tasks(&paths));
+        }
         if let [path] = paths
             && self.incoming.jobs.is_empty()
             && path
@@ -59,46 +153,6 @@ impl Desktop {
         }
         self.incoming.show = true;
     }
-    fn load_tasks(&mut self, paths: &[PathBuf]) {
-        for path in paths {
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-            {
-                match crate::migration::recent(path) {
-                    Ok(recent) => {
-                        self.incoming.globals = true;
-                        if recent.default_filter.is_some() {
-                            self.incoming.default_filter = recent.default_filter;
-                        }
-                        if recent.copy_to.is_some() {
-                            self.incoming.copy_to = recent.copy_to;
-                        }
-                        self.incoming.sounds = recent.sounds;
-                        self.incoming.window = recent.window;
-                        self.incoming.folders.merge(&recent.folders);
-                        self.incoming.color_mode = recent.color_mode.or(self.incoming.color_mode);
-                        self.incoming
-                            .history
-                            .extend(recent.paths.into_iter().map(|p| {
-                                let info = recent.items.get(&p).cloned().unwrap_or_default();
-                                (p, true, recent.defaults.clone(), info)
-                            }));
-                    }
-                    Err(e) => self.incoming.errors.push(format!("{e:#}")),
-                }
-                continue;
-            }
-            match Job::load(path) {
-                Ok(job) => self.incoming.jobs.push(job),
-                Err(e) => self.incoming.errors.push(format!(
-                    "{}，{e:#}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )),
-            }
-        }
-    }
-
     pub(super) fn choose_merge(&mut self, ui: &mut Ui<'_>) {
         self.incoming = Incoming {
             existing: (0..self.settings.jobs.len())
@@ -214,6 +268,18 @@ impl Desktop {
             508,
             |ui| {
                 let t = ui.theme();
+                if let Some(worker) = &self.incoming.pending {
+                    if !worker.is_finished() {
+                        ui.request_repaint_after(Duration::from_millis(60));
+                        ui.text(tr("正在等待后台任务完成")).muted();
+                        if ui.button(tr("取消")).outline().clicked() {
+                            self.incoming = Incoming::default();
+                            ui.close_dialog("import-preview");
+                        }
+                        return;
+                    }
+                    self.incoming.finish();
+                }
                 if existing && !matches!(self.incoming.merge, Some(Ok(_))) {
                     self.merge_selection(ui);
                     return;
@@ -314,8 +380,11 @@ impl Desktop {
                             tf("合并所选全局配置中的 {0} 条目录历史", &[&count]),
                         );
                     }
-                    ui.scroll().fill().gap(12).pr(6).children(|ui| {
-                        for (path, on, _, _) in &mut self.incoming.history {
+                    ui.list(self.incoming.history.len())
+                        .row_height(58)
+                        .fill()
+                        .show(|ui, i| {
+                            let (path, on, _, _) = &mut self.incoming.history[i];
                             ui.column().w_fill().gap(4).children(|ui| {
                                 ui.checkbox(
                                     on,
@@ -328,8 +397,7 @@ impl Desktop {
                                     .w_fill()
                                     .tooltip(path.display());
                             });
-                        }
-                    });
+                        });
                     let settings_only = selected == 0 && n == 0;
                     let enabled = self.incoming.import_filter
                         || self.incoming.import_copy
@@ -359,28 +427,9 @@ impl Desktop {
                                 ui.toast(tr("已导入所选设置")).success();
                                 return;
                             }
-                            for (path, on, defaults, info) in
-                                std::mem::take(&mut self.incoming.history)
-                            {
-                                if !on {
-                                    continue;
-                                }
-                                match Job::load(&path) {
-                                    Ok(mut job) => {
-                                        if inherit {
-                                            defaults.apply(&mut job);
-                                            self.incoming
-                                                .info
-                                                .insert(self.incoming.jobs.len(), info);
-                                        }
-                                        self.incoming.jobs.push(job);
-                                    }
-                                    Err(e) => self
-                                        .incoming
-                                        .errors
-                                        .push(format!("{}，{e:#}", path.display())),
-                                }
-                            }
+                            self.incoming
+                                .start(move |draft| draft.load_history(inherit));
+                            ui.request_repaint();
                         }
                     });
                     return;
@@ -598,4 +647,36 @@ fn filter_preview(filter: &Masks) -> String {
         });
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+#[test]
+fn background_import_preserves_order_and_appends_startup_tasks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for name in ["first", "second"] {
+        let path = tmp.path().join(format!("{name}.json"));
+        let job = Job {
+            name: name.into(),
+            ..Job::default()
+        };
+        crate::model::write_json(&path, &job).unwrap();
+        paths.push(path);
+    }
+    let mut incoming = Incoming::default();
+    incoming.start(move |draft| draft.load_tasks(&paths));
+    incoming.jobs.push(Job {
+        name: "extra".into(),
+        ..Job::default()
+    });
+    incoming.finish();
+    assert!(incoming.errors.is_empty(), "{:?}", incoming.errors);
+    assert_eq!(
+        incoming
+            .jobs
+            .iter()
+            .map(|job| job.name.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second", "extra"]
+    );
 }

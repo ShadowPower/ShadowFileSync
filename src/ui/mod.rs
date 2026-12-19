@@ -170,7 +170,7 @@ fn bytes(n: u64) -> String {
 enum Outcome {
     CommandStopped(Result<()>),
     CommandNotice(Option<String>),
-    Compared(Plan, Option<PathBuf>),
+    Compared(Plan, Option<PathBuf>, Totals),
     Restored(Option<PathBuf>),
     RunFinished(RunInfo, Option<PathBuf>),
     Copied(Plan, Result<Totals>, bool),
@@ -579,7 +579,8 @@ impl Desktop {
                     plan.protect_recovery(&paths);
                     restore_summary_path(paths)
                 });
-                Ok(Outcome::Compared(plan, path))
+                let totals = Totals::calculate(&plan.rows);
+                Ok(Outcome::Compared(plan, path, totals))
             })();
             let _ = tx.send(result);
         });
@@ -650,7 +651,14 @@ impl Desktop {
         info.report = report;
         self.changed();
     }
-    fn accept_plan(&mut self, w: &Work, plan: Plan, restored: Option<PathBuf>, time: f32) -> bool {
+    fn accept_plan(
+        &mut self,
+        w: &Work,
+        plan: Plan,
+        restored: Option<PathBuf>,
+        time: f32,
+        totals: Totals,
+    ) -> bool {
         if !w.live || self.plan.is_none() {
             if !self.settings.disable_history {
                 for pair in plan.job.pairs.iter().take(20).rev() {
@@ -668,7 +676,7 @@ impl Desktop {
                 .actions
                 .unwrap_or_else(|| plan.job.migration.as_ref().is_some_and(|m| m.action_view));
         }
-        self.results.refresh(&plan);
+        self.results.prepare_plan(totals);
         let rechecked = w.syncing && !w.live;
         let unresolved = if rechecked || (w.live && self.monitor_apply) {
             self.results.totals.conflicts
@@ -685,6 +693,7 @@ impl Desktop {
         }
         let streams = w.progress.omitted_streams.lock_ok();
         let cleanup = w.progress.cleanup_warnings.lock_ok();
+        let scan_errors = plan.scan_errors();
         let status = if let Some(warning) = cleanup.first() {
             warning.clone()
         } else if !streams.is_empty() {
@@ -692,10 +701,10 @@ impl Desktop {
                 "ReFS 未保留 {0} 个备用数据流，包括 {1}",
                 &[&streams.len(), &streams[0]],
             )
-        } else if plan.scan_errors() > 0 {
+        } else if scan_errors > 0 {
             tf(
                 "比较未完整完成：{0} 项读取失败（已暂停删除与更名）",
-                &[&plan.scan_errors()],
+                &[&scan_errors],
             )
         } else if difference {
             tr("两侧文件夹差异过大，自动同步已暂停，请检查路径与方向").into()
@@ -756,10 +765,7 @@ impl Desktop {
             || difference
             || !cleanup.is_empty()
             || !streams.is_empty()
-            || self
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.scan_errors() > 0)
+            || scan_errors > 0
         {
             RunResult::Error
         } else if unresolved > 0 {
@@ -947,14 +953,14 @@ impl Desktop {
                     };
                     self.log(status, RunResult::Success);
                 }
-                Ok(Outcome::Compared(plan, restored)) => {
+                Ok(Outcome::Compared(plan, restored, totals)) => {
                     if restored.is_some() {
                         ui.toast(tr("已恢复历史版本")).success();
                     }
                     let was_sync = w.syncing && !w.live;
                     let had_errors = !w.progress.file_errors.lock_ok().is_empty();
                     let had_warnings = w.progress.warning_count() > 0;
-                    let conflicts = self.accept_plan(&w, plan, restored, time);
+                    let conflicts = self.accept_plan(&w, plan, restored, time, totals);
                     let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if w.live && !conflicts {
                         self.work = Some(w);
@@ -1111,8 +1117,8 @@ impl Desktop {
                     }
                     self.work = Some(w);
                 }
-                Ok(Outcome::Compared(plan, restored)) if w.live => {
-                    let stop = self.accept_plan(&w, plan, restored, time);
+                Ok(Outcome::Compared(plan, restored, totals)) if w.live => {
+                    let stop = self.accept_plan(&w, plan, restored, time, totals);
                     if !stop {
                         self.work = Some(w);
                     } else {
@@ -1120,7 +1126,7 @@ impl Desktop {
                         break;
                     }
                 }
-                Ok(Outcome::Compared(plan, restored)) => {
+                Ok(Outcome::Compared(plan, restored, totals)) => {
                     if restored.is_some() {
                         self.pending_toasts
                             .push((tr("已恢复历史版本").into(), false));
@@ -1128,7 +1134,7 @@ impl Desktop {
                     let was_sync = w.syncing;
                     let had_errors = !w.progress.file_errors.lock_ok().is_empty();
                     let had_warnings = w.progress.warning_count() > 0;
-                    let conflicts = self.accept_plan(&w, plan, restored, time);
+                    let conflicts = self.accept_plan(&w, plan, restored, time, totals);
                     let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if was_sync {
                         let post_action = std::mem::take(&mut self.sync_post_action);
@@ -1358,8 +1364,13 @@ impl App for Desktop {
             return;
         }
         let settings_open = ui.is_window_open(settings::window());
-        if self.work.is_none() && self.latest.refresh(&self.data, &mut self.settings) {
-            self.task_list.day = None;
+        if self.work.is_none() {
+            if self.latest.refresh(&self.data, &mut self.settings) {
+                self.task_list.day = None;
+            }
+            if self.latest.pending() {
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
         }
         self.poll_bg_tasks(ui, !settings_open);
         self.csv_event(ui);
@@ -1403,6 +1414,9 @@ impl App for Desktop {
         self.track_window(ui);
         let had_plan = self.plan.is_some();
         self.poll(ui);
+        if let Some(plan) = &self.plan {
+            self.results.ensure_filtered(plan);
+        }
         self.poll_editors(ui);
         #[cfg(windows)]
         self.update_taskbar();
@@ -1489,12 +1503,7 @@ impl App for Desktop {
                 self.preferences(ui);
             }
             if self.has_job() && ui.action(Cmd::Save) {
-                match self.save() {
-                    Ok(()) => {
-                        ui.toast(tr("任务已保存")).success();
-                    }
-                    Err(e) => self.fail(ui, tf("任务保存失败：{0}", &[&format_args!("{:#}", e)])),
-                }
+                self.autosave.save_now();
             }
             if ui.action(Cmd::Tree)
                 && let Some(plan) = &self.plan

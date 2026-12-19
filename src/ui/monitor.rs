@@ -332,9 +332,9 @@ impl Desktop {
                     let mut plan = engine::compare_at(job.clone(), &data, &p, at)?;
                     monitor.verify(&plan, &p)?;
                     let mut wrote = false;
-                    if apply
-                        && !plan.stop_for_difference()
-                        && (job.skip_conflicts || Totals::calculate(&plan.rows).conflicts == 0)
+                    let mut pending_after = Totals::calculate(&plan.rows);
+                    let mut difference = apply && plan.stop_for_difference();
+                    if apply && !difference && (job.skip_conflicts || pending_after.conflicts == 0)
                     {
                         tasks::apply(&plan, &p, true, &tx, &post)?;
                         if p.done.load(Relaxed) > 0 {
@@ -342,12 +342,12 @@ impl Desktop {
                             monitor.settle(&p)?;
                             plan = engine::compare_at(job.clone(), &data, &p, at)?;
                             monitor.verify(&plan, &p)?;
+                            pending_after = Totals::calculate(&plan.rows);
+                            difference = plan.stop_for_difference();
                         }
                     }
-                    let pending_after = Totals::calculate(&plan.rows);
-                    let stop = apply
-                        && (plan.stop_for_difference()
-                            || !job.skip_conflicts && pending_after.conflicts > 0);
+                    let stop =
+                        apply && (difference || !job.skip_conflicts && pending_after.conflicts > 0);
                     if wrote
                         && pending_after.count == 0
                         && pending_after.conflicts == 0
@@ -356,7 +356,11 @@ impl Desktop {
                         plan.record_settled_history(&p)?;
                     }
                     let more_work = wrote && apply && !stop && pending_after.count > 0;
-                    if tx.send(Ok(Outcome::Compared(plan, None))).is_err() || stop {
+                    if tx
+                        .send(Ok(Outcome::Compared(plan, None, pending_after)))
+                        .is_err()
+                        || stop
+                    {
                         return Ok(());
                     }
                     if !more_work {

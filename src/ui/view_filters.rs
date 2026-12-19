@@ -181,7 +181,7 @@ impl Desktop {
             });
         });
         if refresh && let Some(plan) = &self.plan {
-            v.refresh(plan);
+            v.refilter(plan);
         }
         if save {
             let prefs = ViewPrefs {
