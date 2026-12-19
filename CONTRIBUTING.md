@@ -19,6 +19,8 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
+On Linux, run `python3 scripts/check_reliability.py` after the release build. It requires `strace` and Python 3.11 or newer. The script injects write failures, kills a copy during staging and checks recovery in temporary folders. Use `--seed 47 --rounds 100` to exercise a longer sequence of two-way edits with both local and portable history.
+
 Additional remote and desktop regression scripts are available in `scripts/`.
 
 ## License

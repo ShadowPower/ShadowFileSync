@@ -42,7 +42,7 @@ jobs:
       - if: runner.os == 'Linux'
         env:
           DEBIAN_FRONTEND: noninteractive
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends cmake python3-venv libfontconfig1-dev libxkbcommon-dev libwayland-dev libssl-dev libdbus-1-dev pkg-config desktop-file-utils shared-mime-info sshfs
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends cmake python3-venv libfontconfig1-dev libxkbcommon-dev libwayland-dev libssl-dev libdbus-1-dev pkg-config desktop-file-utils shared-mime-info sshfs strace
       - run: cargo fmt --all --check
       - if: runner.os == 'Linux'
         run: python3 scripts/check_updates.py
@@ -96,6 +96,9 @@ jobs:
           else
             echo "::warning::SSHFS checks require access to /dev/fuse"
           fi
+      - name: Check Linux write failures, crash recovery and two-way sync
+        if: runner.os == 'Linux'
+        run: python3 scripts/check_reliability.py
       - name: Run Linux cancel, realtime, mail and packaging checks
         if: runner.os == 'Linux'
         run: |
