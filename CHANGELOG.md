@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-19
+
+### Changed
+- Large comparisons use less memory for directory listings, file metadata, sync history and result filters. Existing sync histories remain compatible.
+- Real-time monitoring limits queued previews and releases the previous sync plan before checking the results of a write.
+
+### Fixed
+- Repeated comparisons on Linux with glibc now return unused memory to the system after large scans and before the command-line monitor waits for changes.
+
 ## [0.1.10] - 2026-12-19
 
 ### Changed
