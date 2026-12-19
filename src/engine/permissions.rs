@@ -203,17 +203,14 @@ pub(super) fn directory(
     }
     // A failed ACL/owner copy must not leave a public folder with
     // unintended inherited permissions. Publish only the finished folder.
-    let staged = tempfile::Builder::new()
-        .prefix(".shadow-")
-        .suffix(".sfs_tmp")
-        .tempdir_in(dst.parent().context("找不到上级目录")?)?;
+    let mut staged = transfer::StageDir::new(dst)?;
     #[cfg(windows)]
     if encrypted {
         windows::encrypt_directory(staged.path())?;
     }
     let input = open_directory(source)?;
     let output = open_output_directory(staged.path())?;
-    let publish = (|| -> Result<()> {
+    {
         copy(&input, &output, options)?;
         #[cfg(windows)]
         drop(output);
@@ -228,19 +225,12 @@ pub(super) fn directory(
                 defer_seal = Some((output, meta.permissions()));
             }
         }
-        moves::rename(staged.path(), dst)?;
+        staged.publish(dst)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(item) = defer_seal {
             _pending.0.lock().unwrap().push(item);
         }
-        Ok(())
-    })();
-    #[cfg(windows)]
-    if publish.is_err() {
-        transfer::clear_readonly(staged.path());
     }
-    publish?;
-    let _ = staged.keep();
     Ok(())
 }
 

@@ -104,16 +104,41 @@ pub fn read_to_string_limited(path: &Path, max_bytes: u64) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("文件不是有效的 UTF-8：{}", path.display()))
 }
 
-/// Best-effort fsync on the parent directory after an atomic file rename on Unix.
-pub fn sync_parent_dir(path: &Path) {
+// Some network and removable filesystems do not implement directory
+// fsync. Only ignore an explicit lack of support, never EIO or ENOSPC.
+#[cfg(unix)]
+pub fn flush_directory(dir: &File) -> io::Result<()> {
+    match dir.sync_all() {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub fn sync_parent_dir_checked(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = File::open(parent)
     {
-        let _ = dir.sync_all();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|dir| flush_directory(&dir))
+            .with_context(|| format!("文件已写入，但无法确认目录已落盘：{}", parent.display()))?;
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
+}
+
+pub fn sync_parent_dir(path: &Path) {
+    let _ = sync_parent_dir_checked(path);
 }
 
 /// Strip every `SFS_*` environment variable (case-insensitive) from a child process.

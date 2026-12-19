@@ -314,20 +314,20 @@ mod tests {
         let reset = std::time::UNIX_EPOCH + Duration::from_secs(1700000000);
         File::options()
             .write(true)
-            .open(&staged.path)
+            .open(staged.path())
             .unwrap()
             .set_modified(reset)
             .unwrap();
         staged.finish_time(false).unwrap();
         staged.check().unwrap();
-        fs::rename(&staged.path, dir.path().join("old")).unwrap();
-        File::create(&staged.path)
+        fs::rename(staged.path(), dir.path().join("old")).unwrap();
+        File::create(staged.path())
             .unwrap()
             .set_modified(reset)
             .unwrap();
         assert!(staged.finish_time(false).is_err());
         assert_eq!(
-            fs::metadata(&staged.path).unwrap().modified().unwrap(),
+            fs::metadata(staged.path()).unwrap().modified().unwrap(),
             reset
         );
     }
@@ -339,11 +339,15 @@ mod tests {
         tmp.write_all(b"abc").unwrap();
         let staged = Staged::capture(tmp).unwrap();
         staged.check().unwrap();
-        fs::rename(&staged.path, dir.path().join("old")).unwrap();
-        let mut new = File::create(&staged.path).unwrap();
+        fs::rename(staged.path(), dir.path().join("old")).unwrap();
+        let mut new = File::create(staged.path()).unwrap();
         new.write_all(b"xyz").unwrap();
         new.set_modified(staged.time).unwrap();
         drop(new);
         assert!(staged.check().is_err());
+        let replacement = staged.path().to_path_buf();
+        assert!(staged.publish(&dir.path().join("out"), false).is_err());
+        assert_eq!(fs::read(replacement).unwrap(), b"xyz");
+        assert!(!dir.path().join("out").exists());
     }
 }

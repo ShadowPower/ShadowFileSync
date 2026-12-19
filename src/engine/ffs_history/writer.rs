@@ -342,7 +342,7 @@ fn container(
     Ok(bytes)
 }
 
-fn stage(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
+fn stage(path: &Path, data: &[u8]) -> Result<transfer::StageFile> {
     let mut file = transfer::stage(path)?;
     file.write_all(data)?;
     file.as_file().sync_all()?;
@@ -352,8 +352,8 @@ fn stage(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> {
 enum Pending<'a> {
     Local {
         file: &'a Database,
-        staged: tempfile::NamedTempFile,
-        backup: Option<tempfile::NamedTempFile>,
+        staged: transfer::StageFile,
+        backup: Option<transfer::StageFile>,
         digest: Digest,
     },
     Remote(RemoteStage<'a>),
@@ -376,7 +376,7 @@ enum Published<'a> {
     Local {
         path: &'a Path,
         digest: Digest,
-        backup: Option<tempfile::NamedTempFile>,
+        backup: Option<transfer::StageFile>,
     },
     Remote {
         server: &'a remote::Remote,
@@ -407,7 +407,10 @@ impl Published<'_> {
                 backup,
             } => {
                 let recovery = backup
-                    .map(|file| file.keep().map(|(_, path)| path))
+                    .map(|file| {
+                        file.verify_name()?;
+                        Ok::<_, anyhow::Error>(file.into_inner().keep()?.1)
+                    })
                     .transpose()?;
                 ensure!(
                     read_db(path, &Progress::default(), None)? == digest,
@@ -452,11 +455,9 @@ impl<'a> Pending<'a> {
                 backup,
                 digest,
             } => {
-                if file.revision.is_none() {
-                    staged.persist_noclobber(&file.path)?;
-                } else {
-                    staged.persist(&file.path)?;
-                }
+                staged.verify_name()?;
+                let staged = apply::Staged::capture(staged)?;
+                staged.publish(&file.path, file.revision.is_some())?;
                 Ok(Published::Local {
                     path: &file.path,
                     digest,

@@ -918,9 +918,6 @@ impl Remote {
                 }
                 return Err(err);
             }
-            if external {
-                archives.commit_backup(plan, row, p);
-            }
             if let Some(time) = self.published_link_time(&target, &saved)? {
                 saved.modified = time;
             }

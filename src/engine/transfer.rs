@@ -74,13 +74,29 @@ pub(super) fn drop_page_cache(file: &File) {
 }
 
 #[cfg(windows)]
+#[allow(
+    clippy::permissions_set_readonly_false,
+    reason = "Windows-only DOS read-only attribute, never Unix permissions"
+)]
 pub(super) fn clear_readonly(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_WRITE_ATTRIBUTES,
+    };
+    // A second pathname lookup after inspecting permissions could follow
+    // a newly substituted link. Read and update the same handle instead.
+    if let Ok(file) = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        && let Ok(meta) = file.metadata()
+        && !special(&meta)
+        && meta.permissions().readonly()
+    {
         let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
+        perms.set_readonly(false);
+        let _ = file.set_permissions(perms);
     }
 }
 
@@ -242,7 +258,125 @@ pub(super) fn verify_bytes(
     })
 }
 
-pub(super) fn stage(target: &Path) -> Result<tempfile::NamedTempFile> {
+// Link and metadata staging may share a parent with other writers.
+// TempDir's recursive cleanup could otherwise erase unrelated children.
+pub(super) struct StageDir {
+    dir: tempfile::TempDir,
+    identity: same_file::Handle,
+    published: bool,
+}
+impl StageDir {
+    pub fn new(target: &Path) -> Result<Self> {
+        let mut dir = tempfile::Builder::new()
+            .prefix(".shadow-")
+            .suffix(".sfs_tmp")
+            .tempdir_in(target.parent().context("缺少目标目录")?)?;
+        dir.disable_cleanup(true);
+        let identity = same_file::Handle::from_path(dir.path())?;
+        Ok(Self {
+            dir,
+            identity,
+            published: false,
+        })
+    }
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+    pub fn verify(&self) -> Result<()> {
+        ensure!(
+            fs::symlink_metadata(self.path())?.is_dir()
+                && same_file::Handle::from_path(self.path())? == self.identity,
+            "暂存目录已被替换"
+        );
+        Ok(())
+    }
+    pub fn publish(&mut self, dst: &Path) -> Result<()> {
+        self.verify()?;
+        ensure!(
+            fs::read_dir(self.path())?.next().is_none(),
+            "暂存目录内出现未知文件"
+        );
+        moves::rename(self.path(), dst)?;
+        self.published = true;
+        Ok(())
+    }
+}
+impl Drop for StageDir {
+    fn drop(&mut self) {
+        if !self.published && self.verify().is_ok() {
+            #[cfg(windows)]
+            clear_readonly(self.path());
+            let _ = fs::remove_dir(self.path());
+        }
+    }
+}
+
+// Prior to Staged::capture the writer handle is still open. Only clean
+// its original directory entry on a read error, cancellation or disk fault.
+pub(super) struct StageFile(Option<tempfile::NamedTempFile>);
+
+impl std::ops::Deref for StageFile {
+    type Target = tempfile::NamedTempFile;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().unwrap()
+    }
+}
+impl std::ops::DerefMut for StageFile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().unwrap()
+    }
+}
+impl Write for StageFile {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.as_file_mut().write(data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.as_file_mut().flush()
+    }
+}
+impl StageFile {
+    pub(super) fn into_inner(mut self) -> tempfile::NamedTempFile {
+        self.0.take().unwrap()
+    }
+    pub(super) fn verify_name(&self) -> Result<()> {
+        let meta = fs::symlink_metadata(self.path())?;
+        ensure!(meta.is_file() && !special(&meta), "暂存路径类型已改变");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let original = self.as_file().metadata()?;
+            ensure!(
+                (original.dev(), original.ino()) == (meta.dev(), meta.ino()),
+                "暂存文件已被替换"
+            );
+        }
+        #[cfg(windows)]
+        ensure!(
+            same_file::Handle::from_file(self.as_file().try_clone()?)?
+                == same_file::Handle::from_path(self.path())?,
+            "暂存文件已被替换"
+        );
+        Ok(())
+    }
+}
+impl Drop for StageFile {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            if self.verify_name().is_err() {
+                self.disable_cleanup(true);
+            } else {
+                #[cfg(windows)]
+                clear_readonly(self.path());
+            }
+        }
+    }
+}
+
+pub(super) fn stage(target: &Path) -> Result<StageFile> {
+    create_stage(target).map(|file| StageFile(Some(file)))
+}
+
+fn create_stage(target: &Path) -> Result<tempfile::NamedTempFile> {
     let dir = target.parent().context("缺少目标目录")?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".shadow-").suffix(".sfs_tmp");
@@ -392,10 +526,6 @@ pub(super) fn copy_staged(
         }
         Ok(meta)
     })();
-    #[cfg(windows)]
-    if finalize.is_err() {
-        clear_readonly(tmp.path());
-    }
     let meta = finalize?;
     Ok(CopyOutput { meta, omitted })
 }
@@ -489,4 +619,29 @@ mod tests {
         assert_eq!(p.bytes.load(Relaxed), 31);
         verify_bytes(&mut input, &mut output, &p, 65536).unwrap();
     }
+}
+
+#[test]
+fn failed_copy_preserves_replacement_before_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut file = stage(&tmp.path().join("dest")).unwrap();
+    file.write_all(b"unfinished").unwrap();
+    let path = file.path().to_owned();
+    fs::rename(&path, tmp.path().join("moved")).unwrap();
+    fs::write(&path, b"other writer").unwrap();
+    drop(file);
+    assert_eq!(fs::read(path).unwrap(), b"other writer");
+}
+
+#[test]
+fn directory_stage_rejects_unexpected_children_without_removing_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let dst = temp.path().join("target");
+    let mut stage = StageDir::new(&dst).unwrap();
+    let other = stage.path().join("unexpected");
+    fs::write(&other, b"keep").unwrap();
+    assert!(stage.publish(&dst).is_err());
+    drop(stage);
+    assert!(!dst.exists());
+    assert_eq!(fs::read(other).unwrap(), b"keep");
 }

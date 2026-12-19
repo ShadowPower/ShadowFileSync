@@ -109,10 +109,7 @@ impl Link {
         Ok(Self { text, directory })
     }
     pub fn stage(&self, dest: &Path, modified: SystemTime) -> Result<Pending> {
-        let dir = tempfile::Builder::new()
-            .prefix(".shadow-")
-            .suffix(".sfs_tmp")
-            .tempdir_in(dest.parent().context("缺少链接的父目录")?)?;
+        let dir = transfer::StageDir::new(dest)?;
         #[cfg(target_os = "linux")]
         let needs_probe = rustix::fs::statfs(dir.path())?.f_type == libc::FUSE_SUPER_MAGIC;
         #[cfg(target_os = "macos")]
@@ -148,6 +145,8 @@ impl Link {
             .with_context(|| format!("无法保留符号链接的修改时间：{}", dest.display()))?;
         let modified = fs::symlink_metadata(&path)?.modified()?;
         let pending = Pending {
+            expected: self.clone(),
+            published: false,
             dir,
             path,
             modified,
@@ -157,22 +156,41 @@ impl Link {
     }
 }
 pub(super) struct Pending {
+    expected: Link,
+    published: bool,
     pub modified: SystemTime,
-    dir: tempfile::TempDir,
+    dir: transfer::StageDir,
     pub(super) path: PathBuf,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.published && self.check(&self.expected).is_ok() {
+            #[cfg(windows)]
+            if self.expected.directory {
+                let _ = fs::remove_dir(&self.path);
+            } else {
+                let _ = fs::remove_file(&self.path);
+            }
+            #[cfg(not(windows))]
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 impl Pending {
     pub fn check(&self, expected: &Link) -> Result<()> {
+        self.dir.verify()?;
         ensure!(
-            fs::symlink_metadata(self.dir.path())?.is_dir()
-                && fs::symlink_metadata(&self.path)?.modified()? == self.modified
+            fs::symlink_metadata(&self.path)?.modified()? == self.modified
                 && Link::read(&self.path, &fs::symlink_metadata(&self.path)?)? == *expected,
             "暂存的符号链接已改变"
         );
         Ok(())
     }
-    pub fn publish(self, dest: &Path, old: Option<&Stamp>, p: &Progress) -> Result<()> {
-        publish_entry(&self.path, dest, old, p)
+    pub fn publish(mut self, dest: &Path, old: Option<&Stamp>, p: &Progress) -> Result<()> {
+        self.check(&self.expected)?;
+        publish_entry(&self.path, dest, old, p)?;
+        self.published = true;
+        Ok(())
     }
 }
 
@@ -404,4 +422,20 @@ fn native_ntfs_replace_junction_without_touching_targets() {
         "original"
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 3);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn abandoned_link_stage_preserves_unrelated_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let link = Link::remote("absent".into());
+    let pending = link
+        .stage(&root.path().join("dest"), SystemTime::now())
+        .unwrap();
+    let other = pending.path.with_file_name("unrelated");
+    fs::write(&other, b"keep").unwrap();
+    let staged = pending.path.clone();
+    drop(pending);
+    assert!(!staged.try_exists().unwrap() && !staged.is_symlink());
+    assert_eq!(fs::read(other).unwrap(), b"keep");
 }

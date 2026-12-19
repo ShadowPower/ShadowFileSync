@@ -83,6 +83,30 @@ impl Endpoint {
             validate(&self.root, path, Some(stamp), p, true, 1024 * 1024)
         }
     }
+    fn remove_verified(
+        &self,
+        path: &Path,
+        stamp: &Stamp,
+        guard: &Guard,
+        p: &Progress,
+    ) -> Result<()> {
+        guard.verify()?;
+        self.validate(path, stamp, p)?;
+        guard.verify()?;
+        if let Some(server) = &self.server {
+            server.remove_checked(path, stamp, p)
+        } else {
+            stamp.unlink(&self.root.join(path))
+        }
+    }
+
+    fn cleanup_displaced(&self, path: &Path, stamp: &Stamp, guard: &Guard, p: &Progress) {
+        p.cleanup(
+            &self.root.join(path),
+            self.remove_verified(path, stamp, guard, p),
+        );
+    }
+
     fn verify_empty(&self, path: &Path, expected: &Stamp, p: &Progress) -> Result<()> {
         let check = || -> Result<()> {
             p.check()?;
@@ -130,7 +154,7 @@ impl Endpoint {
         old: Option<&Stamp>,
         guard: &Guard,
         p: &Progress,
-    ) -> Result<(Stamp, Option<PathBuf>)> {
+    ) -> Result<(Stamp, Option<(PathBuf, Stamp)>)> {
         let from = &file.rel;
         let stamp = &file.file;
         if stamp.document.is_some() {
@@ -194,18 +218,15 @@ impl Endpoint {
                 };
                 let previous = if check(hash)? {
                     let backup = dest.with_file_name(remote::temporary_name()?);
-                    server.publish_saved(
-                        dest,
-                        &backup,
-                        &mut old.context("旧版本记录缺失")?.clone(),
-                        || guard.verify(),
-                    )?;
-                    Some(backup)
+                    let mut parked = old.context("旧版本记录缺失")?.clone();
+                    server.publish_saved(dest, &backup, &mut parked, || guard.verify())?;
+                    Some((backup, parked))
                 } else {
                     None
                 };
                 if let Err(e) = server.publish_saved(&temp, dest, &mut saved, || guard.verify()) {
-                    if let Some(previous) = previous {
+                    if let Some((previous, stamp)) = previous {
+                        self.validate(&previous, &stamp, p)?;
                         server
                             .restore_backup(&previous, dest, || guard.verify())
                             .with_context(|| {
@@ -243,7 +264,7 @@ impl Endpoint {
                     let _ = moves::rename(&parked_abs, &abs);
                     return Err(err);
                 }
-                Some(parked_rel)
+                Some((parked_rel, old.context("旧版本记录缺失")?.clone()))
             } else {
                 staged.publish(&abs, old.filter(|_| replace), p)?;
                 None
@@ -276,7 +297,7 @@ impl Endpoint {
                     let _ = moves::rename(&parked_abs, &abs);
                     return Err(err);
                 }
-                Some(parked_rel)
+                Some((parked_rel, old.context("旧版本记录缺失")?.clone()))
             } else {
                 staged.publish(&abs, replace)?;
                 None
@@ -504,10 +525,10 @@ impl Bridge {
         } else {
             path.clone()
         };
-        if let (Some(parked), Some(old_entry)) = (displaced, old) {
+        if let Some((parked, old_stamp)) = displaced {
             self.displaced
                 .lock_ok()
-                .insert(rel.to_owned(), (parked, old_path, old_entry.file.clone()));
+                .insert(rel.to_owned(), (parked, old_path, old_stamp));
         }
         let mut expected = stamp.clone();
         expected.hash = saved.file.hash;
@@ -516,58 +537,50 @@ impl Bridge {
         }
         self.added.lock_ok().push(saved);
         let verified = (|| -> Result<()> {
+            if self.vault.server.is_none() {
+                crate::safety::sync_parent_dir_checked(&self.vault.root.join(&path))?;
+            }
             self.target.validate(rel, &expected, p)?;
             guard.verify()?;
             p.check()?;
             Ok(())
         })();
         if let Err(err) = verified {
-            let _ = self.rollback_entry(rel, guard, p);
+            let _ = self.rollback_entry(rel, stamp, guard, p);
             return Err(err);
         }
         Ok(())
     }
-    pub(super) fn commit_displaced(&self, rel: &Path, guard: &Guard, p: &Progress) {
-        let Some((parked, _, old_stamp)) = self.displaced.lock_ok().remove(rel) else {
-            return;
-        };
-        if guard.verify().is_err() {
-            return;
-        }
-        if let Some(server) = &self.vault.server {
-            p.cleanup(&parked, server.remove_file(&parked));
-        } else {
-            let abs = self.vault.root.join(&parked);
-            p.cleanup(&abs, old_stamp.unlink(&abs));
-        }
-    }
-    pub(super) fn rollback_entry(&self, rel: &Path, guard: &Guard, p: &Progress) -> Result<()> {
-        let has_displaced = self.displaced.lock_ok().contains_key(rel);
-        if !has_displaced && self.rule.style != Style::Replace {
+    pub(super) fn rollback_entry(
+        &self,
+        rel: &Path,
+        live: &Stamp,
+        guard: &Guard,
+        p: &Progress,
+    ) -> Result<()> {
+        // Never keep the mutex across I/O or re-lock it inside an if-let body.
+        let displaced = self.displaced.lock_ok().get(rel).cloned();
+        if displaced.is_none() && self.rule.style != Style::Replace {
             return Ok(());
         }
         guard.verify()?;
+        if let Some((parked, _, stamp)) = &displaced {
+            self.vault.validate(parked, stamp, p)?;
+        }
         let saved = {
             let added = self.added.lock_ok();
             added.iter().rev().find(|item| item.rel == rel).cloned()
         };
         if let Some(saved) = &saved {
             let dest = self.prefix.join(saved.archived()?);
-            if let Some(server) = &self.vault.server {
-                server.validate(&dest, Some(&saved.file), false, p)?;
-                server.remove_file(&dest)?;
-            } else {
-                let abs = self.vault.root.join(&dest);
-                validate(
-                    &self.vault.root,
-                    &dest,
-                    Some(&saved.file),
-                    p,
-                    false,
-                    1024 * 1024,
-                )?;
-                saved.file.unlink(&abs)?;
-            }
+            // A lost reply can mean that the live file was already removed.
+            // Never discard its only verified copy on an ambiguous failure.
+            let mut expected = live.clone();
+            expected.hash = saved.file.hash;
+            self.target
+                .validate(rel, &expected, p)
+                .context("无法确认原件仍完整，已保留存档")?;
+            self.vault.remove_verified(&dest, &saved.file, guard, p)?;
         }
         {
             let mut added = self.added.lock_ok();
@@ -575,8 +588,9 @@ impl Bridge {
                 added.remove(pos);
             }
         }
-        if let Some(old_entry) = self.displaced.lock_ok().get(rel).cloned() {
-            let (parked, old_path, _) = old_entry;
+        if let Some((parked, old_path, stamp)) = displaced {
+            self.vault.validate(&parked, &stamp, p)?;
+            guard.verify()?;
             if let Some(server) = &self.vault.server {
                 server.restore_backup(&parked, &old_path, || guard.verify())?;
             } else {
@@ -596,16 +610,6 @@ impl Bridge {
         let p = cleanup.p;
         let links = self.supports_links();
         let documents = self.vault.accepts_documents_from(&self.target);
-        if success {
-            for (_, (parked, _, old_stamp)) in self.displaced.into_inner().unwrap() {
-                if let Some(server) = &self.vault.server {
-                    p.cleanup(&parked, server.remove_file(&parked));
-                } else {
-                    let abs = self.vault.root.join(&parked);
-                    p.cleanup(&abs, old_stamp.unlink(&abs));
-                }
-            }
-        }
         let mut all = self.initial;
         let added = self.added.into_inner().unwrap();
         let pending = shared::Pending::new(&self.index);
@@ -623,6 +627,17 @@ impl Bridge {
             write_json(&self.index, &all)?;
             if portable {
                 pending.mark()?;
+            }
+        }
+        // Do not retire the previous version before the new index is durable.
+        for (_, (parked, _, old_stamp)) in self.displaced.into_inner().unwrap() {
+            if success {
+                self.vault.cleanup_displaced(&parked, &old_stamp, guard, p);
+            } else {
+                p.cleanup_warnings.lock_ok().push(format!(
+                    "同步未完整提交，旧历史版本保留在 {}",
+                    self.vault.root.join(parked).display()
+                ));
             }
         }
         let trim = cleanup.plan.trim_versions(cleanup.pair);
@@ -1017,4 +1032,138 @@ fn drive_legacy_empty_folder_rejects_replacement_and_excluded_children() {
         assert_eq!(result.is_ok(), case == "empty", "{case}: {result:?}");
         worker.join().unwrap();
     }
+}
+
+#[cfg(test)]
+fn rollback_fixture() -> (tempfile::TempDir, Bridge, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let live = root.join("live");
+    let vault = root.join("vault");
+    fs::create_dir(&live).unwrap();
+    fs::create_dir(&vault).unwrap();
+    let mut job = Job::default();
+    job.pairs[0].right = live.display().to_string();
+    job.protection.folder = vault.display().to_string();
+    job.protection.style = Style::Replace;
+    let now = Local::now();
+    let bridge = Bridge::open(
+        &job,
+        (0, 1),
+        &root.join("data"),
+        now,
+        now,
+        None,
+        &Progress::default(),
+    )
+    .unwrap();
+    let rel = PathBuf::from("entry");
+    let latest = bridge.prefix.join("latest/entry");
+    let parked = latest.with_file_name(".shadow-old-test.sfs_tmp");
+    fs::create_dir_all(vault.join(latest.parent().unwrap())).unwrap();
+    fs::write(live.join(&rel), b"current").unwrap();
+    fs::write(vault.join(&parked), b"earlier").unwrap();
+    fs::copy(live.join(&rel), vault.join(&latest)).unwrap();
+    let mut old = bridge.vault.stat(&parked).unwrap().unwrap();
+    old.hash = Some(transfer::digest(b"earlier"));
+    let mut file = bridge.vault.stat(&latest).unwrap().unwrap();
+    file.hash = Some(transfer::digest(b"current"));
+    bridge.added.lock_ok().push(Saved {
+        rel: rel.clone(),
+        file,
+        time: now,
+        style: Style::Replace,
+        pid: 1,
+        metadata: Default::default(),
+        linked_parent: None,
+    });
+    bridge
+        .displaced
+        .lock_ok()
+        .insert(rel, (parked.clone(), latest.clone(), old));
+    (temp, bridge, vault.join(latest), vault.join(parked))
+}
+
+#[test]
+fn bridge_rollback_restores_previous_latest_without_relocking_map() {
+    let (_temp, bridge, latest, parked) = rollback_fixture();
+    let guard = Guard::Local(dir_lock::Writers::default());
+    let live = bridge.target.stat(Path::new("entry")).unwrap().unwrap();
+    bridge
+        .rollback_entry(Path::new("entry"), &live, &guard, &Progress::default())
+        .unwrap();
+    assert_eq!(fs::read(latest).unwrap(), b"earlier");
+    assert!(!parked.exists());
+    assert!(bridge.displaced.lock_ok().is_empty());
+}
+
+#[test]
+fn bridge_rollback_preserves_only_copy_and_changed_archives() {
+    for change in ["missing", "live", "latest", "parked"] {
+        let (_temp, bridge, latest, parked) = rollback_fixture();
+        let rel = Path::new("entry");
+        let live = bridge.target.stat(rel).unwrap().unwrap();
+        let source = bridge.target.root.join(rel);
+        if change == "missing" {
+            fs::remove_file(&source).unwrap();
+        } else {
+            let path = match change {
+                "live" => &source,
+                "latest" => &latest,
+                _ => &parked,
+            };
+            let modified = path.metadata().unwrap().modified().unwrap();
+            fs::write(path, b"changed").unwrap();
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        }
+        let guard = Guard::Local(dir_lock::Writers::default());
+        assert!(
+            bridge
+                .rollback_entry(rel, &live, &guard, &Progress::default())
+                .is_err(),
+            "{change}"
+        );
+        assert_eq!(
+            fs::read(latest).unwrap(),
+            if change == "latest" {
+                b"changed"
+            } else {
+                b"current"
+            }
+        );
+        assert_eq!(
+            fs::read(parked).unwrap(),
+            if change == "parked" {
+                b"changed"
+            } else {
+                b"earlier"
+            }
+        );
+        assert_eq!(bridge.added.lock_ok().len(), 1);
+    }
+}
+
+#[test]
+fn bridge_cleanup_never_unlinks_changed_parked_file() {
+    let (_temp, bridge, _, parked) = rollback_fixture();
+    fs::write(&parked, b"another writer").unwrap();
+    let p = Progress::default();
+    let (path, _, stamp) = bridge
+        .displaced
+        .lock_ok()
+        .remove(Path::new("entry"))
+        .unwrap();
+    bridge.vault.cleanup_displaced(
+        &path,
+        &stamp,
+        &Guard::Local(dir_lock::Writers::default()),
+        &p,
+    );
+    assert_eq!(fs::read(parked).unwrap(), b"another writer");
+    assert_eq!(p.cleanup_warnings.lock_ok().len(), 1);
 }

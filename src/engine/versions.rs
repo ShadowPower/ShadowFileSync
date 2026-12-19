@@ -133,7 +133,7 @@ impl Location {
 
 pub(super) enum Removal {
     Moved(PathBuf),
-    Copied,
+    Copied(PathBuf),
     Discarded,
 }
 
@@ -596,14 +596,22 @@ impl Store {
         } else {
             None
         };
-        let old = if leaf_metadata(&dst, old.is_some_and(|f| f.link.is_some()))?.is_some() {
+        let old = if let Some(meta) = leaf_metadata(&dst, old.is_some_and(|f| f.link.is_some()))? {
             ensure!(
                 old.is_some(),
                 "存档位置存在未经登记的文件：{}",
                 dst.display()
             );
             validate(&self.loc.base, &backup, old, p, true, self.policy.buffer)?;
-            old
+            // Bind the parked entry to this filesystem object. A receipt's
+            // original file ID may describe a different volume.
+            let mut current = Stamp::read_entry(&dst, &meta)?;
+            #[cfg(windows)]
+            if current.link.is_none() {
+                current.file_id = file_id::at(&dst);
+            }
+            current.hash = old.and_then(|v| v.hash);
+            Some(current)
         } else {
             None
         };
@@ -619,17 +627,27 @@ impl Store {
             } else {
                 dst.clone()
             };
+            // Reading the previous archive may have taken a long time.
+            apply::validate_preview(source.0, source.1, Some(stamp), p, true, self.policy.buffer)?;
             let temp = dst.with_file_name(format!(".shadow-old-{hex}.sfs_tmp"));
             moves::rename(&dst, &temp)
                 .with_context(|| format!("无法暂存旧历史版本：{}", dst.display()))?;
-            Some((temp, old_dst, old_stamp.clone()))
+            Some((temp, old_dst, old_stamp))
         } else {
             None
         };
         let restore_parked = |parked: &Option<(PathBuf, PathBuf, Stamp)>| {
-            if let Some((temp, old_dst, _)) = parked {
-                let _ = moves::rename(temp, old_dst);
+            if let Some((temp, old_dst, stamp)) = parked {
+                verify_parked(
+                    &self.loc.base,
+                    temp,
+                    stamp,
+                    self.policy.buffer,
+                    &Progress::default(),
+                )?;
+                moves::rename(temp, old_dst)?;
             }
+            Ok::<_, anyhow::Error>(())
         };
         let archive_result: Result<Removal> = (|| match links::publish_entry(&src, &dst, None, p) {
             Ok(()) => Ok(Removal::Moved(dst.clone())),
@@ -673,14 +691,16 @@ impl Store {
                 }
                 // Keep the live entry intact until an atomic replacement
                 // succeeds. A cross-device rename cannot restore it on error.
-                Ok(Removal::Copied)
+                Ok(Removal::Copied(dst.clone()))
             }
             Err(e) => Err(e).with_context(|| format!("无法保留历史版本：{}", dst.display())),
         })();
         let removal = match archive_result {
             Ok(r) => r,
             Err(e) => {
-                restore_parked(&parked);
+                if let Err(restore) = restore_parked(&parked) {
+                    return Err(e).context(format!("无法恢复旧历史版本：{restore:#}"));
+                }
                 return Err(e);
             }
         };
@@ -698,13 +718,6 @@ impl Store {
 
     fn finish(self, success: bool, cleanup: &Retention, writers: &dir_lock::Writers) -> Result<()> {
         let p = cleanup.p;
-        // Only discard displaced backups on a clean commit; any still-parked
-        // backup on failure was never committed to live and must be preserved.
-        if success {
-            for (_, (temp, _, old_stamp)) in self.displaced.into_inner().unwrap() {
-                let _ = old_stamp.unlink(&temp);
-            }
-        }
         let new = self.added.into_inner().unwrap();
         let trim = success && cleanup.plan.trim_versions(cleanup.pair);
         let pending = shared::Pending::new(&self.loc.index);
@@ -723,6 +736,23 @@ impl Store {
             write_json(&self.loc.index, &all)?;
             if self.portable {
                 pending.mark()?;
+            }
+        }
+        // Keep prior backups until both publication and index persistence
+        // succeed. A replacement at the temporary name belongs to its writer.
+        for (_, (temp, _, stamp)) in self.displaced.into_inner().unwrap() {
+            if success {
+                let remove = || -> Result<()> {
+                    verify_parked(&self.loc.base, &temp, &stamp, self.policy.buffer, p)?;
+                    writers.verify()?;
+                    stamp.unlink(&temp)
+                };
+                p.cleanup(&temp, remove());
+            } else {
+                p.cleanup_warnings.lock_ok().push(format!(
+                    "同步未完整提交，旧历史版本保留在 {}",
+                    temp.display()
+                ));
             }
         }
         // Share new timestamped receipts before limits are configured.
@@ -942,23 +972,26 @@ impl Archives {
             p,
         )?;
         if let Err(err) = plan.validate(row, p, true) {
-            let _ = bridge.rollback_entry(row.path(t), &self.guards[bridge.root()], p);
+            let _ = bridge.rollback_entry(
+                row.path(t),
+                row.sides[t].as_ref().unwrap(),
+                &self.guards[bridge.root()],
+                p,
+            );
             return Err(err);
         }
         Ok(())
     }
 
-    pub fn commit_backup(&self, _plan: &Plan, row: &Row, p: &Progress) {
-        let t = row.action.target().unwrap();
-        if let Some(bridge) = self.bridges.get(&(row.pair, t)) {
-            bridge.commit_displaced(row.path(t), &self.guards[bridge.root()], p);
-        }
-    }
-
     pub fn rollback_backup(&self, _plan: &Plan, row: &Row, p: &Progress) -> Result<()> {
         let t = row.action.target().unwrap();
         if let Some(bridge) = self.bridges.get(&(row.pair, t)) {
-            bridge.rollback_entry(row.path(t), &self.guards[bridge.root()], p)?;
+            bridge.rollback_entry(
+                row.path(t),
+                row.sides[t].as_ref().unwrap(),
+                &self.guards[bridge.root()],
+                p,
+            )?;
         }
         Ok(())
     }
@@ -1115,32 +1148,26 @@ impl Archives {
                 let store = &self.stores[&(row.pair, side)];
                 let removal =
                     store.archive(row.path(side), source, row.link_ancestor(side), stamp, p)?;
-                if matches!(removal, Removal::Copied) {
+                if let Removal::Copied(archived) = &removal {
                     let check = (|| -> Result<()> {
                         if let Some(guard) = self.guards.get(store.base()) {
                             guard.verify()?;
                         }
+                        crate::safety::sync_parent_dir_checked(archived)?;
                         plan.pairs[row.pair].anchors[side].verify_local()?;
-                        validate(
-                            source.0,
-                            source.1,
-                            Some(stamp),
-                            p,
-                            true,
-                            store.policy.buffer,
-                        )?;
+                        // The other side can reappear during a cross-volume copy.
+                        plan.validate(row, p, true)?;
                         if entry {
                             stamp.unlink(&path)?;
                         }
                         Ok(())
                     })();
                     if let Err(err) = check {
-                        let _ = self.rollback_copied(plan, row);
+                        if let Err(rollback) = self.rollback_copied(plan, row) {
+                            return Err(err).context(format!("无法回滚跨卷存档：{rollback:#}"));
+                        }
                         return Err(err);
                     }
-                }
-                if entry {
-                    store.discard_displaced(row.path(side));
                 }
                 return Ok(removal);
             }
@@ -1197,14 +1224,6 @@ impl Archives {
         Ok(())
     }
 
-    pub fn commit_displaced(&self, plan: &Plan, row: &Row) {
-        let side = row.action.target().unwrap();
-        if let Some(store) = self.stores.get(&(row.pair, side)) {
-            store.discard_displaced(row.path(side));
-        }
-        let _ = plan;
-    }
-
     pub fn rollback_copied(&self, plan: &Plan, row: &Row) -> Result<()> {
         let side = row.action.target().unwrap();
         let Some(store) = self.stores.get(&(row.pair, side)) else {
@@ -1230,14 +1249,33 @@ impl Archives {
             let backup = store.loc.rel(saved)?;
             let dst = store.loc.base.join(&backup);
             let progress = Progress::default();
+            // Do not remove the last known good copy after a failed
+            // publication. A timestamp match alone is insufficient here.
+            let state = &plan.pairs[row.pair];
+            state.anchors[side].verify_local()?;
+            row.validate_side(state, side, &progress, true)?;
+            let mut expected = saved.file.clone();
+            if expected.link.is_none() {
+                let live = row.physical(state, side, row.action.deletes());
+                let hash = fingerprint(&live, &progress, store.policy.buffer)?;
+                ensure!(
+                    expected.hash.is_none_or(|h| h == hash),
+                    "原件内容已改变，已保留存档"
+                );
+                expected.hash = Some(hash);
+            }
             validate(
                 store.base(),
                 &backup,
-                Some(&saved.file),
+                Some(&expected),
                 &progress,
-                false,
+                true,
                 store.policy.buffer,
             )?;
+            row.validate_side(state, side, &progress, false)?;
+            if let Some(guard) = self.guards.get(store.base()) {
+                guard.verify()?;
+            }
             saved
                 .file
                 .unlink(&dst)
@@ -1255,21 +1293,31 @@ impl Archives {
             .lock_ok()
             .retain(|(new_rel, _)| new_rel != rel);
         store.restore_displaced(rel)?;
-        let _ = plan;
         Ok(())
     }
 }
 
-impl Store {
-    fn discard_displaced(&self, rel: &Path) {
-        if let Some((temp, _, old_stamp)) = self.displaced.lock_ok().remove(rel) {
-            let _ = old_stamp.unlink(&temp);
-        }
-    }
+fn verify_parked(
+    base: &Path,
+    temp: &Path,
+    stamp: &Stamp,
+    buffer: usize,
+    p: &Progress,
+) -> Result<()> {
+    apply::validate_preview(base, temp.strip_prefix(base)?, Some(stamp), p, true, buffer)
+}
 
+impl Store {
     fn restore_displaced(&self, rel: &Path) -> Result<()> {
         let entry = self.displaced.lock_ok().get(rel).cloned();
-        if let Some((temp, dst, _)) = entry {
+        if let Some((temp, dst, stamp)) = entry {
+            verify_parked(
+                self.base(),
+                &temp,
+                &stamp,
+                self.policy.buffer,
+                &Progress::default(),
+            )?;
             moves::rename(&temp, &dst)
                 .with_context(|| format!("无法恢复旧历史版本：{}", dst.display()))?;
             self.displaced.lock_ok().remove(rel);
@@ -1661,4 +1709,73 @@ pub fn list_with_progress(
             .then_with(|| a.name().cmp(b.name()))
     });
     Ok(versions)
+}
+
+#[test]
+fn replace_cleanup_waits_for_a_successful_commit_and_protects_other_writers() {
+    for case in ["normal", "failed", "index", "replaced"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        job.protection.style = Style::Replace;
+        let p = Progress::default();
+        let plan = compare(job, &root.join("data"), &p).unwrap();
+        let store = Store::new(&plan, 0, 1, Local::now()).unwrap();
+        let rel = PathBuf::from("report");
+        let latest = right.join(".shadowfilesync/versions/latest/report");
+        fs::create_dir_all(latest.parent().unwrap()).unwrap();
+        let parked = latest.with_file_name(".shadow-old-test.sfs_tmp");
+        fs::write(&parked, b"old").unwrap();
+        let mut stamp = Stamp::read(&parked.metadata().unwrap()).unwrap();
+        stamp.hash = Some(transfer::digest(b"old"));
+        store
+            .displaced
+            .lock_ok()
+            .insert(rel.clone(), (parked.clone(), latest.clone(), stamp.clone()));
+        fs::write(&latest, b"new").unwrap();
+        store.added.lock_ok().push(Saved {
+            rel,
+            file: Stamp::read(&latest.metadata().unwrap()).unwrap(),
+            time: Local::now(),
+            pid: 1,
+            style: Style::Replace,
+            metadata: Default::default(),
+            linked_parent: None,
+        });
+        if case == "index" {
+            fs::create_dir_all(&store.loc.index).unwrap();
+        }
+        if case == "replaced" {
+            fs::rename(&parked, right.join("previous")).unwrap();
+            fs::write(&parked, b"abc").unwrap();
+            File::options()
+                .write(true)
+                .open(&parked)
+                .unwrap()
+                .set_modified(stamp.modified)
+                .unwrap();
+        }
+        let result = store.finish(
+            case != "failed",
+            &Retention {
+                plan: &plan,
+                pair: 0,
+                p: &p,
+            },
+            &dir_lock::Writers::default(),
+        );
+        assert_eq!(result.is_err(), case == "index", "{case}: {result:?}");
+        assert_eq!(fs::read(&latest).unwrap(), b"new");
+        match case {
+            "normal" => assert!(!parked.exists()),
+            "replaced" => assert_eq!(fs::read(&parked).unwrap(), b"abc"),
+            _ => assert_eq!(fs::read(&parked).unwrap(), b"old"),
+        }
+    }
 }

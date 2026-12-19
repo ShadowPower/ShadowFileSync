@@ -1080,10 +1080,17 @@ pub fn data_dir() -> Result<PathBuf> {
 }
 
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    write_json_limited(path, value, u64::MAX)
+    persist_json(path, value, u64::MAX)?;
+    crate::safety::sync_parent_dir_checked(path)
 }
 
 pub fn write_json_limited(path: &Path, value: &impl Serialize, limit: u64) -> Result<()> {
+    persist_json(path, value, limit)?;
+    crate::safety::sync_parent_dir(path);
+    Ok(())
+}
+
+fn persist_json(path: &Path, value: &impl Serialize, limit: u64) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1104,7 +1111,6 @@ pub fn write_json_limited(path: &Path, value: &impl Serialize, limit: u64) -> Re
     }
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
-    crate::safety::sync_parent_dir(path);
     Ok(())
 }
 

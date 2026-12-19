@@ -1,13 +1,15 @@
+mod durability;
 mod export;
 use super::*;
 use crate::model::Deletion;
+use durability::{Commit, FlushFailure};
 use std::io::ErrorKind;
 use versions::Archives;
 
 // Capture identity from the open handle, then check the name immediately
 // before publishing. Staged batches may outlive the original handles.
 pub(super) struct Staged {
-    path: tempfile::TempPath,
+    path: Option<tempfile::TempPath>,
     len: u64,
     pub(super) time: SystemTime,
     #[cfg(unix)]
@@ -17,14 +19,25 @@ pub(super) struct Staged {
     #[cfg(windows)]
     omitted: Vec<std::ffi::OsString>,
     #[cfg(windows)]
-    published: bool,
+    released_id: FileId,
 }
-#[cfg(windows)]
 impl Drop for Staged {
     fn drop(&mut self) {
-        self.identity.take();
-        if !self.published {
-            transfer::clear_readonly(&self.path);
+        if self.path.is_none() {
+            return;
+        }
+        // TempPath normally unlinks by name even after a failed identity
+        // check. A cancelled batch can also drop files without publishing.
+        if self.check().is_err() {
+            if let Some(path) = &mut self.path {
+                path.disable_cleanup(true);
+            }
+        } else {
+            #[cfg(windows)]
+            {
+                self.identity.take();
+                transfer::clear_readonly(self.path());
+            }
         }
     }
 }
@@ -34,13 +47,18 @@ struct Published {
     file_id: FileId,
 }
 impl Staged {
-    #[allow(unused_mut)]
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("staged path before publication")
+    }
     pub(super) fn publish(mut self, target: &Path, replace: bool) -> Result<()> {
         self.check()?;
         #[cfg(windows)]
         {
             // Release our open identity handle before renaming so SMB/NAS/FUSE
             // mounts on Windows do not reject the rename with SHARING_VIOLATION.
+            self.released_id = self.published().file_id;
             drop(self.identity.take());
             if replace {
                 use std::os::windows::fs::FileTypeExt;
@@ -58,25 +76,31 @@ impl Staged {
                         temp_backup
                     };
                     moves::rename(target, &parked)?;
-                    if let Err(err) = moves::rename(&self.path, target) {
+                    if let Err(err) = moves::rename(self.path(), target) {
                         let _ = moves::rename(&parked, target);
                         return Err(err.into());
                     }
                     let _ = fs::remove_dir(&parked);
                 } else {
-                    fs::rename(&self.path, target)?;
+                    fs::rename(self.path(), target)?;
                 }
             } else {
-                moves::rename(&self.path, target)?;
+                moves::rename(self.path(), target)?;
             }
-            self.path.disable_cleanup(true);
-            self.published = true;
+            self.path.take().unwrap().disable_cleanup(true);
         }
         #[cfg(not(windows))]
-        if replace {
-            self.path.persist(target)?;
-        } else {
-            self.path.persist_noclobber(target)?;
+        {
+            let path = self.path.take().unwrap();
+            let result = if replace {
+                path.persist(target)
+            } else {
+                path.persist_noclobber(target)
+            };
+            if let Err(error) = result {
+                self.path = Some(error.path);
+                return Err(error.error.into());
+            }
         }
         Ok(())
     }
@@ -94,10 +118,7 @@ impl Staged {
             file_id: None,
         }
     }
-    pub(super) fn capture_copy(
-        file: tempfile::NamedTempFile,
-        _requested: SystemTime,
-    ) -> Result<Self> {
+    pub(super) fn capture_copy(file: transfer::StageFile, _requested: SystemTime) -> Result<Self> {
         // On macOS an SMB flush can drop mtime before we even close the
         // writer. Preserve the source time through close in that case.
         #[cfg(target_os = "macos")]
@@ -109,7 +130,7 @@ impl Staged {
         Self::capture(file)
     }
     fn capture_local_copy(
-        file: tempfile::NamedTempFile,
+        file: transfer::StageFile,
         meta: Metadata,
         _requested: SystemTime,
         check_close_time: bool,
@@ -120,18 +141,15 @@ impl Staged {
         }
         Self::capture_from_meta(file, meta, None, check_close_time)
     }
-    pub(super) fn capture(file: tempfile::NamedTempFile) -> Result<Self> {
+    pub(super) fn capture(file: transfer::StageFile) -> Result<Self> {
         Self::capture_with_time(file, None)
     }
-    fn capture_with_time(
-        file: tempfile::NamedTempFile,
-        requested: Option<SystemTime>,
-    ) -> Result<Self> {
+    fn capture_with_time(file: transfer::StageFile, requested: Option<SystemTime>) -> Result<Self> {
         let meta = file.as_file().metadata()?;
         Self::capture_from_meta(file, meta, requested, true)
     }
     fn capture_from_meta(
-        file: tempfile::NamedTempFile,
+        file: transfer::StageFile,
         meta: Metadata,
         requested: Option<SystemTime>,
         check_close_time: bool,
@@ -166,8 +184,8 @@ impl Staged {
             #[cfg(windows)]
             omitted: Vec::new(),
             #[cfg(windows)]
-            published: false,
-            path: file.into_temp_path(),
+            released_id: None,
+            path: Some(file.into_inner().into_temp_path()),
         };
         if check_close_time {
             staged.finish_time(requested.is_some())?;
@@ -178,7 +196,7 @@ impl Staged {
     // As in FreeFileSync zen/file_access.cpp, Samba can reset mtime when
     // closing the writer. Repair only on the same object, before publication.
     fn finish_time(&mut self, smb: bool) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
+        let meta = fs::symlink_metadata(self.path())?;
         if meta.modified()? != self.time {
             let mut options = File::options();
             #[cfg(unix)]
@@ -198,7 +216,7 @@ impl Staged {
                     .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            let file = options.open(&self.path)?;
+            let file = options.open(self.path())?;
             self.verify_object(&file.metadata()?)?;
             #[cfg(windows)]
             {
@@ -241,7 +259,7 @@ impl Staged {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
-        let meta = fs::symlink_metadata(&self.path)?;
+        let meta = fs::symlink_metadata(self.path())?;
         self.verify_object(&meta)?;
         ensure!(
             self.time == meta.modified()?,
@@ -249,9 +267,11 @@ impl Staged {
         );
         #[cfg(windows)]
         ensure!(
-            self.identity
-                .as_ref()
-                .is_some_and(|id| same_file::Handle::from_path(&self.path).is_ok_and(|h| h == *id)),
+            match &self.identity {
+                Some(id) => same_file::Handle::from_path(self.path()).is_ok_and(|h| h == *id),
+                None =>
+                    self.released_id.is_some() && self.released_id == file_id::exact_at(self.path()),
+            },
             "暂存文件已被替换"
         );
         Ok(())
@@ -1174,6 +1194,7 @@ impl Plan {
             visible
         };
         preflight::check_space(self, writes, &archives)?;
+        let commit = Commit::prepare(self, writes, &archives, &writers)?;
         let operations: Vec<_> = actions
             .into_iter()
             .map(|row| Operation {
@@ -1190,7 +1211,7 @@ impl Plan {
         self.verify_operation_roots(&operations, &writers, p, false)?;
         p.set_phase(Phase::Transferring);
         let outcome = self
-            .execute(&operations, &archives, &writers, p, pending, &mut workers)
+            .execute(&operations, &commit, p, pending, &mut workers)
             .and_then(|totals| {
                 writers.verify()?;
                 for lock in &remote_locks {
@@ -1199,7 +1220,14 @@ impl Plan {
                 Ok(totals)
             });
         p.set_phase(Phase::Saving);
-        self.sync_written_targets(&operations);
+        let failed_flush = outcome.as_ref().is_err_and(|e| e.is::<FlushFailure>());
+        let flushed = if failed_flush {
+            Ok(())
+        } else {
+            commit.flush(self, &operations)
+        };
+        #[cfg(target_os = "linux")]
+        drop(commit);
         if let Some(completed) = completed {
             completed.extend(
                 operations
@@ -1208,7 +1236,12 @@ impl Plan {
                     .map(|op| (op.row.pair, op.row.rel.as_path())),
             );
         }
-        let history = self.save_history(&operations, outcome.is_ok(), &writers, p);
+        let history = if failed_flush {
+            // The transfer error already explains why history is unsafe.
+            Ok(())
+        } else {
+            flushed.and_then(|()| self.save_history(&operations, outcome.is_ok(), &writers, p))
+        };
 
         locked.retain(|&(pair, _)| {
             !skipped.contains(&pair) && self.job.protection_for(pair).folder.is_empty()
@@ -1225,79 +1258,6 @@ impl Plan {
             .context("历史版本索引或清理未完成，请检查存档目录");
         let finalizers = finish_errors([history.err(), versions.err()].into_iter().flatten());
         finalize(outcome, finalizers)
-    }
-
-    // Flush published directory entries / target filesystems before writing
-    // durable local history so sudden power loss or USB removal cannot leave
-    // history claiming a file exists on both sides while the target entry is lost.
-    fn sync_written_targets(&self, operations: &[Operation<'_>]) {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let mut devs = std::collections::HashSet::new();
-            let mut roots = std::collections::HashSet::new();
-            for op in operations {
-                if op.completed.get().is_none() {
-                    continue;
-                }
-                let Some(t) = op.action.target() else {
-                    continue;
-                };
-                let state = &self.pairs[op.pair];
-                if state.server(t).is_some() {
-                    continue;
-                }
-                if op.follows_links() {
-                    let target = op.physical(state, t, op.action.deletes() || op.moves_only());
-                    if let Some(parent) = target.parent() {
-                        roots.insert(parent.to_owned());
-                    }
-                } else {
-                    roots.insert(state.roots[t].clone());
-                }
-            }
-            for dir in roots {
-                if let Ok(file) = File::open(&dir)
-                    && let Ok(meta) = file.metadata()
-                    && devs.insert(meta.dev())
-                {
-                    let _ = rustix::fs::syncfs(&file);
-                }
-            }
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            let mut parents = std::collections::HashSet::new();
-            for op in operations {
-                if op.completed.get().is_none() {
-                    continue;
-                }
-                let Some(t) = op.action.target() else {
-                    continue;
-                };
-                let state = &self.pairs[op.pair];
-                if state.server(t).is_some() {
-                    continue;
-                }
-                let target = op.physical(state, t, op.action.deletes() || op.moves_only());
-                if let Some(parent) = target.parent() {
-                    parents.insert(parent.to_owned());
-                }
-                if op.diff == Diff::Moved {
-                    let dest = state.roots[t].join(op.path(1 - t));
-                    if let Some(parent) = dest.parent() {
-                        parents.insert(parent.to_owned());
-                    }
-                }
-            }
-            for parent in parents {
-                if let Ok(dir) = File::open(&parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = operations;
     }
 
     fn save_history(
@@ -1579,12 +1539,13 @@ impl Plan {
     fn execute(
         &self,
         actions: &[Operation<'_>],
-        archives: &Archives,
-        writers: &dir_lock::Writers,
+        commit: &Commit<'_>,
         p: &Progress,
         pending: &mut permissions::Directories,
         workers: &mut Workers,
     ) -> Result<Totals> {
+        let archives = commit.archives;
+        let writers = commit.writers;
         let mut totals = Totals::calculate(&self.rows);
         let (ordinary, renames) =
             actions.split_at(actions.partition_point(|r| !(r.is_dir() && r.moves_only())));
@@ -1721,6 +1682,9 @@ impl Plan {
                     p.done.load(Relaxed)
                 );
             }
+        }
+        if !deletes.is_empty() {
+            commit.flush(self, copies)?;
         }
         self.verify_operation_roots(deletes, writers, p, true)?;
         let mut created_parents = std::collections::HashSet::new();
@@ -1948,12 +1912,7 @@ impl Plan {
         });
         loop {
             let error = match result {
-                Ok(removed) => {
-                    if external {
-                        archives.commit_backup(self, row, p);
-                    }
-                    return Ok(removed);
-                }
+                Ok(removed) => return Ok(removed),
                 Err(error) => error,
             };
             if row.follows_links() || !(p.can_prompt() || self.job.continue_on_error) {
@@ -2316,9 +2275,11 @@ impl Plan {
         let mut synced_devs = std::collections::HashSet::new();
         for tmp in staged.iter().flatten() {
             if synced_devs.insert(tmp.identity.0) {
-                let handle = crate::safety::open_read_nofollow(&tmp.path)?;
+                let handle = crate::safety::open_read_nofollow(tmp.path())?;
                 tmp.verify_object(&handle.metadata()?)?;
-                rustix::fs::syncfs(handle).context("批量落盘失败，尚未提交这批文件")?;
+                rustix::fs::syncfs(handle)
+                    .context("批量落盘失败，尚未提交这批文件")
+                    .context(FlushFailure)?;
             }
         }
         let commit_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
@@ -2492,19 +2453,17 @@ impl Plan {
                 }
                 return Err(error);
             }
-            archives.commit_backup(self, row, p);
         } else if self.job.protection_for(row.pair).deletion == Deletion::Permanent {
             write(true)?;
         } else {
             match archives.remove(self, row, p)? {
-                versions::Removal::Copied => {
+                versions::Removal::Copied(_) => {
                     if let Err(error) = write(true) {
                         if let Err(rollback) = archives.rollback_copied(self, row) {
                             return Err(error).context(format!("无法恢复旧历史版本：{rollback:#}"));
                         }
                         return Err(error);
                     }
-                    archives.commit_displaced(self, row);
                 }
                 versions::Removal::Discarded => {
                     write(false).context("提交失败，原文件已移至回收站")?
@@ -2519,7 +2478,6 @@ impl Plan {
                         }
                         return Err(error);
                     }
-                    archives.commit_displaced(self, row);
                 }
             }
         }
