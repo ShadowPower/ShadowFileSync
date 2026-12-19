@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-19
+
+### Changed
+- Choose from seven built-in ignore files in the desktop app and CLI, including `.eslintignore`. Each file uses its own predefined syntax. Custom filenames and syntax prefixes are no longer accepted.
+- Existing tasks migrate compatible ignore settings automatically. If a task contains unsupported entries, comparison stops until you review and remove them in Filters (F7). Add equivalent exclusion rules before removing the old settings to keep files protected.
+
+### Fixed
+- Task settings and preferences now use the main application icon. Windows also uses the application icon in the task switcher.
+
 ## [0.1.5] - 2026-12-19
 
 ### Fixed
