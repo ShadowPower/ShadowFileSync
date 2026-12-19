@@ -10,7 +10,7 @@
 
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-B7410E?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-2B6CB0?style=flat-square)](LICENSE-MIT)
-[![Platforms: Linux | macOS | Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-4A5568?style=flat-square)](#打包与自动发布)
+[![Platforms: Linux | macOS | Windows](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-4A5568?style=flat-square)](https://github.com/ShadowPower/ShadowFileSync/releases/latest)
 
 [为什么选择 ShadowFileSync](#为什么选择-shadowfilesync) | [界面预览](#界面预览) | [性能对比](#性能对比) | [与 FreeFileSync 对比](#与-freefilesync-对比) | [净室开发原理](#净室开发原理) | [快速开始](#快速开始)
 
@@ -186,16 +186,6 @@ shadowfilesync /data/work /mnt/backup --mode mirror --realtime 5 --apply
 SFS_FTP_ACCOUNT='sftp://user@files.example.org:22|keyfile=/home/user/.ssh/id_ed25519' \
   shadowfilesync ./work 'sftp://user@files.example.org/archive|keyfile=/home/user/.ssh/id_ed25519' --details
 ```
-
-## 打包与自动发布
-
-推送 `v*` 标签（或在 GitHub Actions 手动触发 Release 工作流）会自动构建全部 6 个原生平台架构的安装包与 `SHA256SUMS.txt`：Linux（`x86_64` / `aarch64` AppImage）、Windows（`x64` / `arm64` 安装程序与便携 ZIP）、macOS（`x86_64` / `arm64` DMG）。
-
-本地打包脚本输出产物与 SHA-256 校验文件到 `target/dist/`：
-
-- **Linux**：`bash scripts/package_appimage.sh` 生成便携 AppImage（另保留 `scripts/package_linux.sh` 可生成 `.tar.gz` 归档）。
-- **Windows**：`cargo build --release --locked` 后可用 Inno Setup 6 编译 `packaging/windows.iss`（支持 `/DAppArch=x64` 或 `/DAppArch=arm64`），或运行 `python scripts/package_windows.py` 生成免安装 ZIP；代码签名及 MSIX 自动更新见 `scripts/release_windows.py`。
-- **macOS**：`bash scripts/package_macos.sh` 生成当前架构 `.dmg`（设置 `SFS_MAC_UNIVERSAL=1` 编译 Universal 二进制，支持 Developer ID 签名与 Apple 公证）。
 
 ## 开发与验证
 
