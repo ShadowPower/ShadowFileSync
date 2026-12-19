@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-19
+
+### Changed
+- Updated the desktop UI framework and renderer to CPUI 0.4.0, retaining the existing Lucide icons.
+
 ## [0.1.11] - 2026-12-19
 
 ### Changed
