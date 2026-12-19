@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-19
+
+### Fixed
+- Linux now checks for writeback errors before mirror deletions and history updates. A failed flush stops the run and preserves the previous sync history.
+- Failed or cancelled transfers no longer remove files that replaced a temporary file. Staging directory cleanup preserves unrelated entries.
+- Fixed a deadlock when rolling back a replacement in a version store involving a remote endpoint.
+- Keep previous backups until the replacement and its index have been saved. Rollback checks the original and archived copies before removing a backup.
+
+### Added
+- Linux regression checks for disk errors, interrupted copies, restart recovery and randomized two-way changes with local and portable history.
+
 ## [0.1.7] - 2026-12-19
 
 ### Changed
