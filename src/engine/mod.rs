@@ -26,6 +26,8 @@ mod native;
 mod parallel;
 mod permissions;
 mod preflight;
+mod progress;
+pub(crate) use progress::FileTask;
 mod retry;
 pub(crate) mod roots;
 mod selection;
@@ -73,7 +75,7 @@ pub struct Progress {
     pub checking_root: std::sync::Mutex<Option<String>>,
     pub lock_wait: std::sync::Mutex<Option<String>>,
     pub offline: std::sync::Mutex<Option<String>>,
-    pub current_path: std::sync::Mutex<Option<String>>,
+    active: std::sync::Mutex<progress::ActiveFiles>,
     pub retries: AtomicU64,
     pub skipped_conflicts: AtomicU64,
     pub difference_count: AtomicU64,
@@ -128,7 +130,6 @@ impl Progress {
         self.cleanup_warnings.lock_ok().clear();
         self.omitted_streams.lock_ok().clear();
         self.file_errors.lock_ok().clear();
-        *self.current_path.lock_ok() = None;
         self.lock_lost.store(false, Relaxed);
         for counter in [
             &self.read,
@@ -144,12 +145,6 @@ impl Progress {
             counter.store(0, Relaxed);
         }
         self.set_phase(Phase::Scanning);
-    }
-
-    pub(crate) fn set_current(&self, path: &Path) {
-        if let Ok(mut guard) = self.current_path.try_lock() {
-            *guard = Some(path.display().to_string());
-        }
     }
 
     fn set_phase(&self, phase: Phase) {

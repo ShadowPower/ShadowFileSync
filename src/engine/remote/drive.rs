@@ -2396,6 +2396,7 @@ impl Remote {
         };
 
         if verify || expected.hash.is_some() {
+            let _verify = p.verifying();
             let digest = match expected.hash {
                 Some(hash) => hash,
                 None => source.download(from, &mut std::io::sink(), expected.size, p)?,

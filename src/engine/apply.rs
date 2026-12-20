@@ -623,7 +623,6 @@ impl Operation<'_> {
         self.completed
             .set(published)
             .expect("operation already recorded");
-        p.set_current(&self.row.rel);
         p.done.fetch_add(1, Relaxed);
     }
 }
@@ -676,7 +675,6 @@ impl Plan {
         hash: bool,
         parents: Option<&CheckedParents>,
     ) -> Result<()> {
-        p.set_current(&row.rel);
         let state = &self.pairs[row.pair];
         if !row.moves_only()
             && let Some(t) = row.action.target()
@@ -1103,6 +1101,14 @@ impl Plan {
                 wave.par_iter().try_for_each(|group| {
                     let parents = CheckedParents::prepare_rows(&self.pairs, group);
                     let check = |r: &&Row| {
+                        let t = r.action.target().unwrap();
+                        let side = if r.action.deletes() || r.moves_only() {
+                            t
+                        } else {
+                            1 - t
+                        };
+                        let _file =
+                            p.track(FileTask::Check(r.physical(&self.pairs[r.pair], side, true)));
                         self.file_step(r, p, |retry| {
                             let mut first = !retry;
                             retry::run(&self.job, p, || {
@@ -1579,6 +1585,7 @@ impl Plan {
                                 }
                             }
                         }
+                        let _file = p.track(self.file_task(row));
                         let created = self.file_step(row, p, |retry| {
                             let mut first = !retry;
                             retry::run(&self.job, p, || {
@@ -1651,6 +1658,7 @@ impl Plan {
                         }
                     };
                     group.par_iter().try_for_each(|row| {
+                        let _file = p.track(self.file_task(row));
                         if row.moves_only() {
                             return self.transfer_move(row, archives, writers, p);
                         }
@@ -1715,6 +1723,7 @@ impl Plan {
                 totals.remove -= 1;
                 continue;
             }
+            let _file = p.track(self.file_task(row));
             match self.delete_one(row, archives, writers, p)? {
                 true => row.finish(p, None),
                 false => {
@@ -1734,6 +1743,7 @@ impl Plan {
                 skipped += 1;
                 continue;
             }
+            let _file = p.track(self.file_task(row));
             self.transfer_move(row, archives, writers, p)?;
             if row.completed.get().is_none() {
                 skipped += 1;
@@ -2255,6 +2265,7 @@ impl Plan {
         let staged: Result<Vec<_>> = rows
             .par_iter()
             .map(|row| {
+                let _file = p.track(self.file_task(row));
                 self.file_step(row, p, |retry| {
                     let t = row.action.target().unwrap();
                     let state = &self.pairs[row.pair];
@@ -2292,6 +2303,11 @@ impl Plan {
                     return Ok(());
                 };
                 let published = tmp.published();
+                let _file = p.track(FileTask::Commit(row.physical(
+                    &self.pairs[row.pair],
+                    row.action.target().unwrap(),
+                    false,
+                )));
                 if let Err(error) =
                     self.commit_with_parents(row, tmp, archives, p, commit_parents.as_ref())
                 {
@@ -2369,6 +2385,7 @@ impl Plan {
                     tmp.as_file().set_modified(stamp.modified)?;
                     tmp.as_file().sync_all()?;
                     if self.job.verify {
+                        let _verify = p.verifying();
                         transfer::drop_page_cache(tmp.as_file());
                         ensure!(
                             fingerprint(tmp.path(), p, policy.buffer)? == hash,

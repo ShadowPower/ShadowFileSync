@@ -58,6 +58,11 @@ impl Plan {
         let state = &self.pairs[row.pair];
         let path = self.edit_path(item);
         let name = item.name.as_deref();
+        let _file = p.track(match mode {
+            EditMode::Rename => FileTask::Rename(path.clone(), path.with_file_name(name.unwrap())),
+            EditMode::Remove => FileTask::Delete(path.clone()),
+            EditMode::Recycle => FileTask::Recycle(path.clone()),
+        });
         let rel = row.path(side);
         let server = state.server(side);
         let stamp = row.entry_stamp(side);

@@ -923,6 +923,11 @@ fn move_across_directories_preserves_file_and_writes_no_data() {
     let row = plan.rows.iter().find(|r| r.diff == Diff::Moved).unwrap();
     assert_eq!(row.path(0), Path::new("new/after"));
     assert_eq!(row.path(1), Path::new("dir/before"));
+    let right = s.r.canonicalize().unwrap();
+    assert_eq!(
+        plan.file_task(row),
+        FileTask::Move(right.join("dir/before"), right.join("new/after"))
+    );
     let p = Progress::default();
     plan.apply(&p).unwrap();
     assert_eq!(p.bytes.load(Relaxed), 0);
@@ -7568,4 +7573,57 @@ fn scan_record_size_budget() {
     );
     assert!(size_of::<Stamp>() <= 64);
     assert!(size_of::<Row>() <= 184);
+}
+
+#[test]
+fn progress_tracks_live_workers_and_restores_copy_after_verification() {
+    let p = Progress::default();
+    let copy = FileTask::Copy("left/big".into(), "right/big".into());
+    let big = p.track(copy.clone());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _small = p.track(FileTask::Copy("left/small".into(), "right/small".into()));
+            let _verify = p.verifying().unwrap();
+            assert_eq!(p.current_file(), Some((copy.clone(), 2)));
+        });
+    });
+    assert_eq!(p.current_file(), Some((copy.clone(), 1)));
+    {
+        let _verify = p.verifying().unwrap();
+        assert_eq!(
+            p.current_file(),
+            Some((FileTask::Verify("right/big".into()), 1))
+        );
+    }
+    assert_eq!(p.current_file(), Some((copy, 1)));
+    let next = FileTask::Delete("right/old".into());
+    let other = p.track(next.clone());
+    drop(big);
+    assert_eq!(p.current_file(), Some((next, 1)));
+    drop(other);
+    assert_eq!(p.current_file(), None);
+}
+
+#[test]
+fn progress_uses_absolute_endpoints_in_both_directions() {
+    let s = Sandbox::new();
+    put(s.l.join("left.txt"), "left", 1);
+    put(s.r.join("right.txt"), "right", 2);
+    let plan = s.plan();
+    let left = s.l.canonicalize().unwrap();
+    let right = s.r.canonicalize().unwrap();
+    for (name, from, to) in [("left.txt", &left, &right), ("right.txt", &right, &left)] {
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| row.rel == Path::new(name))
+            .unwrap();
+        assert_eq!(
+            plan.file_task(row),
+            FileTask::Copy(from.join(name), to.join(name))
+        );
+    }
+    let p = Progress::default();
+    plan.apply(&p).unwrap();
+    assert_eq!(p.current_file(), None);
 }

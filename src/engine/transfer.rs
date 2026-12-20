@@ -225,6 +225,7 @@ pub(super) fn verify_bytes(
     p: &Progress,
     capacity: usize,
 ) -> Result<()> {
+    let _verify = p.verifying();
     source.rewind()?;
     copy.rewind()?;
     let len = source.metadata()?.len();

@@ -1,5 +1,4 @@
-//! Sample cumulative counters only on repaint. No UI events or heap
-//! allocations are needed on each file transfer or hash block.
+//! Sample cumulative counters and active files only on repaint.
 use super::*;
 use engine::Phase;
 use std::collections::VecDeque;
@@ -15,6 +14,73 @@ pub(super) struct Meter {
     pause: Option<Instant>,
     idle: Duration,
     show_issues: bool,
+}
+
+fn task_lines(task: &engine::FileTask) -> (String, Option<String>) {
+    use engine::FileTask::*;
+    match task {
+        Check(path) => (tf("正在检查 {0}", &[&path_text(path)]), None),
+        Create(path) => (tf("正在创建目录 {0}", &[&path_text(path)]), None),
+        Delete(path) => (tf("正在删除 {0}", &[&path_text(path)]), None),
+        Recycle(path) => (tf("正在移至回收站 {0}", &[&path_text(path)]), None),
+        Commit(path) => (tf("正在提交 {0}", &[&path_text(path)]), None),
+        Verify(path) => (tf("正在校验 {0}", &[&path_text(path)]), None),
+        Copy(from, to) => (
+            tf("从 {0}", &[&path_text(from)]),
+            Some(tf("复制到 {0}", &[&path_text(to)])),
+        ),
+        Move(from, to) => (
+            tf("从 {0}", &[&path_text(from)]),
+            Some(tf("移动到 {0}", &[&path_text(to)])),
+        ),
+        Rename(from, to) => (
+            tf("正在重命名 {0}", &[&path_text(from)]),
+            Some(tf("重命名为 {0}", &[&path_text(to)])),
+        ),
+    }
+}
+
+// Keep both the operation and the file name visible on deep paths.
+fn fit_line(line: &str, fits: impl Fn(&str) -> bool) -> std::borrow::Cow<'_, str> {
+    if fits(line) {
+        return line.into();
+    }
+    let offsets: Vec<_> = line
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([line.len()])
+        .collect();
+    let mut low = 0;
+    let mut high = offsets.len() - 1;
+    let mut best = String::from("…");
+    while low < high {
+        let keep = (low + high).div_ceil(2);
+        let prefix = offsets[keep / 2];
+        let suffix = offsets[offsets.len() - 1 - keep.div_ceil(2)];
+        let candidate = format!("{}…{}", &line[..prefix], &line[suffix..]);
+        if fits(&candidate) {
+            best = candidate;
+            low = keep;
+        } else {
+            high = keep - 1;
+        }
+    }
+    best.into()
+}
+
+#[test]
+fn copy_lines_keep_both_paths_and_shorten_only_the_middle() {
+    let source = "/source/目录/{0}/data.txt";
+    let target = "/backup/目录/{0}/data.txt";
+    let (first, second) = task_lines(&engine::FileTask::Copy(source.into(), target.into()));
+    assert!(first.contains(source));
+    assert!(second.unwrap().contains(target));
+    let line = "复制到 /backup/很长的目录/另一个目录/data.txt";
+    assert_eq!(fit_line(line, |_| true), line);
+    let shown = fit_line(line, |s| s.chars().count() <= 21);
+    assert!(shown.starts_with("复制到 /"));
+    assert!(shown.ends_with("/data.txt"));
+    assert!(shown.contains('…'));
 }
 
 fn duration(total: Duration) -> String {
@@ -116,7 +182,7 @@ impl Meter {
         let compact = ui.window_size().1 < 620.;
         let lock_wait = p.lock_wait.lock_ok().clone();
         let checking_root = p.checking_root.lock_ok().clone();
-        let current_path = p.current_path.lock_ok().clone();
+        let current = p.current_file();
         let errors = p.file_errors.lock_ok().len();
         let warnings = p.cleanup_warnings.lock_ok().len();
         let headline = if p.cancel.load(Relaxed) {
@@ -160,13 +226,14 @@ impl Meter {
                         .font_semibold()
                         .text_size(17);
                     ui.spacer();
+                    if let Some((_, count)) = &current
+                        && *count > 1
+                    {
+                        ui.text(tf("{0} 项并行", &[count])).text_size(12).muted();
+                    }
                     ui.text(duration(elapsed)).text_size(13).muted();
                 });
-                if let Some(path) = lock_wait
-                    .as_ref()
-                    .or(checking_root.as_ref())
-                    .or(current_path.as_ref())
-                {
+                if let Some(path) = lock_wait.as_ref().or(checking_root.as_ref()) {
                     let shown = message_text(path);
                     ui.text(&shown)
                         .w_fill()
@@ -174,6 +241,21 @@ impl Meter {
                         .muted()
                         .text_size(12)
                         .tooltip(shown);
+                } else if let Some((task, _)) = current {
+                    let (first, second) = task_lines(&task);
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        for line in [Some(first), second].into_iter().flatten() {
+                            let shown = fit_line(&line, |text| {
+                                ui.font_system().measure(cpui::Font::ui(12.), text) <= 490.
+                            });
+                            ui.text(shown.as_ref())
+                                .w_fill()
+                                .truncate()
+                                .muted()
+                                .text_size(12)
+                                .tooltip(&line);
+                        }
+                    });
                 }
                 if transfer {
                     ui.progress(pct).w_fill();

@@ -670,6 +670,7 @@ impl Remote {
             "远程暂存文件大小或修改时间不一致"
         );
         if verify {
+            let _verify = p.verifying();
             ensure!(
                 self.download(staging, &mut std::io::sink(), stamp.size, p)? == hash,
                 "远程写后校验失败"
