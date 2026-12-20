@@ -25,7 +25,7 @@ fn main() {
     if fs::write(&ico_path, ico).is_err() {
         return;
     }
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.12".into());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.13".into());
     let mut parts = version
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0))

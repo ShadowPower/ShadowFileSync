@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-20
+
+### Fixed
+- The sync progress window now shows an active file and the number of parallel operations. Completed files no longer displace transfers still in progress.
+- Progress messages identify the operation and show absolute paths, including both source and destination for copies, moves and renames. Long paths keep the file name visible and show the full path on hover. All four interface languages are supported.
+
 ## [0.1.12] - 2026-12-19
 
 ### Changed
