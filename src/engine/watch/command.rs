@@ -40,6 +40,16 @@ fn event_variables(script: &str) -> String {
             out.push(c);
             if let Some((_, next)) = chars.next() {
                 out.push(next);
+                let in_dq_backtick = stack
+                    .last()
+                    .is_some_and(|s| s.0 == Subshell::Backtick && s.1 == Some('"'));
+                if in_dq_backtick && next == '"' {
+                    if quote == Some('"') {
+                        quote = None;
+                    } else if quote.is_none() {
+                        quote = Some('"');
+                    }
+                }
             }
             continue;
         }
@@ -162,16 +172,16 @@ fn event_variables(script: &str) -> String {
             {
                 // Expand inside double quotes, even if the RTS placeholder
                 // itself occurs in an unquoted or single-quoted argument.
-                let surround = match quote {
-                    Some('"') => "",
-                    Some('\'') => "'\"",
-                    _ => "\"",
+                let (open, close) = match quote {
+                    Some('"') => ("", ""),
+                    Some('\'') => ("'\"", "\"'"),
+                    _ => ("\"", "\""),
                 };
-                out.push_str(surround);
+                out.push_str(open);
                 out.push_str("${");
                 out.push_str(name);
                 out.push('}');
-                out.extend(surround.chars().rev());
+                out.push_str(close);
                 chars.nth(name.len());
                 word_start = false;
                 cmd_start = false;
@@ -210,6 +220,7 @@ fn event_variables(script: &str) -> String {
             quoted = !quoted;
         }
         const PATH: &str = "%change_path%";
+        const ACTION: &str = "%change_action%";
         if !quoted
             && script[at..]
                 .get(..PATH.len())
@@ -217,6 +228,13 @@ fn event_variables(script: &str) -> String {
         {
             out.push_str(r#""%change_path%""#);
             chars.nth(PATH.len() - 2);
+        } else if !quoted
+            && script[at..]
+                .get(..ACTION.len())
+                .is_some_and(|v| v.eq_ignore_ascii_case(ACTION))
+        {
+            out.push_str(r#""%change_action%""#);
+            chars.nth(ACTION.len() - 2);
         } else {
             out.push(c);
         }
@@ -339,5 +357,20 @@ fn command_substitution_inside_double_quotes_quotes_event_variables() {
     assert_eq!(
         event_variables(r#"echo "$(if true; then case x in a) echo %change_path% ;; esac; fi)""#),
         r#"echo "$(if true; then case x in a) echo "${change_path}" ;; esac; fi)""#
+    );
+    // Escaped quotes inside double-quoted backticks must keep `%change_path%` quoted.
+    assert_eq!(
+        event_variables(r#"printf '%s\n' "`basename \"%change_path%\"`""#),
+        r#"printf '%s\n' "`basename \"${change_path}\"`""#
+    );
+    let out_bt = prepare(r#"printf '%s\n' "`basename \"%change_path%\"`""#)
+        .unwrap()
+        .env("change_path", path)
+        .output()
+        .unwrap();
+    assert!(out_bt.status.success());
+    assert_eq!(
+        String::from_utf8(out_bt.stdout).unwrap().trim_end(),
+        "file * with $HOME spaces.txt"
     );
 }

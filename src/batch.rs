@@ -160,9 +160,11 @@ impl Options {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &self,
         job: &Job,
+        all_jobs: &[Job],
         data: &Path,
         p: &Progress,
         at: paths::Instant,
@@ -173,6 +175,9 @@ impl Options {
         let mut report = Report::new(self.apply);
         let mut settled = false;
         let result = (|| -> Result<()> {
+            if all_jobs.len() > 1 && job.log.enabled {
+                crate::run_log::directory(job, all_jobs, data, at)?;
+            }
             report.prepare(job, data, at)?;
             let plan = engine::compare_at(job.clone(), data, p, at)?;
             if let Some(monitor) = monitor {

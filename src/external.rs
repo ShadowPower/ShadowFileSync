@@ -183,6 +183,48 @@ fn expand(command: &str, items: &[Item], copies: &mut Copies) -> Result<Vec<Vec<
     ensure!(!items.is_empty(), "请先选择文件或文件夹");
     let at = chrono::Local::now();
     let words = split(command)?;
+    if items.len() > 64 {
+        let mut has_list = false;
+        let mut has_per_item = false;
+        for word in &words {
+            if let Some(name) = word.strip_prefix('%').and_then(|s| s.strip_suffix("s%"))
+                && matches!(
+                    name,
+                    "item_path" | "local_path" | "parent_path" | "item_folder" | "item_name"
+                )
+            {
+                has_list = true;
+                continue;
+            }
+            let mut rest = word.as_str();
+            while let Some((before, tail)) = rest.split_once('%') {
+                let _ = before;
+                let Some((name, after)) = tail.split_once('%') else {
+                    break;
+                };
+                if matches!(
+                    name,
+                    "item_path"
+                        | "local_path"
+                        | "parent_path"
+                        | "item_folder"
+                        | "item_name"
+                        | "item_name2"
+                        | "item_path2"
+                        | "local_path2"
+                        | "parent_path2"
+                        | "item_folder2"
+                ) {
+                    has_per_item = true;
+                }
+                rest = after;
+            }
+        }
+        ensure!(
+            !(has_list && has_per_item),
+            "大量选择时请分开使用单项和列表占位符"
+        );
+    }
     let mut per_item = false;
     let mut list = false;
     let mut seen = HashSet::new();

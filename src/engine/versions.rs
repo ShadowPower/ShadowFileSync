@@ -958,19 +958,17 @@ impl Archives {
                     let base = bases.get(&i).copied().unwrap_or(root);
                     shared::Pending::new(&store_index(&plan.data, root, base, bridge)?).exists()
                 };
-                let shared_local = rule.folder.is_empty()
-                    && plan.pairs[i].server(side).is_none()
-                    && plan
-                        .pairs
-                        .iter()
-                        .filter(|pair| pair.roots.contains(&plan.pairs[i].roots[side]))
-                        .count()
-                        > 1;
-                if (!shared_local && plan.trim_versions(i))
+                let shared_root = plan
+                    .pairs
+                    .iter()
+                    .filter(|pair| pair.roots.contains(&plan.pairs[i].roots[side]))
+                    .count()
+                    > 1;
+                if (!shared_root && plan.trim_versions(i))
                     || actions
                         .iter()
                         .any(|r| r.pair == i && vault::archives(r, side))
-                    || (!shared_local && retry_registration()?)
+                    || (!shared_root && retry_registration()?)
                 {
                     if bridge {
                         let b = bridge::Bridge::open(
@@ -1232,6 +1230,10 @@ impl Archives {
                 let store = &self.stores[&(row.pair, side)];
                 let removal =
                     store.archive(row.path(side), source, row.link_ancestor(side), stamp, p)?;
+                #[cfg(all(unix, not(target_os = "linux")))]
+                if let Removal::Moved(archived) = &removal {
+                    crate::safety::sync_parent_dir_checked(archived)?;
+                }
                 if let Removal::Copied(archived) = &removal {
                     let check = (|| -> Result<()> {
                         if let Some(guard) = self.guards.get(store.base()) {

@@ -619,7 +619,11 @@ impl Bridge {
         let p = cleanup.p;
         let links = self.supports_links();
         let documents = self.vault.accepts_documents_from(&self.target);
-        let mut all = self.initial;
+        let mut all: Vec<Saved> = if apply::metadata(&self.index)?.is_some() {
+            serde_json::from_reader(std::io::BufReader::new(read_nofollow(&self.index)?))?
+        } else {
+            self.initial
+        };
         let added = self.added.into_inner().unwrap();
         let pending = shared::Pending::new(&self.index);
         let portable = self.portable && self.rule.style != Style::Replace;

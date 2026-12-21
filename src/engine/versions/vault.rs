@@ -72,6 +72,7 @@ impl Vault {
         plan: &Plan,
         parents: &mut remote::CreatedParents,
         creation: &mut remote::RootCreation,
+        local_created: &mut bool,
         p: &Progress,
     ) -> Result<bridge::Guard> {
         self.check(root, plan)?;
@@ -89,7 +90,11 @@ impl Vault {
             let parent = self.anchor.path();
             check_parents(parent, root.strip_prefix(parent)?, true)?;
             p.check()?;
-            fs::create_dir(root).with_context(|| format!("无法新建版本目录 {}", root.display()))?;
+            if !*local_created {
+                fs::create_dir(root)
+                    .with_context(|| format!("无法新建版本目录 {}", root.display()))?;
+                *local_created = true;
+            }
             self.anchor.verify_local()?;
             ensure!(
                 apply::metadata(root)?.is_some_and(|m| m.is_dir()) && root.canonicalize()? == root,
@@ -212,16 +217,18 @@ impl Vaults {
                 continue;
             };
             let mut creation = remote::RootCreation::default();
+            let mut local_created = false;
             loop {
-                let error = match vault.create(root, plan, parents, &mut creation, p) {
-                    Ok(guard) => {
-                        vault.verify_paths(root, plan, p)?;
-                        guard.verify()?;
-                        guards.insert(root.clone(), guard);
-                        break;
-                    }
-                    Err(error) => error,
-                };
+                let error =
+                    match vault.create(root, plan, parents, &mut creation, &mut local_created, p) {
+                        Ok(guard) => {
+                            vault.verify_paths(root, plan, p)?;
+                            guard.verify()?;
+                            guards.insert(root.clone(), guard);
+                            break;
+                        }
+                        Err(error) => error,
+                    };
                 // A new vault may already exist if the server acknowledged
                 // our mkdir before verification failed. Never adopt a leaf
                 // without that receipt, even after an interactive retry.
@@ -232,7 +239,9 @@ impl Vaults {
                 vault.verify_paths(root, plan, p)?;
                 let phrase = &plan.job.protection_for(first.pair).folder;
                 let (current, anchor) = roots::Anchor::sync_endpoint(phrase, plan.at, p)?;
-                if current != *root || (anchor.path() == root && !creation.created_leaf()) {
+                if current != *root
+                    || (anchor.path() == root && !creation.created_leaf() && !local_created)
+                {
                     return Err(error);
                 }
                 let error = error.context(format!("无法创建版本目录 {}", root.display()));

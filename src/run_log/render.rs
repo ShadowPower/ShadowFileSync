@@ -37,13 +37,27 @@ impl<'a> Page<'a> {
     }
     fn line(&mut self, tag: &str, text: &str) -> Result<()> {
         if self.html {
-            let text = text
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&#39;");
-            writeln!(self.out, "<{tag}>{text}</{tag}>")?;
+            write!(self.out, "<{tag}>")?;
+            let mut last = 0;
+            for (idx, b) in text.bytes().enumerate() {
+                let esc = match b {
+                    b'&' => "&amp;",
+                    b'<' => "&lt;",
+                    b'>' => "&gt;",
+                    b'"' => "&quot;",
+                    b'\'' => "&#39;",
+                    _ => continue,
+                };
+                if last < idx {
+                    self.out.write_all(&text.as_bytes()[last..idx])?;
+                }
+                self.out.write_all(esc.as_bytes())?;
+                last = idx + 1;
+            }
+            if last < text.len() {
+                self.out.write_all(&text.as_bytes()[last..])?;
+            }
+            writeln!(self.out, "</{tag}>")?;
         } else {
             let gap = if tag.starts_with('h') { "\n" } else { "" };
             writeln!(self.out, "{gap}{text}")?;

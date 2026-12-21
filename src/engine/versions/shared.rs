@@ -253,6 +253,7 @@ impl<'a> Catalog<'a> {
                 );
                 p.check()?;
                 apply::Staged::capture(staged)?.publish(&abs, self.revision.is_some())?;
+                crate::safety::sync_parent_dir_checked(&abs)?;
                 self.revision = Some(digest);
                 return Ok(());
             }

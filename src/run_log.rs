@@ -76,12 +76,16 @@ pub fn directory(job: &Job, jobs: &[Job], data: &Path, at: paths::Instant) -> Re
             if crate::engine::remote::is_remote(path) {
                 continue;
             }
-            let (root, _) = match Anchor::locate(path, at) {
+            let (root, root_anchor) = match Anchor::locate(path, at) {
                 Ok(located) => located,
                 Err(e) if is_offline(&e) => continue,
                 Err(e) => return Err(e),
             };
-            ensure!(!dir.starts_with(&root), "日志目录不能位于同步或监视目录中");
+            ensure!(
+                !crate::engine::roots::overlap(&dir, &root)
+                    && !anchor.alias_overlap(&dir, &root_anchor, &root),
+                "日志目录不能位于同步或监视目录中"
+            );
         }
     }
     if default {
@@ -153,20 +157,23 @@ impl Output {
             },
             self.format,
         )
-        .and_then(|_| {
+        .and_then(|meta| {
             self.tmp
                 .persist_noclobber(&self.path)
                 .context("无法保存日志")?;
             crate::safety::sync_parent_dir(&self.path);
-            Ok(())
+            Ok(meta)
         });
-        if let Err(error) = written {
-            report["logFile"] = serde_json::Value::Null;
-            return Err(error);
-        }
+        let (len, digest) = match written {
+            Ok(meta) => meta,
+            Err(error) => {
+                report["logFile"] = serde_json::Value::Null;
+                return Err(error);
+            }
+        };
         if let Some(retention) = retention {
             retention
-                .register(&self.path, Local::now().timestamp())
+                .register_with_meta(&self.path, Local::now().timestamp(), Some((len, digest)))
                 .context("日志已保存，但更新保留记录失败")?;
         }
         Ok(())
@@ -176,12 +183,34 @@ impl Output {
         tmp: &mut tempfile::NamedTempFile,
         report: report::Document<'_>,
         format: LogFormat,
-    ) -> Result<()> {
-        let mut writer = BufWriter::new(tmp.as_file_mut());
+    ) -> Result<(u64, [u8; 16])> {
+        struct HashingWriter<W> {
+            inner: W,
+            hash: XxHash3_128,
+            len: u64,
+        }
+        impl<W: Write> Write for HashingWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.hash.write(&buf[..n]);
+                self.len += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        let mut writer = HashingWriter {
+            inner: BufWriter::new(tmp.as_file_mut()),
+            hash: XxHash3_128::new(),
+            len: 0,
+        };
         render::write(&mut writer, report, format)?;
         writer.flush()?;
-        writer.get_ref().sync_all()?;
-        Ok(())
+        let len = writer.len;
+        let digest = writer.hash.finish_128().to_le_bytes();
+        writer.inner.get_ref().sync_all()?;
+        Ok((len, digest))
     }
 }
 
@@ -213,11 +242,24 @@ fn digest(path: &Path) -> Result<[u8; 16]> {
 }
 
 impl Retention {
+    #[cfg(test)]
     fn register(&self, file: &Path, time: i64) -> Result<()> {
+        self.register_with_meta(file, time, None)
+    }
+
+    fn register_with_meta(
+        &self,
+        file: &Path,
+        time: i64,
+        precomputed: Option<(u64, [u8; 16])>,
+    ) -> Result<()> {
         let parent = file.parent().context("无日志目录")?;
         fs::create_dir_all(self.ledger.parent().unwrap())?;
-        let _guard = crate::lock::Exclusive::open(&self.ledger.with_extension("lock"))
-            .context("日志保留记录正由其他进程更新")?;
+        let _guard = crate::lock::Exclusive::open_wait(
+            &self.ledger.with_extension("lock"),
+            std::time::Duration::from_secs(3),
+        )
+        .context("日志保留记录正由其他进程更新")?;
         let mut entries: Vec<Entry> = if self.ledger.try_exists()? {
             serde_json::from_slice(&crate::safety::read_limited(
                 &self.ledger,
@@ -263,6 +305,10 @@ impl Retention {
             }
             false
         });
+        let (len, file_digest) = match precomputed {
+            Some(meta) => meta,
+            None => (fs::metadata(file)?.len(), digest(file)?),
+        };
         entries.push(Entry {
             name: file
                 .file_name()
@@ -271,8 +317,8 @@ impl Retention {
                 .context("日志文件名无效")?
                 .to_owned(),
             time,
-            len: fs::metadata(file)?.len(),
-            digest: digest(file)?,
+            len,
+            digest: file_digest,
         });
         crate::model::write_json_limited(&self.ledger, &entries, crate::safety::MAX_LEDGER_BYTES)?;
         if let Some(e) = error {

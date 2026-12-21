@@ -11,7 +11,7 @@ use std::path::Component;
 // On Windows and macOS shares the client can resolve case or Unicode
 // aliases even when the server stores distinct spellings (afs/native.cpp).
 // Compare components without changing the paths passed to the filesystem.
-pub(super) fn overlap(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlap(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         component_overlap(a, b) || share::overlap(a, b)
@@ -173,7 +173,7 @@ impl Anchor {
     // directory is an ancestor of the other through an alternate mount,
     // compare the relative suffixes. Independent siblings can share an
     // ancestor and its lock.
-    pub(super) fn alias_overlap(&self, root: &Path, other: &Self, peer: &Path) -> bool {
+    pub(crate) fn alias_overlap(&self, root: &Path, other: &Self, peer: &Path) -> bool {
         self.cached_overlap(root, other, peer, &mut ProbeCache::default())
     }
     pub(super) fn cached_overlap(

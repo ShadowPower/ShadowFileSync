@@ -675,12 +675,15 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
                 && progress.done.load(Relaxed) > 0;
             progress.start_pass();
             ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-            let step = (|| -> Result<bool> {
-                if jobs.len() > 1 && job.log.enabled {
-                    run_log::directory(job, &jobs, &data, at)?;
-                }
-                run.execute(job, &data, progress, at, monitor.as_mut(), rechecking)
-            })();
+            let step = run.execute(
+                job,
+                &jobs,
+                &data,
+                progress,
+                at,
+                monitor.as_mut(),
+                rechecking,
+            );
             match step {
                 Ok(w) => warnings |= w,
                 Err(err) if progress.cancel.load(Relaxed) => return Err(err),

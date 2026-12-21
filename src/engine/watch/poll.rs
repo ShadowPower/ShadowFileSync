@@ -29,25 +29,38 @@ impl Snapshot {
         }
     }
 
-    fn diff(&self, prev: &Self, fallback_root: Option<&Path>) -> Option<(PathBuf, &'static str)> {
+    fn diff(
+        &self,
+        prev: &Self,
+        fallback_root: Option<&Path>,
+        ignore: Option<(&Path, &str)>,
+    ) -> Option<(PathBuf, &'static str)> {
         if self == prev {
             return None;
         }
+        let skipped = |path: &Path, action: &str| {
+            ignore.is_some_and(|(ig_path, ig_action)| path == ig_path && action == ig_action)
+        };
         if let (Some(curr), Some(old)) = (&self.tracked, &prev.tracked) {
             for (path, hash) in curr {
                 match old.get(path) {
-                    None => return Some((path.clone(), "Create")),
-                    Some(prev_hash) if prev_hash != hash => return Some((path.clone(), "Update")),
+                    None if !skipped(path, "Create") => return Some((path.clone(), "Create")),
+                    Some(prev_hash) if prev_hash != hash && !skipped(path, "Update") => {
+                        return Some((path.clone(), "Update"));
+                    }
                     _ => (),
                 }
             }
             for path in old.keys() {
-                if !curr.contains_key(path) {
+                if !curr.contains_key(path) && !skipped(path, "Delete") {
                     return Some((path.clone(), "Delete"));
                 }
             }
+            return None;
         }
-        fallback_root.map(|root| (root.to_path_buf(), "Update"))
+        fallback_root
+            .filter(|root| !skipped(root, "Update"))
+            .map(|root| (root.to_path_buf(), "Update"))
     }
 
     fn record(&mut self, path: &Path, meta: &Metadata) -> Result<()> {
@@ -201,6 +214,16 @@ impl Poll {
         p: &Progress,
         timeout: Duration,
     ) -> Result<Option<(PathBuf, &'static str)>> {
+        self.changed_ignoring(data, p, timeout, None)
+    }
+
+    pub fn changed_ignoring(
+        &mut self,
+        data: &Path,
+        p: &Progress,
+        timeout: Duration,
+        ignore: Option<(&Path, &str)>,
+    ) -> Result<Option<(PathBuf, &'static str)>> {
         std::thread::sleep(timeout.min(self.next.saturating_duration_since(Instant::now())));
         // At the end of a quiet interval take a fresh sample before allowing
         // sync. For a large tree, reserve idle time between scans.
@@ -214,6 +237,7 @@ impl Poll {
         let event = current.diff(
             &self.snapshot,
             self.paths.roots.first().map(PathBuf::as_path),
+            ignore,
         );
         self.snapshot = current;
         Ok(event)
@@ -276,5 +300,40 @@ mod tests {
         assert!(!changed());
         p.cancel.store(true, Relaxed);
         assert!(poll.changed(&data, &p, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn poll_changed_ignoring_skips_self_repeat_without_hiding_other_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs::write(&a, "v1").unwrap();
+        fs::write(&b, "v1").unwrap();
+        let p = Progress::default();
+        let mut poll = Poll::new(
+            Paths {
+                roots: [root].into(),
+                files: Default::default(),
+            },
+            &data,
+            &p,
+        )
+        .unwrap();
+        // Mutate both A (command's own trigger) and B (concurrent user edit).
+        fs::write(&a, "v2_longer").unwrap();
+        fs::write(&b, "v2_longer").unwrap();
+        let ev = poll
+            .changed_ignoring(&data, &p, Duration::ZERO, Some((&a, "Update")))
+            .unwrap();
+        assert_eq!(ev, Some((b, "Update")));
+        // Mutating only A again is cleanly ignored.
+        fs::write(&a, "v3_even_longer").unwrap();
+        let ev2 = poll
+            .changed_ignoring(&data, &p, Duration::ZERO, Some((&a, "Update")))
+            .unwrap();
+        assert_eq!(ev2, None);
     }
 }

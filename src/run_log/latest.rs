@@ -84,7 +84,8 @@ fn save(data: &Path, job: &Job, run: RunInfo, report: Option<PathBuf>) -> Result
     let dir = data.join("LastRuns");
     fs::create_dir_all(&dir)?;
     let _guard =
-        crate::lock::Exclusive::open(&dir.join("publish.lock")).context("无法锁定运行摘要")?;
+        crate::lock::Exclusive::open_wait(&dir.join("publish.lock"), Duration::from_secs(3))
+            .context("无法锁定运行摘要")?;
     let path = dir.join(id);
     if read(&path).is_some_and(|last| last.run.finished_ns >= run.finished_ns) {
         return Ok(());
@@ -152,7 +153,12 @@ impl Reader {
         self.checked = Some(Instant::now());
         let dir = data.join("LastRuns");
         let modified = fs::metadata(&dir).and_then(|m| m.modified()).ok();
-        if modified == self.modified {
+        let within_tick = modified.is_some_and(|m| {
+            SystemTime::now()
+                .duration_since(m)
+                .is_ok_and(|age| age < Duration::from_secs(2))
+        });
+        if modified == self.modified && !within_tick {
             return false;
         }
         if modified.is_none() {
