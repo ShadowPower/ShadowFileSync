@@ -215,11 +215,49 @@ impl Remote {
         }
         Ok(())
     }
+}
 
-    pub fn rename(&self, from: &Path, to: &Path) -> Result<()> {
-        self.rename_checked(from, to, None)
+#[derive(Debug)]
+struct RenameSent(anyhow::Error);
+
+impl std::fmt::Display for RenameSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("远程改名请求已发送")
     }
-    fn rename_checked(&self, from: &Path, to: &Path, saved: Option<&Stamp>) -> Result<()> {
+}
+impl std::error::Error for RenameSent {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+fn is_ambiguous_rename_error(error: &anyhow::Error) -> bool {
+    if !error.chain().any(|cause| cause.is::<RenameSent>()) {
+        return false;
+    }
+    retry::drive_io_failure(error)
+        || error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<suppaftp::FtpError>(),
+                Some(suppaftp::FtpError::ConnectionError(_) | suppaftp::FtpError::BadResponse)
+            ) || cause
+                .downcast_ref::<ssh2::Error>()
+                .is_some_and(retry::sftp_interrupted)
+                || cause.downcast_ref::<std::io::Error>().is_some()
+        })
+}
+
+impl Remote {
+    pub fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        self.rename_checked(from, to, None, &Progress::default())
+    }
+    fn rename_checked(
+        &self,
+        from: &Path,
+        to: &Path,
+        saved: Option<&Stamp>,
+        p: &Progress,
+    ) -> Result<()> {
         ensure!(
             self.sftp_parents(from)? && (from.parent() == to.parent() || self.sftp_parents(to)?),
             "SFTP 移动路径的父目录已消失"
@@ -237,14 +275,14 @@ impl Remote {
                     && self.stat_fresh(from)?.as_ref() == Some(&existing),
                 "远程目标已存在：{dst}"
             );
-            self.check_exact_spelling(from, &Progress::default())?;
+            self.check_exact_spelling(from, p)?;
         } else if self.address.protocol == Protocol::Ftp {
             // MLST 550 can mean permission denied. RNTO may still replace
             // the visible target. For case-only moves expect just the source.
             if spelling {
-                self.check_exact_spelling(from, &Progress::default())?;
+                self.check_exact_spelling(from, p)?;
             } else {
-                self.check_listing_absent(to, &Progress::default())?;
+                self.check_listing_absent(to, p)?;
             }
         }
         // Some SFTP servers rewrite relative links on cross-folder
@@ -258,11 +296,48 @@ impl Remote {
         } else {
             None
         };
-        if let Err(err) = self
-            .with(|client| match client {
-                Client::Drive(d) => d.rename_bound(&src, &dst, saved).map(|_| ()),
-                _ => client.rename(&src, &dst),
-            })
+        let rename_res = self.with(|client| match client {
+            Client::Drive(d) => d.rename_bound(&src, &dst, saved).map(|_| ()),
+            Client::Sftp(c) if spelling => {
+                // SFTP v3 SSH_FXP_RENAME forbids overwriting an existing target, so
+                // case-only renames (foo -> Foo) on case-insensitive servers (macOS,
+                // Windows Win32-OpenSSH, SMB) fail with FX_FAILURE / FX_FILE_ALREADY_EXISTS.
+                // Fall back to a 2-step temp-hop in the same directory when that happens.
+                match c.rename(
+                    Path::new(&src),
+                    Path::new(&dst),
+                    Some(ssh2::RenameFlags::empty()),
+                ) {
+                    Ok(()) => Ok(()),
+                    Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(4 | 11)) => {
+                        let tmp_rel = from.with_file_name(random_name()?);
+                        let tmp = self.path(&tmp_rel)?;
+                        c.rename(
+                            Path::new(&src),
+                            Path::new(&tmp),
+                            Some(ssh2::RenameFlags::empty()),
+                        )?;
+                        if let Err(err2) = c.rename(
+                            Path::new(&tmp),
+                            Path::new(&dst),
+                            Some(ssh2::RenameFlags::empty()),
+                        ) {
+                            let _ = c.rename(
+                                Path::new(&tmp),
+                                Path::new(&src),
+                                Some(ssh2::RenameFlags::empty()),
+                            );
+                            return Err(err2.into());
+                        }
+                        Ok(())
+                    }
+                    Err(e) => Err(e.into()),
+                }
+            }
+            _ => client.rename(&src, &dst),
+        });
+        if let Err(err) = rename_res
+            .map_err(|e| anyhow::Error::new(RenameSent(e)))
             .with_context(|| format!("远程改名失败，{src} → {dst}"))
         {
             self.invalidate_verified_dir(from);
@@ -278,7 +353,7 @@ impl Remote {
         self.invalidate_verified_dir(to);
         if spelling {
             // Some servers acknowledge RNTO without changing the spelling.
-            self.check_exact_spelling(to, &Progress::default())?;
+            self.check_exact_spelling(to, p)?;
         }
         if let Some(link) = expected {
             let actual = self.stat(to)?.context("移动后 SFTP 链接不存在")?;
@@ -364,8 +439,9 @@ impl Remote {
     }
 
     // A connection can fail after the server performed the rename. Do not
-    // issue the operation twice. Reconnect and require a disappeared stage,
-    // matching destination content and continued ownership of the lock.
+    // issue the operation twice. Only reconcile ambiguous transport errors
+    // (never pre-flight rejections); reconnect and require a disappeared stage,
+    // matching destination content, Drive stage re-registration, and continued lock ownership.
     pub(in crate::engine) fn publish_verified(
         &self,
         from: &Path,
@@ -373,22 +449,46 @@ impl Remote {
         saved: &Stamp,
         verify_lock: impl Fn() -> Result<()>,
     ) -> Result<()> {
+        self.publish_verified_with_progress(from, to, saved, verify_lock, &Progress::default())
+    }
+
+    pub(in crate::engine) fn publish_verified_with_progress(
+        &self,
+        from: &Path,
+        to: &Path,
+        saved: &Stamp,
+        verify_lock: impl Fn() -> Result<()>,
+        p: &Progress,
+    ) -> Result<()> {
         verify_lock()?;
-        let Err(error) = self.rename_checked(from, to, Some(saved)) else {
+        let Err(error) = self.rename_checked(from, to, Some(saved), p) else {
             return Ok(());
         };
+        if !is_ambiguous_rename_error(&error) {
+            return Err(error);
+        }
         let verify = || -> Result<()> {
-            let p = Progress::default();
+            p.check()?;
             if saved.dir {
                 bail!("目录改名后连接中断，无法可靠确认远程目录身份");
             }
             verify_lock()?;
-            self.confirm_renamed(from, to, &p)?;
+            self.confirm_renamed(from, to, p)?;
             let check_hash = saved.hash.is_some() || saved.extra().link.is_some();
-            self.validate(to, Some(saved), check_hash, &p)?;
-            self.validate(to, Some(saved), false, &p)?;
-            self.confirm_renamed(from, to, &p)?;
-            verify_lock()
+            self.validate(to, Some(saved), check_hash, p)?;
+            self.validate(to, Some(saved), false, p)?;
+            self.confirm_renamed(from, to, p)?;
+            verify_lock()?;
+            if self.address.protocol == Protocol::Drive {
+                let dst = self.path(to)?;
+                self.with(|client| {
+                    let Client::Drive(d) = client else {
+                        return Ok(());
+                    };
+                    d.record_recovered_stage(&dst)
+                })?;
+            }
+            Ok(())
         };
         verify().map_err(|reason| error.context(format!("无法确认远程提交：{reason:#}")))
     }
@@ -549,6 +649,7 @@ impl Remote {
         rule: &Protection,
         at: crate::paths::Instant,
         saved: &mut Stamp,
+        p: &Progress,
     ) -> Result<(PathBuf, Option<PathBuf>)> {
         self.check_rule(rule)?;
         ensure!(rule.folder.is_empty(), "未准备自定义版本目录");
@@ -577,14 +678,28 @@ impl Remote {
                 backup.display()
             );
             let old = backup.with_file_name(random_name()?);
-            self.rename(&backup, &old)?;
-            if let Err(e) = self.publish_saved(rel, &backup, saved, || self.check_writer()) {
-                self.restore_backup(&old, &backup, || self.check_writer())?;
+            self.publish_verified_with_progress(
+                &backup,
+                &old,
+                &existing,
+                || self.check_writer(),
+                p,
+            )?;
+            if let Err(e) =
+                self.publish_saved_with_progress(rel, &backup, saved, || self.check_writer(), p)
+            {
+                self.restore_backup(&old, &backup, || self.check_writer())
+                    .with_context(|| {
+                        format!(
+                            "远程历史版本提交失败（{e:#}），回滚失败，原版本保存在 {}",
+                            old.display()
+                        )
+                    })?;
                 return Err(e);
             }
             return Ok((backup, Some(old)));
         }
-        self.publish_saved(rel, &backup, saved, || self.check_writer())?;
+        self.publish_saved_with_progress(rel, &backup, saved, || self.check_writer(), p)?;
         Ok((backup, None))
     }
     pub fn delete(
@@ -606,7 +721,7 @@ impl Remote {
             self.check_rule(rule)?;
             if rule.deletion == Deletion::Versions {
                 let (mut saved, retain) = self.prepare_archive(rel, stamp, rule, portable, p)?;
-                let (path, old) = self.archive(rel, rule, at, &mut saved)?;
+                let (path, old) = self.archive(rel, rule, at, &mut saved, p)?;
                 if retain {
                     self.archived.lock_ok().push((path, saved));
                 }
@@ -766,7 +881,41 @@ impl Remote {
         ensure!(self.archive_parents(source)?, "远程存档目录已改变");
         self.validate(source, Some(stamp), false, p)?;
         let mut target = rel.to_owned();
-        if self.stat(rel)?.is_some() {
+        let occupied = match self.stat(rel) {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                // On FTP (or case-insensitive servers), a case-colliding sibling
+                // would reject publication after wasting a full upload. Check upfront.
+                if let Some(parent) = rel.parent()
+                    && let Some(leaf) = rel.file_name()
+                    && let Ok(entries) = self.list_for_scan(parent, p)
+                {
+                    let key = names::key(Path::new(leaf));
+                    entries
+                        .iter()
+                        .any(|(name, _)| names::key(Path::new(name)) == key)
+                } else {
+                    false
+                }
+            }
+            Err(_) => {
+                // `stat()` errors when `rel` is occupied by a non-regular entry
+                // (e.g. symlink or Google Doc with documents disabled). Confirm via
+                // parent listing; if occupied, restore under a conflict-free name.
+                if let Some(parent) = rel.parent()
+                    && let Some(leaf) = rel.file_name()
+                    && let Ok(entries) = self.list_for_scan(parent, p)
+                {
+                    let key = names::key(Path::new(leaf));
+                    entries
+                        .iter()
+                        .any(|(name, _)| names::key(Path::new(name)) == key)
+                } else {
+                    false
+                }
+            }
+        };
+        if occupied {
             let mut name = rel.file_stem().context("恢复文件名无效")?.to_owned();
             name.push(format!(
                 " (恢复 {})",
@@ -786,7 +935,13 @@ impl Remote {
                 self.validate(source, Some(stamp), false, p)?;
                 self.check_writer()?;
                 p.check()?;
-                self.publish_verified(&staging, &target, &saved, || self.check_writer())?;
+                self.publish_verified_with_progress(
+                    &staging,
+                    &target,
+                    &saved,
+                    || self.check_writer(),
+                    p,
+                )?;
                 return Ok(PathBuf::from(self.address.uri()).join(target));
             }
             let mut saved = if self.address.protocol == Protocol::Drive {
@@ -804,7 +959,13 @@ impl Remote {
             self.validate(source, Some(&expected), true, p)?;
             self.check_writer()?;
             p.check()?;
-            self.publish_saved(&staging, &target, &mut saved, || self.check_writer())?;
+            self.publish_saved_with_progress(
+                &staging,
+                &target,
+                &mut saved,
+                || self.check_writer(),
+                p,
+            )?;
             Ok(PathBuf::from(self.address.uri()).join(target))
         })();
         if result.as_ref().is_err_and(Self::should_cleanup_stage) {
@@ -894,6 +1055,7 @@ impl Remote {
             self.check_writer()?;
             let mut receipt = None;
             let external = archives.external(row);
+            let mut external_backed_up = false;
             let old = if let Some(stamp) = &row.sides[t] {
                 if rule.deletion == Deletion::Versions && !external {
                     let (mut saved, retain) = self.prepare_archive(
@@ -903,35 +1065,59 @@ impl Remote {
                         plan.job.portable_history && plan.pairs[row.pair].tracked,
                         p,
                     )?;
-                    let previous = self.archive(rel, rule, plan.at, &mut saved)?;
+                    let previous = self.archive(rel, rule, plan.at, &mut saved, p)?;
                     receipt = retain.then_some(saved);
                     Some(previous)
                 } else {
                     self.check_rule(rule)?;
                     if external {
                         archives.backup(plan, row, p)?;
-                        self.check_writer()?;
+                        external_backed_up = true;
                     }
-                    let backup = rel.with_file_name(random_name()?);
-                    self.publish_saved(rel, &backup, &mut stamp.clone(), || self.check_writer())?;
+                    let park_res = (|| -> Result<PathBuf> {
+                        if external {
+                            self.check_writer()?;
+                        }
+                        let backup = rel.with_file_name(random_name()?);
+                        self.publish_saved_with_progress(
+                            rel,
+                            &backup,
+                            &mut stamp.clone(),
+                            || self.check_writer(),
+                            p,
+                        )?;
+                        Ok(backup)
+                    })();
+                    let backup = match park_res {
+                        Ok(backup) => backup,
+                        Err(err) => {
+                            if external_backed_up {
+                                let _ = archives.rollback_backup(plan, row, p);
+                            }
+                            return Err(err);
+                        }
+                    };
                     Some((backup, None))
                 }
             } else {
                 None
             };
             let target = rel.with_file_name(row.path(1 - t).file_name().unwrap());
-            if let Err(err) =
-                self.publish_saved(&staging, &target, &mut saved, || self.check_writer())
-            {
+            if let Err(err) = self.publish_saved_with_progress(
+                &staging,
+                &target,
+                &mut saved,
+                || self.check_writer(),
+                p,
+            ) {
                 if let Some((old, previous)) = old {
                     if target != rel {
-                        self.confirm_absent(&target, &Progress::default())
-                            .with_context(|| {
-                                format!(
-                                    "远程回滚失败，新文件可能已提交，原件保存在 {}",
-                                    old.display()
-                                )
-                            })?;
+                        self.confirm_absent(&target, p).with_context(|| {
+                            format!(
+                                "远程回滚失败，新文件可能已提交，原件保存在 {}",
+                                old.display()
+                            )
+                        })?;
                     }
                     self.restore_backup(&old, rel, || self.check_writer())
                         .with_context(|| format!("远程回滚失败，原件保存在 {}", old.display()))?;
@@ -942,29 +1128,40 @@ impl Remote {
                             })?;
                     }
                 }
-                if external {
+                if external_backed_up {
                     let _ = archives.rollback_backup(plan, row, p);
                 }
                 return Err(err);
             }
-            if let Some(time) = self.published_link_time(&target, &saved)? {
-                saved.modified = time;
-            }
+            // The new file is already committed at `target`: always record the
+            // archive receipt and attempt post-commit cleanup even if a follow-up
+            // check fails, so sync history and retention stay consistent.
             if let (Some((path, _)), Some(entry)) = (&old, receipt) {
                 self.archived.lock_ok().push((path.clone(), entry));
+            }
+            match self.published_link_time(&target, &saved) {
+                Ok(Some(time)) => saved.modified = time,
+                Ok(None) => (),
+                Err(err) => p.cleanup(&target, Err(err)),
             }
             if let Some((old, _)) = &old
                 && rule.deletion == Deletion::Recycle
             {
-                self.check_writer()?;
-                p.cleanup(old, self.recycle(old, rel, None));
+                p.cleanup(
+                    old,
+                    self.check_writer()
+                        .and_then(|()| self.recycle(old, rel, None)),
+                );
             }
             if let Some((old, previous)) = old
                 && let Some(cleanup) = previous
                     .or_else(|| (external || rule.deletion == Deletion::Permanent).then_some(old))
             {
-                self.check_writer()?;
-                p.cleanup(&cleanup, self.remove_file(&cleanup));
+                p.cleanup(
+                    &cleanup,
+                    self.check_writer()
+                        .and_then(|()| self.remove_file(&cleanup)),
+                );
             }
             Ok(Some(saved))
         })();
@@ -1033,8 +1230,10 @@ impl Snapshot {
                 ..Default::default()
             };
             let (old, _) =
-                server.archive(rel, &rule, chrono::Local::now(), &mut self.stamp.clone())?;
-            if let Err(error) = server.publish_verified(&stage, rel, &saved, || lease.verify()) {
+                server.archive(rel, &rule, chrono::Local::now(), &mut self.stamp.clone(), p)?;
+            if let Err(error) =
+                server.publish_verified_with_progress(&stage, rel, &saved, || lease.verify(), p)
+            {
                 server
                     .restore_backup(&old, rel, || lease.verify())
                     .with_context(|| format!("远程回滚失败，原件保存在 {}", old.display()))?;

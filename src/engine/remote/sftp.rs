@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 pub(super) struct Channel {
     stream: Sftp,
-    _session: Arc<Session>,
+    session: Arc<Session>,
 }
 impl Channel {
     pub fn open_channel(session: Arc<Session>) -> Result<Self> {
@@ -17,9 +17,14 @@ impl Channel {
                 Arc::strong_count(&session)
             )
         })?;
-        Ok(Self {
-            stream,
-            _session: session,
+        Ok(Self { stream, session })
+    }
+
+    pub fn open_read(&self, path: &Path) -> Result<SftpIo> {
+        let file = self.stream.open(path)?;
+        Ok(SftpIo {
+            file,
+            session: self.session.clone(),
         })
     }
 }
@@ -27,6 +32,46 @@ impl std::ops::Deref for Channel {
     type Target = Sftp;
     fn deref(&self) -> &Sftp {
         &self.stream
+    }
+}
+
+/// Wrapper around `ssh2::File` that preserves `libssh2` transport error codes
+/// (`SOCKET_SEND`, `SOCKET_DISCONNECT`, `SOCKET_TIMEOUT`, `SOCKET_RECV`, etc.)
+/// which `ssh2::File`'s `Read`/`Write` impls otherwise erase to `ErrorKind::Other`.
+pub(super) struct SftpIo {
+    file: ssh2::File,
+    session: Arc<Session>,
+}
+
+impl SftpIo {
+    fn enrich_io_err(&self, err: std::io::Error) -> std::io::Error {
+        if err.kind() == std::io::ErrorKind::Other
+            && let Some(ssh_err) = ssh2::Error::last_session_error(&self.session)
+            && retry::sftp_interrupted(&ssh_err)
+        {
+            let kind = if matches!(ssh_err.code(), ErrorCode::Session(-9 | -30)) {
+                std::io::ErrorKind::TimedOut
+            } else {
+                std::io::ErrorKind::ConnectionReset
+            };
+            return std::io::Error::new(kind, ssh_err);
+        }
+        err
+    }
+}
+
+impl Read for SftpIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(buf).map_err(|e| self.enrich_io_err(e))
+    }
+}
+
+impl Write for SftpIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf).map_err(|e| self.enrich_io_err(e))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush().map_err(|e| self.enrich_io_err(e))
     }
 }
 
@@ -53,13 +98,49 @@ impl ssh2::KeyboardInteractivePrompt for PasswordPrompter<'_> {
     }
 }
 
+fn known_host_matches_entry(entry_name: &str, host: &str, port: u16) -> bool {
+    let bracketed = format!("[{host}]:{port}");
+    for pattern in entry_name.split(',') {
+        let p = pattern.trim();
+        if p.eq_ignore_ascii_case(&bracketed) {
+            return true;
+        }
+        if port == 22 && p.eq_ignore_ascii_case(host) {
+            return true;
+        }
+    }
+    false
+}
+
+fn known_host_key_algos(key_b64: &str) -> &'static [&'static str] {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let Ok(bytes) = STANDARD.decode(key_b64) else {
+        return &[];
+    };
+    if bytes.len() < 4 {
+        return &[];
+    }
+    let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let Some(algo) = bytes
+        .get(4..4 + len)
+        .and_then(|s| std::str::from_utf8(s).ok())
+    else {
+        return &[];
+    };
+    match algo {
+        "ssh-ed25519" => &["ssh-ed25519"],
+        "ecdsa-sha2-nistp256" => &["ecdsa-sha2-nistp256"],
+        "ecdsa-sha2-nistp384" => &["ecdsa-sha2-nistp384"],
+        "ecdsa-sha2-nistp521" => &["ecdsa-sha2-nistp521"],
+        "ssh-rsa" => &["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
+        _ => &[],
+    }
+}
+
 pub(super) fn connect(addr: &Address, socket: TcpStream, password: String) -> Result<Channel> {
     let mut session = Session::new()?;
     session.set_compress(addr.compress);
     session.set_timeout(addr.timeout.saturating_mul(1000));
-    session.set_tcp_stream(socket);
-    session.handshake().context("SSH 握手失败")?;
-    let (key, _) = session.host_key().context("服务器未提供 SSH 主机密钥")?;
     let path = directories::BaseDirs::new()
         .context("未找到用户目录")?
         .home_dir()
@@ -68,14 +149,51 @@ pub(super) fn connect(addr: &Address, socket: TcpStream, password: String) -> Re
     known
         .read_file(&path, KnownHostFileKind::OpenSSH)
         .with_context(|| format!("无法读取 {}", path.display()))?;
-    let host = if addr.port == 22 {
+    // Prioritize host-key algorithms already present in known_hosts for this
+    // host before handshake so multi-key servers do not trigger false mismatches.
+    if let Ok(hosts) = known.hosts() {
+        let mut prefs: Vec<&'static str> = Vec::new();
+        for entry in &hosts {
+            if let Some(name) = entry.name()
+                && known_host_matches_entry(name, &addr.host, addr.port)
+            {
+                for &algo in known_host_key_algos(entry.key()) {
+                    if !prefs.contains(&algo) {
+                        prefs.push(algo);
+                    }
+                }
+            }
+        }
+        if !prefs.is_empty() {
+            let _ = session.method_pref(ssh2::MethodType::HostKey, &prefs.join(","));
+        }
+    }
+    session.set_tcp_stream(socket);
+    session.handshake().context("SSH 握手失败")?;
+    let (key, _) = session.host_key().context("服务器未提供 SSH 主机密钥")?;
+    let host_display = if addr.port == 22 {
         addr.host.clone()
     } else {
         format!("[{}]:{}", addr.host, addr.port)
     };
+    let mut host_matched = matches!(
+        known.check_port(&addr.host, addr.port, key),
+        CheckResult::Match
+    );
+    if !host_matched && let Ok(hosts) = known.hosts() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // Also handle case-insensitive hostnames (Address::parse lowercases host)
+        // and explicit `[host]:22` entries in OpenSSH known_hosts.
+        host_matched = hosts.iter().any(|entry| {
+            entry
+                .name()
+                .is_some_and(|n| known_host_matches_entry(n, &addr.host, addr.port))
+                && STANDARD.decode(entry.key()).is_ok_and(|raw| raw == key)
+        });
+    }
     ensure!(
-        matches!(known.check(&host, key), CheckResult::Match),
-        "SSH 主机密钥未知或已改变，请核实 {host} 在 known_hosts 中的记录"
+        host_matched,
+        "SSH 主机密钥未知或已改变，请核实 {host_display} 在 known_hosts 中的记录"
     );
     match addr.auth {
         Auth::Password => {
@@ -127,7 +245,31 @@ pub(super) fn connect(addr: &Address, socket: TcpStream, password: String) -> Re
                 (!password.is_empty()).then_some(password.as_str()),
             )
         }
-        Auth::Agent => session.userauth_agent(&addr.user),
+        Auth::Agent => {
+            // `session.userauth_agent` in ssh2 only tries `identities[0]`.
+            // Iterate all identities in ssh-agent until one authenticates.
+            let mut agent = session.agent()?;
+            agent.connect()?;
+            agent.list_identities()?;
+            let identities = agent.identities()?;
+            let mut last_err = None;
+            for identity in &identities {
+                match agent.userauth(&addr.user, identity) {
+                    Ok(()) if session.authenticated() => {
+                        last_err = None;
+                        break;
+                    }
+                    Ok(()) => (),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let _ = agent.disconnect();
+            if session.authenticated() {
+                Ok(())
+            } else {
+                Err(last_err.unwrap_or_else(|| ssh2::Error::from_errno(ErrorCode::Session(-18))))
+            }
+        }
     }
     .context("SFTP 登录失败")?;
     Channel::open_channel(Arc::new(session))
@@ -248,17 +390,18 @@ impl std::fmt::Display for UnownedStage {
 }
 
 pub(super) fn upload(
-    s: &Sftp,
+    channel: &Channel,
     path: &str,
     file: &mut dyn Read,
     stamp: &Stamp,
     p: &Progress,
     counter: &AtomicU64,
 ) -> Result<(u64, Digest)> {
+    let s: &Sftp = channel;
     let time = u32::try_from(timestamp::seconds(stamp.modified))
         .context("时间超出 SFTP v3 范围")
         .context(UnownedStage)? as u64;
-    let mut out = s
+    let out = s
         .open_mode(
             Path::new(path),
             OpenFlags::CREATE | OpenFlags::EXCLUSIVE | OpenFlags::WRITE,
@@ -266,16 +409,26 @@ pub(super) fn upload(
             OpenType::File,
         )
         .context(UnownedStage)?;
+    let mut out = SftpIo {
+        file: out,
+        session: channel.session.clone(),
+    };
     let result = pump(file, &mut out, stamp.size, p, counter)?;
-    out.setstat(FileStat {
-        size: None,
-        uid: None,
-        gid: None,
-        perm: None,
-        mtime: Some(time),
-        atime: Some(time),
-    })?;
-    out.close()?;
+    // Close handle BEFORE setting mtime so servers backed by Win32-OpenSSH,
+    // NFS/SMB/FUSE, or cloud gateways neither reset mtime on flush nor fail
+    // with SSH_FX_OP_UNSUPPORTED on FSETSTAT.
+    out.file.close()?;
+    s.setstat(
+        Path::new(path),
+        FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: None,
+            mtime: Some(time),
+            atime: Some(time),
+        },
+    )?;
     Ok(result)
 }
 
@@ -300,13 +453,32 @@ pub(super) fn create_link(
         let a = path.with_file_name(temporary_name()?);
         let b = path.with_file_name(temporary_name()?);
         s.symlink(&a, &b)?;
+        let cleanup_probe = |p: &Path, expected_target: &Path| {
+            if s.lstat(p).is_ok_and(|m| m.file_type().is_symlink())
+                && s.readlink(p).is_ok_and(|got| got == expected_target)
+            {
+                let _ = s.unlink(p);
+            }
+        };
         let first = match s.lstat(&a) {
             Ok(meta) if meta.file_type().is_symlink() => true,
-            Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => {
-                ensure!(s.lstat(&b)?.file_type().is_symlink(), "SFTP 链接探测失败");
-                false
+            Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => match s.lstat(&b) {
+                Ok(meta) if meta.file_type().is_symlink() => false,
+                Ok(_) => {
+                    cleanup_probe(&a, &b);
+                    bail!("SFTP 链接探测失败");
+                }
+                Err(err) => {
+                    cleanup_probe(&a, &b);
+                    cleanup_probe(&b, &a);
+                    return Err(err.into());
+                }
+            },
+            _ => {
+                cleanup_probe(&a, &b);
+                cleanup_probe(&b, &a);
+                bail!("无法确认 SFTP 链接参数顺序");
             }
-            _ => bail!("无法确认 SFTP 链接参数顺序"),
         };
         let (probe, target) = if first { (&a, &b) } else { (&b, &a) };
         // The other name is just link text and can belong to another writer.
@@ -329,4 +501,50 @@ pub(super) fn create_link(
         s.symlink(Path::new(text), path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_host_matching_supports_case_insensitive_hosts_bracketed_port_22_and_algos() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        assert!(known_host_matches_entry("Example.COM", "example.com", 22));
+        assert!(known_host_matches_entry(
+            "[Example.COM]:22",
+            "example.com",
+            22
+        ));
+        assert!(known_host_matches_entry(
+            "a.org,[example.com]:2222",
+            "example.com",
+            2222
+        ));
+        assert!(!known_host_matches_entry(
+            "example.com",
+            "example.com",
+            2222
+        ));
+
+        let make_key = |algo: &str| {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(algo.len() as u32).to_be_bytes());
+            raw.extend_from_slice(algo.as_bytes());
+            raw.extend_from_slice(&[1, 2, 3, 4]);
+            STANDARD.encode(raw)
+        };
+        assert_eq!(
+            known_host_key_algos(&make_key("ssh-ed25519")),
+            &["ssh-ed25519"]
+        );
+        assert_eq!(
+            known_host_key_algos(&make_key("ssh-rsa")),
+            &["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]
+        );
+        assert_eq!(
+            known_host_key_algos(&make_key("ecdsa-sha2-nistp256")),
+            &["ecdsa-sha2-nistp256"]
+        );
+    }
 }

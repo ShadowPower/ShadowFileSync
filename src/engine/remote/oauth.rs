@@ -27,13 +27,27 @@ pub(crate) struct Grant {
     client: DesktopClient,
     tokens: Tokens,
     issued: Instant,
+    expires_at: SystemTime,
     account: String,
     store: Option<keyring::Entry>,
     pending_save: bool,
 }
+fn safe_ttl_secs(expires_in: u64) -> u64 {
+    if expires_in > 90 {
+        expires_in - 90
+    } else {
+        expires_in / 2
+    }
+}
+fn compute_expires_at(now: SystemTime, expires_in: u64) -> SystemTime {
+    now + Duration::from_secs(safe_ttl_secs(expires_in))
+}
 impl Grant {
     pub fn remember(mut self, persist: bool, address: &Address) -> Result<()> {
         if persist {
+            // Drain any asynchronous `forget_persisted()` queued on KEYRING_QUEUE
+            // so a prior clear cannot run after our save and wipe the new grant.
+            super::flush_keyring_queue();
             let _guard = super::KEYRING_LOCK.lock_ok();
             let entry = self.client.entry(&self.account)?;
             save(&entry, &self.tokens)?;
@@ -66,7 +80,12 @@ impl Grant {
         }
         Ok(())
     }
-    fn renew(&mut self, mut tokens: Tokens) -> Result<()> {
+    fn renew(
+        &mut self,
+        mut tokens: Tokens,
+        issued: Instant,
+        issued_wall: SystemTime,
+    ) -> Result<()> {
         // A normal refresh returns only an access token. Never rewrite
         // the system store for it. On rotation retain the new grant even
         // if the keychain is temporarily locked, and retry saving first.
@@ -75,22 +94,38 @@ impl Grant {
         } else if self.store.is_some() && tokens.refresh_token != self.tokens.refresh_token {
             self.pending_save = true;
         }
+        let expires_at = compute_expires_at(issued_wall, tokens.expires_in);
         self.tokens = tokens;
-        self.issued = Instant::now();
+        self.issued = issued;
+        self.expires_at = expires_at;
         self.persist_rotation()
+    }
+    fn is_expired(&self) -> bool {
+        self.tokens.access_token.is_empty()
+            || self.issued.elapsed().as_secs() >= safe_ttl_secs(self.tokens.expires_in)
+            || SystemTime::now() >= self.expires_at
+    }
+    pub(super) fn force_refresh(&mut self) -> Result<String> {
+        self.persist_rotation()?;
+        let refresh = self
+            .tokens
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .context("Google 授权已过期，请重新授权")?
+            .to_owned();
+        let issued = Instant::now();
+        let issued_wall = SystemTime::now();
+        let tokens = self
+            .client
+            .exchange(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])?;
+        self.renew(tokens, issued, issued_wall)?;
+        Ok(self.tokens.access_token.clone())
     }
     pub(super) fn access(&mut self) -> Result<String> {
         self.persist_rotation()?;
-        if self.issued.elapsed().as_secs() >= self.tokens.expires_in.saturating_sub(90) {
-            let refresh = self
-                .tokens
-                .refresh_token
-                .as_deref()
-                .context("Google 授权已过期，请重新授权")?;
-            let tokens = self
-                .client
-                .exchange(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])?;
-            self.renew(tokens)?;
+        if self.is_expired() {
+            return self.force_refresh();
         }
         Ok(self.tokens.access_token.clone())
     }
@@ -275,6 +310,7 @@ impl Address {
             store: Some(entry),
             pending_save: false,
             issued: Instant::now(),
+            expires_at: SystemTime::UNIX_EPOCH,
             tokens: Tokens {
                 refresh_token: Some(refresh),
                 access_token: String::new(),
@@ -342,26 +378,56 @@ impl Address {
                 Err(e) => return Err(e.into()),
             };
             let _ = stream.set_nonblocking(false);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            let conn_deadline = Instant::now() + Duration::from_secs(3);
             let mut line = String::new();
             {
                 let mut reader = std::io::BufReader::new(&stream).take(16384);
                 // Ignore speculative preconnects, timed-out probes, or unrelated requests
                 // such as /favicon.ico so they cannot abort a live OAuth login.
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => continue,
-                    Ok(_) => (),
+                // Enforce a total per-connection deadline so a slow-trickle local
+                // socket cannot stall the accept loop past cancellation/timeout.
+                let mut got_line = false;
+                while Instant::now() < conn_deadline && active.upgrade().is_some() {
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            got_line = true;
+                            break;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if !got_line {
+                    continue;
                 }
                 // Drain remaining request headers so closing the socket sends FIN
                 // instead of TCP RST (which causes browsers to display ERR_CONNECTION_RESET).
                 let mut header = String::new();
-                loop {
+                while Instant::now() < conn_deadline && active.upgrade().is_some() {
                     header.clear();
                     match reader.read_line(&mut header) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(_) if header == "\r\n" || header == "\n" => break,
                         Ok(_) => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
                     }
                 }
             }
@@ -404,15 +470,22 @@ impl Address {
             }
         };
         ensure!(active.upgrade().is_some(), "授权已取消");
+        let issued = Instant::now();
+        let issued_wall = SystemTime::now();
         let tokens = client.exchange(&[
             ("grant_type", "authorization_code"),
             ("code", &code),
             ("redirect_uri", &redirect),
             ("code_verifier", &verifier),
         ])?;
-        let issued = Instant::now();
+        let expires_at = compute_expires_at(issued_wall, tokens.expires_in);
+        // Validate the authenticated email against the primary account (stripped
+        // of any `:location`) so a renamed/stale shared-drive suffix never
+        // discards a freshly acquired OAuth refresh token.
+        let mut primary = self.clone();
+        primary.user = self.user.split(':').next().unwrap().to_owned();
         drive::Drive::connect(
-            self,
+            &primary,
             tokens.access_token.clone(),
             Duration::from_secs(self.timeout.into()),
         )?;
@@ -421,6 +494,7 @@ impl Address {
             client,
             tokens,
             issued,
+            expires_at,
             account: self.oauth_key(),
             store: None,
             pending_save: false,
@@ -455,6 +529,7 @@ mod tests {
                 scope: None,
             },
             issued: Instant::now(),
+            expires_at: compute_expires_at(SystemTime::now(), 3600),
             store: None,
             pending_save: false,
         }
@@ -504,6 +579,7 @@ mod tests {
             },
             account: "test@example.org".into(),
             issued: Instant::now(),
+            expires_at: compute_expires_at(SystemTime::now(), 3600),
             tokens: tokens(Some("first")),
             store: Some(entry),
             pending_save: false,
@@ -517,10 +593,16 @@ mod tests {
             .unwrap();
         mock.set_error(keyring::Error::Invalid("mock".into(), "locked".into()));
         for unchanged in [None, Some(""), Some("first")] {
-            grant.renew(tokens(unchanged)).unwrap();
+            grant
+                .renew(tokens(unchanged), Instant::now(), SystemTime::now())
+                .unwrap();
             assert_eq!(grant.tokens.refresh_token.as_deref(), Some("first"));
         }
-        assert!(grant.renew(tokens(Some("second"))).is_err());
+        assert!(
+            grant
+                .renew(tokens(Some("second")), Instant::now(), SystemTime::now())
+                .is_err()
+        );
         assert_eq!(grant.tokens.refresh_token.as_deref(), Some("second"));
         assert!(grant.pending_save);
         assert_eq!(grant.access().unwrap(), "temporary");
@@ -577,5 +659,32 @@ mod tests {
         ] {
             assert!(callback(&format!("GET /?{path} HTTP/1.1"), "match").is_err());
         }
+    }
+
+    #[test]
+    fn wall_clock_expiry_detects_sleep_and_short_ttl_keeps_nonzero_window() {
+        assert_eq!(safe_ttl_secs(3600), 3510);
+        assert_eq!(safe_ttl_secs(60), 30);
+        assert_eq!(safe_ttl_secs(0), 0);
+        // Simulate laptop suspend: `Instant::now()` barely elapsed, but wall-clock
+        // `expires_at` is already in the past.
+        let grant = Grant {
+            client: DesktopClient {
+                client_id: "fixture".into(),
+                client_secret: String::new(),
+            },
+            account: "sleep@example.org".into(),
+            issued: Instant::now(),
+            expires_at: SystemTime::now() - Duration::from_secs(5),
+            tokens: Tokens {
+                access_token: "stale".into(),
+                refresh_token: Some("refresh".into()),
+                expires_in: 3600,
+                scope: None,
+            },
+            store: None,
+            pending_save: false,
+        };
+        assert!(grant.is_expired());
     }
 }

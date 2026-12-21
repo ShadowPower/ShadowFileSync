@@ -18,6 +18,7 @@ struct Pending {
     suffix: PathBuf,
     confirmed: PathBuf,
     drive_id: Option<String>,
+    target_lock_attempted: bool,
 }
 
 impl Remote {
@@ -106,6 +107,7 @@ impl RootCreation {
         target: &Arc<Remote>,
         existing: &Path,
         created: &mut CreatedParents,
+        lock_directories: bool,
         p: &Progress,
     ) -> Result<Lease> {
         if let Some(state) = &self.0 {
@@ -123,8 +125,12 @@ impl RootCreation {
             if let Some(location) = target.drive_location.get() {
                 parent.drive_location.get_or_init(|| location.clone());
             }
-            parent.wait_root(p)?;
-            let guard = Lease::hold(parent.clone(), p)?;
+            let guard = if lock_directories {
+                parent.wait_root(p)?;
+                Lease::hold(parent.clone(), p)?
+            } else {
+                Lease::unlocked(parent.clone(), p)
+            };
             if let Some(id) = previous {
                 parent.verify_created(Path::new(""), id.as_deref())?;
             }
@@ -133,6 +139,7 @@ impl RootCreation {
                 suffix,
                 confirmed: PathBuf::new(),
                 drive_id: None,
+                target_lock_attempted: false,
             });
         }
         let state = self.0.as_mut().unwrap();
@@ -185,8 +192,21 @@ impl RootCreation {
             })?;
         }
         let root = Path::new("");
-        ensure!(target.list(root, p)?.is_empty(), "新建远程目录已被占用");
-        let lease = Lease::hold(target.clone(), p)?;
+        let target_entries = target.list(root, p)?;
+        if state.target_lock_attempted {
+            ensure!(
+                target_entries.iter().all(|(name, _)| name == lease::LOCK),
+                "新建远程目录已被占用"
+            );
+        } else {
+            ensure!(target_entries.is_empty(), "新建远程目录已被占用");
+        }
+        let lease = if lock_directories {
+            state.target_lock_attempted = true;
+            Lease::hold(target.clone(), p)?
+        } else {
+            Lease::unlocked(target.clone(), p)
+        };
         state.guard.verify()?;
         state.verify_parent_chain(created, p)?;
         parent.verify_created(&state.confirmed, state.drive_id.as_deref())?;

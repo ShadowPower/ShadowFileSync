@@ -74,6 +74,9 @@ impl Remote {
     // may be writing via a mounted share. A remote client cannot acquire
     // that mount's kernel lock or safely unlink a marker by its name.
     pub(in crate::engine) fn wait_root(&self, p: &Progress) -> Result<bool> {
+        if self.lock_disabled.load(Relaxed) {
+            return Ok(false);
+        }
         let mut entry = self.root_marker(p)?;
         let mut waiting = None;
         let mut elapsed = Duration::ZERO;
@@ -264,6 +267,7 @@ pub(super) fn acquire_with_timing(
             observed_new = true;
         } else if (!drive || renewable) && unchanged >= stale {
             p.check()?;
+            let mut marker_removed = false;
             let result = server.with(|c| {
                 c.check_lock_dir(path)?;
                 let marker = format!("{path}/{name}");
@@ -272,19 +276,36 @@ pub(super) fn acquire_with_timing(
                 } else {
                     c.rmdir(marker).context("远程锁已续期或无法接管")?;
                 }
+                marker_removed = true;
                 c.rmdir(path)
             });
             if let Err(error) = result {
+                // If we already deleted the stale heartbeat marker and only the
+                // outer `rmdir(LOCK)` failed on a transient disconnect, retry
+                // `rmdir(LOCK)` once on a fresh connection so we never leave an
+                // un-reclaimable empty lock directory behind.
+                if marker_removed && p.check().is_ok() && server.with(|c| c.rmdir(path)).is_ok() {
+                    previous.clear();
+                    unchanged = Duration::ZERO;
+                    continue;
+                }
                 // A live owner may have renewed or released just before
                 // removal. Observe the successor from scratch, never try
                 // to delete it using the prior owner's elapsed time.
                 p.check()?;
-                let still_present = if server.stat(root)?.is_none() {
+                let still_present = if server.stat_fresh(root)?.is_none() {
                     false
                 } else {
                     match server.list(root, p) {
-                        Ok(entries) => entries.iter().any(|(entry, _)| entry == name),
-                        Err(_) if p.check().is_ok() && server.stat(root)?.is_none() => false,
+                        Ok(entries) => {
+                            if marker_removed && entries.is_empty() {
+                                let _ = server.with(|c| c.rmdir(path));
+                                false
+                            } else {
+                                entries.iter().any(|(entry, _)| entry == name)
+                            }
+                        }
+                        Err(_) if p.check().is_ok() && server.stat_fresh(root)?.is_none() => false,
                         Err(e) => return Err(e),
                     }
                 };
@@ -348,10 +369,12 @@ impl Lease {
             c.mkdir(format!("{path}/{name}"))
         }) {
             // A connection can drop after the exclusive heartbeat MKD.
-            // Only the exact fresh nonce inside our lock proves ownership.
-            if !server.confirm_heartbeat(&path, None, &name, p) {
+            // Use a fresh Progress so cancellation never aborts cleanup of the
+            // empty lock directory we just created.
+            let cleanup_p = Progress::default();
+            if !server.confirm_heartbeat(&path, None, &name, &cleanup_p) {
                 if server
-                    .list(Path::new(LOCK), p)
+                    .list(Path::new(LOCK), &cleanup_p)
                     .is_ok_and(|items| items.is_empty())
                 {
                     let _ = server.with(|c| c.rmdir(&path));
@@ -387,6 +410,12 @@ impl Lease {
                             break;
                         };
                         if !server.renew_heartbeat(&path, old, &next, &worker_progress) {
+                            // If Lease::drop signaled shutdown while renew_heartbeat was in
+                            // flight, exit cleanly without poisoning the caller's `lock_lost`
+                            // or clearing `*current` (Drop still releases the lock).
+                            if worker_cancel.load(Relaxed) {
+                                break;
+                            }
                             // Never release a token whose ownership is uncertain.
                             lost.store(true, Relaxed);
                             *current = None;
@@ -473,11 +502,11 @@ impl Remote {
         if self.confirm_heartbeat(path, Some(old), next, p) {
             return true;
         }
-        // FTP/SFTP renewal and takeover compete for the exact same empty
-        // directory. Retry once only if the old nonce is still the sole
-        // child. Drive has separate object identity and update constraints.
-        if self.address.protocol == Protocol::Drive
-            || p.cancel.load(Relaxed)
+        // Renewal and takeover compete for the same lock marker. Retry once on
+        // transient errors (including Drive 429/503/timeouts) only when
+        // `confirm_heartbeat(path, None, old, p)` proves our exact `old` token
+        // (and on Drive, exact lock folder ID + marker ID) is still intact.
+        if p.cancel.load(Relaxed)
             || !retry::retryable(&error)
             || !self.confirm_heartbeat(path, None, old, p)
         {

@@ -219,7 +219,12 @@ impl Entry {
         let size = if dir || document.is_some() && self.size.is_none() {
             0
         } else {
-            self.size.as_ref().context("Drive 文件缺少大小")?.parse()?
+            let Some(raw_size) = self.size.as_ref() else {
+                // Metadata-only placeholder files (no uploaded media blob) omit `size`
+                // in Drive API v3; ignore them in listings rather than bricking the folder.
+                return Ok(None);
+            };
+            raw_size.parse()?
         };
         let modified = if dir {
             SystemTime::UNIX_EPOCH
@@ -533,7 +538,10 @@ impl Drive {
                 req = req.query("corpora", "drive").query("driveId", drive_id)
             }
             if let Some(t) = token {
-                ensure!(seen.insert(t.clone()), "Drive 分页重复");
+                ensure!(
+                    !t.is_empty() && seen.insert(t.clone()),
+                    "Drive 分页无效或重复"
+                );
                 req = req.query("pageToken", t)
             }
             let page: Page = read_response(req)?
@@ -740,7 +748,7 @@ impl Drive {
             parent = item.id;
         }
         self.cache_update_live(new_entries);
-        Ok(Some((parent, false)))
+        Ok(Some((parent, cached_prefix.is_some())))
     }
     fn find(&self, path: &str) -> Result<Option<Entry>> {
         self.find_with_cache(path, true)
@@ -749,10 +757,14 @@ impl Drive {
         self.find_with_cache(path, false)
     }
     fn find_with_cache(&self, path: &str, allow_cache: bool) -> Result<Option<Entry>> {
+        let trimmed = path.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
         if self.targets.is_some() {
             let mut parent = self.root.clone();
             let mut seen = HashSet::from([parent.clone()]);
-            let mut parts = path.trim_matches('/').split('/').peekable();
+            let mut parts = trimmed.split('/').peekable();
             while let Some(name) = parts.next() {
                 let Some(item) = self.children(&parent, Some(name), None)?.pop() else {
                     return Ok(None);
@@ -765,10 +777,6 @@ impl Drive {
                 ensure!(item.mime_type == FOLDER, "Drive 父路径不是目录");
                 parent = item.id;
             }
-            return Ok(None);
-        }
-        let trimmed = path.trim_matches('/');
-        if trimmed.is_empty() {
             return Ok(None);
         }
         let allow_cache = allow_cache && !is_lock_related(path);
@@ -1159,7 +1167,17 @@ impl Drive {
         Ok(())
     }
 
-    fn document_tag(&self, item: &Entry, actual: &Stamp, parent: &str) -> Result<String> {
+    pub(super) fn record_recovered_stage(&self, path: &str) -> Result<()> {
+        if !staged_path(path) {
+            return Ok(());
+        }
+        if let Some(item) = self.find_fresh(path)? {
+            self.record_version(path, &item.id, item.version.clone());
+        }
+        Ok(())
+    }
+
+    fn document_tag(&self, item: &Entry, actual: &Stamp, parent: &str) -> Result<Option<String>> {
         let parent_id = if parent == "root" {
             let [id] = item.parents.as_slice() else {
                 bail!("Drive 未确认根目录标识")
@@ -1292,24 +1310,34 @@ impl Drive {
             .find_with_cache(path, expected.is_none() && !is_lock_related(path))?
             .context("Drive 项目已不存在")?;
         self.check_stage(path, &item.id)?;
-        let actual = item
-            .stamp(self.direct, self.documents)?
-            .filter(|s| s.dir == dir)
-            .context("Drive 项目类型已改变")?;
-        self.check_stage_version(path, &item, &actual)?;
-        if let Some(expected) = expected {
-            ensure!(
-                actual.matches_drive(expected),
-                "删除前 Drive 项目已改变，保留原件"
-            );
-        }
-        let tag = if actual.document.is_some() {
+        let staged_placeholder = staged_path(path)
+            && expected.is_none()
+            && !dir
+            && !item.mime_type.starts_with("application/vnd.google-apps.")
+            && item.size.is_none();
+        let actual = if staged_placeholder {
+            None
+        } else {
+            let actual = item
+                .stamp(self.direct, self.documents)?
+                .filter(|s| s.dir == dir)
+                .context("Drive 项目类型已改变")?;
+            self.check_stage_version(path, &item, &actual)?;
+            if let Some(expected) = expected {
+                ensure!(
+                    actual.matches_drive(expected),
+                    "删除前 Drive 项目已改变，保留原件"
+                );
+            }
+            Some(actual)
+        };
+        let tag = if let Some(actual) = actual.as_ref().filter(|s| s.document.is_some()) {
             ensure!(
                 actual.extra().drive_revision.is_some(),
                 "缺少 Drive 文档版本号，已保留原件"
             );
             let parent = self.directory_fresh(path.rsplit_once('/').context("无效路径")?.0)?;
-            Some(self.document_tag(&item, &actual, &parent)?)
+            self.document_tag(&item, actual, &parent)?
         } else {
             None
         };
@@ -1526,9 +1554,10 @@ impl Drive {
         })
     }
 
-    // Address by ID and require the GET validator for the final PATCH.
-    // Never fall back to an unconditional delete after a concurrent edit.
-    fn checked_entry(&self, id: &str, name: &str, parent: &str) -> Result<(Entry, String)> {
+    // Address by ID and capture a strong ETag validator when the server emits one.
+    // Request `Accept-Encoding: identity` so proxies do not weaken ETags; when
+    // Google Drive API v3 omits an ETag header, proceed using verified ID/parent/name/version checks.
+    fn checked_entry(&self, id: &str, name: &str, parent: &str) -> Result<(Entry, Option<String>)> {
         self.writable()?;
         valid_id(id)?;
         let url = format!("{}/files/{}", self.api, id);
@@ -1536,6 +1565,7 @@ impl Drive {
             .http
             .get(&url)
             .header("Authorization", self.auth.clone())
+            .header("Accept-Encoding", "identity")
             .query("supportsAllDrives", "true")
             .query(
                 "fields",
@@ -1552,8 +1582,7 @@ impl Drive {
                     && v.ends_with('"')
                     && !v[1..v.len() - 1].contains('"')
             })
-            .context("Drive 未提供强 ETag，保留原项目")?
-            .to_owned();
+            .map(str::to_owned);
         let current: Entry = read_json_limited(response, 1024 * 1024)?;
         ensure!(
             current.trashed == Some(false)
@@ -1574,13 +1603,15 @@ impl Drive {
         let (current, tag) = self.checked_entry(id, name, parent)?;
         let url = format!("{}/files/{}", self.api, id);
         check(&current)?;
-        let req = self
+        let mut req = self
             .http
             .patch(&url)
             .header("Authorization", self.auth.clone())
-            .header("If-Match", tag)
             .query("supportsAllDrives", "true")
             .query("fields", "id,trashed");
+        if let Some(tag) = tag {
+            req = req.header("If-Match", tag);
+        }
         let result: serde_json::Value = read_json_limited(
             send_json_response(req, json!({"trashed":true}))
                 .context("Drive 项目已更改或无法移入回收站")?,
@@ -1707,7 +1738,9 @@ impl Drive {
                 actual.extra().drive_revision.is_some(),
                 "缺少 Drive 文档版本号，已保留原件"
             );
-            req = req.header("If-Match", self.document_tag(&item, &actual, &old)?);
+            if let Some(tag) = self.document_tag(&item, &actual, &old)? {
+                req = req.header("If-Match", tag);
+            }
         }
         if old != parent {
             req = req.query("addParents", &parent).query("removeParents", old)
@@ -1791,11 +1824,20 @@ impl Drive {
         if stamp.size <= RESUMABLE_THRESHOLD {
             return self.upload_multipart(&upload, path, file, stamp, p, counter);
         }
-        let id = self
-            .create(path, "application/octet-stream", None, |_| {})?
-            .id;
-        let hash =
-            self.upload_resumable(&upload, &id, file, stamp.size, stamp.modified, p, counter)?;
+        // Single-step resumable creation (`POST /upload/drive/v3/files?uploadType=resumable`):
+        // Google Drive only materializes the file once the final chunk succeeds, so a
+        // cancelled or failed upload never leaves a blob-less placeholder behind.
+        let hash = self.upload_resumable_create(
+            &upload,
+            path,
+            file,
+            stamp.size,
+            stamp.modified,
+            RESUMABLE_CHUNK,
+            Duration::from_millis(500),
+            p,
+            counter,
+        )?;
         Ok((stamp.size, hash))
     }
 
@@ -1904,29 +1946,60 @@ impl Drive {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn upload_resumable(
+    fn upload_resumable_create(
         &self,
         upload_api: &str,
-        id: &str,
+        path: &str,
         file: &mut dyn Read,
         total: u64,
         modified: SystemTime,
+        chunk_size: usize,
+        retry_base: Duration,
         p: &Progress,
         counter: &AtomicU64,
     ) -> Result<Digest> {
-        self.upload_resumable_inner(
-            upload_api,
-            id,
-            file,
-            total,
-            modified,
-            RESUMABLE_CHUNK,
-            Duration::from_millis(500),
-            p,
-            counter,
-        )
+        self.writable()?;
+        let (parent, name, _guard) = self.destination(path)?;
+        let date =
+            DateTime::<Utc>::from(modified).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let init_req = self
+            .http
+            .post(format!("{upload_api}/files"))
+            .header("Authorization", self.auth.clone())
+            .header("X-Upload-Content-Type", "application/octet-stream")
+            .header("X-Upload-Content-Length", total.to_string())
+            .query("supportsAllDrives", "true")
+            .query("uploadType", "resumable")
+            .query("fields", "id,size,modifiedTime");
+        let init_resp = match send_json_response(
+            init_req,
+            json!({
+                "name": name,
+                "parents": [parent],
+                "mimeType": "application/octet-stream",
+                "modifiedTime": date,
+            }),
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_not_found(&err)
+                    && let Some((dir, _)) = path.rsplit_once('/')
+                {
+                    self.cache_invalidate(dir);
+                }
+                return Err(err);
+            }
+        };
+        let (digest, id) = self.upload_resumable_session(
+            init_resp, file, total, modified, chunk_size, retry_base, p, counter,
+        )?;
+        let id = id.context("Drive 续传上传未返回新文件标识")?;
+        valid_id(&id)?;
+        self.record_stage(path, &id);
+        Ok(digest)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn upload_resumable_inner(
         &self,
@@ -1940,12 +2013,6 @@ impl Drive {
         p: &Progress,
         counter: &AtomicU64,
     ) -> Result<Digest> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Uploaded {
-            size: Option<String>,
-            modified_time: Option<DateTime<Utc>>,
-        }
         let date =
             DateTime::<Utc>::from(modified).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let init_req = self
@@ -1958,6 +2025,31 @@ impl Drive {
             .query("uploadType", "resumable")
             .query("fields", "id,size,modifiedTime");
         let init_resp = send_json_response(init_req, json!({"modifiedTime": date}))?;
+        let (digest, _) = self.upload_resumable_session(
+            init_resp, file, total, modified, chunk_size, retry_base, p, counter,
+        )?;
+        Ok(digest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_resumable_session(
+        &self,
+        init_resp: ureq::http::Response<ureq::Body>,
+        file: &mut dyn Read,
+        total: u64,
+        modified: SystemTime,
+        chunk_size: usize,
+        retry_base: Duration,
+        p: &Progress,
+        counter: &AtomicU64,
+    ) -> Result<(Digest, Option<String>)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Uploaded {
+            id: Option<String>,
+            size: Option<String>,
+            modified_time: Option<DateTime<Utc>>,
+        }
         let session_uri = init_resp
             .headers()
             .get("location")
@@ -1984,6 +2076,7 @@ impl Drive {
         let mut hasher = twox_hash::XxHash3_128::new();
         let mut buf = vec![0u8; chunk_size];
         let mut offset = 0u64;
+        let mut uploaded_id = None;
         while offset < total {
             p.check()?;
             let want = (total - offset).min(chunk_size as u64) as usize;
@@ -2048,18 +2141,19 @@ impl Drive {
                 let code = resp.status().as_u16();
                 if (200..300).contains(&code) {
                     ensure!(is_final, "Drive 在最终分块前提前结束了续传上传");
-                    if let Ok(reply) = read_json_limited::<Uploaded>(resp, 1024 * 1024) {
-                        if let Some(size) = &reply.size {
-                            ensure!(size.parse::<u64>()? == total, "Drive 上传文件大小不一致");
-                        }
-                        if let Some(saved_modified) = reply.modified_time {
-                            ensure!(
-                                timestamp::seconds(saved_modified.into())
-                                    == timestamp::seconds(modified),
-                                "Drive 上传修改时间不一致"
-                            );
-                        }
+                    let reply: Uploaded =
+                        read_json_limited(resp, 1024 * 1024).context("Drive 续传最终响应无效")?;
+                    if let Some(size) = &reply.size {
+                        ensure!(size.parse::<u64>()? == total, "Drive 上传文件大小不一致");
                     }
+                    if let Some(saved_modified) = reply.modified_time {
+                        ensure!(
+                            timestamp::seconds(saved_modified.into())
+                                == timestamp::seconds(modified),
+                            "Drive 上传修改时间不一致"
+                        );
+                    }
+                    uploaded_id = reply.id;
                     break;
                 }
                 if code == 308 {
@@ -2127,7 +2221,7 @@ impl Drive {
             file.read(&mut [0]).context(transfer::SourceRead)? == 0,
             "Drive 上传来源已改变"
         );
-        Ok(hasher.finish_128().to_le_bytes())
+        Ok((hasher.finish_128().to_le_bytes(), uploaded_id))
     }
 }
 
@@ -2241,8 +2335,19 @@ impl Remote {
         saved: &mut Stamp,
         verify: impl Fn() -> Result<()>,
     ) -> Result<()> {
+        self.publish_saved_with_progress(from, to, saved, verify, &Progress::default())
+    }
+
+    pub(in crate::engine) fn publish_saved_with_progress(
+        &self,
+        from: &Path,
+        to: &Path,
+        saved: &mut Stamp,
+        verify: impl Fn() -> Result<()>,
+        p: &Progress,
+    ) -> Result<()> {
         if saved.document.is_none() {
-            return self.publish_verified(from, to, saved, verify);
+            return self.publish_verified_with_progress(from, to, saved, verify, p);
         }
         verify()?;
         let (src, dst) = (self.path(from)?, self.path(to)?);

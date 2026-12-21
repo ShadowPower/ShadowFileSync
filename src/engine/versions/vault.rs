@@ -84,7 +84,13 @@ impl Vault {
                     "跟随快捷方式的连接不能用作版本目录"
                 );
                 return creation
-                    .resume(server, self.anchor.path(), parents, p)
+                    .resume(
+                        server,
+                        self.anchor.path(),
+                        parents,
+                        plan.job.lock_directories,
+                        p,
+                    )
                     .map(bridge::Guard::Server);
             }
             let parent = self.anchor.path();

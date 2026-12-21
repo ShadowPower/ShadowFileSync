@@ -586,7 +586,7 @@ fn takeover_requires_an_unchanged_empty_marker_and_strong_validator() {
             "GET /drive/v3/files/marker?"
         };
         script.push((get, marker.to_string()));
-        if !matches!(case, "changed" | "missing-tag") {
+        if case != "changed" {
             script.push((
                 "GET /drive/v3/files?",
                 if case == "nonempty" {
@@ -606,10 +606,21 @@ fn takeover_requires_an_unchanged_empty_marker_and_strong_validator() {
                     json!({"id":"marker","trashed":true}).to_string()
                 },
             ));
+        } else if case == "missing-tag" {
+            // Google Drive API v3 may omit strong ETag headers; verify ID/name/parent/empty
+            // checks still run and PATCH succeeds without requiring If-Match.
+            script.push((
+                "/files/marker?",
+                json!({"id":"marker","trashed":true}).to_string(),
+            ));
         }
         let (drive, server) = fixture(script);
         let result = drive.retire_heartbeat(&format!("/{}", lease::LOCK), "beat");
-        assert_eq!(result.is_ok(), case == "success", "{case}: {result:?}");
+        assert_eq!(
+            result.is_ok(),
+            matches!(case, "success" | "missing-tag"),
+            "{case}: {result:?}"
+        );
         server.join().unwrap();
     }
 }
@@ -2368,5 +2379,330 @@ fn drive_stale_takeover_retries_when_live_owner_renews_or_releases() {
         for w in workers {
             w.join().unwrap();
         }
+    }
+}
+
+#[test]
+fn resumable_single_step_create_records_stage_and_rejects_malformed_final_json() {
+    fn read_req(
+        stream: &std::net::TcpStream,
+    ) -> (String, std::collections::HashMap<String, String>, Vec<u8>) {
+        let mut reader = std::io::BufReader::new(stream);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        let mut headers = std::collections::HashMap::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((k, v)) = line.trim().split_once(':') {
+                let k = k.trim().to_ascii_lowercase();
+                let v = v.trim().to_owned();
+                if k == "content-length" {
+                    content_len = v.parse().unwrap();
+                }
+                headers.insert(k, v);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).unwrap();
+        (req_line, headers, body)
+    }
+
+    let stage = "/.shadow-0123456789abcdef0123456789abcdef.sfs_tmp";
+    let payload = b"0123456789abcdef".to_vec();
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_270_896);
+    let expected_date =
+        DateTime::<Utc>::from(modified).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    for malformed in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upload_api = format!("http://{addr}/upload/drive/v3");
+        let session_uri = format!("http://{addr}/session/create");
+        let final_date = expected_date.clone();
+        let expected_payload = payload.clone();
+        let worker = thread::spawn(move || {
+            // 1. destination() existence check
+            let (mut s, _) = listener.accept().unwrap();
+            let (line, _, _) = read_req(&s);
+            assert!(line.starts_with("GET /drive/v3/files?"));
+            let empty = json!({"incompleteSearch": false, "files": []}).to_string();
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                empty.len(),
+                empty
+            )
+            .unwrap();
+            drop(s);
+
+            // 2. Single-step POST /upload/drive/v3/files?uploadType=resumable
+            let (mut s, _) = listener.accept().unwrap();
+            let (line, _, body) = read_req(&s);
+            assert!(line.starts_with("POST /upload/drive/v3/files?"));
+            assert!(line.contains("uploadType=resumable"));
+            let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(meta["name"], &stage[1..]);
+            assert_eq!(meta["parents"], json!(["root"]));
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nLocation: {session_uri}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            drop(s);
+
+            // 3. Single chunk PUT
+            let (mut s, _) = listener.accept().unwrap();
+            let (_, _, body) = read_req(&s);
+            assert_eq!(body, expected_payload);
+            let reply = if malformed {
+                "{truncated".to_owned()
+            } else {
+                json!({"id": "created_resumable", "size": "16", "modifiedTime": final_date})
+                    .to_string()
+            };
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply.len(),
+                reply
+            )
+            .unwrap();
+        });
+
+        let drive = Drive {
+            http: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(5)))
+                .max_redirects(0)
+                .max_redirects_will_error(true)
+                .build()
+                .new_agent(),
+            auth: bearer_header("fixture").unwrap(),
+            root: "root".into(),
+            drive_id: None,
+            api: format!("http://{addr}/drive/v3"),
+            direct: false,
+            documents: false,
+            targets: None,
+            stages: Default::default(),
+            folders: Default::default(),
+        };
+        let p = Progress::default();
+        let res = drive.upload_resumable_create(
+            &upload_api,
+            stage,
+            &mut payload.as_slice(),
+            payload.len() as u64,
+            modified,
+            16,
+            Duration::from_millis(1),
+            &p,
+            &p.bytes,
+        );
+        if malformed {
+            assert!(res.is_err());
+        } else {
+            assert_eq!(res.unwrap(), transfer::digest(&payload));
+            assert_eq!(
+                drive.stages.lock_ok().get(stage).map(|s| s.id.as_str()),
+                Some("created_resumable")
+            );
+        }
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn blobless_placeholder_files_are_skipped_in_listing_and_cleanable_when_staged() {
+    let stage = ".shadow-0123456789abcdef0123456789abcdef.sfs_tmp";
+    let placeholder = json!({
+        "id": "empty_blob",
+        "name": stage,
+        "mimeType": "application/octet-stream",
+        "modifiedTime": "2026-01-01T12:34:56Z"
+    });
+    let normal = json!({
+        "id": "file_1",
+        "name": "ok.txt",
+        "size": "5",
+        "mimeType": "text/plain",
+        "modifiedTime": "2026-01-01T12:34:56Z"
+    });
+    let (drive, worker) = fixture(vec![
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch": false, "files": [placeholder, normal]}).to_string(),
+        ),
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch": false, "files": [placeholder]}).to_string(),
+        ),
+        ("DELETE /drive/v3/files/empty_blob?", String::new()),
+    ]);
+    let listed = drive.list("/", &Progress::default()).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].1.is_none()); // placeholder skipped cleanly, does not brick folder
+    assert_eq!(listed[1].0, "ok.txt");
+    assert!(listed[1].1.is_some());
+
+    let stage_path = format!("/{stage}");
+    drive.record_stage(&stage_path, "empty_blob");
+    drive.remove(&stage_path, false, None).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn resolve_dir_opt_propagates_cached_prefix_origin_so_stale_ancestors_recover() {
+    let page_of = |files: serde_json::Value| {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch": false, "files": files}).to_string(),
+        )
+    };
+    let (drive, worker) = fixture(vec![
+        // 1. Lookup `b` under stale cached `/a` (`old_a`) -> returns stale `old_b`
+        page_of(json!([{"id": "old_b", "name": "b", "mimeType": FOLDER}])),
+        // 2. Lookup `file.txt` under stale `old_b` -> empty []
+        page_of(json!([])),
+        // 3. Because resolve_dir_opt returned from_cache=true, re-resolve `/a/b` live from root:
+        page_of(json!([{"id": "new_a", "name": "a", "mimeType": FOLDER}])),
+        page_of(json!([{"id": "new_b", "name": "b", "mimeType": FOLDER}])),
+        // 4. Lookup `file.txt` under fresh `new_b` -> found!
+        page_of(json!([{
+            "id": "real_file",
+            "name": "file.txt",
+            "size": "5",
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-01-01T12:34:56Z"
+        }])),
+    ]);
+    drive.cache_insert("/a", "old_a");
+    let found = drive.find("/a/b/file.txt").unwrap().unwrap();
+    assert_eq!(found.id, "real_file");
+    assert_eq!(drive.cache_get("/a").as_deref(), Some("new_a"));
+    assert_eq!(drive.cache_get("/a/b").as_deref(), Some("new_b"));
+    worker.join().unwrap();
+}
+
+#[test]
+fn external_shared_drive_starred_folder_is_kept_without_drive_corpus() {
+    let (mut d, worker) = fixture(vec![
+        (
+            "/about",
+            json!({"user":{"emailAddress":"u@example.org"}}).to_string(),
+        ),
+        ("/drives", json!({"drives":[]}).to_string()),
+        (
+            "starred",
+            json!({
+                "incompleteSearch": false,
+                "files": [{"id": "ext_folder", "name": "SharedSub", "driveId": "external_team_drive"}]
+            })
+            .to_string(),
+        ),
+    ]);
+    d.authorize("u@example.org:SharedSub").unwrap();
+    assert_eq!(d.root, "ext_folder");
+    assert_eq!(d.drive_id, None);
+    worker.join().unwrap();
+}
+
+#[test]
+fn publish_verified_rejects_preflight_errors_and_records_recovered_drive_stage() {
+    let stage_name = ".shadow-0123456789abcdef0123456789abcdef.sfs_tmp";
+    let stage_rel = Path::new(stage_name);
+    let src_rel = Path::new("doc.txt");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_270_896);
+    let stamp = remote_stamp(false, 5, modified);
+    let page_of = |files: serde_json::Value| {
+        (
+            "GET /drive/v3/files?",
+            json!({"incompleteSearch": false, "files": files}).to_string(),
+        )
+    };
+    let existing = json!({
+        "id": "existing_id",
+        "name": stage_name,
+        "size": "5",
+        "mimeType": "text/plain",
+        "modifiedTime": "2026-01-01T12:34:56Z"
+    });
+    // Case A: Pre-flight target-exists error must NOT trigger verify() reconciliation.
+    {
+        let remote = Remote::new(parse("pub@example.org").unwrap());
+        let (d, worker) = fixture(vec![page_of(json!([existing]))]);
+        remote
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(d), std::time::Instant::now()));
+        let err = remote
+            .publish_verified(src_rel, stage_rel, &stamp, || Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("远程目标已存在"), "{err:#}");
+        worker.join().unwrap();
+    }
+    // Case B: Transport failure after PATCH -> verify succeeds AND populates drive_stages[to].
+    {
+        let remote = Remote::new(parse("pub@example.org").unwrap());
+        let moved = json!({
+            "id": "moved_id",
+            "name": stage_name,
+            "size": "5",
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-01-01T12:34:56Z"
+        });
+        let source_item = json!({
+            "id": "moved_id",
+            "name": "doc.txt",
+            "size": "5",
+            "mimeType": "text/plain",
+            "modifiedTime": "2026-01-01T12:34:56Z"
+        });
+        // Client 2 (popped second after Client 1 fails PATCH with 503):
+        // confirm_renamed(src absent), validate(to), validate(to), confirm_renamed(src absent),
+        // record_recovered_stage(find_fresh(to))
+        let (d2, w2) = fixture(vec![
+            page_of(json!([])),
+            page_of(json!([moved])),
+            page_of(json!([moved])),
+            page_of(json!([])),
+            page_of(json!([moved])),
+        ]);
+        // Client 1 (popped first): stat_fresh(to)=None, find_fresh(src), destination(to)=None, PATCH -> 503
+        let (d1, w1) = fixture(vec![
+            page_of(json!([])),
+            page_of(json!([source_item])),
+            page_of(json!([])),
+            ("PATCH /drive/v3/files/moved_id?", "unavailable".into()),
+        ]);
+        remote
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(d2), std::time::Instant::now()));
+        remote
+            .idle
+            .lock()
+            .unwrap()
+            .push((Client::Drive(d1), std::time::Instant::now()));
+        remote
+            .publish_verified(src_rel, stage_rel, &stamp, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            remote
+                .drive_stages
+                .lock_ok()
+                .get(&format!("/{stage_name}"))
+                .map(|s| s.id.as_str()),
+            Some("moved_id")
+        );
+        w1.join().unwrap();
+        w2.join().unwrap();
     }
 }

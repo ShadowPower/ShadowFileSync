@@ -1008,7 +1008,7 @@ impl Plan {
             }
             for side in 0..2 {
                 if let Some(remote) = state.server(side) {
-                    if state.exists(side) {
+                    if state.exists(side) && self.job.lock_directories {
                         if wait {
                             waited |= remote.wait_root(p)?;
                         } else {
@@ -1139,6 +1139,19 @@ impl Plan {
                 {
                     pending_remote.insert(server.address.uri(), server.clone());
                     locked.insert((i, side));
+                }
+            }
+        }
+        if !self.job.lock_directories {
+            // When directory locking is disabled, also mark read-only remote
+            // endpoints unlocked so `check_root` on retries ignores foreign locks.
+            for state in &self.pairs {
+                for anchor in &state.anchors {
+                    if let Some(server) = &anchor.server {
+                        pending_remote
+                            .entry(server.address.uri())
+                            .or_insert_with(|| server.clone());
+                    }
                 }
             }
         }
@@ -2234,7 +2247,13 @@ impl Plan {
                 remote.ensure_dir(other.parent().unwrap())?;
                 other.to_owned()
             };
-            remote.publish_verified(from, &dst, &saved, || remote.check_writer())?;
+            remote.publish_verified_with_progress(
+                from,
+                &dst,
+                &saved,
+                || remote.check_writer(),
+                p,
+            )?;
             let published = remote
                 .published_link_time(&dst, &saved)?
                 .map(|modified| Published {

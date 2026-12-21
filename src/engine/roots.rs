@@ -526,7 +526,13 @@ impl Plan {
                     }
                     if let Some(server) = &anchor.server {
                         anchor.verify_drive(p)?;
-                        leases.push(creation.resume(server, anchor.path(), parents, p)?);
+                        leases.push(creation.resume(
+                            server,
+                            anchor.path(),
+                            parents,
+                            self.job.lock_directories,
+                            p,
+                        )?);
                         Ok(())
                     } else {
                         anchor.create(root, source, options, pending)

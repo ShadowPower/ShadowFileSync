@@ -332,17 +332,21 @@ impl Plan {
                 "不能修改多组共用的来源：{}",
                 root.display()
             );
-            if let Some(server) = &self.pairs[pair].anchors[side].server {
+            if let Some(server) = &self.pairs[pair].anchors[side].server
+                && self.job.lock_directories
+            {
                 server.wait_root(p)?;
             }
         }
         let _local = apply::local_lock(&self.data)?;
         let mut leases = Vec::new();
         for (&root, &(pair, side)) in &roots {
-            if let Some(server) = &self.pairs[pair].anchors[side].server
-                && self.job.lock_directories
-            {
-                leases.push(remote::Lease::hold(server.clone(), p)?);
+            if let Some(server) = &self.pairs[pair].anchors[side].server {
+                if self.job.lock_directories {
+                    leases.push(remote::Lease::hold(server.clone(), p)?);
+                } else {
+                    leases.push(remote::Lease::unlocked(server.clone(), p));
+                }
             }
             let input = &self.job.pairs[pair];
             let (path, anchor) = roots::Anchor::for_access(

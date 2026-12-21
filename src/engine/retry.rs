@@ -28,16 +28,33 @@ impl std::fmt::Display for DrivePermissionDenied {
 }
 impl std::error::Error for DrivePermissionDenied {}
 
+#[derive(Debug)]
+pub(super) struct DriveAuthRefreshed(pub(super) anyhow::Error);
+
+impl std::fmt::Display for DriveAuthRefreshed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Google Drive 授权令牌已刷新，正在重试")
+    }
+}
+impl std::error::Error for DriveAuthRefreshed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 pub(super) fn drive_io_failure(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<RateLimited>().is_some()
-        || matches!(
-            error.downcast_ref::<ureq::Error>(),
-            Some(
-                ureq::Error::StatusCode(408 | 429 | 500 | 502 | 503 | 504)
-                    | ureq::Error::Timeout(_)
-                    | ureq::Error::Io(_)
+    error.chain().any(|cause| {
+        cause.is::<RateLimited>()
+            || cause.is::<DriveAuthRefreshed>()
+            || matches!(
+                cause.downcast_ref::<ureq::Error>(),
+                Some(
+                    ureq::Error::StatusCode(408 | 429 | 500 | 502 | 503 | 504)
+                        | ureq::Error::Timeout(_)
+                        | ureq::Error::Io(_)
+                )
             )
-        )
+    })
 }
 
 pub(super) fn sftp_interrupted(err: &ssh2::Error) -> bool {
@@ -47,39 +64,7 @@ pub(super) fn sftp_interrupted(err: &ssh2::Error) -> bool {
     )
 }
 
-pub(super) fn retryable(error: &anyhow::Error) -> bool {
-    if let Some(err) = error.downcast_ref::<ssh2::Error>() {
-        return sftp_interrupted(err);
-    }
-    if drive_io_failure(error) {
-        return true;
-    }
-    let io = match error.downcast_ref::<suppaftp::FtpError>() {
-        // suppaftp reports an empty reply as BadResponse and EOF inside
-        // MLST as a connection error. Remote::with discards that connection.
-        Some(suppaftp::FtpError::BadResponse) => return true,
-        Some(suppaftp::FtpError::ConnectionError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
-            return true;
-        }
-        Some(suppaftp::FtpError::ConnectionError(e)) => e,
-        Some(suppaftp::FtpError::UnexpectedResponse(reply)) => {
-            use suppaftp::Status::*;
-            return matches!(
-                reply.status,
-                NotAvailable
-                    | CannotOpenDataConnection
-                    | TransferAborted
-                    | HostUnavailable
-                    | RequestFileActionIgnored
-                    | ActionAborted
-                    | RequestedActionNotTaken
-            );
-        }
-        _ => match error.downcast_ref::<std::io::Error>() {
-            Some(e) => e,
-            None => return false,
-        },
-    };
+fn io_retryable(io: &std::io::Error) -> bool {
     matches!(
         io.kind(),
         ErrorKind::Interrupted
@@ -100,9 +85,56 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
     )
 }
 
+pub(super) fn retryable(error: &anyhow::Error) -> bool {
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ssh2::Error>()
+            .is_some_and(sftp_interrupted)
+    }) {
+        return true;
+    }
+    if drive_io_failure(error) {
+        return true;
+    }
+    if let Some(ftp) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<suppaftp::FtpError>())
+    {
+        return match ftp {
+            // suppaftp reports an empty reply as BadResponse and EOF inside
+            // MLST as a connection error. Remote::with discards that connection.
+            suppaftp::FtpError::BadResponse => true,
+            suppaftp::FtpError::ConnectionError(e) if e.kind() == ErrorKind::UnexpectedEof => true,
+            suppaftp::FtpError::ConnectionError(e) => io_retryable(e),
+            suppaftp::FtpError::UnexpectedResponse(reply) => {
+                use suppaftp::Status::*;
+                matches!(
+                    reply.status,
+                    NotAvailable
+                        | CannotOpenDataConnection
+                        | TransferAborted
+                        | HostUnavailable
+                        | RequestFileActionIgnored
+                        | ActionAborted
+                        | RequestedActionNotTaken
+                )
+            }
+            _ => false,
+        };
+    }
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(io_retryable)
+}
+
 fn backoff_delay(base_secs: u32, attempt: u32, error: &anyhow::Error) -> Duration {
+    if error.chain().any(|cause| cause.is::<DriveAuthRefreshed>()) {
+        return Duration::ZERO;
+    }
     let hinted = error
-        .downcast_ref::<RateLimited>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RateLimited>())
         .and_then(|r| r.retry_after);
     if base_secs == 0 && hinted.is_none() {
         return Duration::ZERO;

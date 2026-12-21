@@ -3,12 +3,18 @@
 use super::*;
 
 pub(super) fn parse_retry_after(response: &ureq::http::Response<ureq::Body>) -> Option<Duration> {
-    response
+    let raw = response
         .headers()
         .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let until = DateTime::parse_from_rfc2822(raw).ok()?;
+    let now = Utc::now();
+    let delta = until.signed_duration_since(now);
+    Some(Duration::from_secs(delta.num_seconds().max(0) as u64))
 }
 
 // A Drive 403 can mean a single inaccessible file, throttling, or an

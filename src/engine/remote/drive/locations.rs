@@ -90,12 +90,15 @@ impl Drive {
             },
             |page: Stars| {
                 ensure!(!page.incomplete_search, "Drive 星标文件夹搜索结果不完整");
-                for item in page.files {
+                for mut item in page.files {
                     valid_id(&item.id)?;
                     if let Some(id) = &item.drive_id {
                         valid_id(id)?;
                         if !drives.contains(id) {
-                            continue;
+                            // Subfolder shared directly from a Shared Drive the user
+                            // is not a top-level member of: query via user/allDrives
+                            // instead of `corpora=drive&driveId=...`.
+                            item.drive_id = None;
                         }
                     }
                     locations.push(item);
