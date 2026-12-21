@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Peer-to-Peer LAN Sync (Device Link)**: Pair two machines running ShadowFileSync on the same LAN (or across subnets / Tailscale / ZeroTier via direct IP) and control comparisons and syncs entirely from one device.
+  - **On-demand LAN discovery & mTLS 1.3 security**: Automatic mDNS + UDP broadcast discovery and TCP listening start only while the Device Link panel is open (or while actively serving a connected controller), with Ed25519 self-signed identity pinning, 6-digit + 3-color SAS confirmation on first pairing, one-click trusted reconnection, and zero public relays.
+  - **Flexible remote access controls**: Defaults to full local disk access for frictionless personal dual-machine sync, with instant switches for restricted folder allowlists, live read-only mode, and immediate disconnect from the controlled side.
+  - **Native-grade Remote Directory Browser**: Browse remote quick locations, volumes/drives with capacity bars, pinned favorites, and recent folders; supports clickable breadcrumbs, inline path editing, instant directory filtering, sortable columns (name, modified time, size), keyboard navigation, prefetching, and remote folder creation.
+  - **High-throughput engine**: Single-RPC parallel remote tree scanning (`ScanTree`), remote parallel content hashing (`BatchHash` with `XXH3-128` + optional `SHA-256`), zero-RTT pipelined small-file `PackFrame` streaming over multi-lane TCP with adaptive LZ4 compression, parallel large-file streaming with block-level `DeltaPatch` and resumable staging, and post-write verification.
+  - **Workspace integration & four-language localization**: Clean remote path editing (hiding raw device IDs behind clickable online device badges), sidebar and footer live connection indicators, empty-pane quick peer folder picker, and complete Simplified Chinese, English, Traditional Chinese, and Japanese translations.
+
 ## [0.1.14] - 2026-12-21
 
 ### Changed
