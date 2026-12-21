@@ -11,6 +11,14 @@ fn header_icon(ui: &mut Ui<'_>, icon: I, tip: &'static str) -> Response {
         .response()
 }
 
+fn connected_label(name: &str, count: usize) -> String {
+    if count > 1 {
+        tf("已联机：{0} (+{1})", &[&name, &(count - 1)])
+    } else {
+        tf("已联机：{0}", &[&name])
+    }
+}
+
 fn nav(ui: &mut Ui<'_>, icon: I, label: &str, active: bool) -> bool {
     let t = ui.theme();
     let text = if active { t.accent } else { t.foreground };
@@ -53,20 +61,6 @@ impl Desktop {
             .h_fill()
             .bg(bg(t))
             .children(|ui| {
-                ui.row().w_fill().h(46).px(13).gap(8).children(|ui| {
-                    ui.row()
-                        .size(23, 23)
-                        .rounded(6)
-                        .bg(t.accent)
-                        .center()
-                        .children(|ui| {
-                            ui.icon(I::ArrowLeftRight)
-                                .size(16)
-                                .text_color(t.accent_foreground);
-                        });
-                    ui.text("ShadowFileSync").font_semibold().text_size(14);
-                });
-                line(ui);
                 ui.column().fill().px(6).children(|ui| {
                     ui.row().w_fill().pl(9).pr(2).h(36).gap(2).children(|ui| {
                         ui.text(tr("同步任务"))
@@ -113,20 +107,11 @@ impl Desktop {
                         let serving_peer = self.peer.serving_status();
                         let peer_live = !active_peers.is_empty() || serving_peer.is_some();
                         let (peer_label, peer_tip) = if let Some(sess) = active_peers.first() {
-                            if active_peers.len() > 1 {
-                                let lbl = tf(
-                                    "联机 · {0} (+{1})",
-                                    &[&sess.device_name, &(active_peers.len() - 1)],
-                                );
-                                (lbl.clone(), lbl)
-                            } else {
-                                let lbl = tf("联机 · {0}", &[&sess.device_name]);
-                                let tip = tf("已联机：{0}", &[&sess.device_name]);
-                                (lbl, tip)
-                            }
+                            let label = connected_label(&sess.device_name, active_peers.len());
+                            (label.clone(), label)
                         } else if let Some(st) = serving_peer {
                             (
-                                tr("联机 · 被控中").into(),
+                                tr("被控中").into(),
                                 tf("被控中：{0}", &[&st.controller_name]),
                             )
                         } else {
@@ -1178,14 +1163,7 @@ impl Desktop {
                     .tooltip(status_label.as_ref());
                 let footer_peers = crate::peer::list_active_sessions();
                 if let Some(sess) = footer_peers.first() {
-                    let label = if footer_peers.len() > 1 {
-                        tf(
-                            "已联机：{0} (+{1})",
-                            &[&sess.device_name, &(footer_peers.len() - 1)],
-                        )
-                    } else {
-                        tf("已联机：{0}", &[&sess.device_name])
-                    };
+                    let label = connected_label(&sess.device_name, footer_peers.len());
                     let (_, r) = ui
                         .row()
                         .h(22)
@@ -1385,7 +1363,7 @@ fn path_box(
                                 Some((left, Some((dev_id.clone(), init_path.clone()))));
                         }
                     } else {
-                        let badge = tf("{0} · 未联机", &[&name]);
+                        let badge = tf("{0}（未联机）", &[&name]);
                         ui.row()
                             .h(20)
                             .px(7)

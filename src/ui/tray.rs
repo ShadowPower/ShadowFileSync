@@ -73,7 +73,7 @@ impl Desktop {
             tr("命令监视").into()
         };
         State {
-            tip: format!("ShadowFileSync · {name}\n{status}"),
+            tip: format!("ShadowFileSync - {name}\n{status}"),
             paused,
             percent,
         }
@@ -81,7 +81,7 @@ impl Desktop {
     fn peer_tray_state(&self, st: &crate::peer::server::ServerLiveStatus) -> State {
         State {
             tip: format!(
-                "ShadowFileSync · {}\n{}",
+                "ShadowFileSync - {}\n{}",
                 tf("被控中：{0}", &[&st.controller_name]),
                 st.current_activity
             ),

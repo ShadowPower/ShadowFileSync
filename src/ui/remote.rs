@@ -326,7 +326,7 @@ impl Desktop {
                                         let title = if dev.serial.is_empty() {
                                             format!("{} ({})", dev.name, dev.model)
                                         } else {
-                                            format!("{} ({} · {})", dev.name, dev.model, dev.serial)
+                                            format!("{} ({}, {})", dev.name, dev.model, dev.serial)
                                         };
                                         ui.text(&title).font_semibold().text_size(12);
                                         if dev.storages.is_empty() {

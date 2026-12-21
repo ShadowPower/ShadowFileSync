@@ -270,7 +270,7 @@ impl Desktop {
                                         .w_fill()
                                         .truncate()
                                         .tooltip(&req_name);
-                                    ui.text(format!("{req_os} · {req_ip}"))
+                                    ui.text(format!("{req_os}    {req_ip}"))
                                         .text_size(12)
                                         .muted();
                                 });
@@ -281,7 +281,7 @@ impl Desktop {
                                 } else {
                                     tr("可读写")
                                 };
-                                ui.text(tf("对方可访问本机 · {0} · {1}", &[&scope, &access]))
+                                ui.text(tf("本机访问权限  {0}（{1}）", &[&scope, &access]))
                                     .font_medium()
                                     .text_size(13);
                                 ui.row().w_fill().items_center().gap(14).children(|ui| {
@@ -354,7 +354,7 @@ impl Desktop {
                                         pill(ui, tr("只读"), orange(t));
                                     }
                                     ui.text(format!(
-                                        "{} · {}",
+                                        "{}    {}",
                                         os_label(st.controller_os),
                                         st.controller_addr
                                     ))
@@ -476,7 +476,7 @@ impl Desktop {
                                             .truncate()
                                             .tooltip(&sess.device_name);
                                         ui.text(format!(
-                                            "{}   ·   {}   ·   {:.1} ms",
+                                            "{}    {}    {:.1} ms",
                                             os_label(sess.os),
                                             sess.remote_addr.ip(),
                                             rtt_ms
@@ -690,7 +690,7 @@ impl Desktop {
                                                     },
                                                 );
                                                 ui.text(format!(
-                                                    "{} · {} · {}",
+                                                    "{}    {}    {}",
                                                     os_label(p.os),
                                                     ip_shown,
                                                     short_id(&p.device_id)
@@ -915,12 +915,12 @@ impl Desktop {
                     }
                 } else {
                     ui.column().w_fill().gap(3).children(|ui| {
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                        ui.row().w_fill().items_center().gap(4).children(|ui| {
                             pill(ui, tr("本机"), t.accent);
                             ui.text(&snap.device_name)
                                 .font_semibold()
                                 .text_size(16)
-                                .w_fill()
+                                .layout_priority(-1.)
                                 .truncate()
                                 .tooltip(&snap.device_name);
                             if icon_btn(ui, I::Edit, "重命名").clicked() {
@@ -931,9 +931,9 @@ impl Desktop {
                         });
                         let detail = match &addr {
                             Some(ip) => {
-                                format!("{}   ·   {ip}   ·   {id}", PeerOs::current().label())
+                                format!("{}    {ip}    {id}", PeerOs::current().label())
                             }
-                            None => format!("{}   ·   {id}", PeerOs::current().label()),
+                            None => format!("{}    {id}", PeerOs::current().label()),
                         };
                         ui.text(&detail)
                             .text_size(12)

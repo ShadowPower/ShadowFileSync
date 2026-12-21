@@ -142,7 +142,7 @@ impl Desktop {
                                     green(t)
                                 });
                                 ui.text(tf(
-                                    "第 {0} 组 · {1}侧",
+                                    "第 {0} 组{1}侧",
                                     &[&(i / 2 + 1), &if i % 2 == 0 { tr("左") } else { tr("右") }],
                                 ))
                                 .muted()

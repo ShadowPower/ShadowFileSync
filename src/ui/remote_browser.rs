@@ -624,7 +624,7 @@ impl Desktop {
                             .w_fill()
                             .truncate()
                             .tooltip(&dev_name);
-                        ui.text(format!("{dev_os}   ·   {dev_ip}   ·   {rtt_ms:.1} ms"))
+                        ui.text(format!("{dev_os}    {dev_ip}    {rtt_ms:.1} ms"))
                             .text_size(12)
                             .muted()
                             .w_fill()
@@ -1496,7 +1496,7 @@ impl Desktop {
                         reload_opts = true;
                     }
                     if b.ready() {
-                        ui.text(tf("{0} 个文件夹 · {1} 个文件", &[&dir_count, &file_count]))
+                        ui.text(tf("{0} 个文件夹，{1} 个文件", &[&dir_count, &file_count]))
                             .text_size(12)
                             .muted();
                     }

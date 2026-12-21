@@ -100,7 +100,7 @@ fn open(ui: &mut Ui<'_>, title: &str, icon: &cpui::Bitmap) {
         .map_or(710., |m| (m.work_area.h - 64.).clamp(520., 710.));
     ui.open_window(
         window(),
-        window_options(&format!("{title} · ShadowFileSync"), icon)
+        window_options(&format!("{title} - ShadowFileSync"), icon)
             .size(900, height)
             .min_size(750, 520)
             .centered()
@@ -362,7 +362,7 @@ impl Desktop {
             if details {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     for (n, label) in [(8, tr("节省内存")), (DEFAULT_MIB, tr("均衡")), (128, tr("高带宽"))] {
-                        let text = format!("{label}  ·  {n} MiB");
+                        let text = format!("{label}  {n} MiB");
                         let button = ui.button(text).small().w_fill();
                         let button = if n == before { button.primary() } else { button.outline() };
                         if button.clicked() {

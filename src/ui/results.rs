@@ -1254,7 +1254,7 @@ impl Desktop {
                                         tf("显示全部 {0} 项", &[&v.counts[0]])
                                     } else {
                                         tf(
-                                            "{0} {1} 项 · 按住 Ctrl 或右键可多选",
+                                            "{0} {1} 项，按住 Ctrl 或右键可多选",
                                             &[&label, &v.counts[i]],
                                         )
                                     },
@@ -1948,7 +1948,7 @@ impl Desktop {
                                                     tr("文件夹").into()
                                                 } else {
                                                     tf(
-                                                        "文件（{0} · {1} 字节）",
+                                                        "文件（{0}，{1} 字节）",
                                                         &[&ByteSize(m.size), &m.size],
                                                     )
                                                 };
@@ -2492,7 +2492,7 @@ fn show_file_tooltip(
     } else if let Some(label) = m.document_label() {
         ui.tooltip(
             resp,
-            format_args!("Google {} · {}", tr(label), path_text(full)),
+            format_args!("Google {}  {}", tr(label), path_text(full)),
         );
     } else if let Some(target) = m.link_target() {
         ui.tooltip(

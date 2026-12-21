@@ -264,7 +264,7 @@ impl Guide {
                     .font_semibold()
                     .text_size(20);
                 ui.text(format!(
-                    "{}  ·  {}",
+                    "{}  {}",
                     std::env::consts::OS,
                     std::env::consts::ARCH
                 ))

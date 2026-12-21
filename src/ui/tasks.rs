@@ -480,7 +480,7 @@ impl TaskList {
                     ui.tooltip(
                         &response,
                         tf(
-                            "{0}\n{1}\n双击编辑 · 右键更多操作",
+                            "{0}\n{1}\n双击编辑，右键查看更多操作",
                             &[&task.job.name, &meta.summary()],
                         ),
                     );
