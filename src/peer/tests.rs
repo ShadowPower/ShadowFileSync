@@ -2216,3 +2216,103 @@ fn minimum_window_handles_packed_files_in_both_directions() {
     }
     assert!(env.session.ping().is_ok());
 }
+
+#[test]
+fn peer_lock_preserves_existing_or_replaced_marker_and_blocks_further_writes() {
+    use super::protocol::BatchMkdirReq;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let dir = env._tmp.path().join("lock_owner");
+    fs::create_dir_all(&dir).unwrap();
+    let wire = SecurityPolicy::to_wire_path(&dir);
+    let marker = dir.join(".shadowfilesync/writer.lock");
+    let id = env.session.acquire_lock(&wire).unwrap();
+    fs::rename(&marker, dir.join("old.lock")).unwrap();
+    fs::write(&marker, b"").unwrap();
+    assert!(
+        env.session
+            .batch_mkdir(&BatchMkdirReq {
+                root_path: wire.clone(),
+                rel_dirs: vec![(0, "must-not-exist".into())],
+            })
+            .is_err()
+    );
+    assert!(!dir.join("must-not-exist").exists());
+    env.session.release_lock(id);
+    assert!(marker.exists());
+    let id = env.session.acquire_lock(&wire).unwrap();
+    env.session.release_lock(id);
+    assert!(marker.exists());
+    fs::write(&marker, b"unrelated").unwrap();
+    assert!(env.session.acquire_lock(&wire).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), b"unrelated");
+}
+
+#[test]
+fn peer_stops_delete_batch_after_a_changed_target() {
+    use super::protocol::{BatchDeleteItem, BatchDeleteReq};
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let dir = env._tmp.path().join("mirror_target");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("changed"), b"new contents").unwrap();
+    fs::create_dir(dir.join("later")).unwrap();
+    let changed = BatchDeleteItem {
+        expected_file_id: 0,
+        expected_hash: None,
+        op_id: 0,
+        rel_path: "changed".into(),
+        is_dir: false,
+        expected_size: 0,
+        expected_mtime_sec: 0,
+        expected_mtime_nsec: 0,
+    };
+    let later = BatchDeleteItem {
+        op_id: 1,
+        rel_path: "later".into(),
+        is_dir: true,
+        ..changed.clone()
+    };
+    let results = env
+        .session
+        .batch_delete(&BatchDeleteReq {
+            root_path: SecurityPolicy::to_wire_path(&dir),
+            deletion: Deletion::Permanent,
+            version_folder: String::new(),
+            version_style: crate::model::Style::Folder,
+            timestamp_tag: String::new(),
+            items: vec![changed, later],
+        })
+        .unwrap();
+    assert!(results.iter().all(|r| !r.ok));
+    assert_eq!(fs::read(dir.join("changed")).unwrap(), b"new contents");
+    assert!(dir.join("later").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn packed_download_refuses_same_metadata_replacement() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let dir = env._tmp.path().join("source_identity");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("item");
+    fs::write(&path, b"old").unwrap();
+    let before = fs::metadata(&path).unwrap();
+    let id = super::fs_ops::meta_file_id(&before);
+    assert_ne!(id, 0);
+    fs::rename(&path, dir.join("original")).unwrap();
+    fs::write(&path, b"new").unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let err = env
+        .session
+        .stream_get_small_files(
+            &SecurityPolicy::to_wire_path(&dir),
+            &[(0, "item".into(), 3, id)],
+            1,
+            &Progress::default(),
+            &|_| panic!("replacement must not be published"),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("来源文件已被替换"), "{err:#}");
+}

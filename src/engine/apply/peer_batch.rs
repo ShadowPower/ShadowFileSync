@@ -440,7 +440,7 @@ fn transfer_window(
     let mut put_small_create: [Vec<UploadFile>; 2] = [Vec::new(), Vec::new()];
     let mut put_small_replace: [Vec<UploadFile>; 2] = [Vec::new(), Vec::new()];
     let mut put_large: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    let mut get_small: [Vec<(usize, String, u64)>; 2] = [Vec::new(), Vec::new()];
+    let mut get_small: [Vec<(u32, String, u64, u64)>; 2] = [Vec::new(), Vec::new()];
 
     for (idx, op) in group.iter().enumerate() {
         let Some(t) = op.action.target() else {
@@ -541,7 +541,12 @@ fn transfer_window(
             // Peer -> Local download
             if src_stamp.size <= SMALL_FILE_THRESHOLD {
                 let rel_wire = rel_to_wire(op.path(src))?;
-                get_small[src].push((idx, rel_wire, src_stamp.size));
+                get_small[src].push((
+                    idx as u32,
+                    rel_wire,
+                    src_stamp.size,
+                    src_stamp.file_id.map_or(0, |v| v.get()),
+                ));
             } else {
                 // Large Peer -> Local downloads use standard `transfer_file`
                 unhandled.push(idx);
@@ -647,8 +652,8 @@ fn transfer_window(
 
         // Pre-validate & create local parent directories safely (never following symlinks)
         let mut created_dirs = std::collections::HashSet::new();
-        for (idx, _, _) in batch.iter() {
-            let op = &group[*idx];
+        for (idx, ..) in batch.iter() {
+            let op = &group[*idx as usize];
             if let Some(par) = op.path(target_side).parent()
                 && !par.as_os_str().is_empty()
                 && created_dirs.insert(par.to_owned())
@@ -657,12 +662,7 @@ fn transfer_window(
             }
         }
 
-        let wire_files: Vec<(u32, String, u64)> = batch
-            .iter()
-            .map(|(idx, rel, size)| (*idx as u32, rel.clone(), *size))
-            .collect();
-
-        sess.stream_get_small_files(&peer.root_wire, &wire_files, lanes, p, &|files| {
+        sess.stream_get_small_files(&peer.root_wire, batch, lanes, p, &|files| {
             let replace = files
                 .iter()
                 .any(|file| group[file.op_id as usize].sides[target_side].is_some());
@@ -841,9 +841,6 @@ pub(super) fn peer_batch_deletes(
         if state.server(t).and_then(|s| s.peer.as_ref()).is_none() {
             continue;
         }
-        // The copy wave can be long. Recheck that the opposite entry
-        // is still absent before allowing a mirror purge.
-        op.validate_side(state, 1 - t, p, true)?;
         if op.follows_links()
             || archives.external(op)
             // Delegate `Deletion::Versions` deletes to standard `archives.remove` so version
@@ -885,6 +882,11 @@ pub(super) fn peer_batch_deletes(
         };
         for chunk in items.chunks(chunk_size) {
             p.check()?;
+            // Recheck each chunk immediately before sending it. Earlier
+            // recycle-bin operations can take minutes on a busy disk.
+            for item in chunk {
+                deletes[item.op_id as usize].validate_side(state, 1 - target_side, p, true)?;
+            }
             let outcomes = sess.batch_delete(&BatchDeleteReq {
                 root_path: peer.root_wire.clone(),
                 deletion: rule.deletion,

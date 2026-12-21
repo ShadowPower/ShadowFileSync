@@ -1941,12 +1941,19 @@ pub fn archive_or_trash_file(
     }
 }
 
-pub fn batch_delete(policy: &SecurityPolicy, req: &BatchDeleteReq) -> Result<Vec<BatchOpOutcome>> {
+pub fn batch_delete(
+    policy: &SecurityPolicy,
+    req: &BatchDeleteReq,
+    cancel: &AtomicBool,
+) -> Result<Vec<BatchOpOutcome>> {
     policy.require_writable()?;
     let root = policy.authorize_root(&req.root_path, true)?;
     let mut out = Vec::with_capacity(req.items.len());
+    let mut stopped = false;
     for item in &req.items {
         let res = (|| -> Result<bool> {
+            ensure!(!stopped, "前一项删除失败，已停止本批操作");
+            ensure!(!cancel.load(Relaxed), "会话已取消");
             let target = policy.resolve_rel_nonempty(&root, &item.rel_path, true)?;
             if item.is_dir {
                 ensure!(
@@ -1964,6 +1971,7 @@ pub fn batch_delete(policy: &SecurityPolicy, req: &BatchDeleteReq) -> Result<Vec
                 .check_path(&target)
                 .with_context(|| format!("待删除远程文件已发生变化：{}", item.rel_path))?;
             }
+            ensure!(!cancel.load(Relaxed), "会话已取消");
             archive_or_trash_file(
                 policy,
                 &root,
@@ -1975,6 +1983,7 @@ pub fn batch_delete(policy: &SecurityPolicy, req: &BatchDeleteReq) -> Result<Vec
                 &req.timestamp_tag,
             )
         })();
+        stopped |= res.is_err();
         out.push(match res {
             Ok(deleted) => BatchOpOutcome {
                 op_id: item.op_id,
@@ -2203,6 +2212,10 @@ pub fn publish_stage(
     cancel: &AtomicBool,
 ) -> Result<(i64, u32, u64)> {
     policy.require_writable()?;
+    ensure!(
+        replace == expected.is_some(),
+        "缺少覆盖目标的预览信息或上传方式不一致"
+    );
     let target = policy.resolve_rel_nonempty(root, rel, false)?;
     if let Some(expected) = expected {
         expected

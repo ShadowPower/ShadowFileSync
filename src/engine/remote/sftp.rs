@@ -482,16 +482,11 @@ pub(super) fn create_link(
         };
         let (probe, target) = if first { (&a, &b) } else { (&b, &a) };
         // The other name is just link text and can belong to another writer.
-        let verified = s
-            .readlink(probe)
-            .map_err(anyhow::Error::from)
-            .and_then(|got| {
-                ensure!(got == *target, "SFTP 服务器修改了链接目标");
-                Ok(())
-            });
-        let removed = s.unlink(probe);
-        verified?;
-        removed?;
+        // A failed readlink may mean that another writer replaced our probe.
+        // Leave the path alone unless it still points at the random target.
+        let got = s.readlink(probe)?;
+        ensure!(got == *target, "SFTP 服务器修改了链接目标");
+        s.unlink(probe)?;
         let _ = symlink_first.set(first);
         first
     };

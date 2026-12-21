@@ -35,6 +35,7 @@ mod native;
 mod parallel;
 mod permissions;
 mod preflight;
+pub(crate) use preflight::check_ffs_lock;
 mod progress;
 pub(crate) use progress::FileTask;
 mod retry;

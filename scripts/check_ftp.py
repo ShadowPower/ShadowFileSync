@@ -1546,8 +1546,10 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         thread.join(2)
 
     cert, key = home / "server.crt", home / "server.key"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+    # Avoid inheriting an OS default of CA:TRUE for a server certificate.
+    subprocess.run(["openssl", "req", "-config", os.devnull, "-x509", "-newkey", "rsa:2048", "-nodes",
                     "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "basicConstraints=critical,CA:FALSE",
                     "-addext", "subjectAltName=IP:127.0.0.1"], check=True, stderr=subprocess.PIPE)
 
     class Secure(TLS_FTPHandler):

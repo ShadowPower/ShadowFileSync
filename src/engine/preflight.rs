@@ -4,7 +4,7 @@ use super::*;
 use crate::model::Deletion;
 
 // Final non-blocking check. Waiting and stale takeover happen in dir_lock.
-pub(super) fn check_ffs_lock(root: &Path) -> Result<()> {
+pub(crate) fn check_ffs_lock(root: &Path) -> Result<()> {
     check_other_locks(root, false)
 }
 

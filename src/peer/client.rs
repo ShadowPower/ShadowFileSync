@@ -1327,7 +1327,7 @@ impl PeerSession {
     pub fn stream_get_small_files(
         &self,
         root_path: &str,
-        files: &[(u32, String, u64)], // (op_id, rel_path, expected_size)
+        files: &[(u32, String, u64, u64)], // (op_id, rel_path, expected_size, expected_file_id)
         lanes: usize,
         progress: &Progress,
         on_pack: &(dyn Fn(&[PackedFile]) -> Result<()> + Sync),
@@ -1345,7 +1345,7 @@ impl PeerSession {
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert(String::new(), 0);
                 let mut items = Vec::with_capacity(slice.len());
-                for (op_id, rel, expected_size) in slice {
+                for (op_id, rel, expected_size, expected_file_id) in slice {
                     let (dir_str, name) = match rel.rsplit_once('/') {
                         Some((d, n)) => (d, n),
                         None => ("", rel.as_str()),
@@ -1363,6 +1363,7 @@ impl PeerSession {
                         dir_id,
                         name: name.to_owned(),
                         expected_size: *expected_size,
+                        expected_file_id: *expected_file_id,
                     });
                 }
 

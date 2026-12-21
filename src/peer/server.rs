@@ -61,6 +61,7 @@ pub struct UserPairReply {
 type UploadReceipt = Arc<Mutex<std::collections::VecDeque<(u32, Frame)>>>;
 
 struct ActiveController {
+    held_locks: Mutex<HashMap<u64, HeldPeerLock>>,
     receipts: Mutex<std::collections::VecDeque<(u32, UploadReceipt)>>,
     device_id: String,
     pubkey: [u8; 32],
@@ -73,6 +74,14 @@ struct ActiveController {
 }
 
 impl ActiveController {
+    fn check_writers(&self) -> Result<()> {
+        ensure!(!self.cancel.load(Relaxed), "会话已取消");
+        for lock in self.held_locks.lock_ok().values() {
+            lock.verify().context("远程写入锁已丢失，请重新比较")?;
+        }
+        Ok(())
+    }
+
     // Keep a bounded receipt window for each stream. Serialize a retry with a
     // previous attempt that may still be committing, even on a different lane.
     fn receipt(&self, sid: u32) -> UploadReceipt {
@@ -399,33 +408,75 @@ fn handle_incoming_socket(
 
 struct HeldPeerLock {
     path: PathBuf,
-    guard: Option<crate::lock::Exclusive>,
+    identity: same_file::Handle,
+    _guard: crate::lock::Exclusive,
+    created: bool,
+    created_parent: bool,
+}
+
+impl HeldPeerLock {
+    fn acquire(root: &std::path::Path) -> Result<Self> {
+        crate::engine::check_ffs_lock(root)?;
+        let parent = root.join(".shadowfilesync");
+        let created_parent = match fs::create_dir(&parent) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(&parent)?.is_dir(),
+                    "远程目录的 .shadowfilesync 不是真实目录"
+                );
+                false
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let path = parent.join("writer.lock");
+        let mut opts = File::options();
+        opts.read(true).write(true).create_new(true);
+        let (file, created) = match crate::safety::open_nofollow(&path, &mut opts) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (
+                crate::safety::open_nofollow(&path, opts.create_new(false))?,
+                false,
+            ),
+            Err(e) => return Err(e.into()),
+        };
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        let guard = crate::lock::Exclusive::acquire(file)
+            .with_context(|| format!("另一同步任务正在写入远程目录：{}", root.display()))?;
+        let lock = Self {
+            path,
+            identity,
+            _guard: guard,
+            created,
+            created_parent,
+        };
+        // A previous owner may have removed the name while we were opening it.
+        lock.verify()?;
+        Ok(lock)
+    }
+
+    fn verify(&self) -> Result<()> {
+        let file = crate::safety::open_read_nofollow(&self.path)?;
+        ensure!(
+            file.metadata()?.len() == 0 && same_file::Handle::from_file(file)? == self.identity,
+            "远程写入锁已被替换或修改：{}",
+            self.path.display()
+        );
+        Ok(())
+    }
 }
 
 impl Drop for HeldPeerLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        // Keep the OS lock until cleanup completes and never remove a marker
+        // left by a local sync, a replacement file, or a pre-existing folder.
+        if self.created
+            && self.verify().is_ok()
+            && fs::remove_file(&self.path).is_ok()
+            && self.created_parent
+            && let Some(parent) = self.path.parent()
         {
-            // On Unix, unlink BEFORE releasing flock so another writer cannot lock the same
-            // inode and then have its active lock file unlinked underneath it.
-            let _ = fs::remove_file(&self.path);
-            if let Some(parent) = self.path.parent()
-                && parent.file_name().is_some_and(|n| n == ".shadowfilesync")
-            {
-                let _ = fs::remove_dir(parent);
-            }
-            drop(self.guard.take());
-        }
-        #[cfg(not(unix))]
-        {
-            // On Windows, release the OS handle BEFORE removing the file.
-            drop(self.guard.take());
-            let _ = fs::remove_file(&self.path);
-            if let Some(parent) = self.path.parent()
-                && parent.file_name().is_some_and(|n| n == ".shadowfilesync")
-            {
-                let _ = fs::remove_dir(parent);
-            }
+            let _ = fs::remove_dir(parent);
         }
     }
 }
@@ -693,6 +744,7 @@ fn handle_control_session(
     let (resume_control, replacements) = crossbeam_channel::bounded(1);
     let ctrl = Arc::new(ActiveController {
         resume_control,
+        held_locks: Mutex::default(),
         receipts: Mutex::default(),
         device_id: peer_device_id.clone(),
         pubkey: peer_pubkey,
@@ -744,7 +796,6 @@ fn handle_control_session(
 
     // Run control RPC loop (start from `last_policy_gen` captured BEFORE HelloAck so updates
     // triggered right after handshake are never missed).
-    let mut held_locks: HashMap<u64, HeldPeerLock> = HashMap::new();
     let mut next_lock_id: u64 = 1;
     let mut last_policy_gen = last_policy_gen;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
@@ -803,8 +854,7 @@ fn handle_control_session(
                 &mut stream,
                 frame,
                 &state,
-                &cancel,
-                &mut held_locks,
+                &ctrl,
                 &mut next_lock_id,
                 &mut last_reply,
             ) {
@@ -871,7 +921,6 @@ fn handle_control_session(
     for (_, sock) in ctrl.sockets.lock_ok().drain() {
         let _ = sock.shutdown(std::net::Shutdown::Both);
     }
-    drop(held_locks);
     cleanup_resumables(&ctrl);
     {
         let mut slot = active_controller.lock_ok();
@@ -887,14 +936,14 @@ fn dispatch_control_rpc(
     stream: &mut PeerStream,
     frame: Frame,
     state: &ServerConfigState,
-    session_cancel: &Arc<AtomicBool>,
-    held_locks: &mut HashMap<u64, HeldPeerLock>,
+    ctrl: &ActiveController,
     next_lock_id: &mut u64,
     last_reply: &mut Option<Frame>,
 ) -> Result<()> {
     let policy = state.security_policy();
     let sid = frame.stream_id;
 
+    let session_cancel = &ctrl.cancel;
     // The control mutex permits one outstanding request. Retain its mutation
     // receipt before writing it, so losing the reply never replays a mutation.
     if let Some(reply) = last_reply.as_ref().filter(|r| r.stream_id == sid) {
@@ -979,7 +1028,10 @@ fn dispatch_control_rpc(
         MsgType::Mkdir => {
             let req: MkdirReq = frame.decode_json()?;
             state.set_activity(format!("正在创建目录 {}", req.name));
-            match fs_ops::create_directory(&policy, &req) {
+            match ctrl
+                .check_writers()
+                .and_then(|_| fs_ops::create_directory(&policy, &req))
+            {
                 Ok(resp) => {
                     respond(stream, &Frame::json(MsgType::MkdirResp, sid, &resp)?, false)?;
                 }
@@ -1128,41 +1180,10 @@ fn dispatch_control_rpc(
                 policy.require_writable()?;
                 let root = policy.authorize_root(&req.root_path, false)?;
                 let (anc, _) = fs_ops::split_existing_ancestor(&root)?;
-                // Coordinate with FreeFileSync directory locks
-                for ffs_name in ["sync.ffs_lock", ".sync.ffs_lock"] {
-                    let ffs_lock = anc.join(ffs_name);
-                    ensure!(
-                        fs::symlink_metadata(&ffs_lock).is_err(),
-                        "远程目录发现 FreeFileSync 同步锁，请等待原任务完成：{}",
-                        ffs_lock.display()
-                    );
-                }
-                // Coordinate with local ShadowFileSync via the exact same `.shadowfilesync/writer.lock`
-                let meta_dir = anc.join(".shadowfilesync");
-                if let Ok(m) = fs::symlink_metadata(&meta_dir) {
-                    ensure!(
-                        m.is_dir() && !m.file_type().is_symlink(),
-                        "远程目录的 .shadowfilesync 不是真实目录"
-                    );
-                } else {
-                    fs::create_dir_all(&meta_dir)?;
-                }
-                let lock_file = meta_dir.join("writer.lock");
-                let mut opts = File::options();
-                opts.read(true).write(true).create(true).truncate(false);
-                let handle = crate::safety::open_nofollow(&lock_file, &mut opts)
-                    .with_context(|| format!("无法创建远程目录写入锁：{}", lock_file.display()))?;
-                let guard = crate::lock::Exclusive::acquire(handle)
-                    .with_context(|| format!("另一同步任务正在写入远程目录：{}", anc.display()))?;
+                let lock = HeldPeerLock::acquire(&anc)?;
                 let id = *next_lock_id;
                 *next_lock_id += 1;
-                held_locks.insert(
-                    id,
-                    HeldPeerLock {
-                        path: lock_file,
-                        guard: Some(guard),
-                    },
-                );
+                ctrl.held_locks.lock_ok().insert(id, lock);
                 Ok(id)
             })();
             match res {
@@ -1184,7 +1205,7 @@ fn dispatch_control_rpc(
         }
         MsgType::ReleaseLock => {
             let req: ReleaseLockReq = frame.decode_json()?;
-            held_locks.remove(&req.lock_id);
+            ctrl.held_locks.lock_ok().remove(&req.lock_id);
             respond(
                 stream,
                 &Frame {
@@ -1243,7 +1264,10 @@ fn dispatch_control_rpc(
         MsgType::BatchMkdir => {
             let req: BatchMkdirReq = frame.decode_json()?;
             state.set_activity(format!("正在批量创建 {} 个目录", req.rel_dirs.len()));
-            match fs_ops::batch_mkdir(&policy, &req) {
+            match ctrl
+                .check_writers()
+                .and_then(|_| fs_ops::batch_mkdir(&policy, &req))
+            {
                 Ok(outcomes) => {
                     respond(
                         stream,
@@ -1268,7 +1292,10 @@ fn dispatch_control_rpc(
         MsgType::BatchMove => {
             let req: BatchMoveReq = frame.decode_json()?;
             state.set_activity(format!("正在批量移动/重命名 {} 项", req.items.len()));
-            match fs_ops::batch_move(&policy, &req) {
+            match ctrl
+                .check_writers()
+                .and_then(|_| fs_ops::batch_move(&policy, &req))
+            {
                 Ok(outcomes) => {
                     respond(
                         stream,
@@ -1293,7 +1320,10 @@ fn dispatch_control_rpc(
         MsgType::BatchDelete => {
             let req: BatchDeleteReq = frame.decode_json()?;
             state.set_activity(format!("正在批量清理 {} 项", req.items.len()));
-            match fs_ops::batch_delete(&policy, &req) {
+            match ctrl
+                .check_writers()
+                .and_then(|_| fs_ops::batch_delete(&policy, &req, session_cancel))
+            {
                 Ok(outcomes) => {
                     respond(
                         stream,
@@ -1508,6 +1538,7 @@ fn handle_stream_put(
     let sid = init_frame.stream_id;
     let init: StreamPutInitReq = init_frame.decode_json()?;
     let root = match (|| -> Result<PathBuf> {
+        ctrl.check_writers()?;
         policy.require_writable()?;
         let root = policy.authorize_root(&init.root_path, false)?;
         if !root.exists() {
@@ -1563,6 +1594,14 @@ fn handle_stream_put(
 
             // Re-check write permission per batch in case user clicked "切换为只读" mid-sync
             let cur_policy = state.security_policy();
+            if let Err(e) = ctrl.check_writers() {
+                write_frame(
+                    stream,
+                    &Frame::error(MsgType::BatchAck, sid, "ERR_LOCK", format!("{e:#}")),
+                    false,
+                )?;
+                return Err(e);
+            }
             let writes =
                 fs_ops::write_packed_files(&cur_policy, &root, &files, &init, &ctrl.cancel);
             // Bound the queued replies even if every file fails with a long
@@ -1706,6 +1745,11 @@ fn handle_stream_get(
                 let meta = f.metadata()?;
                 ensure!(meta.is_file(), "来源不是普通文件：{rel}");
                 ensure!(
+                    item.expected_file_id == 0
+                        || item.expected_file_id == fs_ops::meta_file_id(&meta),
+                    "来源文件已被替换，请重新比较：{rel}"
+                );
+                ensure!(
                     meta.len() == item.expected_size,
                     "文件大小在读取时发生变化：{rel}"
                 );
@@ -1793,7 +1837,7 @@ fn handle_put_file(
     if let Some((_, reply)) = last.front() {
         return write_frame(stream, reply, false);
     }
-    if let Err(e) = policy.require_writable() {
+    if let Err(e) = policy.require_writable().and_then(|_| ctrl.check_writers()) {
         write_frame(
             stream,
             &Frame::error(
@@ -2022,6 +2066,7 @@ fn handle_put_file(
             drop_file_page_cache(temp.as_file());
         }
         let cur_policy = state.security_policy();
+        ctrl.check_writers()?;
         let published = fs_ops::publish_stage(
             &cur_policy,
             &root,

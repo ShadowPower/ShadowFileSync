@@ -924,6 +924,8 @@ pub struct StreamGetItem {
     pub dir_id: u32,
     pub name: String,
     pub expected_size: u64,
+    #[serde(rename = "id")]
+    pub expected_file_id: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
