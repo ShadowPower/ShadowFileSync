@@ -454,6 +454,7 @@ impl Desktop {
         self.plan = None;
         self.pending_plan_reset = false;
         self.results = results::View::default();
+        self.exclusions = Default::default();
         self.status = "就绪".into();
         self.status_error = false;
     }
@@ -536,6 +537,8 @@ impl Desktop {
         } else {
             if recompare || restore_items.is_some() {
                 self.plan = None;
+                self.results.release_plan_memory();
+                self.results.totals = Default::default();
             }
             None
         };
@@ -544,6 +547,9 @@ impl Desktop {
             self.error_queue
                 .push_back(tr("比较结果已过期，请重新比较后再同步").into());
             return;
+        }
+        if syncing {
+            self.results.release_plan_memory();
         }
         self.status = if restore_items.is_some() {
             tr("正在恢复")
@@ -602,7 +608,7 @@ impl Desktop {
             if let Some(plan) = &self.plan {
                 self.results.prefs.tree = plan.job.tree_at(scale);
                 self.results.prefs.columns = plan.job.columns_at(scale);
-                self.results.refresh(plan);
+                self.results.refilter(plan);
             }
             if restored || maximize {
                 return;
@@ -1001,17 +1007,27 @@ impl Desktop {
                         self.start(false);
                     }
                 }
-                Err(_) if w.progress.cancel.load(Relaxed) => {
+                Err(e) if w.progress.cancel.load(Relaxed) => {
                     self.clear_sync_options();
-                    self.log(
-                        tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)]),
-                        RunResult::Stopped,
-                    );
+                    if self.plan.is_none() {
+                        self.results.release_plan_memory();
+                        self.results.totals = Default::default();
+                    }
+                    let detail = format!("{e:#}");
+                    let msg = if detail == tr("操作已取消") {
+                        tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)])
+                    } else {
+                        detail
+                    };
+                    self.log(msg, RunResult::Stopped);
                 }
                 Err(e) => {
                     self.clear_sync_options();
                     if w.live {
                         self.reset();
+                    } else if self.plan.is_none() {
+                        self.results.release_plan_memory();
+                        self.results.totals = Default::default();
                     }
                     self.fail(ui, format!("{e:#}"))
                 }
@@ -1205,12 +1221,19 @@ impl Desktop {
                     }
                     break;
                 }
-                Err(_) if w.progress.cancel.load(Relaxed) => {
+                Err(e) if w.progress.cancel.load(Relaxed) => {
                     self.clear_sync_options();
-                    self.log(
-                        tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)]),
-                        RunResult::Stopped,
-                    );
+                    if self.plan.is_none() {
+                        self.results.release_plan_memory();
+                        self.results.totals = Default::default();
+                    }
+                    let detail = format!("{e:#}");
+                    let msg = if detail == tr("操作已取消") {
+                        tf("已取消，已处理 {0} 项", &[&w.progress.done.load(Relaxed)])
+                    } else {
+                        detail
+                    };
+                    self.log(msg, RunResult::Stopped);
                     if in_tray && !self.quit_after_cancel {
                         action = BgAction::Focus;
                     }
@@ -1220,6 +1243,9 @@ impl Desktop {
                     self.clear_sync_options();
                     if w.live {
                         self.reset();
+                    } else if self.plan.is_none() {
+                        self.results.release_plan_memory();
+                        self.results.totals = Default::default();
                     }
                     let msg = format!("{e:#}");
                     notifications::play(&self.settings.sounds[2]);
@@ -1245,9 +1271,11 @@ impl Desktop {
             }
         }
 
-        if processed
-            && self.exit_error.is_none()
-            && let Err(e) = self.flush_settings()
+        if processed {
+            self.autosave.save_now();
+        }
+        if self.exit_error.is_none()
+            && let Err(e) = self.autosave.poll(&self.settings, &self.data)
         {
             self.tray.error = Some(tf("保存失败：{0}", &[&e]));
             if action == BgAction::Stay {
@@ -1327,6 +1355,8 @@ impl Work {
 impl App for Desktop {
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if app.windows().is_empty() {
+            #[cfg(windows)]
+            taskbar::release_cached();
             self.bg_ticker = None;
             app.quit();
             return;
@@ -1376,6 +1406,7 @@ impl App for Desktop {
         }
         self.poll_bg_tasks(ui, !settings_open);
         self.csv_event(ui);
+        self.file_dialog_events(ui);
         for (msg, danger) in self.pending_toasts.drain(..) {
             if danger {
                 ui.toast(message_text(&msg)).danger();
@@ -1488,7 +1519,7 @@ impl App for Desktop {
             if ui.action(tasks::TaskAction::UndoDelete) {
                 self.undo_delete(ui);
             }
-            self.file_events(ui);
+            self.drop_events(ui);
             #[cfg(target_os = "macos")]
             if !self.incoming.show
                 && let Some(request) = finder::take()
@@ -1528,7 +1559,7 @@ impl App for Desktop {
             if self.has_job() && !self.job().browse_only() && ui.action(Cmd::Toggle) {
                 self.results.toggle();
                 if let Some(plan) = &self.plan {
-                    self.results.refresh(plan)
+                    self.results.refilter(plan)
                 }
             }
             if self.has_job() && ui.action(Cmd::Compare) {

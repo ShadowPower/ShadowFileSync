@@ -78,6 +78,7 @@ impl Builder {
         ui.open_dialog("append-rules");
     }
     fn rebuild(&mut self, plan: &Plan, ids: &HashSet<usize>) {
+        const MAX_GENERATED_RULES: usize = 2000;
         self.error.clear();
         self.rules.clear();
         let mut rules = BTreeSet::new();
@@ -90,6 +91,13 @@ impl Builder {
                 match pattern(row.path(side), stamp.dir, self.by) {
                     Ok(Some(rule)) => {
                         rules.insert(rule);
+                        if rules.len() > MAX_GENERATED_RULES {
+                            self.error = tf(
+                                "生成的规则数超过上限（{0} 条），请缩小选择范围或改按扩展名匹配",
+                                &[&MAX_GENERATED_RULES],
+                            );
+                            return;
+                        }
                     }
                     Ok(None) => (),
                     Err(err) => {
@@ -200,6 +208,8 @@ impl Desktop {
             self.changed();
             self.reset();
             self.start(false);
+        } else if !ui.is_dialog_open("append-rules") && !self.results.builder.rules.is_empty() {
+            self.results.builder = Default::default();
         }
     }
 }

@@ -713,7 +713,11 @@ impl Desktop {
         if let Some(rx) = keyring_rx {
             self.bg_tasks.push(rx);
         }
-        if forgotten && !copy_to {
+        if forgotten
+            && !copy_to
+            && !matches!(archive, Some(Archive::Legacy))
+            && (archive.is_none() || resume)
+        {
             self.reset();
         }
         if let Some((left, phrase)) = apply {

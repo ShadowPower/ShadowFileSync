@@ -104,11 +104,12 @@ impl super::Desktop {
         self.queue_import(&docs);
         for group in dirs.chunks(2) {
             let mut job = self.settings.new_job();
-            job.name = group[0]
+            let name = group[0]
                 .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| group[0].display().to_string());
+            job.name = name;
             job.pairs = vec![crate::model::Pair {
                 left: group[0].display().to_string(),
                 right: group

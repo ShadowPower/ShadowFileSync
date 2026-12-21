@@ -340,6 +340,7 @@ impl Desktop {
         let count = edits.items.len();
         let label = tr(edits.mode.label());
         self.status = tf("正在{0}", &[&label]);
+        self.results.release_plan_memory();
         self.results.totals = Totals {
             count,
             ..Default::default()

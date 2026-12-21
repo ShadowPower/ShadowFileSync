@@ -112,11 +112,13 @@ mod win {
     // before main-window close.
     thread_local! {
         pub(super) static BAR: RefCell<Option<CachedBar>> = const { RefCell::new(None) };
+        pub(super) static RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }
 
 #[cfg(windows)]
 pub(super) fn release_cached() {
+    win::RELEASED.with(|r| r.set(true));
     win::BAR.with(|cell| {
         if let Some(cached) = cell.borrow_mut().take() {
             // SAFETY: Explicitly released on the UI thread before main-window shutdown.
@@ -143,6 +145,9 @@ impl Desktop {
                 shobjidl_core::*,
             },
         };
+        if win::RELEASED.with(|r| r.get()) {
+            return;
+        }
         let state = if self.tray.request || self.tray.is_hidden() {
             Status::Idle
         } else {
@@ -154,7 +159,6 @@ impl Desktop {
         let Some(hwnd) = self.main_hwnd else {
             return;
         };
-        self.indicator = state;
         let hwnd = hwnd as _;
         let (flags, percent) = match state {
             Status::Idle => (TBPF_NOPROGRESS, None),
@@ -163,14 +167,14 @@ impl Desktop {
             Status::Paused(n) => (TBPF_PAUSED, n),
             Status::Error => (TBPF_ERROR, None),
         };
-        win::BAR.with(|cell| {
+        let updated = win::BAR.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
                 // SAFETY: Initialize STA COM on this UI thread once and cache ITaskbarList3.
                 unsafe {
                     let hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
                     if hr < 0 {
-                        return;
+                        return false;
                     }
                     let mut ptr = null_mut();
                     if CoCreateInstance(
@@ -188,11 +192,11 @@ impl Desktop {
                         } else {
                             (*bar).Release();
                             CoUninitialize();
-                            return;
+                            return false;
                         }
                     } else {
                         CoUninitialize();
-                        return;
+                        return false;
                     }
                 }
             }
@@ -205,7 +209,13 @@ impl Desktop {
                     }
                     bar.SetProgressState(hwnd, flags);
                 }
+                true
+            } else {
+                false
             }
         });
+        if updated {
+            self.indicator = state;
+        }
     }
 }

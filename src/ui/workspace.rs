@@ -466,7 +466,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn file_events(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn file_dialog_events(&mut self, ui: &mut Ui<'_>) {
         if let Some(paths) = ui.file_dialog_result("import") {
             self.queue_import(paths)
         }
@@ -548,6 +548,9 @@ impl Desktop {
                 self.pending_dir_pick.remove(key);
             }
         }
+    }
+
+    pub(super) fn drop_events(&mut self, ui: &mut Ui<'_>) {
         let files = ui.dropped_files();
         if !files.is_empty() {
             if files.iter().all(|p| {

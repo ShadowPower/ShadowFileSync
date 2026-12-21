@@ -668,11 +668,12 @@ fn tree_row(
                     } else {
                         root.join(rel)
                     };
-                    if target.is_dir()
-                        && ui.menu_item(tr(label)).icon(I::FolderOpen).clicked()
-                        && let Err(e) = crate::safety::open_detached_clean(&target)
-                    {
-                        ui.toast(error_text("打开失败：{0}", &e)).danger();
+                    if ui.menu_item(tr(label)).icon(I::FolderOpen).clicked() {
+                        if !target.is_dir() {
+                            ui.toast(tr("该侧目录不存在")).warning();
+                        } else if let Err(e) = crate::safety::open_detached_clean(&target) {
+                            ui.toast(error_text("打开失败：{0}", &e)).danger();
+                        }
                     }
                 }
             }

@@ -124,6 +124,8 @@ impl Desktop {
                     }
                     if ui.button(tr("放弃更改并退出")).danger().clicked() {
                         let _ = self.autosave.finish();
+                        #[cfg(windows)]
+                        taskbar::release_cached();
                         ui.close_window();
                     }
                     if ui.button(tr("重试保存并退出")).primary().clicked() {

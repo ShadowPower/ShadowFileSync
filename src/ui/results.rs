@@ -505,7 +505,7 @@ impl View {
         plan.filter_selection(&self.marked, mode);
         let marked = std::mem::take(&mut self.marked);
         let mut sides = std::mem::take(&mut self.marked_sides);
-        self.refresh(plan);
+        self.recalculate(plan, false);
         self.marked
             .extend(self.indices.iter().filter(|i| marked.contains(i)));
         sides.retain(|id, _| self.marked.contains(id));
@@ -687,6 +687,43 @@ impl View {
     pub fn refresh(&mut self, plan: &Plan) {
         self.prepare_plan(Totals::calculate(&plan.rows), plan.rows.len());
         self.refilter(plan);
+    }
+
+    /// Recompute totals and visible rows for the same `Plan` without discarding
+    /// cached path-search results or sorted full-order indices (unless `actions_changed`
+    /// invalidates an Action-column sort).
+    pub fn recalculate(&mut self, plan: &Plan, actions_changed: bool) {
+        self.external_dirs.take();
+        self.differences.take();
+        self.totals = Totals::calculate(&plan.rows);
+        self.all_equal.take();
+        if actions_changed && self.prefs.sort == 3 {
+            self.sorted_as = None;
+            self.full_order.clear();
+        }
+        self.refilter(plan);
+    }
+
+    /// Release all per-plan indexes, caches, and docked trees while preserving
+    /// `self.prefs` and `self.totals` (needed for transfer progress/taskbar).
+    pub fn release_plan_memory(&mut self) {
+        self.external_dirs.take();
+        self.differences.take();
+        self.all_equal.take();
+        self.has_alt_left = None;
+        self.path_matches = None;
+        self.sorted_as = None;
+        self.full_order = Vec::new();
+        self.indices = Vec::new();
+        self.clear_marked();
+        self.marked = Default::default();
+        self.marked_sides = Default::default();
+        self.dock = None;
+        self.overview = Default::default();
+        self.scoped = None;
+        self.builder = Default::default();
+        self.properties_row = None;
+        self.pending_refilter = false;
     }
 
     // A hidden monitor only needs totals for tray progress and conflict checks.
@@ -1489,7 +1526,7 @@ impl Desktop {
                         refresh = true
                     }
                     if refresh {
-                        v.refresh(plan);
+                        v.recalculate(plan, false);
                     } else if refilter {
                         v.refilter(plan);
                     } else if resort {
@@ -1565,7 +1602,7 @@ impl Desktop {
                         let mut folder_selection = None;
                         let mut filter = None;
                         let mut double_clicked_row: Option<(usize, usize)> = None;
-                        let apps_snapshot = self.settings.external_apps.clone();
+                        let apps_snapshot = &self.settings.external_apps;
                         let default_diff = self.settings.default_diff_app;
                         if keys
                             && !searching
@@ -1600,7 +1637,7 @@ impl Desktop {
                                                         .copied()
                                                         .unwrap_or(v.side)
                                                 }),
-                                                &apps_snapshot,
+                                                apps_snapshot,
                                             );
                                             if hit.changed {
                                                 changed = true;
@@ -1735,7 +1772,7 @@ impl Desktop {
                                                     items,
                                                     sources,
                                                     app_idx,
-                                                    &apps_snapshot,
+                                                    apps_snapshot,
                                                 );
                                             } else {
                                                 match crate::external::prepare(
@@ -1779,7 +1816,7 @@ impl Desktop {
                                         vec![[p0, p1]],
                                         Default::default(),
                                         app_idx,
-                                        &apps_snapshot,
+                                        apps_snapshot,
                                     );
                                 } else if let Err(e) = crate::external::prepare(
                                     Some(cmd.as_str()),
@@ -1822,7 +1859,7 @@ impl Desktop {
                             {
                                 v.update_row(plan, pos, index, old_selected, old_action);
                             } else {
-                                v.refresh(plan);
+                                v.recalculate(plan, true);
                             }
                         }
                     }
@@ -1834,7 +1871,7 @@ impl Desktop {
                             self.settings.confirm.delete,
                         )
                     {
-                        v.refresh(plan)
+                        v.recalculate(plan, true)
                     }
                     if let Some(prop_id) = v.properties_row
                         && let Some(r) = plan.rows.get(prop_id)
@@ -2892,5 +2929,43 @@ mod tests {
         view.refilter(&plan);
         assert_eq!(view.indices.len(), 2);
         assert_eq!(view.counts[5], 1);
+    }
+
+    #[test]
+    fn recalculate_preserves_search_and_sort_cache_and_release_keeps_totals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("alpha.txt"), "111").unwrap();
+        fs::write(left.join("beta.txt"), "22222").unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let mut plan =
+            engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+
+        let mut view = View::default();
+        view.prefs.sort = 2; // sort by size
+        view.query = "alpha".into();
+        view.refresh(&plan);
+        assert!(view.path_matches.is_some());
+        assert_eq!(view.sorted_as, Some(view.sort_key()));
+        assert_eq!(view.totals.count, 2);
+
+        // Routine selection change preserves path_matches & sort order.
+        plan.rows[0].selected = false;
+        view.recalculate(&plan, false);
+        assert!(view.path_matches.is_some());
+        assert_eq!(view.sorted_as, Some(view.sort_key()));
+        assert_eq!(view.totals.count, 1);
+
+        // release_plan_memory frees indexes/caches while preserving totals for transfer meter.
+        view.release_plan_memory();
+        assert!(view.indices.is_empty());
+        assert!(view.full_order.is_empty());
+        assert!(view.path_matches.is_none());
+        assert_eq!(view.totals.count, 1);
     }
 }

@@ -1003,4 +1003,6 @@ pub(super) const ENTRIES: &[Entry] = &[
     ("恢复默认", "Reset", "恢復預設", "リセット"),
     ("按下新的快捷键", "Press a new shortcut", "按下新的快捷鍵", "新しいショートカットを押してください"),
     ("恢复全部默认快捷键？", "Reset all shortcuts to their defaults?", "恢復全部預設快捷鍵？", "すべてのショートカットを初期設定に戻しますか？"),
+    ("该侧目录不存在", "Folder does not exist on this side", "該側目錄不存在", "この側のフォルダーは存在しません"),
+    ("生成的规则数超过上限（{0} 条），请缩小选择范围或改按扩展名匹配", "Generated rules exceed the limit ({0}). Narrow the selection or match by extension.", "產生的規則數超過上限（{0} 條），請縮小選擇範圍或改按副檔名比對", "生成されたルールが上限（{0} 件）を超えました。選択範囲を絞るか拡張子一致を使用してください"),
 ];

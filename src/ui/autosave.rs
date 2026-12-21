@@ -56,7 +56,7 @@ impl Autosave {
         Ok(())
     }
 
-    fn poll(&mut self, settings: &Settings, data: &Path) -> Result<Option<Duration>> {
+    pub(super) fn poll(&mut self, settings: &Settings, data: &Path) -> Result<Option<Duration>> {
         if let Some(worker) = &self.pending {
             if !worker.is_finished() {
                 return Ok(Some(Duration::from_millis(120)));
