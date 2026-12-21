@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
+### Changed
+- The sidebar now starts with Sync Tasks, leaving more room for the task list.
+- Desktop labels, tooltips and window titles use spacing and punctuation in place of middle dot separators across all four interface languages.
+
+### Fixed
+- Device Link keeps the rename button next to the local device name. Long names shorten with an ellipsis so the device badge and button stay on one line.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
