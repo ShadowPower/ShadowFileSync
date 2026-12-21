@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-21
+
+### Changed
+- Direct USB MTP transfers now use 2-URB pipelining, `GetObjectPropList` batching, and improved PTP cancel recovery for faster, more reliable device sync.
+- Desktop comparison views reclaim memory aggressively after scans while preserving table sort and search caches.
+
 ### Fixed
 - A failed rename after a copy now leaves the operation incomplete and preserves the previous sync history. This prevents a later two-way sync from undoing the source rename.
 - Mirror jobs that copy permissions or extended attributes now copy files instead of reusing a destination file with potentially different metadata.
@@ -14,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archiving a local file with multiple hard links now saves an independent copy. Editing a remaining link no longer changes the archived version.
 - Replace archives keep earlier versions accessible when a file becomes a directory or a directory becomes a file.
 - If a timestamp would make a file name longer than 255 bytes, versioning uses a timestamped folder and keeps the original name.
+- `.dockerignore` and `.npmignore` descended directories now retire files deleted on both sides cleanly from sync history and preserve dual-rename detection; single-segment `.npmignore` negations (`!*.md`) properly descend into excluded directories.
+- Two-way history baseline checks now honor configured time tolerance and time-shift offsets, and `min_kb`/`max_kb` size limits no longer exclude direct symbolic links.
+- Fixed Copy-To directory selection for case-variant right-side children and prevented out-of-selection endpoints of moved files from being copied when switching source modes.
+- Fixed partial ("Sync Selected") runs with `Style::Replace` leaking displaced backup files, macOS moved-archive rollback on fsync failure, local `.sync.ffs_db` parent directory fsync, Windows directory case-rename identity checks, sealing >32 read-only new directories under case-renamed ancestors, and `lock_directories = false` on custom/bridged vaults.
+- Hardened Google Drive, OAuth, SFTP, FTPS (rustls), MTP (Linux GVFS / macOS / Windows WPD), staging recovery, and remote directory locking so long Windows WPD transfers no longer starve lock heartbeats.
+- Fixed CLI `--realtime` phantom rechecks when watching synced roots, skipped empty 0-item desktop log reports on no-op automatic monitor wakeups, and fixed Unix/Windows `%CHANGE_PATH%` / `%CHANGE_ACTION%` variable expansion.
+- Fixed desktop focus/shortcut guards, modal overview multi-select and docking scope preservation, window-close and unsaved-settings confirmations, non-blocking remote credential hints, remote monitor credential resume, background filtered log export, progress percentage capping, and four-language translations.
 
 ## [0.1.13] - 2026-12-20
 
