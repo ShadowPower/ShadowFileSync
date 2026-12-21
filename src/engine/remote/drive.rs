@@ -554,7 +554,8 @@ impl Drive {
                 valid_id(&item.id)?;
                 ensure!(
                     valid_name(&item.name) && !item.name.contains('|'),
-                    "Drive 文件名无法表示"
+                    "Drive 文件名无法表示：{}",
+                    item.name
                 );
                 if let Some(expected) = name {
                     ensure!(
@@ -1172,7 +1173,12 @@ impl Drive {
             return Ok(());
         }
         if let Some(item) = self.find_fresh(path)? {
-            self.record_version(path, &item.id, item.version.clone());
+            let version = item
+                .stamp(false, true)?
+                .is_some_and(|s| s.document.is_some())
+                .then(|| item.version.clone())
+                .flatten();
+            self.record_version(path, &item.id, version);
         }
         Ok(())
     }

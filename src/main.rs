@@ -670,8 +670,7 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
             if jobs.len() > 1 && !args.json && !args.quiet {
                 println!("任务 {}/{}  {}", i + 1, jobs.len(), job.name);
             }
-            let rechecking = monitor.is_some()
-                && job.monitor.directories.is_empty()
+            let rechecking = monitor.as_ref().is_some_and(|w| w.watches_synced_root(job))
                 && progress.done.load(Relaxed) > 0;
             progress.start_pass();
             ensure!(!progress.cancel.load(Relaxed), "操作已取消");

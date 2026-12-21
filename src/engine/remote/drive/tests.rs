@@ -2655,7 +2655,8 @@ fn publish_verified_rejects_preflight_errors_and_records_recovered_drive_stage()
             "name": stage_name,
             "size": "5",
             "mimeType": "text/plain",
-            "modifiedTime": "2026-01-01T12:34:56Z"
+            "modifiedTime": "2026-01-01T12:34:56Z",
+            "version": "7"
         });
         let source_item = json!({
             "id": "moved_id",
@@ -2694,13 +2695,14 @@ fn publish_verified_rejects_preflight_errors_and_records_recovered_drive_stage()
         remote
             .publish_verified(src_rel, stage_rel, &stamp, || Ok(()))
             .unwrap();
+        let stages = remote.drive_stages.lock_ok();
+        let stage = stages
+            .get(&format!("/{stage_name}"))
+            .expect("expected recovered stage");
+        assert_eq!(stage.id.as_str(), "moved_id");
         assert_eq!(
-            remote
-                .drive_stages
-                .lock_ok()
-                .get(&format!("/{stage_name}"))
-                .map(|s| s.id.as_str()),
-            Some("moved_id")
+            stage.document_version, None,
+            "regular binary file must not set document_version"
         );
         w1.join().unwrap();
         w2.join().unwrap();

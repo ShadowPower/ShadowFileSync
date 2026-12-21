@@ -634,6 +634,9 @@ impl Address {
             && !self.restore_google().unwrap_or(false)
             && self.load_secret_from_keyring().is_none()
     }
+    pub fn has_cached_credential(&self) -> bool {
+        !self.anonymous() && self.cached()
+    }
     fn cached(&self) -> bool {
         self.credential().is_some()
     }

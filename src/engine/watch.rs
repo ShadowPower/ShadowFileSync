@@ -378,6 +378,33 @@ impl Monitor {
         self.pass_time_at(chrono::Local::now())
     }
 
+    /// Returns true if the watcher is subscribed to any synced pair root (or an
+    /// overlapping ancestor/descendant), so our own writes can trigger a wakeup.
+    pub fn watches_synced_root(&self, job: &Job) -> bool {
+        if job.monitor.directories.is_empty() {
+            return true;
+        }
+        let subscribed: Vec<&Path> = self
+            .directories
+            .values()
+            .filter(|d| d.subscribe)
+            .filter_map(|d| d.original.as_ref().map(|b| b.resolved.as_path()))
+            .collect();
+        job.pairs
+            .iter()
+            .flat_map(|p| [&p.left, &p.right])
+            .any(|phrase| {
+                self.directories
+                    .get(phrase)
+                    .and_then(|d| d.original.as_ref())
+                    .is_some_and(|b| {
+                        subscribed
+                            .iter()
+                            .any(|&sub| roots::overlap(sub, &b.resolved))
+                    })
+            })
+    }
+
     fn paths(&self) -> Paths {
         let mut roots: std::collections::BTreeSet<_> = self
             .directories

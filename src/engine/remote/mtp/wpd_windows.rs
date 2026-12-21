@@ -1397,7 +1397,8 @@ impl WpdMtp {
                 Err(e) => {
                     let msg = format!("读取源文件失败：{e}");
                     let _ = chunk_tx.send(Err(msg));
-                    read_err = Some(e.into());
+                    read_err =
+                        Some(anyhow::Error::from(e).context(crate::engine::transfer::SourceRead));
                     break;
                 }
             }

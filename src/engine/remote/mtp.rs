@@ -60,6 +60,7 @@ struct MtpPool {
     active: HashSet<MtpKey>,
     refs: HashMap<MtpKey, usize>,
     active_usb: usize,
+    #[cfg(any(not(windows), test))]
     enumerating: bool,
 }
 
@@ -77,6 +78,7 @@ impl MtpPool {
         evicted
     }
 
+    #[cfg(any(not(windows), test))]
     fn take_idle_usb(&mut self) -> Vec<Mtp> {
         let mut evicted = Vec::new();
         let mut i = 0;
@@ -185,6 +187,7 @@ impl SharedMtpPool {
         guard
     }
 
+    #[cfg(any(not(windows), test))]
     fn acquire_with(
         &self,
         key: MtpKey,
@@ -290,6 +293,19 @@ impl MtpLease<'_> {
                 released: true,
             });
         }
+        // Windows WPD sessions are non-exclusive COM handles; do not serialize
+        // them on MTP_POOL so long transfers (>15s) never starve the Lease heartbeat.
+        #[cfg(windows)]
+        {
+            return Ok(MtpLease {
+                pool: &MTP_POOL,
+                key: MtpKey::from_addr(addr),
+                is_usb: false,
+                client: Some(Mtp(Backend::Wpd(wpd_windows::WpdMtp::connect(addr)?))),
+                released: true,
+            });
+        }
+        #[cfg(not(windows))]
         MTP_POOL.acquire_with(MtpKey::from_addr(addr), || Mtp::connect(addr))
     }
 

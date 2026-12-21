@@ -257,12 +257,19 @@ pub fn apply_desktop(
     let differences = plan.difference_warnings();
     p.difference_count.store(differences.len() as u64, Relaxed);
     *published = None;
-    if !plan.job.log.enabled {
+    let total = Totals::calculate(&plan.rows);
+    let noop_automatic = automatic
+        && total.count == 0
+        && total.conflicts == 0
+        && plan.new_roots().next().is_none()
+        && plan.scan_errors() == 0
+        && differences.is_empty();
+    if !plan.job.log.enabled || noop_automatic {
         return finish(plan.apply(p).map(|_| ()));
     }
     let mut report = Report::new(true);
     report.prepare(&plan.job, plan.data_dir(), plan.at)?;
-    report.total = Totals::calculate(&plan.rows);
+    report.total = total;
     report.compared(plan, false, &differences);
     let mut done = HashSet::new();
     let result = plan.apply_recorded(p, Some(&mut done)).map(|_| ());

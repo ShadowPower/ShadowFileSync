@@ -168,7 +168,13 @@ fn event_variables(script: &str) -> String {
         if c == '%' {
             let rest = &script[at + 1..];
             if let Some((name, _)) = rest.split_once('%')
-                && matches!(name, "change_path" | "change_action")
+                && let Some(var) = if name.eq_ignore_ascii_case("change_path") {
+                    Some("change_path")
+                } else if name.eq_ignore_ascii_case("change_action") {
+                    Some("change_action")
+                } else {
+                    None
+                }
             {
                 // Expand inside double quotes, even if the RTS placeholder
                 // itself occurs in an unquoted or single-quoted argument.
@@ -179,7 +185,7 @@ fn event_variables(script: &str) -> String {
                 };
                 out.push_str(open);
                 out.push_str("${");
-                out.push_str(name);
+                out.push_str(var);
                 out.push('}');
                 out.push_str(close);
                 chars.nth(name.len());
@@ -233,7 +239,7 @@ fn event_variables(script: &str) -> String {
                 .get(..ACTION.len())
                 .is_some_and(|v| v.eq_ignore_ascii_case(ACTION))
         {
-            out.push_str(r#""%change_action%""#);
+            out.push_str("%change_action%");
             chars.nth(ACTION.len() - 2);
         } else {
             out.push(c);
@@ -368,6 +374,10 @@ fn command_substitution_inside_double_quotes_quotes_event_variables() {
         .env("change_path", path)
         .output()
         .unwrap();
+    assert_eq!(
+        event_variables(r#"tool %CHANGE_PATH% %CHANGE_ACTION%"#),
+        r#"tool "${change_path}" "${change_action}""#
+    );
     assert!(out_bt.status.success());
     assert_eq!(
         String::from_utf8(out_bt.stdout).unwrap().trim_end(),
