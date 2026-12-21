@@ -17,13 +17,18 @@ fn probe_link_times(dir: &Path) -> Result<()> {
     let probe = dir.join("time-probe");
     std::os::unix::fs::symlink("absent", &probe)?;
     let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(946684800);
-    set_time(&probe, expected)?;
-    let metadata = fs::symlink_metadata(&probe)?;
-    ensure!(
-        metadata.is_symlink() && metadata.modified()? == expected,
-        "挂载卷未保留符号链接自身的修改时间"
-    );
-    fs::remove_file(probe)?;
+    let result = (|| -> Result<()> {
+        set_time(&probe, expected)?;
+        let metadata = fs::symlink_metadata(&probe)?;
+        ensure!(
+            metadata.is_symlink() && metadata.modified()? == expected,
+            "挂载卷未保留符号链接自身的修改时间"
+        );
+        Ok(())
+    })();
+    let remove = fs::remove_file(&probe);
+    result?;
+    remove?;
     Ok(())
 }
 
@@ -111,7 +116,15 @@ impl Link {
     pub fn stage(&self, dest: &Path, modified: SystemTime) -> Result<Pending> {
         let dir = transfer::StageDir::new(dest)?;
         #[cfg(target_os = "linux")]
-        let needs_probe = rustix::fs::statfs(dir.path())?.f_type == libc::FUSE_SUPER_MAGIC;
+        let needs_probe = {
+            const CIFS_SUPER_MAGIC: i64 = 0xff53_4d42;
+            const SMB2_SUPER_MAGIC: i64 = 0xfe53_4d42;
+            const SMB_SUPER_MAGIC: i64 = 0x517b;
+            matches!(
+                rustix::fs::statfs(dir.path())?.f_type,
+                libc::FUSE_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC | SMB_SUPER_MAGIC
+            )
+        };
         #[cfg(target_os = "macos")]
         let needs_probe = crate::storage::is_smb(&File::open(dir.path())?)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -141,9 +154,27 @@ impl Link {
         bail!("当前平台不支持创建符号链接");
         // Change only the link. Opening the path for a regular timestamp
         // update could change an unrelated file outside either root.
-        set_time(&path, modified)
-            .with_context(|| format!("无法保留符号链接的修改时间：{}", dest.display()))?;
-        let modified = fs::symlink_metadata(&path)?.modified()?;
+        let remove_staged = || {
+            #[cfg(windows)]
+            if self.directory {
+                let _ = fs::remove_dir(&path);
+                return;
+            }
+            let _ = fs::remove_file(&path);
+        };
+        if let Err(err) = set_time(&path, modified)
+            .with_context(|| format!("无法保留符号链接的修改时间：{}", dest.display()))
+        {
+            remove_staged();
+            return Err(err);
+        }
+        let modified = match fs::symlink_metadata(&path).and_then(|m| m.modified()) {
+            Ok(m) => m,
+            Err(err) => {
+                remove_staged();
+                return Err(err.into());
+            }
+        };
         let pending = Pending {
             expected: self.clone(),
             published: false,

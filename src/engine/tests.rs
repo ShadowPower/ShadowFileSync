@@ -7775,3 +7775,74 @@ fn filtered_parent_recreation_retires_old_spelling_and_ignores_skipped_siblings(
     assert!(!history.contains_key(Path::new("dir")));
     assert!(!history.contains_key(Path::new("other")));
 }
+
+#[test]
+fn choose_rejects_impossible_directional_actions_without_panicking_totals() {
+    let s = Sandbox::new();
+    put(s.r.join("only-right.txt"), "data", 1);
+    let mut plan = s.plan();
+    let row = plan
+        .rows
+        .iter_mut()
+        .find(|r| r.rel == Path::new("only-right.txt"))
+        .unwrap();
+    let before = row.action;
+    row.choose(Action::ToRight);
+    assert_eq!(row.action, before);
+    row.choose(Action::DeleteLeft);
+    assert_eq!(row.action, before);
+    let totals = Totals::calculate(&plan.rows);
+    assert_eq!(totals.bytes, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn selection_omissions_cover_moved_endpoints_and_renamed_parents() {
+    let mut s = Sandbox::new();
+    s.job.detect_moves = true;
+    put(s.l.join("dir/a.txt"), "payload", 1);
+    put(s.l.join("sub/keep.txt"), "keep", 1);
+    s.sync();
+
+    // Move dir/a.txt -> other/a.txt on Left (Diff::Moved: rel = "other/a.txt", path(1) = "dir/a.txt")
+    // and rename sub -> Sub on Right (Diff::Rename: rel = "sub", path(1) = "Sub").
+    fs::create_dir_all(s.l.join("other")).unwrap();
+    fs::rename(s.l.join("dir/a.txt"), s.l.join("other/a.txt")).unwrap();
+    fs::rename(s.r.join("sub"), s.r.join("Sub")).unwrap();
+
+    let mut plan = s.plan();
+    let moved_id = plan
+        .rows
+        .iter()
+        .position(|r| r.diff == Diff::Moved && r.rel == Path::new("other/a.txt"))
+        .expect("expected Diff::Moved row");
+    let dir_id = plan
+        .rows
+        .iter()
+        .position(|r| r.is_dir() && r.rel == Path::new("dir"))
+        .expect("expected dir row");
+    let sub_id = plan
+        .rows
+        .iter()
+        .position(|r| r.diff == Diff::Rename && r.is_dir() && r.rel == Path::new("sub"))
+        .expect("expected Diff::Rename sub row");
+    let child_id = plan
+        .rows
+        .iter()
+        .position(|r| r.rel == Path::new("sub/keep.txt"))
+        .expect("expected sub/keep.txt row");
+
+    // Excluding `dir` must also exclude `other/a.txt` whose alternate endpoint is `dir/a.txt`.
+    plan.filter_selection(
+        &std::collections::HashSet::from([dir_id]),
+        Selection::Exclude,
+    );
+    assert!(plan.rows[moved_id].omitted);
+
+    // Excluding `sub/keep.txt` must protect its renamed parent `sub <-> Sub`.
+    plan.filter_selection(
+        &std::collections::HashSet::from([child_id]),
+        Selection::Exclude,
+    );
+    assert!(plan.rows[sub_id].omitted);
+}

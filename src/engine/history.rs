@@ -74,7 +74,11 @@ impl Snapshot {
         Ok(result)
     }
     pub fn save(&self, file: &Path) -> Result<()> {
-        if self.deferred.is_empty() && self.shared.is_none() && !self.shared_pending {
+        if self.deferred.is_empty()
+            && self.failed_updates.is_empty()
+            && self.shared.is_none()
+            && !self.shared_pending
+        {
             crate::model::write_json(file, &self.synced)
         } else {
             crate::model::write_json(file, self)

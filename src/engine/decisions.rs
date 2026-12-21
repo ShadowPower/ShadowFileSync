@@ -122,9 +122,9 @@ impl Progress {
             reason: format!("{error:#}"),
             response,
         };
+        *d.current.lock_ok() = Some(Arc::new(issue));
         d.asking.store(true, Release);
         let _asking = AskingGuard(d);
-        *d.current.lock_ok() = Some(Arc::new(issue));
         let choice = loop {
             if self.cancel.load(Relaxed) || self.lock_lost.load(Relaxed) {
                 break Decision::Cancel;
@@ -286,7 +286,7 @@ impl Plan {
     ) -> Result<Option<T>> {
         if self.skipped_copy(p, row)
             || (p.phase() == Phase::Transferring
-                && p.decisions.failed.load(Relaxed)
+                && p.decisions.failed.load(Acquire)
                 && !row.independent_copy())
         {
             return Ok(None);

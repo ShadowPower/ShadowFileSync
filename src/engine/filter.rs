@@ -330,7 +330,8 @@ impl Rules {
                             return Ok(Some(block));
                         }
                         visit = Some(block);
-                    } else if side == 0 && both_identical {
+                    }
+                    if side == 0 && both_identical {
                         break;
                     }
                 }

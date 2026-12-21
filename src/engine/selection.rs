@@ -70,7 +70,7 @@ impl Plan {
                 continue;
             };
             if row.is_dir() {
-                dirs.insert((row.pair, row.rel.as_path()));
+                dirs.insert((row.pair, names::key(&row.rel)));
             } else if matches!(mode, Selection::Extension)
                 && let Some(ext) = row.rel.extension()
             {
@@ -93,9 +93,19 @@ impl Plan {
                 let hit = ids.contains(&id)
                     || (!dirs.is_empty()
                         && (0..2).any(|side| {
-                            row.path(side)
-                                .ancestors()
-                                .any(|a| dirs.contains(&(row.pair, a)))
+                            let folded = names::key(row.path(side));
+                            let mut slice = folded.as_str();
+                            loop {
+                                if dirs.contains(&(row.pair, slice.to_owned())) {
+                                    return true;
+                                }
+                                let Some((parent, _)) =
+                                    slice.rsplit_once(std::path::MAIN_SEPARATOR)
+                                else {
+                                    return false;
+                                };
+                                slice = parent;
+                            }
                         }));
                 match mode {
                     Selection::Only => row.omitted || !hit,
@@ -117,15 +127,24 @@ impl Plan {
             .iter()
             .enumerate()
             .filter(|(_, r)| r.diff == Diff::Rename && r.is_dir())
-            .map(|(id, r)| ((r.pair, r.rel.as_path()), id))
+            .map(|(id, r)| ((r.pair, names::key(&r.rel)), id))
             .collect();
         if !renames.is_empty() {
             for (i, r) in self.rows.iter().enumerate() {
-                if omitted[i] {
-                    for ancestor in r.rel.ancestors().skip(1) {
-                        if let Some(&id) = renames.get(&(r.pair, ancestor)) {
+                if !omitted[i] {
+                    continue;
+                }
+                for side in 0..2 {
+                    if side == 1 && r.path(1) == r.path(0) {
+                        continue;
+                    }
+                    let folded = names::key(r.path(side));
+                    let mut slice = folded.as_str();
+                    while let Some((parent, _)) = slice.rsplit_once(std::path::MAIN_SEPARATOR) {
+                        if let Some(&id) = renames.get(&(r.pair, parent.to_owned())) {
                             omitted[id] = true;
                         }
+                        slice = parent;
                     }
                 }
             }

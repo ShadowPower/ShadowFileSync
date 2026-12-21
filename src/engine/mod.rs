@@ -545,7 +545,13 @@ impl Row {
         }
     }
     pub fn choose(&mut self, action: Action) {
-        if self.browse_only
+        let valid = match action {
+            Action::ToRight | Action::DeleteLeft => self.sides[0].is_some(),
+            Action::ToLeft | Action::DeleteRight => self.sides[1].is_some(),
+            Action::Skip | Action::Conflict => true,
+        };
+        if !valid
+            || self.browse_only
             || (action.deletes() && !self.can_delete)
             || (self.locked() && action.target().is_some())
         {
@@ -866,7 +872,9 @@ impl Totals {
             if r.sides[target].is_some() && !r.is_dir() {
                 sum.replace += 1
             }
-            sum.bytes += r.sides[1 - target].as_ref().unwrap().size;
+            sum.bytes = sum
+                .bytes
+                .saturating_add(r.sides[1 - target].as_ref().unwrap().size);
         }
         sum
     }
@@ -1150,6 +1158,7 @@ impl Scanner<'_> {
             let parents: std::collections::HashSet<_> = excluded
                 .iter()
                 .flat_map(|e| e.path.ancestors().skip(1))
+                .map(names::key)
                 .collect();
             rows.retain(|row| {
                 if !row.is_dir() {
@@ -1157,7 +1166,7 @@ impl Scanner<'_> {
                 }
                 let changes_parent = row.diff == Diff::Rename || row.action.deletes();
                 !(pruned.contains(&row.rel)
-                    || changes_parent && parents.contains(row.rel.as_path()))
+                    || changes_parent && parents.contains(&names::key(&row.rel)))
             });
         }
         Ok(rows)
@@ -1373,7 +1382,7 @@ impl Scanner<'_> {
         // incomplete directory listing. Never retry using cached DirEntry
         // metadata or a Windows file ID from the previous enumeration.
         for (i, name, error) in unreadable {
-            let sub = rel[i].join(&name);
+            let sub = rel[0].join(&name);
             let path = dirs[i].join(&name);
             let mut first = Some(error);
             let marker = self.rules.check_tags && name == filter::CACHE_TAG;
@@ -1597,7 +1606,7 @@ impl Scanner<'_> {
                 } else {
                     &sub
                 };
-                let Some(actual) = self.read_step(path, "读取 SFTP 链接", || {
+                let Some(actual) = self.read_step(&sub, "读取 SFTP 链接", || {
                     server.scan_link(path, stamp.modified)
                 })?
                 else {
@@ -2051,14 +2060,13 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
                         }
                     }
                     let failed: std::collections::HashSet<_> = excluded
-                        .lock()
-                        .unwrap()
+                        .lock_ok()
                         .iter()
                         .filter(|e| e.scan_error)
-                        .map(|e| e.path.clone())
+                        .map(|e| names::key(&e.path))
                         .collect();
                     if !failed.is_empty() {
-                        found.retain(|r| !r.omitted && !failed.contains(&r.rel));
+                        found.retain(|r| !r.omitted && !failed.contains(&names::key(&r.rel)));
                     }
 
                     let targets = scanner.cache.targets.into_inner().unwrap();

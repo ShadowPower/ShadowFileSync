@@ -651,3 +651,21 @@ fn npm_nested_negative_extglobs_and_char_class_hyphens() {
         );
     }
 }
+
+#[test]
+fn npm_deeply_nested_extglob_is_polynomial_and_depth_bounded() {
+    // 6-level nested negative extglob against a 100-char name would take
+    // exponential time without shared span memoization.
+    let long_name = "a".repeat(100);
+    let nested = "!(a|!(a|!(a|!(a|!(a|!(a))))))\n";
+    let start = std::time::Instant::now();
+    check(".npmignore", nested, &[], &[long_name.as_str()]);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "nested extglob took too long: {:?}",
+        start.elapsed()
+    );
+    // Nesting deeper than 8 must be rejected cleanly at compile time.
+    let too_deep = "!(a|!(a|!(a|!(a|!(a|!(a|!(a|!(a|!(a|!(a))))))))))";
+    assert!(super::javascript::Extglob::compile(too_deep).is_err());
+}

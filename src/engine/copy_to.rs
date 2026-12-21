@@ -220,7 +220,9 @@ impl Plan {
         let (dst, anchor) = roots::Anchor::for_access(&request.destination, at, p)?;
 
         ensure!(
-            !roots::overlap(&dst, &self.data) && !dst.ancestors().any(filter::internal),
+            !roots::overlap(&dst, &self.data)
+                && !dst.ancestors().any(filter::internal)
+                && !self.vaults.paths().any(|v| roots::overlap(&dst, v)),
             crate::i18n::tr("复制目标不能与应用数据或版本目录重叠")
         );
         let mut peer = None;
@@ -349,6 +351,7 @@ impl Plan {
             metadata: self.job.metadata,
             retry_count: self.job.retry_count,
             retry_delay: self.job.retry_delay,
+            lock_directories: self.job.lock_directories,
             ..Default::default()
         };
         let mut pairs = Vec::new();

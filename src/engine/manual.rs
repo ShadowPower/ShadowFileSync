@@ -313,7 +313,6 @@ impl Plan {
     pub fn apply_edits(&self, edits: &Edits, p: &Progress) -> Result<()> {
         p.check()?;
         p.set_phase(Phase::Preflight);
-        let _local = apply::local_lock(&self.data)?;
         let mut roots = BTreeMap::new();
         for item in &edits.items {
             let row = self.rows.get(item.id).context("选择已失效，请重新比较")?;
@@ -327,7 +326,6 @@ impl Plan {
             let root = &self.pairs[row.pair].roots[item.side];
             roots.insert(root, (row.pair, item.side));
         }
-        let mut leases = Vec::new();
         for (&root, &(pair, side)) in &roots {
             ensure!(
                 self.pairs.iter().filter(|s| s.roots.contains(root)).count() == 1,
@@ -336,6 +334,14 @@ impl Plan {
             );
             if let Some(server) = &self.pairs[pair].anchors[side].server {
                 server.wait_root(p)?;
+            }
+        }
+        let _local = apply::local_lock(&self.data)?;
+        let mut leases = Vec::new();
+        for (&root, &(pair, side)) in &roots {
+            if let Some(server) = &self.pairs[pair].anchors[side].server
+                && self.job.lock_directories
+            {
                 leases.push(remote::Lease::hold(server.clone(), p)?);
             }
             let input = &self.job.pairs[pair];
@@ -364,7 +370,11 @@ impl Plan {
                 }
             }
         }
-        let writers = dir_lock::Writers::hold(&targets, p)?;
+        let writers = if self.job.lock_directories {
+            dir_lock::Writers::hold(&targets, p)?
+        } else {
+            dir_lock::Writers::default()
+        };
         let fresh = self.recheck_ignores(p)?;
         let mut parents = HashMap::new();
         let mut renaming = HashSet::new();

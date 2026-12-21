@@ -195,8 +195,8 @@ pub(super) fn directory(path: &Path, p: &Progress, local: bool) -> Option<Direct
 
 #[cfg(windows)]
 std::thread_local! {
-    static ENUM_BUF: std::cell::RefCell<(Vec<u8>, Vec<u16>)> =
-        std::cell::RefCell::new((vec![0u8; 64 * 1024], Vec::with_capacity(260)));
+    static ENUM_BUF: std::cell::RefCell<(Vec<u64>, Vec<u16>)> =
+        std::cell::RefCell::new((vec![0u64; 8 * 1024], Vec::with_capacity(260)));
 }
 
 #[cfg(windows)]
@@ -228,10 +228,15 @@ fn enumerate(path: &Path, p: &Progress, extended: bool, local: bool) -> Option<D
     };
     ENUM_BUF.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let (buf, name_buf) = &mut *guard;
-        if buf.len() != 64 * 1024 {
-            buf.resize(64 * 1024, 0);
+        let (words, name_buf) = &mut *guard;
+        if words.len() != 8 * 1024 {
+            words.resize(8 * 1024, 0);
         }
+        // SAFETY: `words` is a live Vec<u64> (8-byte aligned as required by
+        // FileId*DirectoryInfo), reinterpreted as a 64 KiB byte buffer.
+        let buf: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 8)
+        };
         loop {
             p.check().ok()?;
             // SAFETY: Both handles remain live. Only the allocated bytes of buf

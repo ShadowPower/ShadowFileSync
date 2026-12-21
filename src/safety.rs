@@ -173,17 +173,14 @@ pub fn open_detached_clean(target: impl AsRef<OsStr>) -> Result<()> {
 
 /// True if `path` is a Windows UNC share or device namespace path (which can trigger SMB/NTLM).
 pub fn is_windows_unc_or_device(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
     if cfg!(windows) {
-        if raw.starts_with(r"\\") || raw.starts_with("//") {
-            return true;
-        }
         if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
             use std::path::Prefix;
-            return matches!(
-                prefix.kind(),
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
-            );
+            return !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+        }
+        let raw = path.to_string_lossy();
+        if raw.starts_with(r"\\") || raw.starts_with("//") {
+            return true;
         }
     }
     false

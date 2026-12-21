@@ -85,7 +85,27 @@ impl Plan {
             self.validate_edit(item, p)?;
         }
         // A local file may be replaced by another copy with identical bytes
-        // while the dialog is open. Hold the original identity across waits.
+        // while the dialog is open. Track its object identity without holding
+        // an open handle across rename/delete (which breaks Windows SMB/FAT)
+        // and without following symlinks or blocking on Unix FIFOs.
+        #[cfg(unix)]
+        let pin = || -> Result<Option<(u64, u64)>> {
+            use std::os::unix::fs::MetadataExt;
+            if server.is_none() && replayable && stamp.extra().link.is_none() {
+                let meta = fs::symlink_metadata(&path)?;
+                ensure!(!meta.is_symlink(), "原文件已被替换为符号链接，请重新比较");
+                return Ok(Some((meta.dev(), meta.ino())));
+            }
+            Ok(None)
+        };
+        #[cfg(windows)]
+        let pin = || -> Result<Option<std::num::NonZeroU64>> {
+            if server.is_none() && replayable && stamp.extra().link.is_none() {
+                return Ok(file_id::exact_at(&path));
+            }
+            Ok(None)
+        };
+        #[cfg(not(any(unix, windows)))]
         let pin = || -> Result<Option<same_file::Handle>> {
             if server.is_none() && replayable && stamp.extra().link.is_none() {
                 return Ok(Some(same_file::Handle::from_path(&path)?));
@@ -97,7 +117,13 @@ impl Plan {
         } else {
             None
         };
-        let recheck = |saved: &Stamp, identity: &Option<same_file::Handle>| -> Result<()> {
+        #[cfg(unix)]
+        type PinnedId = (u64, u64);
+        #[cfg(windows)]
+        type PinnedId = std::num::NonZeroU64;
+        #[cfg(not(any(unix, windows)))]
+        type PinnedId = same_file::Handle;
+        let recheck = |saved: &Stamp, identity: &Option<PinnedId>| -> Result<()> {
             p.check()?;
             if let Some(remote) = server {
                 remote.check_writer()?;
@@ -121,10 +147,29 @@ impl Plan {
                 self.validate_edit(item, p)?;
             }
             if let Some(original) = identity {
-                ensure!(
-                    &same_file::Handle::from_path(&path)? == original,
-                    "原文件已被替换，请重新比较"
-                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = fs::symlink_metadata(&path)?;
+                    ensure!(
+                        !meta.is_symlink() && (meta.dev(), meta.ino()) == *original,
+                        "原文件已被替换，请重新比较"
+                    );
+                }
+                #[cfg(windows)]
+                {
+                    ensure!(
+                        file_id::exact_at(&path) == Some(*original),
+                        "原文件已被替换，请重新比较"
+                    );
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    ensure!(
+                        &same_file::Handle::from_path(&path)? == original,
+                        "原文件已被替换，请重新比较"
+                    );
+                }
             }
             // Also verify the exact source spelling before repeating a deletion.
             let leaf = path
@@ -163,7 +208,14 @@ impl Plan {
                 }
                 trash::delete(&path)?;
             } else if stamp.dir {
-                fs::remove_dir(&path)?;
+                match fs::remove_dir(&path) {
+                    #[cfg(windows)]
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        transfer::clear_readonly(&path);
+                        fs::remove_dir(&path)?;
+                    }
+                    result => result?,
+                }
             } else {
                 stamp.unlink(&path)?;
             }

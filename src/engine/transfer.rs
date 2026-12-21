@@ -106,6 +106,43 @@ pub(super) fn fingerprint(path: &Path, p: &Progress, buffer: usize) -> Result<Di
     Ok(stream(&mut input, None, p, buffer, true, len)?.unwrap())
 }
 
+pub(super) fn verify_file_digest(
+    file: &mut File,
+    expected: Digest,
+    expected_len: u64,
+    p: &Progress,
+    buffer: usize,
+) -> Result<()> {
+    file.rewind()?;
+    let mut scratch = SCRATCH.take();
+    let result = (|| {
+        if scratch.len() < buffer {
+            scratch.resize(buffer, 0);
+        }
+        let buf = &mut scratch[..buffer];
+        let mut hasher = XxHash3_128::new();
+        let mut done = 0u64;
+        loop {
+            p.check()?;
+            let n = file.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.write(&buf[..n]);
+            done += n as u64;
+            p.verified.fetch_add(n as u64, Relaxed);
+        }
+        ensure!(done == expected_len, "校验时文件长度改变");
+        ensure!(
+            hasher.finish_128().to_le_bytes() == expected,
+            "文件内容校验不匹配"
+        );
+        Ok(())
+    })();
+    SCRATCH.set(scratch);
+    result
+}
+
 /// Compare a same-sized pair and record its fingerprints in the same pass.
 /// A shared prefix only needs one hasher. Fork it at the first different
 /// block so future two-way comparisons still have a digest for each side.
@@ -263,7 +300,14 @@ pub(super) fn verify_bytes(
 // TempDir's recursive cleanup could otherwise erase unrelated children.
 pub(super) struct StageDir {
     dir: tempfile::TempDir,
-    identity: same_file::Handle,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    identity: Option<same_file::Handle>,
+    #[cfg(windows)]
+    released_id: FileId,
+    #[cfg(windows)]
+    released: bool,
     published: bool,
 }
 impl StageDir {
@@ -273,10 +317,21 @@ impl StageDir {
             .suffix(".sfs_tmp")
             .tempdir_in(target.parent().context("缺少目标目录")?)?;
         dir.disable_cleanup(true);
-        let identity = same_file::Handle::from_path(dir.path())?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::symlink_metadata(dir.path())?;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let identity = Some(same_file::Handle::from_path(dir.path())?);
         Ok(Self {
             dir,
             identity,
+            #[cfg(windows)]
+            released_id: None,
+            #[cfg(windows)]
+            released: false,
             published: false,
         })
     }
@@ -284,11 +339,35 @@ impl StageDir {
         self.dir.path()
     }
     pub fn verify(&self) -> Result<()> {
-        ensure!(
-            fs::symlink_metadata(self.path())?.is_dir()
-                && same_file::Handle::from_path(self.path())? == self.identity,
-            "暂存目录已被替换"
-        );
+        self.verify_inner(false)
+    }
+    fn verify_inner(&self, cleanup: bool) -> Result<()> {
+        let meta = fs::symlink_metadata(self.path())?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            let _ = cleanup;
+            meta.is_dir() && (meta.dev(), meta.ino()) == self.identity
+        };
+        #[cfg(not(unix))]
+        let same = meta.is_dir()
+            && match &self.identity {
+                Some(id) => same_file::Handle::from_path(self.path()).is_ok_and(|h| h == *id),
+                #[cfg(windows)]
+                None => {
+                    if self.released_id.is_some() {
+                        self.released_id == file_id::exact_at(self.path())
+                    } else {
+                        cleanup && self.released
+                    }
+                }
+                #[cfg(not(windows))]
+                None => {
+                    let _ = cleanup;
+                    false
+                }
+            };
+        ensure!(same, "暂存目录已被替换");
         Ok(())
     }
     pub fn publish(&mut self, dst: &Path) -> Result<()> {
@@ -297,6 +376,15 @@ impl StageDir {
             fs::read_dir(self.path())?.next().is_none(),
             "暂存目录内出现未知文件"
         );
+        #[cfg(windows)]
+        {
+            self.released_id = self
+                .identity
+                .as_ref()
+                .and_then(|h| file_id::handle(h.as_file()));
+            self.released = true;
+            drop(self.identity.take());
+        }
         moves::rename(self.path(), dst)?;
         self.published = true;
         Ok(())
@@ -304,7 +392,9 @@ impl StageDir {
 }
 impl Drop for StageDir {
     fn drop(&mut self) {
-        if !self.published && self.verify().is_ok() {
+        if !self.published && self.verify_inner(true).is_ok() {
+            #[cfg(not(unix))]
+            drop(self.identity.take());
             #[cfg(windows)]
             clear_readonly(self.path());
             let _ = fs::remove_dir(self.path());

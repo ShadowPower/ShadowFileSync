@@ -20,6 +20,8 @@ pub(super) struct Staged {
     omitted: Vec<std::ffi::OsString>,
     #[cfg(windows)]
     released_id: FileId,
+    #[cfg(windows)]
+    released: bool,
 }
 impl Drop for Staged {
     fn drop(&mut self) {
@@ -28,7 +30,7 @@ impl Drop for Staged {
         }
         // TempPath normally unlinks by name even after a failed identity
         // check. A cancelled batch can also drop files without publishing.
-        if self.check().is_err() {
+        if self.check_for_cleanup().is_err() {
             if let Some(path) = &mut self.path {
                 path.disable_cleanup(true);
             }
@@ -59,6 +61,7 @@ impl Staged {
             // Release our open identity handle before renaming so SMB/NAS/FUSE
             // mounts on Windows do not reject the rename with SHARING_VIOLATION.
             self.released_id = self.published().file_id;
+            self.released = true;
             drop(self.identity.take());
             if replace {
                 use std::os::windows::fs::FileTypeExt;
@@ -77,7 +80,12 @@ impl Staged {
                     };
                     moves::rename(target, &parked)?;
                     if let Err(err) = moves::rename(self.path(), target) {
-                        let _ = moves::rename(&parked, target);
+                        if let Err(rollback) = moves::rename(&parked, target) {
+                            return Err(anyhow::Error::from(err)).context(format!(
+                                "替换目录链接失败且未能恢复原链接（保留在 {}）：{rollback}",
+                                parked.display()
+                            ));
+                        }
                         return Err(err.into());
                     }
                     let _ = fs::remove_dir(&parked);
@@ -185,6 +193,8 @@ impl Staged {
             omitted: Vec::new(),
             #[cfg(windows)]
             released_id: None,
+            #[cfg(windows)]
+            released: false,
             path: Some(file.into_inner().into_temp_path()),
         };
         if check_close_time {
@@ -259,6 +269,12 @@ impl Staged {
         Ok(())
     }
     pub(super) fn check(&self) -> Result<()> {
+        self.check_inner(false)
+    }
+    fn check_for_cleanup(&self) -> Result<()> {
+        self.check_inner(true)
+    }
+    fn check_inner(&self, cleanup: bool) -> Result<()> {
         let meta = fs::symlink_metadata(self.path())?;
         self.verify_object(&meta)?;
         ensure!(
@@ -269,11 +285,18 @@ impl Staged {
         ensure!(
             match &self.identity {
                 Some(id) => same_file::Handle::from_path(self.path()).is_ok_and(|h| h == *id),
-                None =>
-                    self.released_id.is_some() && self.released_id == file_id::exact_at(self.path()),
+                None => {
+                    if self.released_id.is_some() {
+                        self.released_id == file_id::exact_at(self.path())
+                    } else {
+                        cleanup && self.released
+                    }
+                }
             },
             "暂存文件已被替换"
         );
+        #[cfg(not(windows))]
+        let _ = cleanup;
         Ok(())
     }
 }
@@ -1391,6 +1414,9 @@ impl Plan {
                 .map(names::key)
                 .chain(skipped.iter().map(|d| names::key(&d.path)))
                 .collect();
+            if !unchanged[i] {
+                next[i].synced.reserve(state.history.len().max(rows.len()));
+            }
             if !hidden.is_empty() || !hidden_parents.is_empty() {
                 let next = &mut next[i];
                 for (source, dest) in [
@@ -1542,12 +1568,21 @@ impl Plan {
                 }
             }
             if !unlinked.is_empty() {
+                let has_unlinked = |name: &Path| {
+                    let folded = names::key(name);
+                    let mut slice = folded.as_str();
+                    loop {
+                        if unlinked.contains(&(i, slice.to_owned())) {
+                            return true;
+                        }
+                        let Some((parent, _)) = slice.rsplit_once(std::path::MAIN_SEPARATOR) else {
+                            return false;
+                        };
+                        slice = parent;
+                    }
+                };
                 for table in [&mut snapshot.synced, &mut snapshot.deferred] {
-                    table.retain(|name, _| {
-                        !name
-                            .ancestors()
-                            .any(|a| unlinked.contains(&(i, names::key(a))))
-                    });
+                    table.retain(|name, _| !has_unlinked(name));
                 }
             }
             if !renamed_dirs[i].is_empty() {
@@ -1987,7 +2022,15 @@ impl Plan {
             } else if external {
                 stamp.unlink(&target)?;
             } else if stamp.dir {
-                match fs::remove_dir(&target) {
+                let removed = match fs::remove_dir(&target) {
+                    #[cfg(windows)]
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        transfer::clear_readonly(&target);
+                        fs::remove_dir(&target)
+                    }
+                    other => other,
+                };
+                match removed {
                     Ok(()) => (),
                     Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(false),
                     Err(e) => {
@@ -2013,7 +2056,13 @@ impl Plan {
         } else {
             Ok(())
         };
-        let can_retry = backup.is_ok() && replay;
+        let rollback = |external: bool, backup_ok: bool| {
+            if external && backup_ok {
+                let _ = archives.rollback_backup(self, row, p);
+            }
+        };
+        let backup_ok = backup.is_ok();
+        let can_retry = backup_ok && replay;
         let mut result = backup.and_then(|()| {
             if replay {
                 retry::run(&self.job, p, &mut attempt)
@@ -2027,19 +2076,25 @@ impl Plan {
                 Err(error) => error,
             };
             if row.follows_links() || !(p.can_prompt() || self.job.continue_on_error) {
-                if external {
-                    let _ = archives.rollback_backup(self, row, p);
-                }
+                rollback(external, backup_ok);
                 return Err(error);
             }
             if let Err(changed) = recheck(true) {
+                rollback(external, backup_ok);
                 return Err(error).context(format!("无法确认删除后的文件状态：{changed:#}"));
             }
             let why = format!("{error:#}");
-            if !self.retry_or_skip(p, row.pair, &row.rel, "删除或存档", error, can_retry)? {
-                if external {
-                    let _ = archives.rollback_backup(self, row, p);
-                }
+            let decision =
+                match self.retry_or_skip(p, row.pair, &row.rel, "删除或存档", error, can_retry)
+                {
+                    Ok(d) => d,
+                    Err(cancel) => {
+                        rollback(external, backup_ok);
+                        return Err(cancel);
+                    }
+                };
+            if !decision {
+                rollback(external, backup_ok);
                 bail!(
                     "已跳过 {}，后续删除和目录更名已停止：{why}",
                     row.rel.display()
@@ -2065,6 +2120,9 @@ impl Plan {
         let simple = !row.follows_links() && saved.document.is_none();
         // Directories have no content digest. Pin a local directory before
         // retrying its rename. FTP/SFTP cannot prove identity on reconnect.
+        // On Windows, avoid holding an open directory handle across rename,
+        // which causes MoveFileExW to fail with SHARING_VIOLATION/ACCESS_DENIED.
+        #[cfg(not(windows))]
         let directory = if simple
             && saved.dir
             && state.server(target).is_none()
@@ -2073,6 +2131,16 @@ impl Plan {
             Some(roots::Anchor::local(
                 state.roots[target].join(row.path(target)),
             )?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let directory = if simple
+            && saved.dir
+            && state.server(target).is_none()
+            && (self.job.retry_count > 0 || p.can_prompt())
+        {
+            file_id::exact_at(&state.roots[target].join(row.path(target)))
         } else {
             None
         };
@@ -2110,8 +2178,17 @@ impl Plan {
                 }
             }
             self.validate(row, p, true)?;
+            #[cfg(not(windows))]
             if let Some(original) = &directory {
                 original.verify_local()?;
+            }
+            #[cfg(windows)]
+            if let Some(original) = directory {
+                ensure!(
+                    file_id::exact_at(&state.roots[target].join(row.path(target)))
+                        == Some(original),
+                    "目录已被替换，请重新比较"
+                );
             }
             if spelling {
                 names::check_spelling(self, &[row.row], p, None)?;
@@ -2382,11 +2459,8 @@ impl Plan {
         let mut synced_devs = std::collections::HashSet::new();
         for tmp in staged.iter().flatten() {
             if synced_devs.insert(tmp.identity.0) {
-                let handle = crate::safety::open_read_nofollow(tmp.path())?;
-                tmp.verify_object(&handle.metadata()?)?;
-                rustix::fs::syncfs(handle)
-                    .context("批量落盘失败，尚未提交这批文件")
-                    .context(FlushFailure)?;
+                tmp.verify_object(&fs::symlink_metadata(tmp.path())?)?;
+                commit.sync_dev(tmp.identity.0, tmp.path())?;
             }
         }
         let commit_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
@@ -2479,11 +2553,14 @@ impl Plan {
                     if self.job.verify {
                         let _verify = p.verifying();
                         transfer::drop_page_cache(tmp.as_file());
-                        ensure!(
-                            fingerprint(tmp.path(), p, policy.buffer)? == hash,
-                            "远程下载校验失败"
-                        );
-                        p.verified.fetch_add(stamp.size, Relaxed);
+                        transfer::verify_file_digest(
+                            tmp.as_file_mut(),
+                            hash,
+                            stamp.size,
+                            p,
+                            policy.buffer,
+                        )
+                        .context("远程下载校验失败")?;
                     }
                     p.bytes.fetch_add(stamp.size, Relaxed);
                     return Staged::capture_copy(tmp, stamp.modified);

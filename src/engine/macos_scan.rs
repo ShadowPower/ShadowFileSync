@@ -66,9 +66,14 @@ pub(super) fn directory(
         forkattr: 0,
     };
     thread_local! {
-        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; 64 * 1024]);
+        static BUFFER: std::cell::RefCell<Vec<u32>> = std::cell::RefCell::new(vec![0; 16 * 1024]);
     }
-    BUFFER.with_borrow_mut(|buffer| {
+    BUFFER.with_borrow_mut(|words| {
+        // SAFETY: `words` is a live Vec<u32> (4-byte aligned as required by
+        // getattrlistbulk), reinterpreted as a 64 KiB byte buffer.
+        let buffer: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), words.len() * 4)
+        };
         let mut entries = HashMap::<OsString, Item>::new();
         loop {
             p.check().ok()?;

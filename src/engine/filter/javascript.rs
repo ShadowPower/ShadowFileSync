@@ -35,7 +35,10 @@ pub(super) fn push_escaped(out: &mut String, c: char) {
     out.push(c);
 }
 
-pub(super) struct Extglob(Vec<Atom>);
+pub(super) struct Extglob {
+    seqs: Vec<Vec<Atom>>,
+    root: usize,
+}
 
 #[derive(Clone, Copy)]
 enum ExtKind {
@@ -51,24 +54,35 @@ enum Atom {
     AnyChar,
     AnyStar,
     Class(regex::Regex),
-    Group(ExtKind, Vec<Vec<Atom>>),
+    Group(ExtKind, Vec<usize>),
 }
 
 impl Extglob {
     pub(super) fn compile(text: &str) -> Result<Self> {
         let chars: Vec<_> = text.chars().collect();
-        Ok(Self(parse_atoms(&chars, 0)?))
+        let mut seqs = Vec::new();
+        let root = parse_atoms(&chars, 0, &mut seqs)?;
+        Ok(Self { seqs, root })
     }
 
     pub(super) fn is_match(&self, text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
         let mut buf = String::with_capacity(4);
-        match_seq(&self.0, &chars, 0, chars.len(), &mut buf)
+        let mut span_memo = std::collections::HashMap::new();
+        match_seq(
+            &self.seqs,
+            self.root,
+            &chars,
+            0,
+            chars.len(),
+            &mut buf,
+            &mut span_memo,
+        )
     }
 }
 
-fn parse_atoms(chars: &[char], depth: u8) -> Result<Vec<Atom>> {
-    ensure!(depth <= 32, "扩展通配符嵌套过深");
+fn parse_atoms(chars: &[char], depth: u8, seqs: &mut Vec<Vec<Atom>>) -> Result<usize> {
+    ensure!(depth <= 8, "扩展通配符嵌套过深");
     let mut atoms = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -88,7 +102,7 @@ fn parse_atoms(chars: &[char], depth: u8) -> Result<Vec<Atom>> {
             };
             let mut alts = Vec::with_capacity(parts.len());
             for alt in parts {
-                alts.push(parse_atoms(alt, depth + 1)?);
+                alts.push(parse_atoms(alt, depth + 1, seqs)?);
             }
             atoms.push(Atom::Group(kind, alts));
             i = end + 1;
@@ -122,10 +136,13 @@ fn parse_atoms(chars: &[char], depth: u8) -> Result<Vec<Atom>> {
             _ => atoms.push(Atom::Literal(c.to_lowercase().to_string())),
         }
     }
-    Ok(atoms)
+    let id = seqs.len();
+    seqs.push(atoms);
+    Ok(id)
 }
 
 struct SeqMatcher<'a> {
+    seqs: &'a [Vec<Atom>],
     atoms: &'a [Atom],
     text: &'a [char],
     start: usize,
@@ -135,7 +152,13 @@ struct SeqMatcher<'a> {
 }
 
 impl SeqMatcher<'_> {
-    fn go(&mut self, idx: usize, pos: usize, buf: &mut String) -> bool {
+    fn go(
+        &mut self,
+        idx: usize,
+        pos: usize,
+        buf: &mut String,
+        span_memo: &mut std::collections::HashMap<(usize, usize, usize), bool>,
+    ) -> bool {
         let key = idx * self.stride + (pos - self.start);
         if self.memo[key] != 0 {
             return self.memo[key] == 2;
@@ -145,34 +168,37 @@ impl SeqMatcher<'_> {
         } else {
             match &self.atoms[idx] {
                 Atom::Literal(lower) => {
-                    pos < self.end && {
-                        let ch_lower: String = self.text[pos].to_lowercase().collect();
-                        ch_lower == *lower && self.go(idx + 1, pos + 1, buf)
-                    }
+                    pos < self.end
+                        && self.text[pos].to_lowercase().eq(lower.chars())
+                        && self.go(idx + 1, pos + 1, buf, span_memo)
                 }
                 Atom::AnyChar => {
-                    pos < self.end && self.text[pos] != '/' && self.go(idx + 1, pos + 1, buf)
+                    pos < self.end
+                        && self.text[pos] != '/'
+                        && self.go(idx + 1, pos + 1, buf, span_memo)
                 }
-                Atom::AnyStar => (pos..=self.end).any(|next| self.go(idx + 1, next, buf)),
+                Atom::AnyStar => {
+                    (pos..=self.end).any(|next| self.go(idx + 1, next, buf, span_memo))
+                }
                 Atom::Class(re) => {
                     pos < self.end && {
                         buf.clear();
                         buf.push(self.text[pos]);
-                        re.is_match(buf) && self.go(idx + 1, pos + 1, buf)
+                        re.is_match(buf) && self.go(idx + 1, pos + 1, buf, span_memo)
                     }
                 }
                 Atom::Group(kind, alts) => match kind {
                     ExtKind::One => (pos..=self.end).any(|mid| {
-                        alts.iter()
-                            .any(|alt| match_seq(alt, self.text, pos, mid, buf))
-                            && self.go(idx + 1, mid, buf)
+                        alts.iter().any(|&alt| {
+                            match_seq(self.seqs, alt, self.text, pos, mid, buf, span_memo)
+                        }) && self.go(idx + 1, mid, buf, span_memo)
                     }),
                     ExtKind::ZeroOrOne => {
-                        self.go(idx + 1, pos, buf)
+                        self.go(idx + 1, pos, buf, span_memo)
                             || (pos..=self.end).any(|mid| {
-                                alts.iter()
-                                    .any(|alt| match_seq(alt, self.text, pos, mid, buf))
-                                    && self.go(idx + 1, mid, buf)
+                                alts.iter().any(|&alt| {
+                                    match_seq(self.seqs, alt, self.text, pos, mid, buf, span_memo)
+                                }) && self.go(idx + 1, mid, buf, span_memo)
                             })
                     }
                     ExtKind::ZeroOrMore => {
@@ -183,15 +209,17 @@ impl SeqMatcher<'_> {
                                 continue;
                             }
                             let cur = pos + off;
-                            if self.go(idx + 1, cur, buf) {
+                            if self.go(idx + 1, cur, buf, span_memo) {
                                 self.memo[key] = 2;
                                 return true;
                             }
                             for next in (cur + 1)..=self.end {
                                 if !reachable[next - pos]
-                                    && alts
-                                        .iter()
-                                        .any(|alt| match_seq(alt, self.text, cur, next, buf))
+                                    && alts.iter().any(|&alt| {
+                                        match_seq(
+                                            self.seqs, alt, self.text, cur, next, buf, span_memo,
+                                        )
+                                    })
                                 {
                                     reachable[next - pos] = true;
                                 }
@@ -203,10 +231,9 @@ impl SeqMatcher<'_> {
                         let mut reachable = vec![false; self.end - pos + 1];
                         let mut queue = Vec::new();
                         for next in pos..=self.end {
-                            if alts
-                                .iter()
-                                .any(|alt| match_seq(alt, self.text, pos, next, buf))
-                            {
+                            if alts.iter().any(|&alt| {
+                                match_seq(self.seqs, alt, self.text, pos, next, buf, span_memo)
+                            }) {
                                 reachable[next - pos] = true;
                                 queue.push(next);
                             }
@@ -215,15 +242,17 @@ impl SeqMatcher<'_> {
                         while head < queue.len() {
                             let cur = queue[head];
                             head += 1;
-                            if self.go(idx + 1, cur, buf) {
+                            if self.go(idx + 1, cur, buf, span_memo) {
                                 self.memo[key] = 2;
                                 return true;
                             }
                             for next in (cur + 1)..=self.end {
                                 if !reachable[next - pos]
-                                    && alts
-                                        .iter()
-                                        .any(|alt| match_seq(alt, self.text, cur, next, buf))
+                                    && alts.iter().any(|&alt| {
+                                        match_seq(
+                                            self.seqs, alt, self.text, cur, next, buf, span_memo,
+                                        )
+                                    })
                                 {
                                     reachable[next - pos] = true;
                                     queue.push(next);
@@ -233,10 +262,9 @@ impl SeqMatcher<'_> {
                         false
                     }
                     ExtKind::Not => (pos..=self.end).any(|mid| {
-                        !alts
-                            .iter()
-                            .any(|alt| match_seq(alt, self.text, pos, mid, buf))
-                            && self.go(idx + 1, mid, buf)
+                        !alts.iter().any(|&alt| {
+                            match_seq(self.seqs, alt, self.text, pos, mid, buf, span_memo)
+                        }) && self.go(idx + 1, mid, buf, span_memo)
                     }),
                 },
             }
@@ -246,9 +274,22 @@ impl SeqMatcher<'_> {
     }
 }
 
-fn match_seq(atoms: &[Atom], text: &[char], start: usize, end: usize, buf: &mut String) -> bool {
+fn match_seq(
+    seqs: &[Vec<Atom>],
+    seq_id: usize,
+    text: &[char],
+    start: usize,
+    end: usize,
+    buf: &mut String,
+    span_memo: &mut std::collections::HashMap<(usize, usize, usize), bool>,
+) -> bool {
+    if let Some(&cached) = span_memo.get(&(seq_id, start, end)) {
+        return cached;
+    }
+    let atoms = &seqs[seq_id];
     let stride = end - start + 1;
     let mut matcher = SeqMatcher {
+        seqs,
         atoms,
         text,
         start,
@@ -256,7 +297,9 @@ fn match_seq(atoms: &[Atom], text: &[char], start: usize, end: usize, buf: &mut 
         stride,
         memo: vec![0u8; (atoms.len() + 1) * stride],
     };
-    matcher.go(0, start, buf)
+    let ok = matcher.go(0, start, buf, span_memo);
+    span_memo.insert((seq_id, start, end), ok);
+    ok
 }
 
 pub(super) fn segment(text: &str, npm: bool) -> Result<String> {

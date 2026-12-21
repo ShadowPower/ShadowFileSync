@@ -424,6 +424,7 @@ impl Published<'_> {
                 } else {
                     fs::remove_file(path)?;
                 }
+                crate::safety::sync_parent_dir_checked(path)?;
             }
             Self::Remote {
                 server,
@@ -553,7 +554,9 @@ impl Source {
             None
         };
         if file.revision.is_some() {
-            let permissions = fs::metadata(&file.path)?.permissions();
+            let meta = fs::symlink_metadata(&file.path)?;
+            ensure!(meta.is_file() && !special(&meta), "共享同步数据库已被替换");
+            let permissions = meta.permissions();
             staged.as_file().set_permissions(permissions.clone())?;
             if let Some(copy) = &backup {
                 copy.as_file().set_permissions(permissions)?;

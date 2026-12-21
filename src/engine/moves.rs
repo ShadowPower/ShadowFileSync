@@ -440,7 +440,7 @@ fn fallback_allowed(
         return server.address.protocol == remote::Protocol::Ftp;
     }
     #[cfg(windows)]
-    if state.imported_history() {
+    if state.imported_history() || before.seconds_only {
         return new.is_none_or(|row| file_id::refs_index(&state.roots[side].join(row.path(side))));
     }
     false
@@ -502,7 +502,16 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     // Preserve unique matches for mirrors and baselines without stable IDs.
     // RFC 3659 unique is only guaranteed for the lifetime of one connection.
     // A new FTP session may therefore need the byte-verified fallback.
-    let shared_precision = state.remote() || state.imported_history();
+    let shared_precision = state.remote()
+        || state.imported_history()
+        || single_sided.iter().any(|&(index, side)| {
+            let row = &rows[index];
+            row.sides[side].as_ref().is_some_and(|s| s.seconds_only)
+                || state
+                    .history
+                    .get(&row.rel)
+                    .is_some_and(|before| before[0].seconds_only || before[1].seconds_only)
+        });
     if rules.is_some() && matched.len() == single_sided.len() {
         // Every possible fallback is already in the confirmation batch.
         single_sided.clear();
@@ -664,12 +673,22 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
                 {
                     continue;
                 }
-            } else if to.action.target() != Some(t)
-                || to.action.deletes()
-                || !from.action.deletes()
-                || from.action.target() != Some(t)
-            {
-                continue;
+            } else {
+                let to_stamp = to.sides[side].as_ref().unwrap();
+                let from_stamp = from.sides[t].as_ref().unwrap();
+                let same_time = state.remote()
+                    || state.imported_history()
+                    || to_stamp.seconds_only
+                    || from_stamp.seconds_only
+                    || to_stamp.modified == from_stamp.modified;
+                if !same_time
+                    || to.action.target() != Some(t)
+                    || to.action.deletes()
+                    || !from.action.deletes()
+                    || from.action.target() != Some(t)
+                {
+                    continue;
+                }
             }
             candidates.push(Candidate {
                 side,

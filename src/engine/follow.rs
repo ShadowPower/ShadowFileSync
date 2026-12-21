@@ -490,6 +490,7 @@ impl Plan {
                 )?;
             }
         }
+        let mut checked_hops = std::collections::HashSet::new();
         for row in &self.rows {
             p.check()?;
             let state = &self.pairs[row.pair];
@@ -500,8 +501,12 @@ impl Plan {
                 let path = row.physical(state, side, false);
                 let same =
                     |owner: &(usize, usize, &Path)| *owner == (row.pair, side, row.path(side));
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let path_hit = writes.get(path.as_path());
+                #[cfg(any(windows, target_os = "macos"))]
+                let path_hit = writes.get(&write_key(&path));
                 ensure!(
-                    writes.get(&write_key(&path)).is_none_or(same),
+                    path_hit.is_none_or(same),
                     "写入会影响另一条路径，请核对链接或排除重复项：{}",
                     path.display()
                 );
@@ -525,20 +530,27 @@ impl Plan {
                     }
                     // A rename or deletion of an ancestor would also change
                     // where the link points, possibly breaking it altogether.
-                    for ancestor in hop.target.ancestors().skip(1) {
-                        ensure!(
-                            !writes.contains_key(&write_key(ancestor)),
-                            "链接目标的上级目录也将改变，请分开同步：{}",
-                            ancestor.display()
-                        );
-                        if !write_ids.is_empty()
-                            && let Some(id) = object_key(ancestor, true)
-                        {
+                    // Each unique Hop shares the same target; check its ancestors once.
+                    if checked_hops.insert(std::ptr::from_ref(hop)) {
+                        for ancestor in hop.target.ancestors().skip(1) {
+                            #[cfg(not(any(windows, target_os = "macos")))]
+                            let ancestor_hit = writes.contains_key(ancestor);
+                            #[cfg(any(windows, target_os = "macos"))]
+                            let ancestor_hit = writes.contains_key(&write_key(ancestor));
                             ensure!(
-                                !write_ids.contains_key(&id),
+                                !ancestor_hit,
                                 "链接目标的上级目录也将改变，请分开同步：{}",
                                 ancestor.display()
                             );
+                            if !write_ids.is_empty()
+                                && let Some(id) = object_key(ancestor, true)
+                            {
+                                ensure!(
+                                    !write_ids.contains_key(&id),
+                                    "链接目标的上级目录也将改变，请分开同步：{}",
+                                    ancestor.display()
+                                );
+                            }
                         }
                     }
                 }

@@ -150,11 +150,26 @@ fn open_output_directory(path: &Path) -> Result<File> {
 }
 
 // Only newly created directories that we own may temporarily need owner
-// write permission. Keep handles, never follow a replacement at the path.
+// write permission. Keep handles up to a safe cap so deep read-only trees
+// cannot exhaust RLIMIT_NOFILE; beyond the cap record (path, dev, ino) and
+// re-open with O_DIRECTORY | O_NOFOLLOW + identity verification on seal.
 // The lock files and shared database must be closed before sealing roots.
+const MAX_DEFERRED_HANDLES: usize = 32;
+
+enum DeferredDir {
+    Handle(File, fs::Permissions),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Path {
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+        mode: fs::Permissions,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Directories {
-    deferred: std::sync::Mutex<Vec<(File, fs::Permissions)>>,
+    deferred: std::sync::Mutex<Vec<DeferredDir>>,
     // Serialize metadata publication for siblings with a common missing parent.
     pub implicit: std::sync::Mutex<()>,
 }
@@ -163,8 +178,34 @@ impl Directories {
     pub(super) fn seal(&mut self) -> Result<()> {
         let mut result = Ok(());
         let entries = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
-        while let Some((handle, mode)) = entries.pop() {
-            if let Err(error) = handle.set_permissions(mode) {
+        while let Some(entry) = entries.pop() {
+            let step = match entry {
+                DeferredDir::Handle(handle, mode) => {
+                    handle.set_permissions(mode).map_err(anyhow::Error::from)
+                }
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                DeferredDir::Path {
+                    path,
+                    dev,
+                    ino,
+                    mode,
+                } => (|| -> Result<()> {
+                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                    let handle = File::options()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                        .open(&path)?;
+                    let meta = handle.metadata()?;
+                    ensure!(
+                        (meta.dev(), meta.ino()) == (dev, ino),
+                        "新建目录在恢复权限前已被替换：{}",
+                        path.display()
+                    );
+                    handle.set_permissions(mode)?;
+                    Ok(())
+                })(),
+            };
+            if let Err(error) = step {
                 result = Err(error).context("无法恢复新建目录的只读权限");
             }
         }
@@ -189,7 +230,7 @@ pub(super) fn directory(
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ENCRYPTED;
         source.is_absolute()
-            && fs::metadata(source)?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0
+            && fs::symlink_metadata(source)?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0
     };
     #[cfg(not(windows))]
     let encrypted = false;
@@ -226,13 +267,25 @@ pub(super) fn directory(
             let meta = output.metadata()?;
             if meta.mode() & 0o200 == 0 && meta.uid() == unsafe { libc::geteuid() } {
                 output.set_permissions(fs::Permissions::from_mode(meta.mode() | 0o200))?;
-                defer_seal = Some((output, meta.permissions()));
+                defer_seal = Some((output, meta.dev(), meta.ino(), meta.permissions()));
             }
         }
         staged.publish(dst)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(item) = defer_seal {
-            _pending.deferred.lock().unwrap().push(item);
+        if let Some((handle, dev, ino, mode)) = defer_seal {
+            let mut deferred = _pending.deferred.lock_ok();
+            let entry = if deferred.len() < MAX_DEFERRED_HANDLES {
+                DeferredDir::Handle(handle, mode)
+            } else {
+                drop(handle);
+                DeferredDir::Path {
+                    path: dst.to_owned(),
+                    dev,
+                    ino,
+                    mode,
+                }
+            };
+            deferred.push(entry);
         }
     }
     Ok(())

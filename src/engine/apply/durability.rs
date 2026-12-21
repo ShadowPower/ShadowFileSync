@@ -6,7 +6,7 @@ pub(super) struct Commit<'a> {
     pub pending: &'a permissions::Directories,
     pub writers: &'a dir_lock::Writers,
     #[cfg(target_os = "linux")]
-    volumes: Vec<(PathBuf, File)>,
+    volumes: Vec<(u64, PathBuf, File)>,
 }
 
 // A later successful flush cannot absolve an earlier writeback error.
@@ -59,8 +59,9 @@ impl<'a> Commit<'a> {
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                     .open(path)
                     .with_context(|| format!("无法打开待写入目录：{}", path.display()))?;
-                if devs.insert(dir.metadata()?.dev()) {
-                    volumes.push((path.to_owned(), dir));
+                let dev = dir.metadata()?.dev();
+                if devs.insert(dev) {
+                    volumes.push((dev, path.to_owned(), dir));
                 }
             }
             volumes
@@ -76,6 +77,19 @@ impl<'a> Commit<'a> {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn sync_dev(&self, dev: u64, fallback: &Path) -> Result<()> {
+        if let Some((_, _, dir)) = self.volumes.iter().find(|(d, _, _)| *d == dev) {
+            return rustix::fs::syncfs(dir)
+                .context("批量落盘失败，尚未提交这批文件")
+                .context(FlushFailure);
+        }
+        let handle = crate::safety::open_read_nofollow(fallback)?;
+        rustix::fs::syncfs(handle)
+            .context("批量落盘失败，尚未提交这批文件")
+            .context(FlushFailure)
+    }
+
     pub fn flush(&self, plan: &Plan, operations: &[Operation<'_>]) -> Result<()> {
         if !operations
             .iter()
@@ -86,7 +100,7 @@ impl<'a> Commit<'a> {
         #[cfg(target_os = "linux")]
         {
             let _ = plan;
-            finish_errors(self.volumes.iter().filter_map(|(path, dir)| {
+            finish_errors(self.volumes.iter().filter_map(|(_, path, dir)| {
                 rustix::fs::syncfs(dir)
                     .with_context(|| format!("卷落盘失败：{}", path.display()))
                     .err()
@@ -109,13 +123,36 @@ impl<'a> Commit<'a> {
                     continue;
                 }
                 let target = op.physical(state, t, op.action.deletes() || op.moves_only());
-                if let Some(parent) = target.parent() {
-                    parents.insert(parent.to_owned());
+                let root = &state.roots[t];
+                for ancestor in target.ancestors().skip(1) {
+                    if !ancestor.starts_with(root) {
+                        if let Some(parent) = target.parent() {
+                            parents.insert(parent.to_owned());
+                        }
+                        break;
+                    }
+                    parents.insert(ancestor.to_owned());
+                    if ancestor == root {
+                        break;
+                    }
                 }
-                if op.diff == Diff::Moved
-                    && let Some(parent) = state.roots[t].join(op.path(1 - t)).parent()
+                if op.diff == Diff::Moved {
+                    let moved = state.roots[t].join(op.path(1 - t));
+                    for ancestor in moved.ancestors().skip(1) {
+                        if !ancestor.starts_with(root) {
+                            break;
+                        }
+                        parents.insert(ancestor.to_owned());
+                        if ancestor == root {
+                            break;
+                        }
+                    }
+                }
+                if op.sides[t].is_some()
+                    && !op.moves_only()
+                    && let Some(base) = self.archives.local_base(op.pair, t)
                 {
-                    parents.insert(parent.to_owned());
+                    parents.insert(base.to_owned());
                 }
             }
             finish_errors(parents.into_iter().filter_map(|path| {
