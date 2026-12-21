@@ -51,11 +51,11 @@ use windows::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoTaskMemFree, CoUninitialize, IStream, STGC_DEFAULT, STGM_READ,
                 StructuredStorage::{
-                    InitPropVariantFromFileTime, PROPVARIANT, PropVariantClear,
-                    PropVariantToFileTime,
+                    InitPropVariantFromFileTime, PROPVARIANT, PVCHF_DEFAULT, PropVariantChangeType,
+                    PropVariantClear, PropVariantToFileTime,
                 },
             },
-            Variant::{PSTF_UTC, VT_ERROR},
+            Variant::{PSTF_UTC, VT_DATE, VT_ERROR},
         },
     },
     core::{HRESULT, IUnknown, Interface, PCWSTR, PWSTR},
@@ -596,10 +596,16 @@ impl WpdSession {
                 .into_iter()
                 .find(|(_, name, st)| st.dir && names::canonical(name) == part_key);
             let Some((id, _, _)) = found else {
-                self.folders.remove(&cur_key);
+                self.invalidate_key(&cur_key);
                 return Ok(None);
             };
-            self.folders.insert(cur_key.clone(), id.clone());
+            if self
+                .folders
+                .insert(cur_key.clone(), id.clone())
+                .is_some_and(|old| old != id)
+            {
+                self.invalidate_descendants(&cur_key);
+            }
             cur_id = id;
         }
         Ok(Some(cur_id))
@@ -629,16 +635,30 @@ impl WpdSession {
             .map(|(id, _, st)| (id, parent_id, st)))
     }
 
-    fn invalidate(&mut self, path: &str) {
-        let key = names::canonical(&clean_rel(path).join("/"));
+    fn invalidate_key(&mut self, key: &str) {
         if key.is_empty() {
             self.folders.clear();
             self.folders.insert(String::new(), self.storage_id.clone());
         } else {
             let prefix = format!("{key}/");
             self.folders
-                .retain(|k, _| k.is_empty() || (k != &key && !k.starts_with(&prefix)));
+                .retain(|k, _| k.is_empty() || (k != key && !k.starts_with(&prefix)));
         }
+    }
+
+    fn invalidate_descendants(&mut self, key: &str) {
+        if key.is_empty() {
+            self.folders.clear();
+            self.folders.insert(String::new(), self.storage_id.clone());
+        } else {
+            let prefix = format!("{key}/");
+            self.folders.retain(|k, _| !k.starts_with(&prefix));
+        }
+    }
+
+    fn invalidate(&mut self, path: &str) {
+        let key = super::canonical_path_key(&clean_rel(path));
+        self.invalidate_key(&key);
     }
 
     fn list(&mut self, path: &str, cancel: &AtomicBool) -> Result<DirectoryEntries> {
@@ -647,7 +667,7 @@ impl WpdSession {
             bail!("MTP 目录不存在：{path}");
         };
         let entries = self.read_children(&dir_id, Some(cancel))?;
-        let prefix = names::canonical(&clean_rel(path).join("/"));
+        let prefix = super::canonical_path_key(&clean_rel(path));
         let mut out = Vec::with_capacity(entries.len());
         for (id, name, stamp) in entries {
             ensure!(!cancel.load(Ordering::Relaxed), "操作已取消");
@@ -658,7 +678,13 @@ impl WpdSession {
                 } else {
                     format!("{prefix}/{name_key}")
                 };
-                self.folders.insert(child_key, id);
+                if self
+                    .folders
+                    .insert(child_key.clone(), id)
+                    .is_some_and(|old| old != id)
+                {
+                    self.invalidate_descendants(&child_key);
+                }
             }
             out.push((name, Some(stamp)));
         }
@@ -740,13 +766,16 @@ impl WpdSession {
         let Some((leaf, parents)) = parts.split_last() else {
             bail!("MTP 目标路径无效：{path}");
         };
+        ensure!(!cancel.load(Ordering::Relaxed), "操作已取消");
         let parent_id = self
             .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
-        ensure!(
-            self.find_entry(path, false)?.is_none(),
-            super::StageOccupied
-        );
+        let leaf_key = names::canonical(leaf);
+        let existing = self
+            .read_children(&parent_id, Some(cancel))?
+            .into_iter()
+            .any(|(_, name, _)| names::canonical(&name) == leaf_key);
+        ensure!(!existing, super::StageOccupied);
 
         let obj_vals: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
         let parent_w = Wide::new(&parent_id);
@@ -759,9 +788,15 @@ impl WpdSession {
             obj_vals.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_GENERIC_FILE)?;
             if modified != UNIX_EPOCH
                 && let Some(ft) = system_time_to_filetime(modified)
-                && let Ok(pv) = InitPropVariantFromFileTime(&ft)
+                && let Ok(pv_ft) = InitPropVariantFromFileTime(&ft)
             {
-                let _ = obj_vals.SetValue(&WPD_OBJECT_DATE_MODIFIED, &pv);
+                let mut pv_date = PROPVARIANT::default();
+                if PropVariantChangeType(&mut pv_date, &pv_ft, PVCHF_DEFAULT, VT_DATE).is_ok() {
+                    let _ = obj_vals.SetValue(&WPD_OBJECT_DATE_MODIFIED, &pv_date);
+                    let _ = PropVariantClear(&mut pv_date);
+                } else {
+                    let _ = obj_vals.SetValue(&WPD_OBJECT_DATE_MODIFIED, &pv_ft);
+                }
             }
         }
 
@@ -843,12 +878,17 @@ impl WpdSession {
         let Some((leaf, parents)) = parts.split_last() else {
             bail!("MTP 目录路径无效：{path}");
         };
-        if self.find_entry(path, false)?.is_some() {
-            bail!("MTP 目标已存在：{path}");
-        }
         let parent_id = self
             .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
+        let leaf_key = names::canonical(leaf);
+        if self
+            .children(&parent_id)?
+            .into_iter()
+            .any(|(_, name, _)| names::canonical(&name) == leaf_key)
+        {
+            bail!("MTP 目标已存在：{path}");
+        }
         let obj_vals: IPortableDeviceValues = unsafe { co_create(&PortableDeviceValues) }?;
         let parent_w = Wide::new(&parent_id);
         let name_w = Wide::new(leaf);
@@ -866,8 +906,14 @@ impl WpdSession {
         .with_context(|| format!("创建 WPD 目录失败：{path}"))?;
         let created_id = unsafe { take_cotask_pwstr(created) };
         if !created_id.is_empty() {
-            self.folders
-                .insert(names::canonical(&parts.join("/")), created_id);
+            let key = super::canonical_path_key(&parts);
+            if self
+                .folders
+                .insert(key.clone(), created_id.clone())
+                .is_some_and(|old| old != created_id)
+            {
+                self.invalidate_descendants(&key);
+            }
         }
         Ok(())
     }
@@ -1323,7 +1369,28 @@ impl WpdMtp {
                     let slice = &buf[..n];
                     hasher.write(slice);
                     counter.fetch_add(n as u64, Ordering::Relaxed);
-                    if chunk_tx.send(Ok(slice.to_vec())).is_err() {
+                    let mut pending = Ok(slice.to_vec());
+                    let mut disconnected = false;
+                    loop {
+                        match chunk_tx.try_send(pending) {
+                            Ok(()) => break,
+                            Err(mpsc::TrySendError::Full(val)) => {
+                                if let Err(e) = p.check() {
+                                    cancel.store(true, Ordering::Relaxed);
+                                    read_err = Some(e);
+                                    disconnected = true;
+                                    break;
+                                }
+                                pending = val;
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
                         break;
                     }
                 }

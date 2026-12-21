@@ -88,8 +88,8 @@ struct IOUSBDeviceInterface187 {
     _get_device_async_event_source: *const c_void,
     _create_device_async_port: *const c_void,
     _get_device_async_port: *const c_void,
-    _usb_device_open: *const c_void,
-    _usb_device_close: *const c_void,
+    usb_device_open: unsafe extern "C" fn(this: *mut c_void) -> IOReturn,
+    usb_device_close: unsafe extern "C" fn(this: *mut c_void) -> IOReturn,
     _get_device_class: *const c_void,
     _get_device_sub_class: *const c_void,
     _get_device_protocol: *const c_void,
@@ -352,7 +352,11 @@ fn cf_u32_prop(entry: IOObject, key: &CStr) -> Option<u32> {
                 &mut num as *mut i64 as *mut c_void,
             ) != 0
             {
-                u32::try_from(num).ok()
+                // IOKit encodes 32-bit locationID as kCFNumberSInt32Type, which
+                // sign-extends values >= 0x8000_0000 when read as SInt64.
+                (i64::from(i32::MIN)..=i64::from(u32::MAX))
+                    .contains(&num)
+                    .then_some(num as u32)
             } else {
                 None
             }
@@ -415,54 +419,64 @@ unsafe fn query_usb_interface(service: IOService) -> Option<*mut *mut IOUSBInter
 }
 
 unsafe fn probe_ms_os_mtp_ifaces(dev: *mut *mut IOUSBDeviceInterface187) -> Option<Vec<u8>> {
-    let mut buf = [0u8; 64];
-    let mut req = IOUSBDevRequestTO {
-        bm_request_type: 0x80,
-        b_request: 0x06,
-        w_value: 0x03EE,
-        w_index: 0,
-        w_length: buf.len() as u16,
-        p_data: buf.as_mut_ptr() as *mut c_void,
-        w_len_done: 0,
-        no_data_timeout: 500,
-        completion_timeout: 500,
-    };
-    let kr = unsafe { ((**dev).device_request_to)(dev as *mut c_void, &mut req) };
-    if kr != K_IO_RETURN_SUCCESS || req.w_len_done < 18 {
-        return None;
+    // IOKit requires USBDeviceOpen before DeviceRequestTO on most macOS versions.
+    let opened = unsafe { ((**dev).usb_device_open)(dev as *mut c_void) } == K_IO_RETURN_SUCCESS;
+    let result = (|| {
+        let mut buf = [0u8; 64];
+        let mut req = IOUSBDevRequestTO {
+            bm_request_type: 0x80,
+            b_request: 0x06,
+            w_value: 0x03EE,
+            w_index: 0,
+            w_length: buf.len() as u16,
+            p_data: buf.as_mut_ptr() as *mut c_void,
+            w_len_done: 0,
+            no_data_timeout: 500,
+            completion_timeout: 500,
+        };
+        let kr = unsafe { ((**dev).device_request_to)(dev as *mut c_void, &mut req) };
+        if kr != K_IO_RETURN_SUCCESS || req.w_len_done < 18 || buf[1] != 0x03 {
+            return None;
+        }
+        let msft100: [u8; 14] = [
+            b'M', 0, b'S', 0, b'F', 0, b'T', 0, b'1', 0, b'0', 0, b'0', 0,
+        ];
+        if buf[2..16] != msft100 {
+            return None;
+        }
+        let vendor_code = buf[16];
+        let mut compat = [0u8; 256];
+        let mut compat_req = IOUSBDevRequestTO {
+            bm_request_type: 0xC0,
+            b_request: vendor_code,
+            w_value: 0,
+            w_index: 0x0004,
+            w_length: compat.len() as u16,
+            p_data: compat.as_mut_ptr() as *mut c_void,
+            w_len_done: 0,
+            no_data_timeout: 500,
+            completion_timeout: 500,
+        };
+        let kr2 = unsafe { ((**dev).device_request_to)(dev as *mut c_void, &mut compat_req) };
+        if kr2 != K_IO_RETURN_SUCCESS || compat_req.w_len_done < 40 {
+            return None;
+        }
+        let got = (compat_req.w_len_done as usize).min(compat.len());
+        let count = usize::from(compat[8]);
+        let ifaces: Vec<u8> = compat[16..got]
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .take(count)
+            .filter(|sec| sec[2..6] == *b"MTP\0")
+            .map(|sec| sec[0])
+            .collect();
+        (!ifaces.is_empty()).then_some(ifaces)
+    })();
+    if opened {
+        unsafe { ((**dev).usb_device_close)(dev as *mut c_void) };
     }
-    let msft100: [u8; 14] = [
-        b'M', 0, b'S', 0, b'F', 0, b'T', 0, b'1', 0, b'0', 0, b'0', 0,
-    ];
-    if buf[2..16] != msft100 {
-        return None;
-    }
-    let vendor_code = buf[16];
-    let mut compat = [0u8; 256];
-    let mut compat_req = IOUSBDevRequestTO {
-        bm_request_type: 0xC0,
-        b_request: vendor_code,
-        w_value: 0,
-        w_index: 0x0004,
-        w_length: compat.len() as u16,
-        p_data: compat.as_mut_ptr() as *mut c_void,
-        w_len_done: 0,
-        no_data_timeout: 500,
-        completion_timeout: 500,
-    };
-    let kr2 = unsafe { ((**dev).device_request_to)(dev as *mut c_void, &mut compat_req) };
-    if kr2 != K_IO_RETURN_SUCCESS || compat_req.w_len_done < 40 {
-        return None;
-    }
-    let got = (compat_req.w_len_done as usize).min(compat.len());
-    let ifaces: Vec<u8> = compat[16..got]
-        .as_chunks::<24>()
-        .0
-        .iter()
-        .filter(|sec| sec[2..5] == *b"MTP")
-        .map(|sec| sec[0])
-        .collect();
-    (!ifaces.is_empty()).then_some(ifaces)
+    result
 }
 
 #[derive(Clone, Debug)]

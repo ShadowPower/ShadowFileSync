@@ -111,7 +111,7 @@ struct GvfsMount {
     storage_paths: Vec<(String, PathBuf)>,
 }
 
-fn discover_mounts_in(root: &Path) -> Vec<GvfsMount> {
+fn discover_mounts_in(root: &Path, query_space: bool) -> Vec<GvfsMount> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -139,7 +139,11 @@ fn discover_mounts_in(root: &Path) -> Vec<GvfsMount> {
             if sname.is_empty() {
                 continue;
             }
-            let (free_bytes, total_bytes) = statvfs_space(&child_path);
+            let (free_bytes, total_bytes) = if query_space {
+                statvfs_space(&child_path)
+            } else {
+                (0, 0)
+            };
             storages.push(StorageInfo {
                 id: (idx as u32).saturating_add(1),
                 name: sname.clone(),
@@ -173,7 +177,7 @@ pub(super) fn list_devices() -> Vec<DeviceInfo> {
     let Some(root) = gvfs_root() else {
         return Vec::new();
     };
-    discover_mounts_in(&root)
+    discover_mounts_in(&root, true)
         .into_iter()
         .map(|m| m.info)
         .collect()
@@ -183,17 +187,35 @@ pub(super) struct GvfsMtp {
     root: PathBuf,
 }
 
+static GVFS_MOUNT_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 impl GvfsMtp {
     pub(super) fn try_connect(addr: &Address) -> Option<Self> {
         let root = gvfs_root()?;
-        Self::try_connect_in(&root, addr)
+        let cache_key = (
+            addr.host.trim().to_ascii_lowercase(),
+            addr.user.trim().to_ascii_lowercase(),
+        );
+        if let Some(cached) = crate::safety::MutexExt::lock_ok(&*GVFS_MOUNT_CACHE)
+            .get(&cache_key)
+            .cloned()
+            && cached.starts_with(&root)
+            && fs::symlink_metadata(&cached).is_ok_and(|m| m.is_dir())
+        {
+            return Some(Self { root: cached });
+        }
+        let found = Self::try_connect_in(&root, addr)?;
+        crate::safety::MutexExt::lock_ok(&*GVFS_MOUNT_CACHE).insert(cache_key, found.root.clone());
+        Some(found)
     }
 
     fn try_connect_in(gvfs_dir: &Path, addr: &Address) -> Option<Self> {
         let want_device = addr.host.trim();
         let want_storage = addr.user.trim();
         let mut matched: Option<PathBuf> = None;
-        for m in discover_mounts_in(gvfs_dir) {
+        for m in discover_mounts_in(gvfs_dir, false) {
             let name_ok = want_device.is_empty()
                 || m.info.name.eq_ignore_ascii_case(want_device)
                 || m.info.model.eq_ignore_ascii_case(want_device)
@@ -438,7 +460,7 @@ mod tests {
             .join("Internal shared storage");
         fs::create_dir_all(&storage).unwrap();
 
-        let mounts = discover_mounts_in(tmp.path());
+        let mounts = discover_mounts_in(tmp.path(), true);
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].info.name, "Google Pixel 9 XYZ");
         assert_eq!(mounts[0].info.storages.len(), 1);

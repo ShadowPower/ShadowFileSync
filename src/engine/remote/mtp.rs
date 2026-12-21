@@ -658,6 +658,17 @@ pub(super) fn clean_rel(path: &str) -> Vec<&str> {
         .collect()
 }
 
+pub(super) fn canonical_path_key(parts: &[&str]) -> String {
+    let mut key = String::new();
+    for part in parts {
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(&names::canonical(part));
+    }
+    key
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn stamp_from_object(handle: u32, info: &ObjectInfoData) -> Stamp {
     let dir = info.is_dir();
@@ -690,6 +701,8 @@ impl PtpMtp {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn match_session(
         mut session: Session,
+        vid: u16,
+        pid: u16,
         fallback_product: &str,
         fallback_serial: &str,
         want_device: &str,
@@ -707,10 +720,25 @@ impl PtpMtp {
         } else {
             fallback_serial.to_owned()
         };
+        let fallback_name = if !friendly.is_empty() {
+            friendly.as_str()
+        } else if !model.is_empty() {
+            model.as_str()
+        } else {
+            ""
+        };
+        let synthesized = if fallback_name.is_empty() {
+            Some(format!("MTP-{vid:04x}:{pid:04x}"))
+        } else {
+            None
+        };
         let name_ok = want_device.is_empty()
             || (!friendly.is_empty() && friendly.eq_ignore_ascii_case(want_device))
             || (!model.is_empty() && model.eq_ignore_ascii_case(want_device))
-            || (!serial.is_empty() && serial.eq_ignore_ascii_case(want_device));
+            || (!serial.is_empty() && serial.eq_ignore_ascii_case(want_device))
+            || synthesized
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(want_device));
         if !name_ok {
             return None;
         }
@@ -796,10 +824,16 @@ impl PtpMtp {
                 .into_iter()
                 .find(|(_, name, st)| st.dir && names::canonical(name) == part_key);
             let Some((id, _, _)) = found else {
-                self.folders.remove(&cur_key);
+                self.invalidate_key(&cur_key);
                 return Ok(None);
             };
-            self.folders.insert(cur_key.clone(), id);
+            if self
+                .folders
+                .insert(cur_key.clone(), id)
+                .is_some_and(|old| old != id)
+            {
+                self.invalidate_descendants(&cur_key);
+            }
             cur_id = id;
         }
         Ok(Some(cur_id))
@@ -826,16 +860,30 @@ impl PtpMtp {
             .map(|(id, _, st)| (id, parent_id, st)))
     }
 
-    fn invalidate(&mut self, path: &str) {
-        let key = names::canonical(&clean_rel(path).join("/"));
+    fn invalidate_key(&mut self, key: &str) {
         if key.is_empty() {
             self.folders.clear();
             self.folders.insert(String::new(), ROOT_HANDLE);
         } else {
             let prefix = format!("{key}/");
             self.folders
-                .retain(|k, _| k.is_empty() || (k != &key && !k.starts_with(&prefix)));
+                .retain(|k, _| k.is_empty() || (k != key && !k.starts_with(&prefix)));
         }
+    }
+
+    fn invalidate_descendants(&mut self, key: &str) {
+        if key.is_empty() {
+            self.folders.clear();
+            self.folders.insert(String::new(), ROOT_HANDLE);
+        } else {
+            let prefix = format!("{key}/");
+            self.folders.retain(|k, _| !k.starts_with(&prefix));
+        }
+    }
+
+    fn invalidate(&mut self, path: &str) {
+        let key = canonical_path_key(&clean_rel(path));
+        self.invalidate_key(&key);
     }
 
     fn list(&mut self, path: &str, p: &Progress) -> Result<Vec<(String, Option<Stamp>)>> {
@@ -844,7 +892,7 @@ impl PtpMtp {
             bail!("MTP 目录不存在：{path}");
         };
         let entries = self.read_children(dir_id, Some(&p.cancel))?;
-        let prefix = names::canonical(&clean_rel(path).join("/"));
+        let prefix = canonical_path_key(&clean_rel(path));
         let mut out = Vec::with_capacity(entries.len());
         for (id, name, stamp) in entries {
             if stamp.dir {
@@ -854,7 +902,13 @@ impl PtpMtp {
                 } else {
                     format!("{prefix}/{name_key}")
                 };
-                self.folders.insert(child_key, id);
+                if self
+                    .folders
+                    .insert(child_key.clone(), id)
+                    .is_some_and(|old| old != id)
+                {
+                    self.invalidate_descendants(&child_key);
+                }
             }
             out.push((name, Some(stamp)));
         }
@@ -909,7 +963,12 @@ impl PtpMtp {
         let parent_id = self
             .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
-        ensure!(self.find_entry(path, false)?.is_none(), StageOccupied);
+        let leaf_key = names::canonical(leaf);
+        let existing = self
+            .read_children(parent_id, Some(&p.cancel))?
+            .into_iter()
+            .any(|(_, name, _)| names::canonical(&name) == leaf_key);
+        ensure!(!existing, StageOccupied);
         let (_, sent, digest) = self.session.send_object(
             self.storage_id,
             parent_id,
@@ -928,16 +987,28 @@ impl PtpMtp {
         let Some((leaf, parents)) = parts.split_last() else {
             bail!("MTP 目录路径无效：{path}");
         };
-        if self.find_entry(path, false)?.is_some() {
-            bail!("MTP 目标已存在：{path}");
-        }
         let parent_id = self
             .resolve_dir(&parents.join("/"), false)?
             .with_context(|| format!("MTP 父目录不存在：{}", parents.join("/")))?;
+        let leaf_key = names::canonical(leaf);
+        if self
+            .children(parent_id)?
+            .into_iter()
+            .any(|(_, name, _)| names::canonical(&name) == leaf_key)
+        {
+            bail!("MTP 目标已存在：{path}");
+        }
         let id = self
             .session
             .create_folder(self.storage_id, parent_id, leaf)?;
-        self.folders.insert(names::canonical(&parts.join("/")), id);
+        let key = canonical_path_key(&parts);
+        if self
+            .folders
+            .insert(key.clone(), id)
+            .is_some_and(|old| old != id)
+        {
+            self.invalidate_descendants(&key);
+        }
         Ok(())
     }
 
@@ -1117,12 +1188,19 @@ impl Mtp {
                     continue;
                 }
             };
-            let Ok(session) = Session::open(Box::new(usb)) else {
+            let timeout_ms = addr.timeout.saturating_mul(1000).clamp(1_000, 600_000);
+            let Ok(session) = Session::open_with_timeout(Box::new(usb), timeout_ms) else {
                 continue;
             };
-            if let Some(ptp) =
-                PtpMtp::match_session(session, &c.product, &c.serial, want_device, want_storage)
-            {
+            if let Some(ptp) = PtpMtp::match_session(
+                session,
+                c.vendor_id,
+                c.product_id,
+                &c.product,
+                &c.serial,
+                want_device,
+                want_storage,
+            ) {
                 ensure!(
                     matched.is_none(),
                     "找到多个匹配的 MTP 设备，请使用设备序列号：{want_device}"
@@ -1167,12 +1245,19 @@ impl Mtp {
                     continue;
                 }
             };
-            let Ok(session) = Session::open(Box::new(usb)) else {
+            let timeout_ms = addr.timeout.saturating_mul(1000).clamp(1_000, 600_000);
+            let Ok(session) = Session::open_with_timeout(Box::new(usb), timeout_ms) else {
                 continue;
             };
-            if let Some(ptp) =
-                PtpMtp::match_session(session, &c.product, &c.serial, want_device, want_storage)
-            {
+            if let Some(ptp) = PtpMtp::match_session(
+                session,
+                c.vendor_id,
+                c.product_id,
+                &c.product,
+                &c.serial,
+                want_device,
+                want_storage,
+            ) {
                 ensure!(
                     matched.is_none(),
                     "找到多个匹配的 MTP 设备，请使用设备序列号：{want_device}"
@@ -1665,5 +1750,12 @@ mod tests {
         pool.unregister(&key_b);
         assert_eq!(live.load(Ordering::SeqCst), 0);
         assert_eq!(max_live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn canonical_path_key_normalizes_each_segment_consistently() {
+        assert_eq!(canonical_path_key(&clean_rel("Dir/ Sub")), "DIR/SUB");
+        assert_eq!(canonical_path_key(&clean_rel("/Dir / Sub /")), "DIR/SUB");
+        assert_eq!(canonical_path_key(&clean_rel("")), "");
     }
 }

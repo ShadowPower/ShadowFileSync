@@ -136,11 +136,15 @@ fn looks_like_response(pkt: &[u8], expected_tx: u32) -> bool {
 
 impl Session {
     pub fn open(usb: Box<dyn UsbBulk>) -> Result<Self> {
+        Self::open_with_timeout(usb, DEFAULT_TIMEOUT_MS)
+    }
+
+    pub fn open_with_timeout(usb: Box<dyn UsbBulk>, timeout_ms: u32) -> Result<Self> {
         let mut s = Self {
             usb,
             tx_id: 0,
             session_open: false,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_ms: timeout_ms.max(1_000),
             rx_extra: VecDeque::new(),
         };
         let resp = s.command_only_raw(OP_OPEN_SESSION, &[1], 0)?;
@@ -336,7 +340,9 @@ impl Session {
             }
             return Ok(payload);
         }
-        let want = (total_len as usize).saturating_sub(HEADER_LEN);
+        let want = (total_len as usize)
+            .checked_sub(HEADER_LEN)
+            .context("MTP 响应数据包头长度无效")?;
         ensure!(
             want <= max_bytes,
             "MTP 响应数据包超过上限（{max_bytes} 字节）"
@@ -348,7 +354,7 @@ impl Session {
             payload.truncate(want);
             return Ok(payload);
         }
-        payload.reserve(want - payload.len());
+        payload.reserve((want - payload.len()).min(64 * 1024));
         let mut chunk = vec![0u8; CHUNK_SIZE];
         while payload.len() < want {
             let rem = want - payload.len();
@@ -581,22 +587,32 @@ impl Session {
             "MTP 文件数据头无效"
         );
         let mut written = 0u64;
+        let abort_transfer = |this: &mut Self| {
+            // The responder may still be in the data phase; mark the session
+            // closed so Drop does not block for timeout_ms on OP_CLOSE_SESSION.
+            this.session_open = false;
+            this.rx_extra.clear();
+            this.usb.clear_halt();
+        };
         let known_want = if total_len == u32::MAX {
             expected_size
         } else {
             let size = u64::from(total_len)
                 .checked_sub(HEADER_LEN as u64)
                 .context("MTP 文件数据头长度无效")?;
-            ensure!(
-                expected_size.is_none_or(|expected| expected == size),
-                "MTP 文件大小已改变"
-            );
+            if expected_size.is_some_and(|expected| expected != size) {
+                abort_transfer(self);
+                bail!("MTP 文件大小已改变");
+            }
             Some(size)
         };
         if let Some(want) = known_want {
             let initial = (first.len() as u64).min(want) as usize;
             if initial > 0 {
-                dst.write_all(&first[..initial])?;
+                if let Err(err) = dst.write_all(&first[..initial]) {
+                    abort_transfer(self);
+                    return Err(err.into());
+                }
                 written += initial as u64;
             }
             if first.len() > initial {
@@ -605,20 +621,37 @@ impl Session {
             let mut chunk = vec![0u8; CHUNK_SIZE];
             while written < want {
                 if cancel.load(Relaxed) {
-                    self.rx_extra.clear();
-                    self.usb.clear_halt();
+                    abort_transfer(self);
                     bail!("操作已取消");
                 }
                 let rem = want - written;
                 let n = if !self.rx_extra.is_empty() {
                     let ask = rem.min(chunk.len() as u64) as usize;
-                    self.read_usb_or_extra(&mut chunk[..ask])?
+                    match self.read_usb_or_extra(&mut chunk[..ask]) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            abort_transfer(self);
+                            return Err(err);
+                        }
+                    }
                 } else {
-                    self.usb.bulk_read(&mut chunk, self.timeout_ms)?
+                    match self.usb.bulk_read(&mut chunk, self.timeout_ms) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            abort_transfer(self);
+                            return Err(err);
+                        }
+                    }
                 };
-                ensure!(n > 0, "MTP 文件下载中断");
+                if n == 0 {
+                    abort_transfer(self);
+                    bail!("MTP 文件下载中断");
+                }
                 let take = rem.min(n as u64) as usize;
-                dst.write_all(&chunk[..take])?;
+                if let Err(err) = dst.write_all(&chunk[..take]) {
+                    abort_transfer(self);
+                    return Err(err.into());
+                }
                 written += take as u64;
                 if n > take {
                     self.stash_rx_front(&chunk[take..n]);
@@ -631,18 +664,26 @@ impl Session {
                 self.stash_rx_front(&first);
             } else {
                 if !first.is_empty() {
-                    dst.write_all(&first)?;
+                    if let Err(err) = dst.write_all(&first) {
+                        abort_transfer(self);
+                        return Err(err.into());
+                    }
                     written += first.len() as u64;
                 }
                 if first.is_empty() || first_len.is_multiple_of(mps) {
                     let mut chunk = vec![0u8; CHUNK_SIZE];
                     loop {
                         if cancel.load(Relaxed) {
-                            self.rx_extra.clear();
-                            self.usb.clear_halt();
+                            abort_transfer(self);
                             bail!("操作已取消");
                         }
-                        let n = self.read_usb_or_extra(&mut chunk)?;
+                        let n = match self.read_usb_or_extra(&mut chunk) {
+                            Ok(n) => n,
+                            Err(err) => {
+                                abort_transfer(self);
+                                return Err(err);
+                            }
+                        };
                         if n == 0 {
                             break;
                         }
@@ -650,7 +691,10 @@ impl Session {
                             self.stash_rx_front(&chunk[..n]);
                             break;
                         }
-                        dst.write_all(&chunk[..n])?;
+                        if let Err(err) = dst.write_all(&chunk[..n]) {
+                            abort_transfer(self);
+                            return Err(err.into());
+                        }
                         written += n as u64;
                         if !n.is_multiple_of(mps) {
                             break;
@@ -737,15 +781,28 @@ impl Session {
         let mut sent = 0u64;
         let mut hasher = twox_hash::XxHash3_128::default();
 
+        let abort_send = |this: &mut Self| {
+            // OP_SEND_OBJECT is already in its data phase; do not let Drop
+            // send OP_CLOSE_SESSION into the payload stream and stall 30s.
+            this.session_open = false;
+            this.rx_extra.clear();
+            this.usb.clear_halt();
+        };
+
         // Fill the first packet with header + initial file bytes
         while first_fill < buf.len() && sent < size {
             if cancel.load(Relaxed) {
-                self.rx_extra.clear();
-                self.usb.clear_halt();
+                abort_send(self);
                 bail!("操作已取消");
             }
             let ask = (size - sent).min((buf.len() - first_fill) as u64) as usize;
-            let n = src.read(&mut buf[first_fill..first_fill + ask])?;
+            let n = match src.read(&mut buf[first_fill..first_fill + ask]) {
+                Ok(n) => n,
+                Err(err) => {
+                    abort_send(self);
+                    return Err(err.into());
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -754,18 +811,30 @@ impl Session {
             sent += n as u64;
             counter.fetch_add(n as u64, Relaxed);
         }
-        self.write_all_usb(&buf[..first_fill])?;
+        if sent < size && first_fill < buf.len() {
+            abort_send(self);
+            bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
+        }
+        if let Err(err) = self.write_all_usb(&buf[..first_fill]) {
+            abort_send(self);
+            return Err(err);
+        }
 
         while sent < size {
             let want = (size - sent).min(buf.len() as u64) as usize;
             let mut filled = 0usize;
             while filled < want {
                 if cancel.load(Relaxed) {
-                    self.rx_extra.clear();
-                    self.usb.clear_halt();
+                    abort_send(self);
                     bail!("操作已取消");
                 }
-                let n = src.read(&mut buf[filled..want])?;
+                let n = match src.read(&mut buf[filled..want]) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        abort_send(self);
+                        return Err(err.into());
+                    }
+                };
                 if n == 0 {
                     break;
                 }
@@ -777,15 +846,26 @@ impl Session {
             if filled < want {
                 break;
             }
-            self.write_all_usb(&buf[..filled])?;
+            if let Err(err) = self.write_all_usb(&buf[..filled]) {
+                abort_send(self);
+                return Err(err);
+            }
         }
         if sent < size {
-            self.rx_extra.clear();
-            self.usb.clear_halt();
+            abort_send(self);
             bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
         }
-        let source_grew = src.read(&mut [0])? != 0;
-        self.maybe_send_zlp(sent.saturating_add(HEADER_LEN as u64))?;
+        let source_grew = match src.read(&mut [0]) {
+            Ok(n) => n != 0,
+            Err(err) => {
+                abort_send(self);
+                return Err(err.into());
+            }
+        };
+        if let Err(err) = self.maybe_send_zlp(sent.saturating_add(HEADER_LEN as u64)) {
+            abort_send(self);
+            return Err(err);
+        }
         let send_resp = self.read_response(tx)?;
         if source_grew {
             // The caller cleans up the unique staging path. The handle
@@ -1967,5 +2047,65 @@ mod tests {
             .unwrap();
         assert_eq!(n3, 0);
         assert!(out3.is_empty());
+    }
+
+    #[test]
+    fn finish_container_rejects_short_header_and_abort_marks_session_closed() {
+        use std::sync::Arc;
+        struct ScriptUsb {
+            rx: VecDeque<Vec<u8>>,
+            flip_cancel: Option<Arc<AtomicBool>>,
+        }
+        impl UsbBulk for ScriptUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(pkt) = self.rx.pop_front() else {
+                    return Ok(0);
+                };
+                if let Some(flag) = &self.flip_cancel {
+                    flag.store(true, Relaxed);
+                }
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+        let make_hdr = |len: u32, ctype: u16, code: u16, tx: u32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(12);
+            b.extend_from_slice(&len.to_le_bytes());
+            b.extend_from_slice(&ctype.to_le_bytes());
+            b.extend_from_slice(&code.to_le_bytes());
+            b.extend_from_slice(&tx.to_le_bytes());
+            b
+        };
+        let rx = VecDeque::from(vec![make_hdr(4, CONTAINER_DATA, OP_GET_OBJECT, 2)]);
+        let mut session = Session::from_usb_for_test(Box::new(ScriptUsb {
+            rx,
+            flip_cancel: None,
+        }));
+        assert!(session.finish_container(4, Vec::new(), 1024, 2).is_err());
+
+        // Mid-transfer cancel (after DATA header is received) must clear session_open
+        // so Drop never sends OP_CLOSE_SESSION into an active data phase.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx2 = VecDeque::from(vec![make_hdr(12 + 4096, CONTAINER_DATA, OP_GET_OBJECT, 2)]);
+        let mut session2 = Session::from_usb_for_test(Box::new(ScriptUsb {
+            rx: rx2,
+            flip_cancel: Some(cancel.clone()),
+        }));
+        session2.session_open = true;
+        let mut out = Vec::new();
+        assert!(
+            session2
+                .get_object_to_writer(1, Some(4096), &mut out, &cancel)
+                .is_err()
+        );
+        assert!(!session2.session_open);
     }
 }
