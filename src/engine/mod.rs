@@ -800,6 +800,14 @@ impl Excluded {
         }
     }
 }
+// A file-only filter still traverses these folders. A successful write
+// below a previously missing folder establishes its two-way baseline.
+struct SkippedDir {
+    pair: usize,
+    path: PathBuf,
+    missing: Option<usize>,
+}
+
 pub struct Plan {
     vaults: versions::Vaults,
     external_targets: follow::Targets,
@@ -809,7 +817,7 @@ pub struct Plan {
     pub job: Job,
     pub rows: Vec<Row>,
     pub excluded: Vec<Excluded>,
-    pub(crate) skipped_dirs: Vec<(usize, PathBuf)>,
+    skipped_dirs: Vec<SkippedDir>,
     pub(crate) pairs: Vec<PairState>,
     pub(crate) at: crate::paths::Instant,
     data: PathBuf,
@@ -1014,7 +1022,7 @@ struct Scanner<'a> {
     index: names::Index<'a>,
     data: &'a Path,
     excluded: &'a std::sync::Mutex<Vec<Excluded>>,
-    skipped_dirs: std::sync::Mutex<Vec<PathBuf>>,
+    skipped_dirs: std::sync::Mutex<Vec<SkippedDir>>,
     subset: Option<&'a selection::Subset>,
 }
 #[derive(Default)]
@@ -1620,9 +1628,13 @@ impl Scanner<'_> {
                 {
                     if self.state.tracked {
                         let mut skipped = self.skipped_dirs.lock_ok();
-                        skipped.push(sub);
-                        if let Some(alt) = right {
-                            skipped.push(alt);
+                        let missing = dirs.iter().position(|&present| !present);
+                        for path in std::iter::once(sub).chain(right) {
+                            skipped.push(SkippedDir {
+                                pair: self.pair,
+                                path,
+                                missing,
+                            });
                         }
                     }
                     continue;
@@ -2051,22 +2063,21 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
 
                     let targets = scanner.cache.targets.into_inner().unwrap();
                     let dirs = scanner.skipped_dirs.into_inner().unwrap();
-                    Ok((pair, found, excluded.into_inner().unwrap(), dirs, targets))
+                    Ok((found, excluded.into_inner().unwrap(), dirs, targets))
                 })
                 .collect::<Result<Vec<_>>>()
         },
     )?;
     // Size the combined arrays once, keeping the first nonempty allocation.
-    let (row_count, excluded_count) =
-        scans
-            .iter()
-            .flatten()
-            .fold((0, 0), |(rows, excluded), (_, found, omitted, _, _)| {
-                (rows + found.len(), excluded + omitted.len())
-            });
+    let (row_count, excluded_count) = scans
+        .iter()
+        .flatten()
+        .fold((0, 0), |(rows, excluded), (found, omitted, _, _)| {
+            (rows + found.len(), excluded + omitted.len())
+        });
     for results in scans {
-        for (pair, mut found, mut omitted, dirs, mut targets) in results {
-            skipped_dirs.extend(dirs.into_iter().map(|d| (pair, d)));
+        for (mut found, mut omitted, dirs, mut targets) in results {
+            skipped_dirs.extend(dirs);
             // Reuse a single pair's allocations, including large flat listings.
             if rows.is_empty() {
                 rows = found;

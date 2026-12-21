@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A failed rename after a copy now leaves the operation incomplete and preserves the previous sync history. This prevents a later two-way sync from undoing the source rename.
+- Mirror jobs that copy permissions or extended attributes now copy files instead of reusing a destination file with potentially different metadata.
+- Filtered syncs apply the requested metadata to newly created local parent folders. Two-way sync remembers those folders after a successful transfer so removing a filter no longer brings back deleted folders.
 - Archiving a local file with multiple hard links now saves an independent copy. Editing a remaining link no longer changes the archived version.
 - Replace archives keep earlier versions accessible when a file becomes a directory or a directory becomes a file.
 - If a timestamp would make a file name longer than 255 bytes, versioning uses a timestamped folder and keeps the original name.

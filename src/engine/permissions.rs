@@ -153,12 +153,16 @@ fn open_output_directory(path: &Path) -> Result<File> {
 // write permission. Keep handles, never follow a replacement at the path.
 // The lock files and shared database must be closed before sealing roots.
 #[derive(Default)]
-pub(super) struct Directories(std::sync::Mutex<Vec<(File, fs::Permissions)>>);
+pub(super) struct Directories {
+    deferred: std::sync::Mutex<Vec<(File, fs::Permissions)>>,
+    // Serialize metadata publication for siblings with a common missing parent.
+    pub implicit: std::sync::Mutex<()>,
+}
 
 impl Directories {
     pub(super) fn seal(&mut self) -> Result<()> {
         let mut result = Ok(());
-        let entries = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        let entries = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
         while let Some((handle, mode)) = entries.pop() {
             if let Err(error) = handle.set_permissions(mode) {
                 result = Err(error).context("无法恢复新建目录的只读权限");
@@ -228,7 +232,7 @@ pub(super) fn directory(
         staged.publish(dst)?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(item) = defer_seal {
-            _pending.0.lock().unwrap().push(item);
+            _pending.deferred.lock().unwrap().push(item);
         }
     }
     Ok(())

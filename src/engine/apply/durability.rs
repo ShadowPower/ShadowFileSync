@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) struct Commit<'a> {
     pub archives: &'a Archives,
+    pub pending: &'a permissions::Directories,
     pub writers: &'a dir_lock::Writers,
     #[cfg(target_os = "linux")]
     volumes: Vec<(PathBuf, File)>,
@@ -22,6 +23,7 @@ impl<'a> Commit<'a> {
         plan: &Plan,
         rows: &[&Row],
         archives: &'a Archives,
+        pending: &'a permissions::Directories,
         writers: &'a dir_lock::Writers,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
@@ -67,6 +69,7 @@ impl<'a> Commit<'a> {
         let _ = (plan, rows);
         Ok(Self {
             archives,
+            pending,
             writers,
             #[cfg(target_os = "linux")]
             volumes,
@@ -74,7 +77,10 @@ impl<'a> Commit<'a> {
     }
 
     pub fn flush(&self, plan: &Plan, operations: &[Operation<'_>]) -> Result<()> {
-        if !operations.iter().any(|op| op.completed.get().is_some()) {
+        if !operations
+            .iter()
+            .any(|op| op.completed.get().is_some() || op.partial.load(Relaxed))
+        {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -92,7 +98,7 @@ impl<'a> Commit<'a> {
             use std::os::unix::fs::OpenOptionsExt;
             let mut parents = std::collections::HashSet::new();
             for op in operations {
-                if op.completed.get().is_none() {
+                if op.completed.get().is_none() && !op.partial.load(Relaxed) {
                     continue;
                 }
                 let Some(t) = op.action.target() else {

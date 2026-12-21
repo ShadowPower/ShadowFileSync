@@ -72,6 +72,23 @@ def writeback(pair):
     assert pair.history() != before
 
 
+def partial_rename(pair):
+    opts = ["--mode", "two-way", "--compare", "content", "--details",
+            "--deletion", "permanent", "--lock-directories", "false"]
+    (pair.left / "a").write_text("first")
+    pair.run(*opts)
+    before = pair.history()
+    (pair.left / "a").rename(pair.left / "A")
+    (pair.left / "A").write_text("second")
+    report = pair.run(*opts, fault=("renameat2", "EIO"))
+    assert (pair.right / "a").read_text() == "second"
+    assert not (pair.right / "A").exists()
+    assert report["items"][0]["status"] == "notCompleted" and report["processedItems"] == 0
+    assert pair.history() == before
+    pair.run(*opts, conflict=True)
+    assert (pair.left / "A").read_text() == "second"
+
+
 def history_directory(pair):
     # No file writes or directory locks. The first fsync writes the JSON
     # contents, the second persists the directory entry after rename.
@@ -178,7 +195,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not __debug__ or sys.platform != "linux" or args.rounds < 1:
         parser.error("Use Linux with assertions enabled and at least one round")
-    for test in (writeback, history_directory, mirror, interrupted):
+    for test in (writeback, partial_rename, history_directory, mirror, interrupted):
         with TemporaryDirectory(prefix="sfs-check-") as scratch:
             test(Pair(Path(scratch), args.bin.resolve()))
             print("Passed", test.__name__)

@@ -1266,6 +1266,20 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         assert (folder_dst / "blocked/sub/item").read_text() == "dependent"
         assert not (folder_dst / "old").exists()
         print("Passed: FTP directory skip, subtree protection and MKD retry")
+        for upload in (True, False):
+            label = "filtered-upload" if upload else "filtered-download"
+            left, right = home / label, remote.parent / label
+            left.mkdir()
+            right.mkdir()
+            src_dir, dst_dir = (left, right) if upload else (right, left)
+            (src_dir / "sub").mkdir()
+            (src_dir / "sub/test.txt").write_text("filtered")
+            paths = [left, f"ftp://{account}/{label}"]
+            sync("--mode", "two-way", "--apply", "--include", "*.txt", paths=paths)
+            shutil.rmtree(dst_dir / "sub")
+            sync("--mode", "two-way", "--apply", paths=paths)
+            assert not (left / "sub").exists() and not (right / "sub").exists()
+        print("Passed: FTP filtered parent deletion on upload and download")
         for bridge in (False, True):
             label = "replace-bridge" if bridge else "replace-remote"
             source, target = home / (label + "-src"), remote.parent / label

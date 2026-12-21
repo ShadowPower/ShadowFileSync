@@ -474,6 +474,12 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     // Without a baseline both sides contain only arrivals. The fallback
     // requires an old path for change-based rules, unlike a pure mirror.
     let rules = job.changes_for(first.pair);
+    // A mirror can fold copy + delete into rename only if all requested
+    // metadata is accounted for. Basic mode bits do not cover ACLs or xattrs.
+    // In change-based modes a move is a logical update, not a copy shortcut.
+    if rules.is_none() && job.metadata != Default::default() {
+        return Ok(());
+    }
     if rules.is_some() && state.history.is_empty() {
         return Ok(());
     }

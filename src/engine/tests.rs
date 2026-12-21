@@ -3671,6 +3671,43 @@ mod metadata_copy {
     const LABEL: &[u8] = b"user.label";
 
     #[test]
+    fn mirror_move_does_not_reuse_stale_metadata() {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.metadata.xattrs = true;
+        put(s.l.join("new"), "content", 1);
+        put(s.r.join("old"), "content", 1);
+        set(&s.l.join("new"), LABEL, b"wanted");
+        set(&s.r.join("old"), LABEL, b"stale");
+        s.sync();
+        assert_eq!(get(&s.r.join("new"), LABEL).unwrap(), b"wanted");
+        assert!(!s.r.join("old").exists());
+    }
+
+    #[test]
+    fn filtered_parent_copies_permissions_and_xattrs_once_for_siblings() {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.filters.include = "*.txt".into();
+        s.job.metadata.permissions = true;
+        s.job.metadata.xattrs = true;
+        for i in 0..apply::BATCH_MIN + 4 {
+            put(s.l.join(format!("dir/sub/{i}.txt")), "test", 1);
+        }
+        fs::create_dir(s.r.join("dir")).unwrap();
+        set(&s.r.join("dir"), LABEL, b"existing");
+        set(&s.l.join("dir/sub"), LABEL, b"new");
+        fs::set_permissions(s.l.join("dir/sub"), fs::Permissions::from_mode(0o700)).unwrap();
+        s.sync();
+        assert_eq!(get(&s.r.join("dir"), LABEL).unwrap(), b"existing");
+        assert_eq!(get(&s.r.join("dir/sub"), LABEL).unwrap(), b"new");
+        assert_eq!(
+            s.r.join("dir/sub").metadata().unwrap().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
     fn read_only_new_root_and_nested_directories_are_sealed_after_transfer() {
         let mut s = Sandbox::new();
         s.job.metadata.permissions = true;
@@ -7652,6 +7689,22 @@ fn archived_hard_links_are_independent_for_removal_and_replacement() {
 }
 
 #[test]
+fn filtered_new_parents_track_deletion_after_filter_is_removed() {
+    for reverse in [false, true] {
+        let mut s = Sandbox::new();
+        let (source, target) = if reverse { (&s.r, &s.l) } else { (&s.l, &s.r) };
+        s.job.filters.include = "*.txt".into();
+        put(source.join("a/b/entry.txt"), "old", 1);
+        s.sync();
+        fs::remove_dir_all(target.join("a")).unwrap();
+        s.job.filters.include.clear();
+        s.sync();
+        assert!(!target.join("a").exists());
+        assert!(!source.join("a").exists());
+    }
+}
+
+#[test]
 fn replace_archives_survive_both_file_directory_transitions() {
     for (old, current) in [("a", "a/b"), ("a/b", "a")] {
         let mut s = Sandbox::new();
@@ -7696,4 +7749,29 @@ fn long_timestamped_names_restore_and_obey_retention() {
     fs::remove_file(s.r.join(&name)).unwrap();
     let restored = list[0].restore(&s.data, &Progress::default()).unwrap();
     assert_eq!(read(restored), "v2");
+}
+
+#[cfg(unix)]
+#[test]
+fn filtered_parent_recreation_retires_old_spelling_and_ignores_skipped_siblings() {
+    let mut s = Sandbox::new();
+    put(s.l.join("dir/old.txt"), "old", 1);
+    s.sync();
+    fs::remove_dir_all(s.r.join("dir")).unwrap();
+    fs::rename(s.l.join("dir"), s.l.join("DIR")).unwrap();
+    put(s.l.join("DIR/new.txt"), "new", 2);
+    put(s.l.join("other/skip.txt"), "skip", 2);
+    s.job.filters.include = "*.txt".into();
+    let mut plan = s.plan();
+    for row in &mut plan.rows {
+        if row.rel.starts_with("other") {
+            row.selected = false;
+        }
+    }
+    plan.apply(&Progress::default()).unwrap();
+    let plan = s.plan();
+    let history = &plan.pairs[0].history;
+    assert!(history.contains_key(Path::new("DIR")));
+    assert!(!history.contains_key(Path::new("dir")));
+    assert!(!history.contains_key(Path::new("other")));
 }

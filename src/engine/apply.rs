@@ -332,6 +332,15 @@ pub(super) fn leaf_metadata(path: &Path, allow_link: bool) -> Result<Option<Meta
 // Validate components before creating anything. Never recurse through a link
 // or remove a directory tree to satisfy an individual preview row.
 pub(super) fn check_parents(root: &Path, rel: &Path, create: bool) -> Result<bool> {
+    check_parents_with(root, rel, create, |path| Ok(fs::create_dir(path)?))
+}
+
+fn check_parents_with(
+    root: &Path,
+    rel: &Path,
+    create: bool,
+    mut mkdir: impl FnMut(&Path) -> Result<()>,
+) -> Result<bool> {
     ensure!(
         metadata(root)?.is_some_and(|m| m.is_dir()) && root.canonicalize()? == root,
         "根目录已改变：{}",
@@ -343,12 +352,13 @@ pub(super) fn check_parents(root: &Path, rel: &Path, create: bool) -> Result<boo
         if let Some(m) = metadata(&path)? {
             ensure!(m.is_dir(), "父目录已改变：{}", path.display());
         } else if create {
-            match fs::create_dir(&path) {
+            match mkdir(&path) {
                 Ok(()) => (),
                 Err(e)
-                    if e.kind() == ErrorKind::AlreadyExists
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::AlreadyExists)
                         && metadata(&path)?.is_some_and(|m| m.is_dir()) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             }
         } else {
             return Ok(false);
@@ -611,6 +621,8 @@ pub(super) fn local_lock(data: &Path) -> Result<crate::lock::Exclusive> {
 struct Operation<'a> {
     row: &'a Row,
     completed: std::sync::OnceLock<Option<Published>>,
+    // A published replacement still needs a durability barrier if its rename fails.
+    partial: AtomicBool,
 }
 impl std::ops::Deref for Operation<'_> {
     type Target = Row;
@@ -619,6 +631,55 @@ impl std::ops::Deref for Operation<'_> {
     }
 }
 impl Operation<'_> {
+    fn ensure_parents(
+        &self,
+        plan: &Plan,
+        pending: &permissions::Directories,
+        base: &Path,
+        rel: &Path,
+        cache: Option<&CheckedParents>,
+    ) -> Result<()> {
+        if cache.and_then(|c| c.lookup(base, rel)) == Some(true) {
+            return Ok(());
+        }
+        let pair = &plan.pairs[self.pair];
+        if plan.copy_destination.is_some()
+            || self.follows_links()
+            || pair.remote()
+            || plan.job.metadata == Default::default()
+        {
+            check_parents(base, rel, true)?;
+            return Ok(());
+        }
+        let t = self.action.target().unwrap();
+        check_parents_with(base, rel, true, |dst| {
+            // Multiple files in a batch can share a missing parent. Recheck
+            // under the lock so its metadata is applied exactly once.
+            let _guard = pending.implicit.lock_ok();
+            if let Some(meta) = metadata(dst)? {
+                ensure!(meta.is_dir(), "父目录已改变：{}", dst.display());
+                return Ok(());
+            }
+            let depth = dst.strip_prefix(base)?.components().count();
+            let src_rel: PathBuf = self.path(1 - t).components().take(depth).collect();
+            let src = pair.roots[1 - t].join(&src_rel);
+            metadata(&src)?
+                .filter(Metadata::is_dir)
+                .context("源父目录已改变")?;
+            permissions::directory(&src, dst, plan.job.metadata, pending)
+        })?;
+        Ok(())
+    }
+
+    fn finish_copy(&self, root: &Path, p: &Progress, published: Published) -> Result<()> {
+        if let Err(e) = self.fix_name(root) {
+            self.partial.store(true, Relaxed);
+            return Err(e);
+        }
+        self.finish(p, Some(published));
+        Ok(())
+    }
+
     fn finish(&self, p: &Progress, published: Option<Published>) {
         self.completed
             .set(published)
@@ -1199,12 +1260,13 @@ impl Plan {
             visible
         };
         preflight::check_space(self, writes, &archives)?;
-        let commit = Commit::prepare(self, writes, &archives, &writers)?;
+        let commit = Commit::prepare(self, writes, &archives, pending, &writers)?;
         let operations: Vec<_> = actions
             .into_iter()
             .map(|row| Operation {
                 row,
                 completed: Default::default(),
+                partial: AtomicBool::new(false),
             })
             .collect();
         writers.verify()?;
@@ -1216,7 +1278,7 @@ impl Plan {
         self.verify_operation_roots(&operations, &writers, p, false)?;
         p.set_phase(Phase::Transferring);
         let outcome = self
-            .execute(&operations, &commit, p, pending, &mut workers)
+            .execute(&operations, &commit, p, &mut workers)
             .and_then(|totals| {
                 writers.verify()?;
                 for lock in &remote_locks {
@@ -1320,15 +1382,14 @@ impl Plan {
                 )
                 .collect();
             // Skipped directories are appended in pair order by compare_at.
-            let skipped =
-                &self.skipped_dirs[self.skipped_dirs.partition_point(|(pair, _)| *pair < i)
-                    ..self.skipped_dirs.partition_point(|(pair, _)| *pair <= i)];
+            let skipped = &self.skipped_dirs[self.skipped_dirs.partition_point(|d| d.pair < i)
+                ..self.skipped_dirs.partition_point(|d| d.pair <= i)];
             let hidden_parents: std::collections::HashSet<String> = excluded
                 .iter()
                 .flat_map(|e| e.path.ancestors().skip(1))
                 .filter(|path| !path.as_os_str().is_empty())
                 .map(names::key)
-                .chain(skipped.iter().map(|(_, path)| names::key(path)))
+                .chain(skipped.iter().map(|d| names::key(&d.path)))
                 .collect();
             if !hidden.is_empty() || !hidden_parents.is_empty() {
                 let next = &mut next[i];
@@ -1382,6 +1443,12 @@ impl Plan {
                 next[r.pair].preserve(r, &self.pairs[r.pair]);
             }
         }
+        let mut missing_dirs: std::collections::HashSet<_> = self
+            .skipped_dirs
+            .iter()
+            .filter_map(|d| Some((d.pair, d.missing?, d.path.as_path())))
+            .collect();
+        let mut implicit = vec![HashMap::new(); self.pairs.len()];
         let mut touched = vec![false; self.pairs.len()];
         for op in operations {
             let pair = &self.pairs[op.pair];
@@ -1414,6 +1481,18 @@ impl Plan {
                 both[t].file_id = output.file_id;
                 both[t].seconds_only = pair.server(t).is_some();
             }
+            if !missing_dirs.is_empty() {
+                let dest = if op.diff == Diff::Moved {
+                    op.path(1 - t)
+                } else {
+                    op.path(t)
+                };
+                for dir in dest.ancestors().skip(1) {
+                    if missing_dirs.remove(&(op.pair, t, dir)) {
+                        implicit[op.pair].insert(names::key(dir), dir);
+                    }
+                }
+            }
             next[op.pair].synced.insert(op.path(1 - t).to_owned(), both);
         }
         // A successful directory unlink removes the logical tree in one
@@ -1445,6 +1524,22 @@ impl Plan {
                 || ((!pair.exists(0) || !pair.exists(1)) && !self.wants_root(i))
             {
                 continue;
+            }
+            if !implicit[i].is_empty() {
+                // Retire a preserved spelling before recording a newly created
+                // directory. A failed or omitted child alone cannot add a parent.
+                snapshot.synced.retain(|name, old| {
+                    !old[0].dir || !implicit[i].contains_key(&names::key(name))
+                });
+                for &dir in implicit[i].values() {
+                    // FFS directory baselines likewise record only presence.
+                    snapshot.synced.insert(
+                        dir.to_owned(),
+                        std::array::from_fn(|_| {
+                            Stamp::local(true, 0, SystemTime::UNIX_EPOCH, None)
+                        }),
+                    );
+                }
             }
             if !unlinked.is_empty() {
                 for table in [&mut snapshot.synced, &mut snapshot.deferred] {
@@ -1546,7 +1641,6 @@ impl Plan {
         actions: &[Operation<'_>],
         commit: &Commit<'_>,
         p: &Progress,
-        pending: &mut permissions::Directories,
         workers: &mut Workers,
     ) -> Result<Totals> {
         let archives = commit.archives;
@@ -1607,17 +1701,22 @@ impl Plan {
                                     return remote.ensure_dir(row.path(t));
                                 }
                                 let (target, rel) = row.location(&state.roots[t], t, false);
-                                if let Some(cache) = cache
-                                    && !row.follows_links()
-                                {
-                                    cache.check_parents(target, rel, true)?;
-                                } else {
-                                    check_parents(target, rel, true)?;
-                                }
+                                row.ensure_parents(
+                                    self,
+                                    commit.pending,
+                                    target,
+                                    rel,
+                                    cache.filter(|_| !row.follows_links()),
+                                )?;
                                 let path = target.join(rel);
                                 let source = row.physical(state, 1 - t, false);
-                                permissions::directory(&source, &path, self.job.metadata, pending)
-                                    .with_context(|| format!("创建目录失败：{}", path.display()))
+                                permissions::directory(
+                                    &source,
+                                    &path,
+                                    self.job.metadata,
+                                    commit.pending,
+                                )
+                                .with_context(|| format!("创建目录失败：{}", path.display()))
                             })
                         })?;
                         if created.is_some() {
@@ -1650,7 +1749,7 @@ impl Plan {
                                 || group[..eligible].iter().all(|r| r.independent_copy()))
                         {
                             for chunk in batches(&group[..eligible]) {
-                                self.batch(chunk, archives, writers, p)?;
+                                self.batch(chunk, commit, p)?;
                             }
                             &group[eligible..]
                         } else {
@@ -1660,9 +1759,9 @@ impl Plan {
                     group.par_iter().try_for_each(|row| {
                         let _file = p.track(self.file_task(row));
                         if row.moves_only() {
-                            return self.transfer_move(row, archives, writers, p);
+                            return self.transfer_move(row, commit, p);
                         }
-                        let Err(error) = self.transfer_file(row, archives, p) else {
+                        let Err(error) = self.transfer_file(row, commit, p) else {
                             return Ok(());
                         };
                         self.publication_error(row, archives, writers, p, error)
@@ -1744,7 +1843,7 @@ impl Plan {
                 continue;
             }
             let _file = p.track(self.file_task(row));
-            self.transfer_move(row, archives, writers, p)?;
+            self.transfer_move(row, commit, p)?;
             if row.completed.get().is_none() {
                 skipped += 1;
                 protected.extend(path.ancestors().skip(1).map(|dir| (row.pair, t, dir)));
@@ -1954,13 +2053,8 @@ impl Plan {
     // originals still match the verified preview and neither destination
     // has appeared. A lost reply after a successful remote rename is
     // handled by publish_verified before reaching this recovery path.
-    fn transfer_move(
-        &self,
-        row: &Operation<'_>,
-        archives: &Archives,
-        writers: &dir_lock::Writers,
-        p: &Progress,
-    ) -> Result<()> {
+    fn transfer_move(&self, row: &Operation<'_>, commit: &Commit<'_>, p: &Progress) -> Result<()> {
+        let writers = commit.writers;
         let state = &self.pairs[row.pair];
         let target = row.action.target().unwrap();
         if !row.is_dir() && p.decisions.failed.load(Relaxed) {
@@ -2051,7 +2145,7 @@ impl Plan {
                     row.finish(p, None);
                     return Ok(());
                 }
-                return self.transfer_file(row, archives, p);
+                return self.transfer_file(row, commit, p);
             };
             self.validate(row, p, false)?;
             remote.check_writer()?;
@@ -2099,7 +2193,8 @@ impl Plan {
         }
     }
 
-    fn transfer_file(&self, row: &Operation<'_>, archives: &Archives, p: &Progress) -> Result<()> {
+    fn transfer_file(&self, row: &Operation<'_>, commit: &Commit<'_>, p: &Progress) -> Result<()> {
+        let archives = commit.archives;
         p.check()?;
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
@@ -2125,7 +2220,7 @@ impl Plan {
                 } else {
                     row.location(target, t, row.moves_only())
                 };
-                check_parents(base, rel, true)
+                row.ensure_parents(self, commit.pending, base, rel, None)
             })?
             .is_none()
         {
@@ -2179,15 +2274,14 @@ impl Plan {
             self.publish(row, archives, p, &dst, |replace| {
                 tmp.publish(&dst, row.sides[t].as_ref().filter(|_| replace), p)
             })?;
-            row.finish(
+            return row.finish_copy(
+                target,
                 p,
-                Some(Published {
+                Published {
                     modified: time,
                     file_id: None,
-                }),
+                },
             );
-            row.fix_name(&self.pairs[row.pair].roots[t])?;
-            return Ok(());
         }
         let Some(tmp) = self.file_step(row, p, |retry| self.prepare(row, true, retry, false, p))?
         else {
@@ -2201,15 +2295,13 @@ impl Plan {
                 target.join(row.path(t)).display()
             )
         })?;
-        row.finish(p, Some(published));
-        row.fix_name(&self.pairs[row.pair].roots[t])
-            .with_context(|| {
-                format!(
-                    "{}   {}",
-                    row.label(row.action),
-                    target.join(row.path(t)).display()
-                )
-            })?;
+        row.finish_copy(target, p, published).with_context(|| {
+            format!(
+                "{}   {}",
+                row.label(row.action),
+                target.join(row.path(t)).display()
+            )
+        })?;
         Ok(())
     }
 
@@ -2251,13 +2343,9 @@ impl Plan {
     // Keep the old targets live until all staged data reaches the filesystem.
     // Close individual handles to stay below small descriptor limits.
     #[cfg(target_os = "linux")]
-    fn batch(
-        &self,
-        rows: &[Operation<'_>],
-        archives: &Archives,
-        writers: &dir_lock::Writers,
-        p: &Progress,
-    ) -> Result<()> {
+    fn batch(&self, rows: &[Operation<'_>], commit: &Commit<'_>, p: &Progress) -> Result<()> {
+        let archives = commit.archives;
+        let writers = commit.writers;
         // An interactive decision can leave a batch waiting indefinitely.
         // Resolve paths afresh on both sides of that wait.
         let cache = !p.can_prompt();
@@ -2272,10 +2360,16 @@ impl Plan {
                     let target = &state.roots[t];
                     let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
                         self.validate(row, p, retry)?;
-                        check_parents(target, row.path(t), true)?;
+                        row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
                         return self.prepare(row, false, false, false, p);
                     };
-                    stage_parents.check_parents(target, row.path(t), true)?;
+                    row.ensure_parents(
+                        self,
+                        commit.pending,
+                        target,
+                        row.path(t),
+                        Some(stage_parents),
+                    )?;
                     if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true) {
                         self.validate(row, p, false)?;
                     }
@@ -2313,10 +2407,8 @@ impl Plan {
                 {
                     return self.publication_error(row, archives, writers, p, error);
                 }
-                row.finish(p, Some(published));
                 let t = row.action.target().unwrap();
-                row.fix_name(&self.pairs[row.pair].roots[t])?;
-                Ok(())
+                row.finish_copy(&self.pairs[row.pair].roots[t], p, published)
             })
     }
 
