@@ -210,7 +210,7 @@ impl Plan {
             } else if stamp.dir {
                 match fs::remove_dir(&path) {
                     #[cfg(windows)]
-                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                         transfer::clear_readonly(&path);
                         fs::remove_dir(&path)?;
                     }

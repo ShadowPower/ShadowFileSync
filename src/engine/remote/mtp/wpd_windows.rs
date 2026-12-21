@@ -680,7 +680,7 @@ impl WpdSession {
                 };
                 if self
                     .folders
-                    .insert(child_key.clone(), id)
+                    .insert(child_key.clone(), id.clone())
                     .is_some_and(|old| old != id)
                 {
                     self.invalidate_descendants(&child_key);
