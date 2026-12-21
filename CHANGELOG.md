@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Device Link checks file contents when a loss of subsecond timestamp precision could cause a false update. File details now show fractional seconds.
 - Transfers can recover from short interruptions and recognize a lost commit receipt. The receiver rechecks destinations before replacement and verifies staged data when verification is enabled. Incomplete copies stop subsequent mirror deletions.
+- Device Link preserves existing or replaced writer locks, checks file identity on packed downloads where available and stops a deletion batch on its first error.
+- An unsuccessful SFTP link probe now preserves files created at the probe path by another writer.
+- The macOS icon now has transparent margins at all Finder and Dock sizes.
 
 ## [0.1.14] - 2026-12-21
 

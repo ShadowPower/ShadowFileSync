@@ -12,10 +12,37 @@ fi
 tmp=$(mktemp -d)
 mountpoint="$tmp/mounted"
 mounted=false
+detach_image() {
+    local device="$mountpoint" retry
+    for retry in 1 2 3 4 5; do
+        if hdiutil detach "$device"; then
+            mounted=false
+            return 0
+        fi
+        # Finder may briefly hold the image open. A failed eject can still
+        # unmount the volume, so look up our image again before retrying.
+        sleep 1
+        device=$(hdiutil info -plist | python3 -c '
+import os, plistlib, sys
+for image in plistlib.loads(sys.stdin.buffer.read())["images"]:
+    if os.path.realpath(image["image-path"]) == os.path.realpath(sys.argv[1]):
+        print(image["system-entities"][0]["dev-entry"])
+        break
+else:
+    if os.path.ismount(sys.argv[2]):
+        sys.exit(1)
+' "$dmg" "$mountpoint") || return 1
+        if [[ -z "$device" ]]; then
+            mounted=false
+            return 0
+        fi
+    done
+    return 1
+}
 cleanup() {
     if [[ "$mounted" == true ]]; then
         # Never recurse into a directory if the disk could still be mounted.
-        hdiutil detach "$mountpoint" || return 1
+        detach_image || return 1
     fi
     rm -rf "$tmp"
 }
@@ -76,19 +103,7 @@ if otool -L "$binary" | grep -E '^[[:space:]]+(/opt/|/usr/local/|/Users/|/privat
     echo "Unbundled runtime dependency in $binary" >&2
     exit 1
 fi
-render_icon() {
-    local size="$1"
-    local out="$2"
-    if command -v rsvg-convert >/dev/null 2>&1; then
-        rsvg-convert -w "$size" -h "$size" assets/shadowfilesync.svg -o "$out"
-    else
-        sips -z "$size" "$size" assets/shadowfilesync.png --out "$out" >/dev/null
-    fi
-}
-for n in 16 32 128 256 512; do
-    render_icon "$n" "$icons/icon_${n}x$n.png"
-    render_icon "$((n*2))" "$icons/icon_${n}x${n}@2x.png"
-done
+cargo run --quiet --locked --release -p cpui-icons --example macos_icon -- "$icons"
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 cat >"$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -199,8 +214,7 @@ codesign --verify --deep --strict "$install_root/ShadowFileSync.app"
 if [[ "$arch" == "$host_arch" || "$arch" == "universal" ]]; then
     python3 scripts/check_package.py "$install_root/ShadowFileSync.app"
 fi
-hdiutil detach "$mountpoint"
-mounted=false
+detach_image
 dest="target/dist/shadowfilesync-$version-macos-$arch.dmg"
 mv "$dmg" "$dest"
 (cd target/dist && shasum -a 256 "${dest##*/}" > "${dest##*/}.sha256")
