@@ -11,6 +11,7 @@ pub(super) fn key(anchor: &roots::Anchor, devices: &mut crate::storage::Devices)
             remote::Protocol::Sftp => "sftp",
             remote::Protocol::Drive => "gdrive",
             remote::Protocol::Mtp => "mtp",
+            remote::Protocol::Peer => "peer",
         };
         Some(format!("{scheme}:{}", addr.account()))
     } else {

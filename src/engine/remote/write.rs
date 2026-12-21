@@ -66,6 +66,9 @@ impl Remote {
     }
 
     fn stat_with_cache(&self, rel: &Path, allow_cache: bool) -> Result<Option<Stamp>> {
+        if let Some(peer) = &self.peer {
+            return peer.stat(rel);
+        }
         let path = self.path(rel)?;
         self.with(|ftp| {
             let ftp = match ftp {
@@ -182,6 +185,14 @@ impl Remote {
     }
 
     pub fn ensure_dir(&self, rel: &Path) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            if rel.as_os_str().is_empty() || self.verified_dirs.read_ok().contains(rel) {
+                return Ok(());
+            }
+            peer.mkdir(rel)?;
+            self.verified_dirs.write_ok().insert(rel.to_owned());
+            return Ok(());
+        }
         if rel.as_os_str().is_empty() || self.verified_dirs.read_ok().contains(rel) {
             return Ok(());
         }
@@ -258,6 +269,12 @@ impl Remote {
         saved: Option<&Stamp>,
         p: &Progress,
     ) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            let res = peer.rename_one(from, to, saved.is_some_and(|s| s.dir));
+            self.invalidate_verified_dir(from);
+            self.invalidate_verified_dir(to);
+            return res;
+        }
         ensure!(
             self.sftp_parents(from)? && (from.parent() == to.parent() || self.sftp_parents(to)?),
             "SFTP 移动路径的父目录已消失"
@@ -521,6 +538,9 @@ impl Remote {
     }
 
     pub(in crate::engine) fn remove_file(&self, rel: &Path) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            return peer.remove_one(rel, false, Deletion::Permanent, "", Style::Folder, "");
+        }
         ensure!(self.sftp_parents(rel)?, "SFTP 删除路径的父目录已消失");
         let path = self.path(rel)?;
         let res = self.with(|ftp| ftp.rm(&path));
@@ -540,6 +560,20 @@ impl Remote {
         expected: &Stamp,
         p: &Progress,
     ) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            let res = peer.remove_one(
+                rel,
+                expected.dir,
+                Deletion::Permanent,
+                "",
+                Style::Folder,
+                "",
+            );
+            if expected.dir {
+                self.invalidate_verified_dir(rel);
+            }
+            return res;
+        }
         let dir = expected.dir;
         ensure!(self.sftp_parents(rel)?, "SFTP 删除路径的父目录已消失");
         let path = self.path(rel)?;
@@ -587,9 +621,19 @@ impl Remote {
         Ok(())
     }
     pub fn can_recycle(&self) -> bool {
-        self.address.protocol == Protocol::Drive
+        matches!(self.address.protocol, Protocol::Drive | Protocol::Peer)
     }
     fn recycle(&self, rel: &Path, original: &Path, expected: Option<&Stamp>) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            return peer.remove_one(
+                rel,
+                expected.is_some_and(|s| s.dir),
+                Deletion::Recycle,
+                "",
+                Style::Folder,
+                "",
+            );
+        }
         let path = self.path(rel)?;
         let name = original
             .file_name()
@@ -749,6 +793,9 @@ impl Remote {
         p: &Progress,
         counter: &AtomicU64,
     ) -> Result<Digest> {
+        if let Some(peer) = &self.peer {
+            return peer.upload_stream_single(staging, file, stamp, p, counter);
+        }
         let temp = self.path(staging)?;
         let res = self.with(|ftp| {
             let (n, hash) = match ftp {

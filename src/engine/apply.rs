@@ -1,5 +1,6 @@
 mod durability;
 mod export;
+mod peer_batch;
 use super::*;
 use crate::model::Deletion;
 use durability::{Commit, FlushFailure};
@@ -1196,6 +1197,9 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
+                    if peer_batch::peer_preflight(self, group, p)? {
+                        return Ok(());
+                    }
                     let parents = CheckedParents::prepare_rows(&self.pairs, group);
                     let check = |r: &&Row| {
                         let t = r.action.target().unwrap();
@@ -1327,7 +1331,9 @@ impl Plan {
         let flushed = if failed_flush {
             Ok(())
         } else {
-            commit.flush(self, &operations)
+            commit
+                .flush(self, &operations)
+                .and_then(|()| peer_batch::peer_flush_volumes(self, &operations))
         };
         #[cfg(target_os = "linux")]
         drop(commit);
@@ -1520,7 +1526,9 @@ impl Plan {
             if let Some(output) = published {
                 both[t].modified = output.modified;
                 both[t].file_id = output.file_id;
-                both[t].seconds_only = pair.server(t).is_some();
+                both[t].seconds_only = pair
+                    .server(t)
+                    .is_some_and(|s| s.address.protocol != remote::Protocol::Peer);
             }
             if !missing_dirs.is_empty() {
                 let dest = if op.diff == Diff::Moved {
@@ -1718,6 +1726,9 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
+                    if peer_batch::peer_batch_dirs(self, group, p)? {
+                        return Ok(());
+                    }
                     let mut dir_parents = CheckedParents::default();
                     for row in *group {
                         let t = row.action.target().unwrap();
@@ -1791,6 +1802,19 @@ impl Plan {
             |_, wave| {
                 let groups: Vec<_> = wave.chunk_by(|a, b| a.pair == b.pair).collect();
                 groups.into_par_iter().try_for_each(|group| -> Result<()> {
+                    if let Some(unhandled) = peer_batch::peer_batch_files(self, group, commit, p)? {
+                        return unhandled.par_iter().try_for_each(|&idx| {
+                            let row = &group[idx];
+                            let _file = p.track(self.file_task(row));
+                            if row.moves_only() {
+                                return self.transfer_move(row, commit, p);
+                            }
+                            let Err(error) = self.transfer_file(row, commit, p) else {
+                                return Ok(());
+                            };
+                            self.publication_error(row, archives, writers, p, error)
+                        });
+                    }
                     #[cfg(target_os = "linux")]
                     let group = {
                         let eligible = group.partition_point(|r| self.can_batch(r));
@@ -1862,7 +1886,18 @@ impl Plan {
                 }
             }
         }
-        for row in deletes {
+        let peer_deleted = peer_batch::peer_batch_deletes(
+            self,
+            deletes,
+            archives,
+            &created_parents,
+            &mut totals,
+            p,
+        )?;
+        for (del_idx, row) in deletes.iter().enumerate() {
+            if peer_deleted.contains(&del_idx) {
+                continue;
+            }
             if row.is_dir()
                 && let Some(t) = row.action.target()
                 && row.sides[1 - t].is_none()

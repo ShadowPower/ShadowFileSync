@@ -52,6 +52,12 @@ url = "2"
 sha2 = "0.10"
 base64 = "0.22"
 keyring = { version = "3.6.3", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+ring = "0.17"
+socket2 = { version = "0.6", features = ["all"] }
+gethostname = "1"
+crossbeam-channel = "0.5"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

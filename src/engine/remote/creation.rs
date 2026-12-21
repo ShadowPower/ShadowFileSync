@@ -31,12 +31,16 @@ impl Remote {
         self.check_writer()?;
         p.check()?;
         let mut id = None;
-        self.with(|client| match client {
-            Client::Drive(drive) => {
-                drive.mkdir_with_receipt(&path, |created| id = Some(created.to_owned()))
-            }
-            _ => client.mkdir(&path),
-        })?;
+        if let Some(peer) = &self.peer {
+            peer.mkdir_exclusive(dir)?;
+        } else {
+            self.with(|client| match client {
+                Client::Drive(drive) => {
+                    drive.mkdir_with_receipt(&path, |created| id = Some(created.to_owned()))
+                }
+                _ => client.mkdir(&path),
+            })?;
+        }
         ensure!(self.archive_parents(dir)?, "恢复父目录已消失");
         self.verify_created(dir, id.as_deref())?;
         ensure!(self.list(dir, p)?.is_empty(), "恢复目录已被占用");
@@ -175,27 +179,33 @@ impl RootCreation {
             );
             let next = dir.join(name);
             ensure!(parent.stat(&next)?.is_none(), "远程目录已被占用");
-            let path = parent.path(&next)?;
-            parent.with(|client| {
-                if let Client::Drive(drive) = client {
-                    // The POST may succeed even if the following files.list
-                    // is interrupted. Keep its exact ID for the next attempt.
-                    drive.mkdir_with_receipt(&path, |id| {
-                        state.drive_id = Some(id.to_owned());
+            if let Some(peer) = &parent.peer {
+                peer.mkdir(&next)?;
+                state.confirmed = next;
+            } else {
+                let path = parent.path(&next)?;
+                parent.with(|client| {
+                    if let Client::Drive(drive) = client {
+                        // The POST may succeed even if the following files.list
+                        // is interrupted. Keep its exact ID for the next attempt.
+                        drive.mkdir_with_receipt(&path, |id| {
+                            state.drive_id = Some(id.to_owned());
+                            state.confirmed = next;
+                        })
+                    } else {
+                        client.mkdir(&path)?;
                         state.confirmed = next;
-                    })
-                } else {
-                    client.mkdir(&path)?;
-                    state.confirmed = next;
-                    Ok(())
-                }
-            })?;
+                        Ok(())
+                    }
+                })?;
+            }
         }
         let root = Path::new("");
         let target_entries = target.list(root, p)?;
         if state.target_lock_attempted {
             ensure!(
-                target_entries.iter().all(|(name, _)| name == lease::LOCK),
+                target_entries.iter().all(|(name, _)| name == lease::LOCK
+                    || (target.peer.is_some() && name == ".shadowfilesync")),
                 "新建远程目录已被占用"
             );
         } else {
@@ -214,7 +224,8 @@ impl RootCreation {
             target
                 .list(root, p)?
                 .iter()
-                .all(|(name, _)| name == lease::LOCK),
+                .all(|(name, _)| name == lease::LOCK
+                    || (target.peer.is_some() && name == ".shadowfilesync")),
             "取得写入锁时新建远程目录已被占用"
         );
         lease.verify()?;

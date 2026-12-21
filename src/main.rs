@@ -9,6 +9,7 @@ mod lock;
 mod migration;
 mod model;
 mod paths;
+mod peer;
 mod post_actions;
 mod post_sync;
 mod run_log;

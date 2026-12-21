@@ -4,7 +4,7 @@ use super::*;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::{
     collections::HashSet,
-    io::BufRead,
+    io::{BufRead, Seek},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::{LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
@@ -32,6 +32,7 @@ pub(super) use write::random_name as temporary_name;
 
 mod drive;
 pub mod mtp;
+pub(in crate::engine) mod peer;
 pub(super) use drive::DrivePath;
 #[cfg(test)]
 pub(super) use drive::tests::{workspace_entry, workspace_server};
@@ -51,6 +52,7 @@ pub enum Protocol {
     Sftp,
     Drive,
     Mtp,
+    Peer,
 }
 fn scheme(text: &str) -> Option<(Protocol, usize)> {
     [
@@ -58,6 +60,7 @@ fn scheme(text: &str) -> Option<(Protocol, usize)> {
         (Protocol::Sftp, "sftp://"),
         (Protocol::Drive, "gdrive:"),
         (Protocol::Mtp, "mtp:"),
+        (Protocol::Peer, "peer://"),
     ]
     .into_iter()
     .find(|(_, prefix)| {
@@ -83,7 +86,7 @@ pub(crate) fn direct_links(paths: [&str; 2]) -> bool {
             }
             Address::parse(path).is_ok_and(|a| {
                 !a.shortcuts
-                    && !matches!(a.protocol, Protocol::Ftp | Protocol::Mtp)
+                    && !matches!(a.protocol, Protocol::Ftp | Protocol::Mtp | Protocol::Peer)
                     && *protocol.get_or_insert(a.protocol) == a.protocol
             })
         })
@@ -127,25 +130,26 @@ pub fn redact(text: &str) -> std::borrow::Cow<'_, str> {
     };
     let trimmed = text.trim_start();
     // Locate inline `user:pass@` even when the password itself contains `/`, `\`, or `|`.
-    let inline_login: Option<(&str, usize)> = if matches!(kind, Protocol::Drive | Protocol::Mtp) {
-        None
-    } else {
-        let rest = &trimmed[start..];
-        let base_first = rest.split('|').next().unwrap_or(rest);
-        let auth = base_first.split(['/', '\\']).next().unwrap_or(base_first);
-        if let Some((u, _)) = auth.rsplit_once('@') {
-            u.split_once(':').map(|(user, _)| (user, u.len()))
-        } else if !auth.starts_with('[')
-            && let Some((user, after_colon)) = auth.split_once(':')
-            && !user.is_empty()
-            && !(after_colon.chars().all(|c| c.is_ascii_digit()) && !after_colon.is_empty())
-            && let Some(at_rel) = rest[user.len() + 1..].find('@')
-        {
-            Some((user, user.len() + 1 + at_rel))
-        } else {
+    let inline_login: Option<(&str, usize)> =
+        if matches!(kind, Protocol::Drive | Protocol::Mtp | Protocol::Peer) {
             None
-        }
-    };
+        } else {
+            let rest = &trimmed[start..];
+            let base_first = rest.split('|').next().unwrap_or(rest);
+            let auth = base_first.split(['/', '\\']).next().unwrap_or(base_first);
+            if let Some((u, _)) = auth.rsplit_once('@') {
+                u.split_once(':').map(|(user, _)| (user, u.len()))
+            } else if !auth.starts_with('[')
+                && let Some((user, after_colon)) = auth.split_once(':')
+                && !user.is_empty()
+                && !(after_colon.chars().all(|c| c.is_ascii_digit()) && !after_colon.is_empty())
+                && let Some(at_rel) = rest[user.len() + 1..].find('@')
+            {
+                Some((user, user.len() + 1 + at_rel))
+            } else {
+                None
+            }
+        };
     let tail_start = inline_login.map(|(_, len)| start + len).unwrap_or(start);
     let mut parts = trimmed[tail_start..].split('|');
     let after_auth = parts.next().unwrap_or("");
@@ -241,10 +245,26 @@ impl Address {
     fn expand_folder(&mut self, at: crate::paths::Instant) -> Result<()> {
         if self.folder.contains('%') {
             let folder = crate::paths::expand_macros(&self.folder, at, false)?;
+            let segs_ok = folder
+                .trim_start_matches('/')
+                .split('/')
+                .enumerate()
+                .all(|(i, s)| {
+                    if i == 0
+                        && self.protocol == Protocol::Peer
+                        && s.len() == 2
+                        && s.as_bytes()[0].is_ascii_alphabetic()
+                        && s.as_bytes()[1] == b':'
+                    {
+                        true
+                    } else {
+                        valid_name(s)
+                    }
+                });
             ensure!(
                 !folder.contains('|')
                     && folder.matches('/').count() == self.folder.matches('/').count()
-                    && folder.trim_start_matches('/').split('/').all(valid_name),
+                    && segs_ok,
                 "远程目录变量展开后无效"
             );
             self.folder = folder;
@@ -257,6 +277,42 @@ impl Address {
         ensure!(clean(text), "远程地址包含控制字符");
         if protocol == Protocol::Drive {
             return drive::parse(&text.trim()[start..]);
+        }
+        if protocol == Protocol::Peer {
+            let mut parts = text.trim()[start..].split('|');
+            let raw_loc = parts.next().unwrap_or("").trim();
+            let (device_id, rest_folder) = match raw_loc.split_once('/') {
+                Some((id, rest)) => (id.trim(), format!("/{}", rest.trim_start_matches('/'))),
+                None => (raw_loc, "/".to_owned()),
+            };
+            ensure!(
+                !device_id.is_empty()
+                    && device_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "请指定有效的联机设备标识"
+            );
+            ensure!(
+                !rest_folder.split('/').any(|s| s == ".."),
+                "联机远程路径不能包含 .."
+            );
+            let mut addr = Self {
+                protocol: Protocol::Peer,
+                host: device_id.to_owned(),
+                user: String::new(),
+                folder: rest_folder,
+                tls: true,
+                ..Self::default()
+            };
+            for option in parts {
+                if let Some(value) = option.strip_prefix("timeout=") {
+                    addr.timeout = value.parse().context("超时时间格式错误")?;
+                    ensure!((1..=600).contains(&addr.timeout), "超时时间超出范围");
+                } else if !option.is_empty() {
+                    bail!("不支持的联机路径选项：{option}");
+                }
+            }
+            return Ok(addr);
         }
         if protocol == Protocol::Mtp {
             let mut parts = text.trim()[start..].split('|');
@@ -393,6 +449,9 @@ impl Address {
         if self.protocol == Protocol::Drive {
             return self.user.clone();
         }
+        if self.protocol == Protocol::Peer {
+            return self.host.clone();
+        }
         if self.protocol == Protocol::Mtp {
             return if self.user.is_empty() {
                 self.host.clone()
@@ -434,6 +493,7 @@ impl Address {
             Protocol::Sftp => "sftp://",
             Protocol::Drive => "gdrive:/",
             Protocol::Mtp => "mtp:/",
+            Protocol::Peer => "peer://",
         };
         format!("{prefix}{}{}", self.account(), self.folder)
     }
@@ -464,8 +524,10 @@ impl Address {
                 Auth::Password => (),
             }
         }
-        if !matches!(self.protocol, Protocol::Drive | Protocol::Mtp)
-            && self.auth != Auth::Agent
+        if !matches!(
+            self.protocol,
+            Protocol::Drive | Protocol::Mtp | Protocol::Peer
+        ) && self.auth != Auth::Agent
             && !self.anonymous()
         {
             s.push_str("|pwprompt");
@@ -473,10 +535,13 @@ impl Address {
         s
     }
     fn anonymous(&self) -> bool {
-        self.protocol == Protocol::Mtp
+        matches!(self.protocol, Protocol::Mtp | Protocol::Peer)
             || (self.protocol == Protocol::Ftp && self.user == "anonymous")
     }
     pub fn key(&self) -> String {
+        if self.protocol == Protocol::Peer {
+            return format!("peer:{}", self.host);
+        }
         if self.protocol == Protocol::Drive {
             return format!("gdrive:{}", self.account());
         }
@@ -568,7 +633,10 @@ fn keyring_entry(key: &str) -> Option<keyring::Entry> {
 
 impl Address {
     pub fn save_secret_to_keyring(&self, secret: &str) -> Result<()> {
-        if matches!(self.protocol, Protocol::Drive | Protocol::Mtp) {
+        if matches!(
+            self.protocol,
+            Protocol::Drive | Protocol::Mtp | Protocol::Peer
+        ) {
             return Ok(());
         }
         let _guard = KEYRING_LOCK.lock_ok();
@@ -584,7 +652,10 @@ impl Address {
     }
 
     fn load_secret_from_keyring(&self) -> Option<String> {
-        if matches!(self.protocol, Protocol::Drive | Protocol::Mtp) {
+        if matches!(
+            self.protocol,
+            Protocol::Drive | Protocol::Mtp | Protocol::Peer
+        ) {
             return None;
         }
         let _guard = KEYRING_LOCK.lock_ok();
@@ -697,7 +768,7 @@ impl Address {
     }
     pub fn browse(mut self, password: String) -> Result<Vec<String>> {
         self.expand_folder(chrono::Local::now())?;
-        let server = if self.protocol == Protocol::Mtp {
+        let server = if matches!(self.protocol, Protocol::Mtp | Protocol::Peer) {
             Remote::new(self)
         } else {
             let ftp =
@@ -727,6 +798,9 @@ impl Address {
             return Ok(Client::Drive(drive::Drive::connect(
                 self, password, timeout,
             )?));
+        }
+        if self.protocol == Protocol::Peer {
+            bail!("联机设备请先在「设备联机」界面建立连接");
         }
         if self.protocol == Protocol::Mtp {
             return Ok(Client::Mtp(mtp::Mtp::connect(self)?));
@@ -870,12 +944,15 @@ pub(crate) struct Remote {
     drive_auth: RwLock<Option<DriveAuth>>,
     pub(super) verified_dirs: RwLock<HashSet<PathBuf>>,
     pub(super) sftp_symlink_first: std::sync::Arc<std::sync::OnceLock<bool>>,
+    pub(in crate::engine) peer: Option<std::sync::Arc<peer::PeerRemote>>,
 }
 impl Remote {
     pub fn new(address: Address) -> Self {
         if address.protocol == Protocol::Mtp {
             mtp::register_remote(&address);
         }
+        let peer = (address.protocol == Protocol::Peer)
+            .then(|| std::sync::Arc::new(peer::PeerRemote::new(&address)));
         Self {
             address,
             archived: Default::default(),
@@ -892,6 +969,7 @@ impl Remote {
             drive_auth: Default::default(),
             verified_dirs: Default::default(),
             sftp_symlink_first: Default::default(),
+            peer,
         }
     }
     fn drive_auth_fresh(checked: std::time::Instant, checked_wall: SystemTime) -> bool {
@@ -1234,6 +1312,9 @@ impl Remote {
         rel: &Path,
         p: &Progress,
     ) -> Result<Vec<(String, Option<Stamp>)>> {
+        if let Some(peer) = &self.peer {
+            return peer.list_cached_or_rpc(rel, p);
+        }
         if !(self.address.shortcuts || self.direct && self.address.protocol == Protocol::Sftp) {
             return self.list(rel, p);
         }
@@ -1246,6 +1327,9 @@ impl Remote {
     }
 
     pub fn list(&self, rel: &Path, p: &Progress) -> Result<Vec<(String, Option<Stamp>)>> {
+        if let Some(peer) = &self.peer {
+            return peer.list_cached_or_rpc(rel, p);
+        }
         let path = self.path(rel)?;
         self.with_client(true, |ftp| {
             let ftp = match ftp {
@@ -1295,6 +1379,10 @@ impl Remote {
         limit: u64,
         p: &Progress,
     ) -> Result<Digest> {
+        if let Some(peer) = &self.peer {
+            p.check()?;
+            return peer.download_to_writer(rel, dst, limit, p);
+        }
         if self.address.protocol == Protocol::Mtp {
             p.check()?;
             let path = self.path(rel)?;
@@ -1361,6 +1449,17 @@ impl Remote {
         f: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
     ) -> Result<T> {
         p.check()?;
+        if let Some(peer) = &self.peer {
+            let mut tmp = tempfile::NamedTempFile::new()?;
+            let _ = peer.download_to_writer(
+                rel,
+                &mut tmp,
+                peer.stat(rel)?.map(|s| s.size).unwrap_or(0),
+                p,
+            )?;
+            tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
+            return f(tmp.as_file_mut());
+        }
         let path = self.path(rel)?;
         if self.address.protocol == Protocol::Mtp {
             // Release the single MTP transport permit before invoking `f`, so
@@ -1660,6 +1759,31 @@ pub(super) fn destination(
     mut address: remote::Address,
     p: &Progress,
 ) -> Result<(Address, PathBuf)> {
+    if address.protocol == Protocol::Peer {
+        p.check()?;
+        let server = remote::Remote::new(address.clone());
+        let peer = server.peer.as_ref().context("缺少联机远程实例")?;
+        let info = peer.probe()?;
+        if info.exists {
+            ensure!(info.is_dir, "目标路径不是目录：{}", address.folder);
+            address.folder = info.existing_ancestor.clone();
+            return Ok((address, PathBuf::new()));
+        }
+        address.folder = info.existing_ancestor.clone();
+        let suffix: PathBuf = info.missing_suffix.iter().collect();
+        if let Some(missing_head) = info.missing_suffix.first() {
+            let anc_server = remote::Remote::new(address.clone());
+            let key = names::key(Path::new(missing_head));
+            ensure!(
+                !anc_server
+                    .list(Path::new(""), p)?
+                    .iter()
+                    .any(|(name, _)| names::key(Path::new(name)) == key),
+                "远程目录不可访问或存在同名项目"
+            );
+        }
+        return Ok((address, suffix));
+    }
     let requested = std::mem::replace(&mut address.folder, "/".into());
     let server = remote::Remote::new(address.clone());
     let path = Path::new(requested.trim_start_matches('/'));

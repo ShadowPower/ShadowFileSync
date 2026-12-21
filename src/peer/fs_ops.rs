@@ -1,0 +1,2245 @@
+//! Peer-side local filesystem operations: secure path authorization, volume & quick-location
+//! enumeration, fast parallel tree scanning, batch hashing, atomic small-file staging,
+//! block-level delta signatures/patching, remote trash/versioning, and volume flush.
+use super::identity::{AccessScope, PeerOs};
+use super::protocol::*;
+use crate::model::{Deletion, LinkMode, Style};
+use crate::safety::{MutexExt, open_read_nofollow};
+use crate::storage::Medium;
+use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
+use sha2::{Digest as _, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File, Metadata};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use twox_hash::XxHash3_128;
+
+pub const DELTA_BLOCK_SIZE: u32 = 128 * 1024; // 128 KiB blocks for large-file delta sync
+pub const DELTA_MIN_FILE_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB threshold for delta sync
+
+/// Security guard encapsulating data_dir exclusion, AccessScope, and read-only mode.
+#[derive(Clone, Debug)]
+pub struct SecurityPolicy {
+    pub data_dir: PathBuf,
+    pub access_scope: AccessScope,
+    pub read_only: bool,
+}
+
+impl SecurityPolicy {
+    pub fn require_writable(&self) -> Result<()> {
+        ensure!(!self.read_only, "远程设备当前为只读模式，已拒绝写入操作");
+        Ok(())
+    }
+
+    /// Normalize a wire path (using `/` separators) into a native OS path.
+    pub fn parse_wire_path(raw: &str) -> Result<PathBuf> {
+        ensure!(!raw.chars().any(char::is_control), "路径包含无效控制字符");
+        let trimmed = raw.trim();
+        ensure!(!trimmed.is_empty(), "路径不能为空");
+
+        #[cfg(windows)]
+        {
+            // Support `/C:/Users/...` or `C:/Users/...` or `C:\Users\...`. Reject UNC `\\` and bare `/`.
+            ensure!(
+                !trimmed.starts_with(r"\\") && !trimmed.starts_with("//"),
+                "不支持通过联机路径访问 UNC 网络共享"
+            );
+            let s = trimmed.strip_prefix('/').unwrap_or(trimmed);
+            let normalized = s.replace('/', "\\");
+            let bytes = normalized.as_bytes();
+            ensure!(
+                bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':',
+                "Windows 远程路径缺少有效盘符：{raw}"
+            );
+            if normalized.len() == 2 {
+                return Ok(PathBuf::from(format!("{normalized}\\")));
+            }
+            ensure!(bytes[2] == b'\\', "Windows 远程路径必须为绝对路径：{raw}");
+            return Ok(PathBuf::from(normalized));
+        }
+
+        #[cfg(not(windows))]
+        {
+            if trimmed.starts_with('/') {
+                Ok(PathBuf::from(trimmed))
+            } else {
+                Ok(PathBuf::from(format!("/{trimmed}")))
+            }
+        }
+    }
+
+    /// Format a native OS path into a clean wire path string.
+    pub fn to_wire_path(path: &Path) -> String {
+        #[cfg(windows)]
+        {
+            let s = path.to_string_lossy();
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            let s = s.replace('\\', "/");
+            if s.starts_with('/') {
+                s
+            } else {
+                format!("/{s}")
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    /// Resolve an absolute user-requested path and verify it is permitted by AccessScope
+    /// and does not touch `data_dir` or internal lock/archive directories.
+    pub fn authorize_root(&self, raw_path: &str, must_exist: bool) -> Result<PathBuf> {
+        let path = Self::parse_wire_path(raw_path)?;
+        // Reject explicit `..` traversal in raw input
+        ensure!(
+            !path.components().any(|c| matches!(c, Component::ParentDir)),
+            "路径不能包含上级目录跳转（..）"
+        );
+        let abs = std::path::absolute(&path)?;
+        let (existing_anc, suffix) = split_existing_ancestor(&abs)?;
+        if must_exist {
+            ensure!(suffix.is_empty(), "远程目录不存在：{}", abs.display());
+        }
+        let canon_anc = existing_anc
+            .canonicalize()
+            .with_context(|| format!("无法访问远程路径：{}", existing_anc.display()))?;
+        let mut resolved = canon_anc.clone();
+        for part in &suffix {
+            resolved.push(part);
+        }
+
+        self.check_forbidden(&canon_anc, &resolved)?;
+        self.check_scope(&canon_anc, &resolved)?;
+        Ok(resolved)
+    }
+
+    fn check_forbidden(&self, canon_anc: &Path, resolved: &Path) -> Result<()> {
+        let data_canon = self
+            .data_dir
+            .canonicalize()
+            .unwrap_or_else(|_| self.data_dir.clone());
+        ensure!(
+            !path_starts_with_os(resolved, &data_canon)
+                && !path_starts_with_os(canon_anc, &data_canon),
+            "禁止访问远程设备的程序配置与密钥目录"
+        );
+        for comp in resolved.components() {
+            if let Component::Normal(name) = comp {
+                let s = name.to_string_lossy();
+                ensure!(
+                    !s.eq_ignore_ascii_case(".shadowfilesync-lock.sfs_tmp")
+                        && !s.eq_ignore_ascii_case(".shadowfilesync-peer.lock")
+                        && !s.eq_ignore_ascii_case("sync.ffs_lock")
+                        && !s.eq_ignore_ascii_case(".sync.ffs_lock"),
+                    "禁止访问内部同步锁路径"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_scope(&self, canon_anc: &Path, resolved: &Path) -> Result<()> {
+        if let AccessScope::RestrictedRoots { roots } = &self.access_scope {
+            ensure!(!roots.is_empty(), "远程设备尚未配置任何允许访问的共享目录");
+            let allowed = roots.iter().any(|r| {
+                let r_canon = r.canonicalize().unwrap_or_else(|_| r.clone());
+                path_starts_with_os(resolved, &r_canon) && path_starts_with_os(canon_anc, &r_canon)
+            });
+            ensure!(allowed, "目标目录不在远程设备允许访问的共享范围内");
+        }
+        Ok(())
+    }
+
+    /// Safely join a relative wire path under an already-authorized canonical root,
+    /// ensuring no `..`, no absolute override, and no symlink escape in intermediate dirs.
+    pub fn resolve_rel(
+        &self,
+        root: &Path,
+        rel_wire: &str,
+        allow_leaf_symlink: bool,
+    ) -> Result<PathBuf> {
+        self.resolve_rel_inner(root, rel_wire, allow_leaf_symlink, true)
+    }
+
+    /// Same as `resolve_rel`, but rejects empty relative paths (for file mutations/deletes/moves).
+    pub fn resolve_rel_nonempty(
+        &self,
+        root: &Path,
+        rel_wire: &str,
+        allow_leaf_symlink: bool,
+    ) -> Result<PathBuf> {
+        self.resolve_rel_inner(root, rel_wire, allow_leaf_symlink, false)
+    }
+
+    fn resolve_rel_inner(
+        &self,
+        root: &Path,
+        rel_wire: &str,
+        allow_leaf_symlink: bool,
+        allow_empty: bool,
+    ) -> Result<PathBuf> {
+        ensure!(
+            !rel_wire.chars().any(char::is_control),
+            "相对路径包含控制字符"
+        );
+        if rel_wire.is_empty() {
+            ensure!(allow_empty, "远程相对路径不能为空");
+            return Ok(root.to_owned());
+        }
+        let mut cur = root.to_owned();
+        let parts: Vec<&str> = rel_wire.split('/').collect();
+        for (idx, part) in parts.iter().enumerate() {
+            ensure!(
+                !part.is_empty()
+                    && *part != "."
+                    && *part != ".."
+                    && !part.contains('\\')
+                    && (!cfg!(windows) || !part.contains(':')),
+                "非法的相对路径段：{part}"
+            );
+            cur.push(part);
+            let is_last = idx + 1 == parts.len();
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if !is_last {
+                    ensure!(
+                        meta.is_dir() && !meta.file_type().is_symlink(),
+                        "中间路径不是真实目录（拒绝符号链接穿越）：{}",
+                        cur.display()
+                    );
+                } else if !allow_leaf_symlink {
+                    ensure!(
+                        !meta.file_type().is_symlink(),
+                        "目标路径是符号链接：{}",
+                        cur.display()
+                    );
+                }
+            }
+        }
+        // Canonicalize the nearest existing ancestor (or `cur` itself) to prevent case-insensitive
+        // data_dir bypass on macOS/Windows and verify scope/forbidden boundaries.
+        let (existing_anc, suffix) = split_existing_ancestor(&cur)?;
+        let canon_anc = existing_anc
+            .canonicalize()
+            .unwrap_or_else(|_| existing_anc.clone());
+        let mut resolved = canon_anc.clone();
+        for part in &suffix {
+            resolved.push(part);
+        }
+        self.check_forbidden(&canon_anc, &resolved)?;
+        self.check_forbidden(&cur, &cur)?;
+        self.check_scope(&canon_anc, &resolved)?;
+        if allow_leaf_symlink && let Ok(canon) = cur.canonicalize() {
+            self.check_forbidden(&canon, &canon)?;
+        }
+        Ok(cur)
+    }
+}
+
+/// OS-aware path prefix check: case-insensitive on Windows & macOS so case-altered paths
+/// cannot bypass `data_dir` exclusion or `RestrictedRoots` scope checks.
+pub(crate) fn path_starts_with_os(path: &Path, prefix: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let mut p_it = path.components();
+        for pre in prefix.components() {
+            let Some(cur) = p_it.next() else {
+                return false;
+            };
+            match (cur, pre) {
+                (Component::Normal(a), Component::Normal(b)) => {
+                    if a.to_string_lossy().to_lowercase() != b.to_string_lossy().to_lowercase() {
+                        return false;
+                    }
+                }
+                (Component::Prefix(a), Component::Prefix(b)) => {
+                    if a.as_os_str().to_string_lossy().to_lowercase()
+                        != b.as_os_str().to_string_lossy().to_lowercase()
+                    {
+                        return false;
+                    }
+                }
+                (a, b) if a == b => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        path.starts_with(prefix)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_readonly_windows(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn clear_readonly_windows(_path: &Path) {}
+
+fn is_same_fs_object(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+            ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        } else {
+            false
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+            path_starts_with_os(&ca, &cb) && path_starts_with_os(&cb, &ca)
+        } else {
+            false
+        }
+    }
+}
+
+pub fn split_existing_ancestor(abs: &Path) -> Result<(PathBuf, Vec<String>)> {
+    let mut cur = abs.to_owned();
+    let mut suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(Component::Normal(part)) = cur.components().next_back() else {
+                    bail!("找不到有效的上级目录：{}", abs.display());
+                };
+                suffix.push(part.to_string_lossy().into_owned());
+                ensure!(cur.pop(), "找不到有效的卷：{}", abs.display());
+            }
+            Err(e) => return Err(e).with_context(|| format!("无法访问路径：{}", cur.display())),
+        }
+    }
+    suffix.reverse();
+    Ok((cur, suffix))
+}
+
+// --- OS Quick Locations & Volumes ---
+
+pub fn collect_roots(policy: &SecurityPolicy, device_name: &str) -> GetRootsResp {
+    let restricted = matches!(policy.access_scope, AccessScope::RestrictedRoots { .. });
+    if let AccessScope::RestrictedRoots { roots } = &policy.access_scope {
+        let mut quick = Vec::new();
+        let mut volumes = Vec::new();
+        for r in roots {
+            let canon = r.canonicalize().unwrap_or_else(|_| r.clone());
+            if !canon.is_dir() {
+                continue;
+            }
+            let wire = SecurityPolicy::to_wire_path(&canon);
+            let name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&wire)
+                .to_owned();
+            quick.push(QuickLocation {
+                label: name.clone(),
+                kind: QuickKind::Root,
+                path: wire.clone(),
+            });
+            let (total_bytes, free_bytes) = disk_space(&canon);
+            volumes.push(VolumeEntry {
+                name,
+                path: wire,
+                medium: crate::storage::probe_medium(&canon),
+                total_bytes,
+                free_bytes,
+            });
+        }
+        let default_path = quick
+            .first()
+            .map(|q| q.path.clone())
+            .unwrap_or_else(|| "/".into());
+        return GetRootsResp {
+            os: PeerOs::current(),
+            device_name: device_name.to_owned(),
+            read_only: policy.read_only,
+            restricted: true,
+            default_path,
+            quick,
+            volumes,
+        };
+    }
+
+    let mut quick = Vec::new();
+    if let Some(ud) = directories::UserDirs::new() {
+        let candidates = [
+            ("主目录", QuickKind::Home, Some(ud.home_dir())),
+            ("桌面", QuickKind::Desktop, ud.desktop_dir()),
+            ("文档", QuickKind::Documents, ud.document_dir()),
+            ("下载", QuickKind::Downloads, ud.download_dir()),
+            ("图片", QuickKind::Pictures, ud.picture_dir()),
+        ];
+        for (label, kind, opt) in candidates {
+            if let Some(p) = opt
+                && p.is_dir()
+            {
+                let canon = p.canonicalize().unwrap_or_else(|_| p.to_owned());
+                if policy.check_forbidden(&canon, &canon).is_ok() {
+                    quick.push(QuickLocation {
+                        label: label.to_owned(),
+                        kind,
+                        path: SecurityPolicy::to_wire_path(&canon),
+                    });
+                }
+            }
+        }
+    }
+
+    let volumes = enumerate_volumes();
+    let default_path = quick
+        .first()
+        .map(|q| q.path.clone())
+        .or_else(|| volumes.first().map(|v| v.path.clone()))
+        .unwrap_or_else(|| "/".into());
+
+    GetRootsResp {
+        os: PeerOs::current(),
+        device_name: device_name.to_owned(),
+        read_only: policy.read_only,
+        restricted,
+        default_path,
+        quick,
+        volumes,
+    }
+}
+
+fn enumerate_volumes() -> Vec<VolumeEntry> {
+    let mut out = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut seen_src = std::collections::HashSet::new();
+        let mut add = |name: String, path: &Path| {
+            if !path.is_dir() {
+                return;
+            }
+            let wire = SecurityPolicy::to_wire_path(path);
+            if !seen.insert(wire.clone()) {
+                return;
+            }
+            let (total_bytes, free_bytes) = disk_space(path);
+            out.push(VolumeEntry {
+                name,
+                path: wire,
+                medium: crate::storage::probe_medium(path),
+                total_bytes,
+                free_bytes,
+            });
+        };
+        add("系统根目录 (/)".into(), Path::new("/"));
+        if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+            const SKIP_FS: &[&str] = &[
+                "proc",
+                "sysfs",
+                "tmpfs",
+                "devtmpfs",
+                "devpts",
+                "cgroup",
+                "cgroup2",
+                "pstore",
+                "efivarfs",
+                "bpf",
+                "autofs",
+                "mqueue",
+                "hugetlbfs",
+                "debugfs",
+                "tracefs",
+                "securityfs",
+                "fusectl",
+                "configfs",
+                "ramfs",
+                "overlay",
+                "squashfs",
+                "nsfs",
+                "rpc_pipefs",
+            ];
+            const SKIP_PREFIXES: &[&str] = &[
+                "/boot", "/snap", "/etc", "/var", "/usr", "/lib", "/bin", "/sbin", "/dev", "/proc",
+                "/sys", "/tmp",
+            ];
+            // Record the root mount's backing device first so container/bind mounts
+            // backed by the same root partition are not duplicated as fake volumes.
+            for line in mounts.lines() {
+                let mut cols = line.split_whitespace();
+                if let (Some(src), Some(raw_mp)) = (cols.next(), cols.next())
+                    && raw_mp == "/"
+                    && src.starts_with('/')
+                {
+                    seen_src.insert(src.to_owned());
+                }
+            }
+            for line in mounts.lines() {
+                let mut cols = line.split_whitespace();
+                let Some(src) = cols.next() else { continue };
+                let Some(raw_mp) = cols.next() else { continue };
+                let Some(fstype) = cols.next() else { continue };
+                if SKIP_FS.contains(&fstype) || !src.starts_with('/') {
+                    continue;
+                }
+                let mp = raw_mp.replace("\\040", " ").replace("\\011", "\t");
+                if mp == "/"
+                    || SKIP_PREFIXES
+                        .iter()
+                        .any(|p| mp == *p || mp.starts_with(&format!("{p}/")))
+                    || (mp.starts_with("/run") && !mp.starts_with("/run/media/"))
+                    || mp.contains("/.")
+                {
+                    continue;
+                }
+                // Deduplicate bind mounts sharing the same backing block device.
+                if !seen_src.insert(src.to_owned()) {
+                    continue;
+                }
+                let p = Path::new(&mp);
+                let label = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| format!("{n} ({mp})"))
+                    .unwrap_or_else(|| mp.clone());
+                add(label, p);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (total_bytes, free_bytes) = disk_space(Path::new("/"));
+        out.push(VolumeEntry {
+            name: "Macintosh HD".into(),
+            path: "/".into(),
+            medium: crate::storage::probe_medium(Path::new("/")),
+            total_bytes,
+            free_bytes,
+        });
+        if let Ok(rd) = fs::read_dir("/Volumes") {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let (total_bytes, free_bytes) = disk_space(&p);
+                    out.push(VolumeEntry {
+                        name,
+                        path: SecurityPolicy::to_wire_path(&p),
+                        medium: crate::storage::probe_medium(&p),
+                        total_bytes,
+                        free_bytes,
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        for bit in 0..26u32 {
+            if mask & (1 << bit) == 0 {
+                continue;
+            }
+            let letter = (b'A' + bit as u8) as char;
+            let root = PathBuf::from(format!("{letter}:\\"));
+            if !root.is_dir() {
+                continue;
+            }
+            let (total_bytes, free_bytes) = disk_space(&root);
+            out.push(VolumeEntry {
+                name: format!("本地磁盘 ({letter}:)"),
+                path: SecurityPolicy::to_wire_path(&root),
+                medium: crate::storage::probe_medium(&root),
+                total_bytes,
+                free_bytes,
+            });
+        }
+    }
+
+    out
+}
+
+#[allow(clippy::unnecessary_cast)]
+pub fn disk_space(path: &Path) -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(st) = rustix::fs::statvfs(path) {
+            let frsize = st.f_frsize as u64;
+            let total = (st.f_blocks as u64).saturating_mul(frsize);
+            let avail = (st.f_bavail as u64).saturating_mul(frsize);
+            return (total, avail);
+        }
+        (0, 0)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } == 0 {
+                let frsize = st.f_frsize as u64;
+                let total = (st.f_blocks as u64).saturating_mul(frsize);
+                let avail = (st.f_bavail as u64).saturating_mul(frsize);
+                return (total, avail);
+            }
+        }
+        (0, 0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok != 0 {
+            return (total, free_avail);
+        }
+        (0, 0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = path;
+        (0, 0)
+    }
+}
+
+// --- Remote Directory Browser Operations ---
+
+pub fn list_directory(policy: &SecurityPolicy, req: &ListDirReq) -> Result<ListDirResp> {
+    let dir = policy.authorize_root(&req.path, true)?;
+    ensure!(dir.is_dir(), "远程路径不是目录：{}", dir.display());
+
+    let canonical_path = SecurityPolicy::to_wire_path(&dir);
+    let parent_path = dir.parent().and_then(|p| {
+        if p == dir {
+            return None;
+        }
+        let p_wire = SecurityPolicy::to_wire_path(p);
+        policy.authorize_root(&p_wire, true).ok().map(|_| p_wire)
+    });
+
+    let rd = fs::read_dir(&dir)
+        .with_context(|| format!("无权限或无法读取远程目录：{}", dir.display()))?;
+
+    let max_entries = if req.unlimited {
+        usize::MAX
+    } else {
+        20_000usize
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let mut truncated = false;
+
+    let data_canon = policy
+        .data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| policy.data_dir.clone());
+
+    for item in rd {
+        let Ok(entry) = item else { continue };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let hidden = is_hidden(name, &entry);
+        if hidden && !req.include_hidden {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(".shadowfilesync-lock.sfs_tmp")
+            || name.eq_ignore_ascii_case(".shadowfilesync-peer.lock")
+            || name.eq_ignore_ascii_case("sync.ffs_lock")
+        {
+            continue;
+        }
+        let full = entry.path();
+        if path_starts_with_os(&full, &data_canon)
+            || full
+                .canonicalize()
+                .is_ok_and(|c| path_starts_with_os(&c, &data_canon))
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        let is_symlink = meta.file_type().is_symlink();
+        let is_dir = if is_symlink {
+            fs::metadata(&full).is_ok_and(|m| m.is_dir())
+        } else {
+            meta.is_dir()
+        };
+        if !is_dir && !req.include_files {
+            continue;
+        }
+        let (modified_sec, modified_nsec) = meta
+            .modified()
+            .ok()
+            .map(system_time_to_sec_nsec)
+            .unwrap_or((0, 0));
+        let readable = check_entry_readable(&meta);
+        let item = DirEntryItem {
+            name: name.to_owned(),
+            is_dir,
+            is_symlink,
+            hidden,
+            readable,
+            size: if is_dir { 0 } else { meta.len() },
+            modified_sec,
+            modified_nsec,
+        };
+        if is_dir {
+            if dirs.len() < max_entries {
+                dirs.push(item);
+            } else {
+                truncated = true;
+            }
+        } else if dirs.len() + files.len() < max_entries {
+            files.push(item);
+        } else {
+            truncated = true;
+        }
+    }
+
+    dirs.sort_unstable_by_key(|a| a.name.to_lowercase());
+    files.sort_unstable_by_key(|a| a.name.to_lowercase());
+    dirs.extend(files);
+    if dirs.len() > max_entries {
+        dirs.truncate(max_entries);
+        truncated = true;
+    }
+
+    Ok(ListDirResp {
+        canonical_path,
+        parent_path,
+        entries: dirs,
+        truncated,
+    })
+}
+
+fn is_hidden(name: &str, entry: &fs::DirEntry) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let Ok(m) = entry.metadata() {
+            return m.file_attributes() & 0x2 != 0;
+        }
+    }
+    let _ = entry;
+    false
+}
+
+fn check_entry_readable(meta: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        // Only flag clearly 0000 chmodded entries; root/group ownership may still allow access.
+        mode & 0o444 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+pub fn create_directory(policy: &SecurityPolicy, req: &MkdirReq) -> Result<MkdirResp> {
+    policy.require_writable()?;
+    let parent = policy.authorize_root(&req.parent_path, true)?;
+    ensure!(parent.is_dir(), "父路径不是目录");
+    let name = req.name.as_str();
+    ensure!(
+        !name.trim().is_empty()
+            && !matches!(name, "." | "..")
+            && !name.contains(['/', '\\'])
+            && !name.chars().any(char::is_control)
+            && (!cfg!(windows) || !name.contains(':')),
+        "文件夹名称无效：{name}"
+    );
+    let target = parent.join(name);
+    fs::create_dir(&target).with_context(|| format!("创建远程目录失败：{}", target.display()))?;
+    let created_path = SecurityPolicy::to_wire_path(&target);
+    Ok(MkdirResp { created_path })
+}
+
+// --- ProbeRoot & Stat ---
+
+pub fn probe_root(policy: &SecurityPolicy, req: &ProbeRootReq) -> Result<ProbeRootResp> {
+    let resolved = policy.authorize_root(&req.path, false)?;
+    let (existing_anc, missing_suffix) = split_existing_ancestor(&resolved)?;
+    let exists = missing_suffix.is_empty();
+    let is_dir = exists && fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir());
+    let medium = crate::storage::probe_medium(&existing_anc);
+    let (_, free_bytes) = disk_space(&existing_anc);
+    let case_sensitive = detect_case_sensitive(&existing_anc);
+    Ok(ProbeRootResp {
+        exists,
+        is_dir,
+        existing_ancestor: SecurityPolicy::to_wire_path(&existing_anc),
+        missing_suffix,
+        os: PeerOs::current(),
+        medium,
+        case_sensitive,
+        mtime_granularity_ns: 1,
+        free_bytes,
+        read_only: policy.read_only,
+    })
+}
+
+fn detect_case_sensitive(dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(st) = rustix::fs::statfs(dir) else {
+            return true;
+        };
+        const MSDOS: i64 = 0x4d44;
+        const EXFAT: i64 = 0x2011_bab0;
+        const NTFS: i64 = 0x5346_544e;
+        const NTFS3: i64 = 0x7366_746e;
+        !matches!(st.f_type, MSDOS | EXFAT | NTFS | NTFS3)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+pub fn stat_path(policy: &SecurityPolicy, req: &StatPathReq) -> Result<StatPathResp> {
+    let root = policy.authorize_root(&req.root_path, false)?;
+    let full = policy.resolve_rel(&root, &req.rel_path, true)?;
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StatPathResp {
+                exists: false,
+                is_dir: false,
+                is_symlink: false,
+                size: 0,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                file_id: 0,
+                link_target: None,
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let is_symlink = meta.file_type().is_symlink();
+    let link_target = if is_symlink {
+        fs::read_link(&full)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+    } else {
+        None
+    };
+    let (mtime_sec, mtime_nsec) = meta
+        .modified()
+        .ok()
+        .map(system_time_to_sec_nsec)
+        .unwrap_or((0, 0));
+    Ok(StatPathResp {
+        exists: true,
+        is_dir: meta.is_dir(),
+        is_symlink,
+        size: if meta.is_dir() { 0 } else { meta.len() },
+        mtime_sec,
+        mtime_nsec,
+        file_id: meta_file_id(&meta),
+        link_target,
+    })
+}
+
+// --- High-Speed Parallel Tree Scanner (streams compact ScanDirBatch chunks) ---
+
+pub fn scan_tree_streaming(
+    policy: &SecurityPolicy,
+    req: &ScanTreeReq,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(Vec<ScanDirBatch>) -> Result<()>,
+) -> Result<()> {
+    let root = policy.authorize_root(&req.root_path, true)?;
+    ensure!(root.is_dir(), "扫描根路径不是目录：{}", root.display());
+
+    // Bounded channel for pipelining parallel disk scanning with LZ4 network streaming
+    let (tx, rx) = crossbeam_channel::bounded::<Result<ScanDirBatch>>(64);
+    let next_id = AtomicU32::new(1);
+    let link_mode = req.link_mode;
+    let need_file_id = req.need_file_id;
+    let data_canon = policy
+        .data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| policy.data_dir.clone());
+
+    // Build simple fast dir-name pruning set ONLY for unambiguous static exclude group directories
+    // when no include mask / ignore exception could re-expose a descendant.
+    let prune_dirs = build_safe_dir_prune_set(&req.filters);
+
+    let start_rel = req.sub_path.trim_matches('/').to_owned();
+    let start_abs = if start_rel.is_empty() {
+        root.clone()
+    } else {
+        policy.resolve_rel(&root, &start_rel, false)?
+    };
+
+    let medium = crate::storage::probe_medium(&root);
+    let scan_threads = match medium {
+        Medium::Hdd => 2,
+        Medium::Ssd => 6,
+        Medium::Nvme | Medium::Ram => 10,
+        _ => 4,
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(scan_threads)
+        .thread_name(|i| format!("peer-scan-{i}"))
+        .build()?;
+
+    let scan_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let scan_error_bg = scan_error.clone();
+    let cancel_bg = cancel as *const AtomicBool as usize; // scoped thread safety below
+
+    let _ = cancel_bg;
+    std::thread::scope(|outer| {
+        let tx_walk = tx.clone();
+        outer.spawn(move || {
+            let res = pool.install(|| {
+                rayon::scope(|s| {
+                    walk_dir_task(
+                        s,
+                        0,
+                        0,
+                        start_abs,
+                        start_rel,
+                        &next_id,
+                        link_mode,
+                        need_file_id,
+                        req.non_recursive,
+                        &data_canon,
+                        &prune_dirs,
+                        cancel,
+                        &tx_walk,
+                    );
+                });
+                Ok::<(), anyhow::Error>(())
+            });
+            if let Err(e) = res {
+                *scan_error_bg.lock_ok() = Some(e);
+            }
+            drop(tx_walk);
+        });
+        drop(tx);
+
+        // Batch directory records into ~128 KiB / 2048-entry chunks for LZ4 streaming
+        let mut batch = Vec::with_capacity(64);
+        let mut entry_count = 0usize;
+        let mut emit_err: Option<anyhow::Error> = None;
+
+        for msg in rx {
+            if cancel.load(Relaxed) {
+                emit_err = Some(anyhow::anyhow!("操作已取消"));
+                break;
+            }
+            match msg {
+                Ok(dir_batch) => {
+                    entry_count += dir_batch.entries.len().max(1);
+                    batch.push(dir_batch);
+                    if entry_count >= 2048 || batch.len() >= 128 {
+                        if let Err(e) = emit(std::mem::take(&mut batch)) {
+                            cancel.store(true, Relaxed);
+                            emit_err = Some(e);
+                            break;
+                        }
+                        entry_count = 0;
+                    }
+                }
+                Err(e) => {
+                    cancel.store(true, Relaxed);
+                    emit_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if emit_err.is_none()
+            && !batch.is_empty()
+            && let Err(e) = emit(batch)
+        {
+            emit_err = Some(e);
+        }
+
+        if let Some(e) = emit_err {
+            *scan_error.lock_ok() = Some(e);
+        }
+    });
+
+    if let Some(e) = scan_error.lock_ok().take() {
+        return Err(e);
+    }
+    ensure!(!cancel.load(Relaxed), "操作已取消");
+    Ok(())
+}
+
+/// Only prune directory names from built-in exclude groups when the user did not supply
+/// custom include overrides or ignore files that might require traversing inside.
+fn build_safe_dir_prune_set(filters: &crate::model::Filters) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    if !filters.include.trim().is_empty() || filters.ignores.iter().any(|&v| v) || filters.cache_tag
+    {
+        return set;
+    }
+    for (idx, enabled) in filters.groups.iter().enumerate() {
+        if !enabled {
+            continue;
+        }
+        if let Some((_, _, rules)) = crate::model::GROUPS.get(idx) {
+            for line in rules.lines() {
+                let line = line.trim();
+                if let Some(dir) = line.strip_suffix('/')
+                    && !dir.contains(['*', '?', '[', '\\', '/'])
+                {
+                    set.insert(dir.to_owned());
+                }
+            }
+        }
+    }
+    set
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_dir_task<'scope>(
+    scope: &rayon::Scope<'scope>,
+    dir_id: u32,
+    parent_dir_id: u32,
+    abs_dir: PathBuf,
+    rel_path: String,
+    next_id: &'scope AtomicU32,
+    link_mode: LinkMode,
+    need_file_id: bool,
+    non_recursive: bool,
+    data_canon: &'scope Path,
+    prune_dirs: &'scope std::collections::HashSet<String>,
+    cancel: &'scope AtomicBool,
+    tx: &'scope crossbeam_channel::Sender<Result<ScanDirBatch>>,
+) {
+    if cancel.load(Relaxed) {
+        return;
+    }
+    if path_starts_with_os(&abs_dir, data_canon) {
+        return;
+    }
+
+    let rd = match fs::read_dir(&abs_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // Emit a directory-level error entry instead of crashing the whole tree
+            let _ = tx.send(Ok(ScanDirBatch {
+                dir_id,
+                parent_dir_id,
+                rel_path,
+                entries: vec![ScanEntry {
+                    name: String::new(),
+                    flags: SCAN_FLAG_SCAN_ERROR,
+                    size: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    file_id: 0,
+                    link_target: None,
+                    reason: Some(format!("无法读取目录：{e}")),
+                }],
+            }));
+            return;
+        }
+    };
+
+    let mut entries = Vec::new();
+    let mut subdirs: Vec<(u32, PathBuf, String)> = Vec::new();
+
+    // Read directory entries (use parallel lstat batching for wide directories on Linux)
+    let raw_entries: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
+    let meta_list: Vec<(fs::DirEntry, std::io::Result<Metadata>)> = if raw_entries.len() > 512 {
+        raw_entries
+            .into_par_iter()
+            .map(|e| {
+                let m = fs::symlink_metadata(e.path());
+                (e, m)
+            })
+            .collect()
+    } else {
+        raw_entries
+            .into_iter()
+            .map(|e| {
+                let m = fs::symlink_metadata(e.path());
+                (e, m)
+            })
+            .collect()
+    };
+
+    for (entry, meta_res) in meta_list {
+        if cancel.load(Relaxed) {
+            return;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case(".shadowfilesync-lock.sfs_tmp")
+            || name.eq_ignore_ascii_case(".shadowfilesync-peer.lock")
+            || name.eq_ignore_ascii_case("sync.ffs_lock")
+        {
+            continue;
+        }
+        let full = entry.path();
+        if path_starts_with_os(&full, data_canon) {
+            continue;
+        }
+        match meta_res {
+            Err(e) => {
+                entries.push(ScanEntry {
+                    name: name.to_owned(),
+                    flags: SCAN_FLAG_SCAN_ERROR,
+                    size: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    file_id: 0,
+                    link_target: None,
+                    reason: Some(format!("读取文件属性失败：{e}")),
+                });
+            }
+            Ok(meta) => {
+                let ft = meta.file_type();
+                let (mtime_sec, mtime_nsec) = meta
+                    .modified()
+                    .ok()
+                    .map(system_time_to_sec_nsec)
+                    .unwrap_or((0, 0));
+
+                if ft.is_symlink() {
+                    #[cfg(windows)]
+                    let mut flags = SCAN_FLAG_SYMLINK;
+                    #[cfg(not(windows))]
+                    let flags = SCAN_FLAG_SYMLINK;
+                    let link_target = if link_mode == LinkMode::Direct {
+                        fs::read_link(&full)
+                            .ok()
+                            .and_then(|t| t.to_str().map(str::to_owned))
+                    } else {
+                        None
+                    };
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::FileTypeExt;
+                        if ft.is_symlink_dir() {
+                            flags |= SCAN_FLAG_SYMLINK_DIR;
+                        }
+                    }
+                    entries.push(ScanEntry {
+                        name: name.to_owned(),
+                        flags,
+                        size: 0,
+                        mtime_sec,
+                        mtime_nsec,
+                        file_id: 0,
+                        link_target,
+                        reason: None,
+                    });
+                } else if ft.is_dir() {
+                    let child_id = next_id.fetch_add(1, Relaxed);
+                    entries.push(ScanEntry {
+                        name: name.to_owned(),
+                        flags: SCAN_FLAG_DIR,
+                        size: 0,
+                        mtime_sec,
+                        mtime_nsec,
+                        file_id: 0,
+                        link_target: None,
+                        reason: None,
+                    });
+                    // Skip descending into pruned system/build directories (the dir entry itself is
+                    // still reported so Scanner::walk() records the exact Excluded reason locally!).
+                    if !non_recursive
+                        && !prune_dirs.contains(name)
+                        && !name.eq_ignore_ascii_case(".shadowfilesync")
+                    {
+                        let child_rel = if rel_path.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{rel_path}/{name}")
+                        };
+                        subdirs.push((child_id, full, child_rel));
+                    }
+                } else if ft.is_file() {
+                    entries.push(ScanEntry {
+                        name: name.to_owned(),
+                        flags: 0,
+                        size: meta.len(),
+                        mtime_sec,
+                        mtime_nsec,
+                        file_id: if need_file_id { meta_file_id(&meta) } else { 0 },
+                        link_target: None,
+                        reason: None,
+                    });
+                } else {
+                    entries.push(ScanEntry {
+                        name: name.to_owned(),
+                        flags: SCAN_FLAG_SPECIAL,
+                        size: 0,
+                        mtime_sec,
+                        mtime_nsec,
+                        file_id: 0,
+                        link_target: None,
+                        reason: None,
+                    });
+                }
+            }
+        }
+
+        // Flush wide directories in 2,048-entry chunks for EVERY entry kind (including symlinks
+        // and stat errors) so a single huge directory never exceeds the 32 MiB uncompressed frame cap.
+        if entries.len() >= 2048
+            && tx
+                .send(Ok(ScanDirBatch {
+                    dir_id,
+                    parent_dir_id,
+                    rel_path: rel_path.clone(),
+                    entries: std::mem::take(&mut entries),
+                }))
+                .is_err()
+        {
+            return;
+        }
+    }
+
+    if tx
+        .send(Ok(ScanDirBatch {
+            dir_id,
+            parent_dir_id,
+            rel_path,
+            entries,
+        }))
+        .is_err()
+    {
+        return;
+    }
+
+    for (child_id, child_abs, child_rel) in subdirs {
+        if cancel.load(Relaxed) {
+            return;
+        }
+        scope.spawn(move |s| {
+            walk_dir_task(
+                s,
+                child_id,
+                dir_id,
+                child_abs,
+                child_rel,
+                next_id,
+                link_mode,
+                need_file_id,
+                non_recursive,
+                data_canon,
+                prune_dirs,
+                cancel,
+                tx,
+            );
+        });
+    }
+}
+
+// --- Parallel Remote Batch Hashing (for Compare::Content without transferring file bytes) ---
+
+pub fn compute_batch_hashes(
+    policy: &SecurityPolicy,
+    req: &BatchHashReq,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(Vec<HashResultItem>) -> Result<()>,
+) -> Result<()> {
+    let root = policy.authorize_root(&req.root_path, true)?;
+    let medium = crate::storage::probe_medium(&root);
+    let threads = match medium {
+        Medium::Hdd => 2,
+        Medium::Ssd => 6,
+        Medium::Nvme | Medium::Ram => 8,
+        _ => 4,
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("peer-hash-{i}"))
+        .build()?;
+
+    let (tx, rx) = crossbeam_channel::bounded::<HashResultItem>(256);
+    let dual = req.dual_hash;
+    let op_cancel = AtomicBool::new(false);
+
+    std::thread::scope(|outer| -> Result<()> {
+        let tx_work = tx.clone();
+        let op_cancel_ref = &op_cancel;
+        outer.spawn(move || {
+            pool.install(|| {
+                req.items.par_iter().for_each(|item| {
+                    if cancel.load(Relaxed) || op_cancel_ref.load(Relaxed) {
+                        return;
+                    }
+                    let res = hash_one_file(policy, &root, item, dual, cancel);
+                    if tx_work.send(res).is_err() {
+                        op_cancel_ref.store(true, Relaxed);
+                    }
+                });
+            });
+            drop(tx_work);
+        });
+        drop(tx);
+
+        let mut chunk = Vec::with_capacity(128);
+        for item in rx {
+            if cancel.load(Relaxed) {
+                op_cancel.store(true, Relaxed);
+                bail!("操作已取消");
+            }
+            chunk.push(item);
+            if chunk.len() >= 128
+                && let Err(e) = emit(std::mem::take(&mut chunk))
+            {
+                op_cancel.store(true, Relaxed);
+                return Err(e);
+            }
+        }
+        if !chunk.is_empty() {
+            emit(chunk)?;
+        }
+        Ok(())
+    })
+}
+
+fn hash_one_file(
+    policy: &SecurityPolicy,
+    root: &Path,
+    item: &HashItemReq,
+    dual_hash: bool,
+    cancel: &AtomicBool,
+) -> HashResultItem {
+    let work = || -> Result<([u8; 16], Option<[u8; 32]>)> {
+        let full = policy.resolve_rel_nonempty(root, &item.rel_path, false)?;
+        let mut f = open_read_nofollow(&full)?;
+        let meta = f.metadata()?;
+        ensure!(meta.is_file(), "目标不是普通文件");
+        ensure!(meta.len() == item.expected_size, "文件大小已变化");
+        let mut xxh = XxHash3_128::new();
+        let mut sha = dual_hash.then(Sha256::new);
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut read_total = 0u64;
+        loop {
+            ensure!(!cancel.load(Relaxed), "操作已取消");
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            xxh.write(&buf[..n]);
+            if let Some(s) = &mut sha {
+                s.update(&buf[..n]);
+            }
+            read_total += n as u64;
+        }
+        ensure!(read_total == item.expected_size, "哈希读取期间文件大小改变");
+        let xxh_out = xxh.finish_128().to_le_bytes();
+        let sha_out = sha.map(|s| {
+            let d = s.finalize();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&d);
+            arr
+        });
+        Ok((xxh_out, sha_out))
+    };
+    match work() {
+        Ok((xxh3_128, sha256)) => HashResultItem {
+            item_id: item.item_id,
+            ok: true,
+            xxh3_128,
+            sha256,
+            error: String::new(),
+        },
+        Err(e) => HashResultItem {
+            item_id: item.item_id,
+            ok: false,
+            xxh3_128: [0; 16],
+            sha256: None,
+            error: format!("{e:#}"),
+        },
+    }
+}
+
+// --- Batch Preflight Validation, Mkdir, Move, Delete, Flush ---
+
+pub fn batch_validate(
+    policy: &SecurityPolicy,
+    req: &BatchValidateReq,
+) -> Result<BatchValidateResp> {
+    let root = policy.authorize_root(&req.root_path, true)?;
+    let mismatches: Vec<ValidateMismatch> = req
+        .items
+        .par_iter()
+        .filter_map(|item| {
+            let full = match policy.resolve_rel(&root, &item.rel_path, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    return Some(ValidateMismatch {
+                        op_id: item.op_id,
+                        reason: format!("{e:#}"),
+                    });
+                }
+            };
+            match fs::symlink_metadata(&full) {
+                Ok(m) => {
+                    if !item.expect_exists {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: "远程目标已出现，请重新比较".into(),
+                        });
+                    }
+                    if m.is_dir() != item.expect_dir
+                        || m.file_type().is_symlink() != item.expect_symlink
+                    {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: "远程路径类型已改变，请重新比较".into(),
+                        });
+                    }
+                    if !item.expect_dir {
+                        if m.len() != item.expect_size {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: "远程文件大小已改变，请重新比较".into(),
+                            });
+                        }
+                        if let Ok(mt) = m.modified() {
+                            let (sec, nsec) = system_time_to_sec_nsec(mt);
+                            let time_ok = if item.seconds_only {
+                                sec == item.expect_mtime_sec
+                            } else {
+                                sec == item.expect_mtime_sec && nsec == item.expect_mtime_nsec
+                            };
+                            if !time_ok {
+                                return Some(ValidateMismatch {
+                                    op_id: item.op_id,
+                                    reason: "远程文件修改时间已改变，请重新比较".into(),
+                                });
+                            }
+                        }
+                    }
+                    None
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if item.expect_exists {
+                        Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: "远程文件或目录已消失，请重新比较".into(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => Some(ValidateMismatch {
+                    op_id: item.op_id,
+                    reason: format!("校验远程文件失败：{e}"),
+                }),
+            }
+        })
+        .collect();
+    Ok(BatchValidateResp { mismatches })
+}
+
+pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<BatchOpOutcome>> {
+    policy.require_writable()?;
+    let root = policy.authorize_root(&req.root_path, false)?;
+    if !root.exists() {
+        fs::create_dir_all(&root)?;
+    }
+    let mut out = Vec::with_capacity(req.rel_dirs.len());
+    for (op_id, rel) in &req.rel_dirs {
+        let res = (|| -> Result<()> {
+            let full = policy.resolve_rel_nonempty(&root, rel, false)?;
+            if let Ok(m) = fs::symlink_metadata(&full) {
+                ensure!(m.is_dir(), "目标已存在且不是目录：{}", full.display());
+            } else {
+                fs::create_dir_all(&full)?;
+            }
+            Ok(())
+        })();
+        out.push(match res {
+            Ok(()) => BatchOpOutcome {
+                op_id: *op_id,
+                ok: true,
+                skipped: false,
+                error: String::new(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            },
+            Err(e) => BatchOpOutcome {
+                op_id: *op_id,
+                ok: false,
+                skipped: false,
+                error: format!("{e:#}"),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            },
+        });
+    }
+    Ok(out)
+}
+
+pub fn batch_move(policy: &SecurityPolicy, req: &BatchMoveReq) -> Result<Vec<BatchOpOutcome>> {
+    policy.require_writable()?;
+    let root = policy.authorize_root(&req.root_path, true)?;
+    let mut out = Vec::with_capacity(req.items.len());
+    for item in &req.items {
+        let res = (|| -> Result<(i64, u32, u64)> {
+            let src = policy.resolve_rel_nonempty(&root, &item.from_rel, true)?;
+            let dst = policy.resolve_rel_nonempty(&root, &item.to_rel, true)?;
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            // Reject overwriting an unrelated existing destination unless case-only spelling rename
+            // of the exact same filesystem object.
+            let same_icase = item.from_rel.to_lowercase() == item.to_rel.to_lowercase();
+            let dst_exists = fs::symlink_metadata(&dst).is_ok();
+            if dst_exists && !(same_icase && is_same_fs_object(&src, &dst)) {
+                bail!("移动目标已存在：{}", item.to_rel);
+            }
+            if same_icase && dst_exists && src != dst {
+                // Case-only rename on a case-insensitive filesystem (Windows/macOS/FAT32):
+                // hop via a unique sibling temp name so on-disk casing always updates reliably.
+                let parent = dst.parent().context("目标缺少父目录")?;
+                let mut hop = None;
+                for n in 0..32u32 {
+                    let cand = parent.join(format!(".sfs-case-{}-{n}.tmp", std::process::id()));
+                    if fs::symlink_metadata(&cand).is_err() {
+                        hop = Some(cand);
+                        break;
+                    }
+                }
+                let hop = hop.context("无法分配大小写改名临时路径")?;
+                fs::rename(&src, &hop)?;
+                if let Err(e) = fs::rename(&hop, &dst) {
+                    let _ = fs::rename(&hop, &src);
+                    return Err(e.into());
+                }
+            } else {
+                fs::rename(&src, &dst)?;
+            }
+            let meta = fs::symlink_metadata(&dst)?;
+            let (sec, nsec) = meta
+                .modified()
+                .ok()
+                .map(system_time_to_sec_nsec)
+                .unwrap_or((0, 0));
+            Ok((sec, nsec, meta_file_id(&meta)))
+        })();
+        out.push(match res {
+            Ok((sec, nsec, fid)) => BatchOpOutcome {
+                op_id: item.op_id,
+                ok: true,
+                skipped: false,
+                error: String::new(),
+                published_mtime_sec: sec,
+                published_mtime_nsec: nsec,
+                published_file_id: fid,
+            },
+            Err(e) => BatchOpOutcome {
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: format!("{e:#}"),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            },
+        });
+    }
+    Ok(out)
+}
+
+fn validate_timestamp_tag(tag: &str) -> Result<&str> {
+    let t = tag.trim();
+    ensure!(
+        !t.is_empty()
+            && t.len() <= 64
+            && !matches!(t, "." | "..")
+            && !t.contains(['/', '\\', ':'])
+            && !t.chars().any(char::is_control),
+        "版本时间戳标签无效：{tag}"
+    );
+    Ok(t)
+}
+
+/// Remove, trash, or version-archive `target`. Returns `Ok(true)` if removed/archived,
+/// `Ok(false)` if a directory was non-empty and intentionally skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn archive_or_trash_file(
+    policy: &SecurityPolicy,
+    root: &Path,
+    target: &Path,
+    rel_path: &str,
+    deletion: Deletion,
+    version_folder: &str,
+    version_style: Style,
+    timestamp_tag: &str,
+) -> Result<bool> {
+    if fs::symlink_metadata(target).is_err() {
+        return Ok(true);
+    }
+    match deletion {
+        Deletion::Permanent => {
+            let meta = fs::symlink_metadata(target)?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                match fs::remove_dir(target) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+                    Err(e) => Err(e.into()),
+                }
+            } else {
+                clear_readonly_windows(target);
+                fs::remove_file(target)?;
+                Ok(true)
+            }
+        }
+        Deletion::Recycle => {
+            let meta = fs::symlink_metadata(target)?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                match fs::remove_dir(target) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+                    Err(e) => Err(e.into()),
+                }
+            } else {
+                trash::delete(target)
+                    .with_context(|| format!("移至远程回收站失败：{}", target.display()))?;
+                Ok(true)
+            }
+        }
+        Deletion::Versions => {
+            let meta = fs::symlink_metadata(target)?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                match fs::remove_dir(target) {
+                    Ok(()) => return Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let vault_base = if version_folder.trim().is_empty() {
+                root.join(".shadowfilesync").join("versions")
+            } else {
+                policy.authorize_root(version_folder, false)?
+            };
+            // Ensure rel_path itself is clean and non-empty
+            let _ = policy.resolve_rel_nonempty(root, rel_path, true)?;
+            let dest_rel = match version_style {
+                Style::Replace => rel_path.to_owned(),
+                Style::Folder => {
+                    let tag = validate_timestamp_tag(timestamp_tag)?;
+                    format!("{tag}/{rel_path}")
+                }
+                Style::File => {
+                    let tag = validate_timestamp_tag(timestamp_tag)?;
+                    let (par, leaf) = match rel_path.rsplit_once('/') {
+                        Some((p, f)) => (Some(p), f),
+                        None => (None, rel_path),
+                    };
+                    let new_name = match leaf.rsplit_once('.') {
+                        Some((stem, ext)) if !stem.is_empty() => format!("{stem} {tag}.{ext}"),
+                        _ => format!("{leaf} {tag}"),
+                    };
+                    match par {
+                        Some(p) => format!("{p}/{new_name}"),
+                        None => new_name,
+                    }
+                }
+            };
+            let dest = policy.resolve_rel_nonempty(&vault_base, &dest_rel, false)?;
+            if let Some(par) = dest.parent() {
+                fs::create_dir_all(par)?;
+            }
+            // Avoid silently clobbering an existing version created in the same second.
+            let dest = if fs::symlink_metadata(&dest).is_ok() && version_style != Style::Replace {
+                let par = dest.parent().context("版本目标缺少父目录")?;
+                let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("ver");
+                let ext = dest.extension().and_then(|s| s.to_str());
+                let mut chosen = None;
+                for n in 2..=999u32 {
+                    let name = match ext {
+                        Some(e) => format!("{stem} ({n}).{e}"),
+                        None => format!("{stem} ({n})"),
+                    };
+                    let cand = par.join(name);
+                    if fs::symlink_metadata(&cand).is_err() {
+                        chosen = Some(cand);
+                        break;
+                    }
+                }
+                chosen.context("同一秒内历史版本重名次数过多")?
+            } else {
+                dest
+            };
+            if meta.file_type().is_symlink() {
+                // Never call fs::copy on a symlink (would follow target outside RestrictedRoots).
+                if fs::rename(target, &dest).is_err() {
+                    clear_readonly_windows(target);
+                    fs::remove_file(target)?;
+                }
+            } else if fs::rename(target, &dest).is_err() {
+                fs::copy(target, &dest)?;
+                clear_readonly_windows(target);
+                fs::remove_file(target)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+pub fn batch_delete(policy: &SecurityPolicy, req: &BatchDeleteReq) -> Result<Vec<BatchOpOutcome>> {
+    policy.require_writable()?;
+    let root = policy.authorize_root(&req.root_path, true)?;
+    let mut out = Vec::with_capacity(req.items.len());
+    for item in &req.items {
+        let res = (|| -> Result<bool> {
+            let target = policy.resolve_rel_nonempty(&root, &item.rel_path, true)?;
+            // Re-validate size/mtime right before deleting files when expectations were supplied
+            if !item.is_dir
+                && item.expected_mtime_sec != 0
+                && let Ok(meta) = fs::symlink_metadata(&target)
+            {
+                ensure!(
+                    !meta.is_dir() && meta.len() == item.expected_size,
+                    "待删除远程文件已发生变化，请重新比较：{}",
+                    item.rel_path
+                );
+                if let Ok(mt) = meta.modified() {
+                    let (sec, _) = system_time_to_sec_nsec(mt);
+                    ensure!(
+                        sec == item.expected_mtime_sec,
+                        "待删除远程文件修改时间已变化，请重新比较：{}",
+                        item.rel_path
+                    );
+                }
+            }
+            archive_or_trash_file(
+                policy,
+                &root,
+                &target,
+                &item.rel_path,
+                req.deletion,
+                &req.version_folder,
+                req.version_style,
+                &req.timestamp_tag,
+            )
+        })();
+        out.push(match res {
+            Ok(deleted) => BatchOpOutcome {
+                op_id: item.op_id,
+                ok: true,
+                skipped: !deleted,
+                error: String::new(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            },
+            Err(e) => BatchOpOutcome {
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: format!("{e:#}"),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Apply sanitized Unix file mode bits on a staged file before atomic publish.
+pub fn apply_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bits = if mode != 0 { mode & 0o777 } else { 0o644 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(bits));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Write a single unpacked small file atomically after verifying its xxHash3_128 digest.
+#[allow(clippy::too_many_arguments)]
+pub fn write_packed_file(
+    policy: &SecurityPolicy,
+    root: &Path,
+    rel_dir: &str,
+    file: &PackedFile,
+    replace_existing: bool,
+    deletion: Deletion,
+    version_folder: &str,
+    version_style: Style,
+    timestamp_tag: &str,
+) -> Result<(i64, u32, u64)> {
+    policy.require_writable()?;
+    ensure!(!file.name.is_empty(), "文件名不能为空");
+    // Verify integrity BEFORE touching disk!
+    let actual_digest = XxHash3_128::oneshot(&file.data).to_le_bytes();
+    ensure!(
+        actual_digest == file.xxh3_128,
+        "小文件数据校验不匹配：{}",
+        file.name
+    );
+
+    let rel = if rel_dir.is_empty() {
+        file.name.clone()
+    } else {
+        format!("{rel_dir}/{}", file.name)
+    };
+    let target = policy.resolve_rel_nonempty(root, &rel, false)?;
+    let parent = target.parent().context("目标缺少父目录")?;
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".shadow-")
+        .suffix(".sfs_tmp")
+        .tempfile_in(parent)?;
+    tmp.write_all(&file.data)?;
+    tmp.flush()?;
+    let mtime = sec_nsec_to_system_time(file.mtime_sec, file.mtime_nsec);
+    let _ = tmp.as_file().set_modified(mtime);
+    #[cfg(not(target_os = "linux"))]
+    let _ = tmp.as_file().sync_all();
+    apply_unix_mode(tmp.path(), file.mode);
+
+    if let Ok(existing_meta) = fs::symlink_metadata(&target) {
+        ensure!(
+            !existing_meta.is_dir(),
+            "目标已存在同名目录，不能用文件覆盖：{rel}"
+        );
+        ensure!(replace_existing, "目标文件已存在且未允许覆盖：{rel}");
+        if deletion != Deletion::Permanent {
+            archive_or_trash_file(
+                policy,
+                root,
+                &target,
+                &rel,
+                deletion,
+                version_folder,
+                version_style,
+                timestamp_tag,
+            )?;
+        } else {
+            clear_readonly_windows(&target);
+        }
+    }
+
+    let persisted = if replace_existing {
+        tmp.persist(&target)
+            .map_err(|e| anyhow::anyhow!("原子提交文件失败 {rel}：{}", e.error))?
+    } else {
+        tmp.persist_noclobber(&target)
+            .map_err(|e| anyhow::anyhow!("原子提交文件失败（目标已存在）{rel}：{}", e.error))?
+    };
+    let meta = persisted.metadata()?;
+    let (sec, nsec) = meta
+        .modified()
+        .ok()
+        .map(system_time_to_sec_nsec)
+        .unwrap_or((file.mtime_sec, file.mtime_nsec));
+    Ok((sec, nsec, meta_file_id(&meta)))
+}
+
+pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVolumesResp {
+    for raw in &req.root_paths {
+        let Ok(root) = policy.authorize_root(raw, true) else {
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(dir) = File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&root)
+                && let Err(e) = rustix::fs::syncfs(&dir)
+            {
+                return FlushVolumesResp {
+                    ok: false,
+                    error: format!("远程卷落盘失败：{e}"),
+                };
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            if let Ok(dir) = File::open(&root) {
+                let _ = dir.sync_all();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = root;
+        }
+    }
+    FlushVolumesResp {
+        ok: true,
+        error: String::new(),
+    }
+}
+
+// --- Large-File Block-Level Delta Signatures & Patching ---
+
+/// Compute fixed-block xxHash3_128 signatures for an existing file (used by receiver before DeltaPatch).
+pub fn compute_delta_signatures(path: &Path, block_size: u32) -> Result<DeltaSigResp> {
+    let bs = block_size.clamp(16 * 1024, 1024 * 1024) as usize;
+    let mut f = open_read_nofollow(path)?;
+    let len = f.metadata()?.len();
+    let count = len.div_ceil(bs as u64) as usize;
+    let mut hashes = Vec::with_capacity(count);
+    let mut buf = vec![0u8; bs];
+    loop {
+        let mut filled = 0usize;
+        while filled < bs {
+            let n = f.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        hashes.push(XxHash3_128::oneshot(&buf[..filled]).to_le_bytes());
+    }
+    Ok(DeltaSigResp {
+        file_size: len,
+        block_size: bs as u32,
+        block_hashes: hashes,
+    })
+}
+
+/// Build delta patch operations comparing local `src_path` against receiver's `sig` table.
+/// Returns `(ops, total_size, full_xxh3_128, matched_bytes)`.
+pub fn build_delta_ops(
+    src_path: &Path,
+    sig: &DeltaSigResp,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(Vec<DeltaOp>) -> Result<()>,
+) -> Result<(u64, [u8; 16], u64)> {
+    let bs = sig.block_size as usize;
+    let mut index: HashMap<[u8; 16], u64> = HashMap::with_capacity(sig.block_hashes.len());
+    for (i, h) in sig.block_hashes.iter().enumerate() {
+        index.entry(*h).or_insert((i as u64) * (bs as u64));
+    }
+
+    let mut f = open_read_nofollow(src_path)?;
+    let mut buf = vec![0u8; bs];
+    let mut full_hash = XxHash3_128::new();
+    let mut total_size = 0u64;
+    let mut matched_bytes = 0u64;
+    let mut ops = Vec::new();
+    let mut pending_lit_bytes = 0usize;
+
+    loop {
+        ensure!(!cancel.load(Relaxed), "操作已取消");
+        let mut filled = 0usize;
+        while filled < bs {
+            let n = f.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        let block = &buf[..filled];
+        full_hash.write(block);
+        total_size += filled as u64;
+
+        let bh = XxHash3_128::oneshot(block).to_le_bytes();
+        if let Some(&old_offset) = index.get(&bh)
+            && old_offset + (filled as u64) <= sig.file_size
+        {
+            matched_bytes += filled as u64;
+            // Coalesce contiguous CopyOld operations
+            if let Some(DeltaOp::CopyOld { offset, len }) = ops.last_mut()
+                && *offset + (*len as u64) == old_offset
+                && len.checked_add(filled as u32).is_some()
+            {
+                *len += filled as u32;
+            } else {
+                ops.push(DeltaOp::CopyOld {
+                    offset: old_offset,
+                    len: filled as u32,
+                });
+            }
+        } else {
+            pending_lit_bytes += filled;
+            ops.push(DeltaOp::Literal(block.to_vec()));
+        }
+
+        if pending_lit_bytes >= 1024 * 1024 || ops.len() >= 128 {
+            emit(std::mem::take(&mut ops))?;
+            pending_lit_bytes = 0;
+        }
+    }
+
+    if !ops.is_empty() {
+        emit(ops)?;
+    }
+
+    Ok((
+        total_size,
+        full_hash.finish_128().to_le_bytes(),
+        matched_bytes,
+    ))
+}
+
+/// Apply delta operations from `old_file` + literal chunks into `dst_file`, updating `hasher` and `written`,
+/// while strictly bounding total bytes written to `max_size`.
+pub fn apply_delta_ops(
+    old_file: &mut File,
+    dst_file: &mut File,
+    ops: &[DeltaOp],
+    hasher: &mut XxHash3_128,
+    written: &mut u64,
+    max_size: u64,
+) -> Result<()> {
+    let mut copy_buf = vec![0u8; 256 * 1024];
+    for op in ops {
+        match op {
+            DeltaOp::CopyOld { offset, len } => {
+                let next_written = written
+                    .checked_add(*len as u64)
+                    .filter(|&w| w <= max_size)
+                    .context("差分补丁复制长度超过目标文件大小上限")?;
+                let _ = next_written;
+                old_file.seek(SeekFrom::Start(*offset))?;
+                let mut rem = *len as usize;
+                while rem > 0 {
+                    let take = rem.min(copy_buf.len());
+                    old_file.read_exact(&mut copy_buf[..take])?;
+                    dst_file.write_all(&copy_buf[..take])?;
+                    hasher.write(&copy_buf[..take]);
+                    *written += take as u64;
+                    rem -= take;
+                }
+            }
+            DeltaOp::Literal(data) => {
+                ensure!(
+                    written
+                        .checked_add(data.len() as u64)
+                        .is_some_and(|w| w <= max_size),
+                    "差分补丁字面量超过目标文件大小上限"
+                );
+                dst_file.write_all(data)?;
+                hasher.write(data);
+                *written += data.len() as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Timestamp & FileId Helpers ---
+
+pub fn system_time_to_sec_nsec(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let secs = d.as_secs() as i64;
+            let nanos = d.subsec_nanos();
+            if nanos == 0 {
+                (-secs, 0)
+            } else {
+                (-secs - 1, 1_000_000_000 - nanos)
+            }
+        }
+    }
+}
+
+pub fn sec_nsec_to_system_time(sec: i64, nsec: u32) -> SystemTime {
+    let nsec = nsec.min(999_999_999);
+    if sec >= 0 {
+        UNIX_EPOCH
+            .checked_add(Duration::new(sec as u64, nsec))
+            .unwrap_or(UNIX_EPOCH)
+    } else {
+        let abs = sec.unsigned_abs();
+        let before = if nsec == 0 {
+            Duration::new(abs, 0)
+        } else {
+            Duration::new(abs.saturating_sub(1), 1_000_000_000 - nsec)
+        };
+        UNIX_EPOCH.checked_sub(before).unwrap_or(UNIX_EPOCH)
+    }
+}
+
+pub fn meta_file_id(meta: &Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_file() && meta.nlink() == 1 {
+            meta.ino()
+        } else {
+            0
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_policy_blocks_data_dir_traversal_and_restricted_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("app_data");
+        let allowed = tmp.path().join("shared");
+        let secret = tmp.path().join("secret");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+
+        let full_policy = SecurityPolicy {
+            data_dir: data_dir.clone(),
+            access_scope: AccessScope::FullAccess,
+            read_only: false,
+        };
+        assert!(
+            full_policy
+                .authorize_root(&SecurityPolicy::to_wire_path(&data_dir), true)
+                .is_err()
+        );
+        assert!(
+            full_policy
+                .authorize_root(&SecurityPolicy::to_wire_path(&allowed), true)
+                .is_ok()
+        );
+
+        let restricted = SecurityPolicy {
+            data_dir: data_dir.clone(),
+            access_scope: AccessScope::RestrictedRoots {
+                roots: vec![allowed.clone()],
+            },
+            read_only: true,
+        };
+        assert!(
+            restricted
+                .authorize_root(&SecurityPolicy::to_wire_path(&allowed), true)
+                .is_ok()
+        );
+        assert!(
+            restricted
+                .authorize_root(&SecurityPolicy::to_wire_path(&secret), true)
+                .is_err()
+        );
+        assert!(
+            restricted
+                .resolve_rel(&allowed, "../secret/a.txt", false)
+                .is_err()
+        );
+        assert!(restricted.require_writable().is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, allowed.join("escape")).unwrap();
+            assert!(
+                restricted
+                    .resolve_rel(&allowed, "escape/file.txt", false)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn delta_sync_reconstructs_modified_large_file_with_high_savings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_path = tmp.path().join("old.bin");
+        let new_path = tmp.path().join("new.bin");
+        let out_path = tmp.path().join("out.bin");
+
+        // 2 MiB file with only 2 blocks modified
+        let mut old_data = vec![0u8; 2 * 1024 * 1024];
+        for (i, b) in old_data.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8;
+        }
+        fs::write(&old_path, &old_data).unwrap();
+
+        let mut new_data = old_data.clone();
+        for b in &mut new_data[128 * 1024..128 * 1024 + 4096] {
+            *b ^= 0xFF;
+        }
+        new_data.extend_from_slice(b"appended tail bytes");
+        fs::write(&new_path, &new_data).unwrap();
+
+        let sig = compute_delta_signatures(&old_path, DELTA_BLOCK_SIZE).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut all_ops = Vec::new();
+        let (total_size, expected_hash, matched) =
+            build_delta_ops(&new_path, &sig, &cancel, |ops| {
+                all_ops.extend(ops);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total_size, new_data.len() as u64);
+        assert!(matched >= 15 * 128 * 1024);
+
+        let mut old_f = File::open(&old_path).unwrap();
+        let mut out_f = File::create(&out_path).unwrap();
+        let mut hasher = XxHash3_128::new();
+        let mut written = 0u64;
+        apply_delta_ops(
+            &mut old_f,
+            &mut out_f,
+            &all_ops,
+            &mut hasher,
+            &mut written,
+            total_size,
+        )
+        .unwrap();
+        assert_eq!(written, total_size);
+        assert_eq!(hasher.finish_128().to_le_bytes(), expected_hash);
+        assert_eq!(fs::read(&out_path).unwrap(), new_data);
+    }
+}

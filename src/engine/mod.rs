@@ -1164,6 +1164,30 @@ impl Scanner<'_> {
             exists: [self.state.exists(0), self.state.exists(1)],
             ..Default::default()
         };
+        // Pre-fetch entire Peer directory tree in ONE streaming compressed ScanTree RPC
+        // so every `list_for_scan()` during `rayon::scope` is a zero-RTT RAM lookup.
+        struct PeerScanGuard<'g>(&'g PairState);
+        impl Drop for PeerScanGuard<'_> {
+            fn drop(&mut self) {
+                for side in 0..2 {
+                    if let Some(peer) = self.0.server(side).and_then(|s| s.peer.as_ref()) {
+                        peer.clear_scan_cache();
+                    }
+                }
+            }
+        }
+        let _peer_guard = PeerScanGuard(self.state);
+        for side in 0..2 {
+            if self.state.exists(side)
+                && let Some(peer) = self.state.server(side).and_then(|s| s.peer.as_ref())
+            {
+                peer.prefetch_scan_tree(
+                    &self.job.filters,
+                    self.job.links_for(self.pair),
+                    self.progress,
+                )?;
+            }
+        }
         rayon::scope(|s| {
             spawn_folder(
                 s,
@@ -1189,6 +1213,9 @@ impl Scanner<'_> {
             }
             merged
         };
+        if self.peer_content_mode() {
+            self.batch_hash_peer_content(&mut rows)?;
+        }
         let pruned = pruned_set.into_inner().unwrap_or_else(|e| e.into_inner());
         // The parent already emitted a row for each tagged directory.
         // A rename would move excluded descendants too, and deleting their
@@ -1763,6 +1790,10 @@ impl Scanner<'_> {
                 && !row.sides.iter().flatten().any(|v| v.extra().link.is_some())
                 && (comparable || self.state.tracked)
             {
+                if self.peer_content_mode() {
+                    // Deferred to high-speed remote BatchHash pass after walk completes
+                    return Ok(());
+                }
                 let policy = row.policy(self.state);
                 let compute = |side| row.content_hash(self.state, side, self.progress);
                 let Some(hashes) = self.read_step(&row.rel, "读取文件", || {
@@ -1817,6 +1848,227 @@ impl Scanner<'_> {
             children,
             pruned: None,
         })
+    }
+
+    fn peer_content_mode(&self) -> bool {
+        if self.job.compare_for(self.pair) != Compare::Content {
+            return false;
+        }
+        let has_peer = self.state.server(0).is_some_and(|s| s.peer.is_some())
+            || self.state.server(1).is_some_and(|s| s.peer.is_some());
+        if !has_peer {
+            return false;
+        }
+        // In exact_content mode, fall back to byte-by-byte `exact_row` when paired with a non-Peer
+        // remote (SFTP/WebDAV/Drive/MTP) because non-Peer remotes don't provide a remote SHA-256.
+        if self.job.exact_content
+            && (self.state.server(0).is_some_and(|s| s.peer.is_none())
+                || self.state.server(1).is_some_and(|s| s.peer.is_none()))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Compute content hashes in parallel: remote Peer computes xxHash3_128 (+ optional SHA-256)
+    /// locally via `BatchHash` RPC (16 bytes/file on the wire) while local side hashes with rayon.
+    fn batch_hash_peer_content(&self, rows: &mut [Row]) -> Result<()> {
+        let candidates: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                !r.browse_only
+                    && !r.omitted
+                    && r.diff != Diff::Ambiguous
+                    && !r.is_dir()
+                    && !r.sides.iter().flatten().any(|v| v.extra().link.is_some())
+                    && (matches!(&r.sides, [Some(l), Some(r)] if l.size == r.size)
+                        || self.state.tracked)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        type SideHashEntry = Result<(Digest, Option<[u8; 32]>)>;
+        type SideHashMap = HashMap<usize, SideHashEntry>;
+
+        let dual = self.job.exact_content;
+        let compute_side = |side: usize| -> Result<SideHashMap> {
+            let mut out = HashMap::new();
+            if let Some(peer) = self.state.server(side).and_then(|s| s.peer.as_ref()) {
+                let sess = peer.session()?;
+                let mut req_items = Vec::new();
+                for &idx in &candidates {
+                    if let Some(st) = &rows[idx].sides[side] {
+                        let (sec, nsec) = crate::peer::fs_ops::system_time_to_sec_nsec(st.modified);
+                        req_items.push(crate::peer::protocol::HashItemReq {
+                            item_id: idx as u32,
+                            rel_path: remote::peer::rel_to_wire(rows[idx].path(side))?,
+                            expected_size: st.size,
+                            expected_mtime_sec: sec,
+                            expected_mtime_nsec: nsec,
+                        });
+                    }
+                }
+                for chunk in req_items.chunks(4096) {
+                    self.progress.check()?;
+                    let resp = sess.batch_hash(
+                        &crate::peer::protocol::BatchHashReq {
+                            root_path: peer.root_wire.clone(),
+                            items: chunk.to_vec(),
+                            dual_hash: dual,
+                        },
+                        self.progress,
+                    )?;
+                    for item in resp {
+                        let idx = item.item_id as usize;
+                        if item.ok {
+                            out.insert(idx, Ok((item.xxh3_128, item.sha256)));
+                        } else {
+                            out.insert(idx, Err(anyhow::anyhow!("{}", item.error)));
+                        }
+                    }
+                }
+            } else {
+                let pairs: Vec<(usize, SideHashEntry)> = candidates
+                    .par_iter()
+                    .filter_map(|&idx| {
+                        rows[idx].sides[side].as_ref()?;
+                        let res = (|| -> SideHashEntry {
+                            if dual
+                                && self.state.server(side).is_none()
+                                && !rows[idx].follows_links()
+                            {
+                                use sha2::{Digest as _, Sha256};
+                                let path = rows[idx].physical(self.state, side, false);
+                                let expected_size =
+                                    rows[idx].sides[side].as_ref().map(|s| s.size).unwrap_or(0);
+                                let mut f = read_nofollow(&path)?;
+                                let mut xxh = twox_hash::XxHash3_128::new();
+                                let mut sha = Sha256::new();
+                                let mut buf = vec![0u8; 256 * 1024];
+                                let mut read_total = 0u64;
+                                loop {
+                                    self.progress.check()?;
+                                    let n = f.read(&mut buf)?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    xxh.write(&buf[..n]);
+                                    sha.update(&buf[..n]);
+                                    read_total += n as u64;
+                                    self.progress.read.fetch_add(n as u64, Relaxed);
+                                }
+                                ensure!(
+                                    read_total == expected_size,
+                                    "本地文件大小在内容校验期间发生变化：{}",
+                                    path.display()
+                                );
+                                let mut sarr = [0u8; 32];
+                                sarr.copy_from_slice(&sha.finalize());
+                                Ok((xxh.finish_128().to_le_bytes(), Some(sarr)))
+                            } else {
+                                let d = rows[idx].content_hash(self.state, side, self.progress)?;
+                                Ok((d, None))
+                            }
+                        })();
+                        Some((idx, res))
+                    })
+                    .collect();
+                for (idx, r) in pairs {
+                    out.insert(idx, r);
+                }
+            }
+            Ok(out)
+        };
+
+        let (left_res, right_res) = rayon::join(|| compute_side(0), || compute_side(1));
+        let mut left_map = left_res?;
+        let mut right_map = right_res?;
+
+        for idx in candidates {
+            let row = &mut rows[idx];
+            let l = left_map.remove(&idx);
+            let r = right_map.remove(&idx);
+            let mut failed_reason: Option<String> = None;
+            if let Some(res) = &l {
+                match res {
+                    Ok((h, _)) => {
+                        if let Some(st) = &mut row.sides[0] {
+                            st.hash = Some(*h);
+                        }
+                    }
+                    Err(e) => {
+                        if !self.job.continue_on_error {
+                            return Err(anyhow::anyhow!(
+                                "读取左侧文件失败 {}：{e:#}",
+                                row.rel.display()
+                            ));
+                        }
+                        failed_reason = Some(format!("读取左侧文件失败：{e:#}"));
+                    }
+                }
+            }
+            if let Some(res) = &r {
+                match res {
+                    Ok((h, _)) => {
+                        if let Some(st) = &mut row.sides[1] {
+                            st.hash = Some(*h);
+                        }
+                    }
+                    Err(e) => {
+                        if !self.job.continue_on_error {
+                            return Err(anyhow::anyhow!(
+                                "读取右侧文件失败 {}：{e:#}",
+                                row.rel.display()
+                            ));
+                        }
+                        if failed_reason.is_none() {
+                            failed_reason = Some(format!("读取右侧文件失败：{e:#}"));
+                        }
+                    }
+                }
+            }
+            if dual
+                && let (Some(Ok((lh, Some(ls)))), Some(Ok((rh, Some(rs))))) = (&l, &r)
+                && lh == rh
+            {
+                ensure!(ls == rs, "内容不同但摘要相同，已停止比较");
+            }
+            if let Some(reason) = failed_reason {
+                self.progress
+                    .file_errors
+                    .lock_ok()
+                    .insert((self.pair, row.rel.clone()), reason.clone());
+                self.excluded.lock_ok().push(Excluded {
+                    pair: self.pair,
+                    path: row.rel.clone(),
+                    can_include: false,
+                    scan_error: true,
+                    descended: false,
+                    reason: reason.into(),
+                });
+                row.omitted = true;
+                row.diff = match row.sides {
+                    [Some(_), None] => Diff::OnlyLeft,
+                    [None, Some(_)] => Diff::OnlyRight,
+                    _ => row.diff,
+                };
+                continue;
+            }
+            let before = self.index.previous(self.state, row)?;
+            row.suggest(self.job, self.state, before, self.latest);
+            if row.follows_links() && row.under_unpaired_link() {
+                row.can_delete = false;
+                if row.action.deletes() {
+                    row.suggested = Action::Skip;
+                    row.choose(Action::Skip);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

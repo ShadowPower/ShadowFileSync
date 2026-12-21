@@ -63,6 +63,9 @@ impl Remote {
         if self.lock_disabled.load(Relaxed) {
             return Ok(());
         }
+        if let Some(peer) = &self.peer {
+            return peer.check_lock();
+        }
         ensure!(
             self.root_marker(p)?.is_none(),
             "远程目录已锁定，请检查其他同步任务"
@@ -74,7 +77,7 @@ impl Remote {
     // may be writing via a mounted share. A remote client cannot acquire
     // that mount's kernel lock or safely unlink a marker by its name.
     pub(in crate::engine) fn wait_root(&self, p: &Progress) -> Result<bool> {
-        if self.lock_disabled.load(Relaxed) {
+        if self.lock_disabled.load(Relaxed) || self.peer.is_some() {
             return Ok(false);
         }
         let mut entry = self.root_marker(p)?;
@@ -352,6 +355,15 @@ impl Lease {
     }
 
     pub fn hold(server: Arc<Remote>, p: &Progress) -> Result<Self> {
+        if let Some(peer) = &server.peer {
+            peer.acquire_lock()?;
+            return Ok(Self {
+                server,
+                _held: dir_lock::Held::new(p),
+                worker: None,
+                unlocked: false,
+            });
+        }
         ensure!(
             !server.address.shortcuts,
             "跟随 Drive 快捷方式的连接仅允许读取"
@@ -454,6 +466,10 @@ impl Drop for Lease {
             self.server.lock_disabled.store(false, Relaxed);
             return;
         }
+        if let Some(peer) = &self.server.peer {
+            peer.release_lock();
+            return;
+        }
         if let Some(worker) = self.worker.take() {
             worker.cancel.store(true, Relaxed);
             worker.progress.cancel.store(true, Relaxed);
@@ -533,6 +549,9 @@ impl Remote {
     pub fn check_writer(&self) -> Result<()> {
         if self.lock_disabled.load(Relaxed) {
             return Ok(());
+        }
+        if let Some(peer) = &self.peer {
+            return peer.check_lock();
         }
         // Read lock lets parallel workers verify concurrently while still
         // serializing against the heartbeat rename's write lock.

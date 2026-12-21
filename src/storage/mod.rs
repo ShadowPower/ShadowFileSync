@@ -204,6 +204,10 @@ fn detect(root: &Path) -> Device {
     let found = None;
     found.unwrap_or_default()
 }
+
+pub(crate) fn probe_medium(path: &Path) -> Medium {
+    detect(path).kind
+}
 // Per comparison only. Mount changes between passes must trigger a new
 // probe. These hints are never used to validate identity or authorize writes.
 #[derive(Default)]

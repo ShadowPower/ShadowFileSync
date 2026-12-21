@@ -117,7 +117,11 @@ pub(super) fn list(
     out: &mut Vec<Version>,
 ) -> Result<()> {
     let mut server = remote::Remote::new(remote::Address::at(phrase, at)?);
-    server.direct = direct && server.address.protocol != remote::Protocol::Ftp;
+    server.direct = direct
+        && !matches!(
+            server.address.protocol,
+            remote::Protocol::Ftp | remote::Protocol::Mtp | remote::Protocol::Peer
+        );
     let server = Arc::new(server);
     let base = Path::new(BASE);
     if !server.archive_parents(&base.join("entry"))? {
