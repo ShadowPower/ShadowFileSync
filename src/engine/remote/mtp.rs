@@ -770,14 +770,13 @@ impl PtpMtp {
         parent_id: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<(u32, String, Stamp)>> {
-        let handles = self
+        let objects = self
             .session
-            .get_object_handles(self.storage_id, parent_id)?;
-        let mut out = Vec::with_capacity(handles.len());
-        let mut seen = std::collections::HashSet::with_capacity(handles.len());
-        for handle in handles {
+            .list_directory_objects(self.storage_id, parent_id, cancel)?;
+        let mut out = Vec::with_capacity(objects.len());
+        let mut seen = std::collections::HashSet::with_capacity(objects.len());
+        for (handle, info) in objects {
             ensure!(!cancel.is_some_and(|c| c.load(Relaxed)), "操作已取消");
-            let info = self.session.get_object_info(handle)?;
             ensure!(
                 info.storage_id == self.storage_id
                     && (info.parent == parent_id || (parent_id == ROOT_HANDLE && info.parent == 0)),

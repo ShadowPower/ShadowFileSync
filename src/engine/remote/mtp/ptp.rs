@@ -29,6 +29,7 @@ const OP_GET_DEVICE_PROP_VALUE: u16 = 0x1015;
 const OP_MOVE_OBJECT: u16 = 0x1019;
 const OP_GET_OBJECT_PROP_VALUE: u16 = 0x9803;
 const OP_SET_OBJECT_PROP_VALUE: u16 = 0x9804;
+const OP_GET_OBJECT_PROP_LIST: u16 = 0x9805;
 const OP_SEND_OBJECT_PROP_LIST: u16 = 0x9808;
 
 // Standard PTP / MTP Response Codes
@@ -43,6 +44,16 @@ const RESP_ACCESS_DENIED: u16 = 0x200F;
 const RESP_STORE_NOT_AVAILABLE: u16 = 0x2013;
 const RESP_SESSION_ALREADY_OPEN: u16 = 0x201E;
 const RESP_DEVICE_BUSY: u16 = 0x2019;
+const RESP_INVALID_OBJECT_PROP_CODE: u16 = 0xA801;
+const RESP_INVALID_OBJECT_PROP_FORMAT: u16 = 0xA802;
+const RESP_INVALID_OBJECT_PROP_VALUE: u16 = 0xA803;
+const RESP_OBJECT_PROP_NOT_SUPPORTED: u16 = 0xA80A;
+
+// USB Still Image Capture Device (SICD / PIMA 15740) Class-Specific Control Requests
+const SICD_REQ_CANCEL: u8 = 0x64;
+const SICD_REQ_RESET: u8 = 0x66;
+const SICD_REQ_GET_DEVICE_STATUS: u8 = 0x67;
+const SICD_CANCEL_CODE: u16 = 0x4001;
 
 // Standard Object Formats & Association Types
 pub(super) const FORMAT_UNDEFINED: u16 = 0x3000;
@@ -51,9 +62,14 @@ const ASSOC_GENERIC_FOLDER: u16 = 0x0001;
 
 // MTP Property Codes
 const PROP_DEVICE_FRIENDLY_NAME: u16 = 0xD402;
+const PROP_STORAGE_ID: u16 = 0xDC01;
+const PROP_OBJECT_FORMAT: u16 = 0xDC02;
 const PROP_OBJECT_SIZE: u16 = 0xDC04;
 const PROP_OBJECT_FILE_NAME: u16 = 0xDC07;
+const PROP_DATE_CREATED: u16 = 0xDC08;
 const PROP_DATE_MODIFIED: u16 = 0xDC09;
+const PROP_PARENT_OBJECT: u16 = 0xDC0B;
+const PROP_DATE_ADDED: u16 = 0xDC4E;
 const DATATYPE_STR: u16 = 0xFFFF;
 // Largest size whose (size + HEADER_LEN) stays strictly below 0xFFFF_FFFF,
 // avoiding collision with the PTP/MTP streaming-container sentinel.
@@ -62,13 +78,128 @@ const MAX_PTP32_SEND_SIZE: u64 = (u32::MAX as u64) - (HEADER_LEN as u64) - 1;
 pub(super) const ROOT_HANDLE: u32 = 0xFFFF_FFFF;
 const HEADER_LEN: usize = 12;
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
-const CHUNK_SIZE: usize = 16 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024;
+const SMALL_RX_CHUNK: usize = 16 * 1024;
+
+pub(super) fn align_bulk_in_len(want: u64, mps: usize, max_len: usize) -> usize {
+    let mps = mps.max(64);
+    let cap = (max_len / mps).max(1) * mps;
+    let raw = want.min(cap as u64) as usize;
+    raw.max(mps).div_ceil(mps) * mps
+}
 
 pub(super) trait UsbBulk: Send {
     fn bulk_write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize>;
     fn bulk_read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize>;
     fn max_packet_size(&self) -> usize;
     fn clear_halt(&mut self);
+
+    /// Cancellable bulk write (async URB on Linux, chunked timeout on macOS).
+    fn bulk_write_cancellable(
+        &mut self,
+        data: &[u8],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            bail!("操作已取消");
+        }
+        self.bulk_write(data, timeout_ms)
+    }
+
+    /// Cancellable bulk read (async URB on Linux, chunked timeout on macOS).
+    fn bulk_read_cancellable(
+        &mut self,
+        buf: &mut [u8],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            bail!("操作已取消");
+        }
+        self.bulk_read(buf, timeout_ms)
+    }
+
+    /// Stream-read exactly `want` bytes from Bulk IN, passing each received
+    /// slice to `on_chunk`. Returns any trailing bytes read past `want`.
+    /// Async transports override this with double-buffered 2-URB pipelining so
+    /// the USB host controller DMAs the next chunk while `on_chunk` writes to disk.
+    fn bulk_read_stream(
+        &mut self,
+        want: u64,
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let buf_len = align_bulk_in_len(want, self.max_packet_size(), CHUNK_SIZE);
+        let mut chunk = vec![0u8; buf_len];
+        let mut got = 0u64;
+        let mut extra = Vec::new();
+        while got < want {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("操作已取消");
+            }
+            let n = self.bulk_read_cancellable(&mut chunk, timeout_ms, cancel)?;
+            ensure!(n > 0, "MTP 文件下载中断");
+            let rem = want - got;
+            let take = rem.min(n as u64) as usize;
+            on_chunk(&chunk[..take])?;
+            got += take as u64;
+            if n > take {
+                extra.extend_from_slice(&chunk[take..n]);
+            }
+        }
+        Ok(extra)
+    }
+
+    /// Stream-write data supplied by `fill_next(&mut buf) -> Result<usize>` to
+    /// Bulk OUT (`Ok(0)` signals EOF). Async transports override this with
+    /// double-buffered 2-URB pipelining so `fill_next` (disk read + hashing)
+    /// overlaps with USB Bulk OUT DMA.
+    fn bulk_write_stream(
+        &mut self,
+        buf_size: usize,
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+        fill_next: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        let mut buf = vec![0u8; buf_size.clamp(HEADER_LEN, CHUNK_SIZE)];
+        loop {
+            let n = fill_next(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            let mut off = 0;
+            while off < n {
+                let wrote = self.bulk_write_cancellable(&buf[off..n], timeout_ms, cancel)?;
+                ensure!(wrote > 0, "USB Bulk 写入返回 0 字节");
+                off += wrote;
+            }
+        }
+    }
+
+    /// EP0 USB control transfer for PTP Class-Specific Cancel / Device Status / Reset.
+    fn control_transfer(
+        &mut self,
+        _request_type: u8,
+        _request: u8,
+        _value: u16,
+        _index: u16,
+        _data: &mut [u8],
+        _timeout_ms: u32,
+    ) -> Result<usize> {
+        bail!("当前 USB 传输不支持控制请求")
+    }
+
+    /// USB interface number (`wIndex` for class-specific interface control requests).
+    fn interface_number(&self) -> u16 {
+        0
+    }
+
+    /// USB vendor/product IDs when available (for device quirk heuristics).
+    fn usb_ids(&self) -> Option<(u16, u16)> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -102,12 +233,40 @@ impl ObjectInfoData {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct DeviceCaps {
+    prop_list_supported: bool,
+    root_prop_list_broken: bool,
+    send_prop_list_no_date: bool,
+}
+
+/// Devices known from libmtp/AFTL field reports to have buggy `GetObjectPropList`
+/// implementations (incomplete listings, hangs, or corrupt depth=1 replies).
+fn has_broken_prop_list_quirk(ids: Option<(u16, u16)>, manufacturer: &str, model: &str) -> bool {
+    if let Some((vid, _pid)) = ids
+        && matches!(
+            vid,
+            0x041e // Creative
+            | 0x057e // Nintendo (Switch)
+            | 0x091e // Garmin
+            | 0x1006 // iRiver
+            | 0x1949 // Amazon Kindle
+        )
+    {
+        return true;
+    }
+    let mfg = manufacturer.to_ascii_lowercase();
+    let mdl = model.to_ascii_lowercase();
+    mfg.contains("nintendo") || mfg.contains("garmin") || mdl.contains("kindle")
+}
+
 pub(super) struct Session {
     usb: Box<dyn UsbBulk>,
     tx_id: u32,
     session_open: bool,
     timeout_ms: u32,
     rx_extra: VecDeque<u8>,
+    caps: DeviceCaps,
 }
 
 impl Drop for Session {
@@ -146,6 +305,7 @@ impl Session {
             session_open: false,
             timeout_ms: timeout_ms.max(1_000),
             rx_extra: VecDeque::new(),
+            caps: DeviceCaps::default(),
         };
         let resp = s.command_only_raw(OP_OPEN_SESSION, &[1], 0)?;
         if resp.code == RESP_SESSION_ALREADY_OPEN {
@@ -176,6 +336,7 @@ impl Session {
             session_open: false,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             rx_extra: VecDeque::new(),
+            caps: DeviceCaps::default(),
         }
     }
 
@@ -197,9 +358,19 @@ impl Session {
         self.tx_id
     }
 
-    fn write_all_usb(&mut self, mut data: &[u8]) -> Result<()> {
+    fn write_all_usb(&mut self, data: &[u8]) -> Result<()> {
+        self.write_all_usb_cancellable(data, None)
+    }
+
+    fn write_all_usb_cancellable(
+        &mut self,
+        mut data: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         while !data.is_empty() {
-            let n = self.usb.bulk_write(data, self.timeout_ms)?;
+            let n = self
+                .usb
+                .bulk_write_cancellable(data, self.timeout_ms, cancel)?;
             ensure!(n > 0, "USB Bulk 写入返回 0 字节");
             data = &data[n..];
         }
@@ -207,11 +378,72 @@ impl Session {
     }
 
     fn maybe_send_zlp(&mut self, total_bytes: u64) -> Result<()> {
+        self.maybe_send_zlp_cancellable(total_bytes, None)
+    }
+
+    fn maybe_send_zlp_cancellable(
+        &mut self,
+        total_bytes: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         let mps = self.usb.max_packet_size().max(64) as u64;
         if total_bytes > 0 && total_bytes.is_multiple_of(mps) {
-            self.usb.bulk_write(&[], self.timeout_ms)?;
+            self.usb
+                .bulk_write_cancellable(&[], self.timeout_ms, cancel)?;
         }
         Ok(())
+    }
+
+    /// Best-effort PTP Class-Specific Cancel Transaction (0x21/0x64) +
+    /// GetDeviceStatus (0xA1/0x67) polling + Device Reset (0x21/0x66) fallback.
+    /// Keeps the device responder recoverable without requiring a USB replug,
+    /// and marks the session closed so `Drop` never stalls sending `OP_CLOSE_SESSION`.
+    fn abort_transaction(&mut self, tx_id: u32) {
+        self.session_open = false;
+        self.rx_extra.clear();
+        let iface = self.usb.interface_number();
+        let mut cancel_payload = [0u8; 6];
+        cancel_payload[0..2].copy_from_slice(&SICD_CANCEL_CODE.to_le_bytes());
+        cancel_payload[2..6].copy_from_slice(&tx_id.to_le_bytes());
+        let cancel_ok = self
+            .usb
+            .control_transfer(0x21, SICD_REQ_CANCEL, 0, iface, &mut cancel_payload, 1500)
+            .is_ok();
+        let mut settled = false;
+        if cancel_ok {
+            let mut status = [0u8; 64];
+            for _ in 0..15 {
+                match self.usb.control_transfer(
+                    0xA1,
+                    SICD_REQ_GET_DEVICE_STATUS,
+                    0,
+                    iface,
+                    &mut status,
+                    500,
+                ) {
+                    Ok(n) if n >= 4 => {
+                        let code = u16::from_le_bytes([status[2], status[3]]);
+                        if code == RESP_OK {
+                            settled = true;
+                            break;
+                        }
+                        if code == RESP_DEVICE_BUSY {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if !settled {
+                let mut empty = [];
+                let _ = self
+                    .usb
+                    .control_transfer(0x21, SICD_REQ_RESET, 0, iface, &mut empty, 1500);
+            }
+        }
+        self.usb.clear_halt();
     }
 
     fn send_command(&mut self, opcode: u16, params: &[u32], tx_id: u32) -> Result<()> {
@@ -264,7 +496,11 @@ impl Session {
         }
     }
 
-    fn read_usb_or_extra(&mut self, dst: &mut [u8]) -> Result<usize> {
+    fn read_usb_or_extra_cancellable(
+        &mut self,
+        dst: &mut [u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
         if !self.rx_extra.is_empty() {
             let take = dst.len().min(self.rx_extra.len());
             for slot in &mut dst[..take] {
@@ -272,15 +508,22 @@ impl Session {
             }
             return Ok(take);
         }
-        self.usb.bulk_read(dst, self.timeout_ms)
+        self.usb.bulk_read_cancellable(dst, self.timeout_ms, cancel)
     }
 
     fn read_container_packet(&mut self) -> Result<(u32, u16, u16, u32, Vec<u8>)> {
-        let mut buf = vec![0u8; CHUNK_SIZE];
+        self.read_container_packet_cancellable(None)
+    }
+
+    fn read_container_packet_cancellable(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(u32, u16, u16, u32, Vec<u8>)> {
+        let mut buf = vec![0u8; SMALL_RX_CHUNK];
         let mut got = 0usize;
         let mut skipped_zlp = false;
         while got < HEADER_LEN {
-            let n = self.read_usb_or_extra(&mut buf[got..])?;
+            let n = self.read_usb_or_extra_cancellable(&mut buf[got..], cancel)?;
             if n == 0 && got == 0 && !skipped_zlp {
                 // Consume a trailing ZLP left by a previous exact-MPS Data container.
                 skipped_zlp = true;
@@ -301,9 +544,20 @@ impl Session {
     fn finish_container(
         &mut self,
         total_len: u32,
+        payload: Vec<u8>,
+        max_bytes: usize,
+        expected_tx: u32,
+    ) -> Result<Vec<u8>> {
+        self.finish_container_cancellable(total_len, payload, max_bytes, expected_tx, None)
+    }
+
+    fn finish_container_cancellable(
+        &mut self,
+        total_len: u32,
         mut payload: Vec<u8>,
         max_bytes: usize,
         expected_tx: u32,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>> {
         if total_len == u32::MAX {
             // Streaming container: ends only on a USB short packet (n == 0 or
@@ -318,9 +572,21 @@ impl Session {
                 return Ok(payload);
             }
             if payload.is_empty() || first_len.is_multiple_of(mps) {
-                let mut chunk = vec![0u8; CHUNK_SIZE];
+                let mut chunk = vec![0u8; CHUNK_SIZE.min(max_bytes.max(SMALL_RX_CHUNK))];
                 loop {
-                    let n = self.read_usb_or_extra(&mut chunk)?;
+                    if cancel.is_some_and(|c| c.load(Relaxed)) {
+                        self.abort_transaction(expected_tx);
+                        bail!("操作已取消");
+                    }
+                    let n = match self.read_usb_or_extra_cancellable(&mut chunk, cancel) {
+                        Ok(n) => n,
+                        Err(err) => {
+                            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                                self.abort_transaction(expected_tx);
+                            }
+                            return Err(err);
+                        }
+                    };
                     if n == 0 {
                         break;
                     }
@@ -354,15 +620,35 @@ impl Session {
             payload.truncate(want);
             return Ok(payload);
         }
-        payload.reserve((want - payload.len()).min(64 * 1024));
-        let mut chunk = vec![0u8; CHUNK_SIZE];
+        payload.reserve((want - payload.len()).min(256 * 1024));
+        let buf_len = align_bulk_in_len(
+            (want - payload.len()) as u64,
+            self.usb.max_packet_size(),
+            CHUNK_SIZE,
+        );
+        let mut chunk = vec![0u8; buf_len];
         while payload.len() < want {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                self.abort_transaction(expected_tx);
+                bail!("操作已取消");
+            }
             let rem = want - payload.len();
             let n = if !self.rx_extra.is_empty() {
                 let ask = rem.min(chunk.len());
-                self.read_usb_or_extra(&mut chunk[..ask])?
+                self.read_usb_or_extra_cancellable(&mut chunk[..ask], cancel)?
             } else {
-                self.usb.bulk_read(&mut chunk, self.timeout_ms)?
+                match self
+                    .usb
+                    .bulk_read_cancellable(&mut chunk, self.timeout_ms, cancel)
+                {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if cancel.is_some_and(|c| c.load(Relaxed)) {
+                            self.abort_transaction(expected_tx);
+                        }
+                        return Err(err);
+                    }
+                }
             };
             ensure!(n > 0, "MTP 数据包传输中断");
             let take = n.min(rem);
@@ -399,43 +685,83 @@ impl Session {
     }
 
     fn command_only(&mut self, opcode: u16, params: &[u32]) -> Result<Response> {
-        let tx = self.next_tx();
-        let resp = self.command_only_raw(opcode, params, tx)?;
-        ensure!(
-            resp.code == RESP_OK,
-            "MTP 操作 0x{opcode:04x} 失败：{}",
-            response_name(resp.code)
-        );
-        Ok(resp)
+        for attempt in 0..3 {
+            let tx = self.next_tx();
+            let resp = self.command_only_raw(opcode, params, tx)?;
+            if resp.code == RESP_DEVICE_BUSY && attempt < 2 {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            ensure!(
+                resp.code == RESP_OK,
+                "MTP 操作 0x{opcode:04x} 失败：{}",
+                response_name(resp.code)
+            );
+            return Ok(resp);
+        }
+        unreachable!()
     }
 
     fn command_get_data(&mut self, opcode: u16, params: &[u32]) -> Result<Vec<u8>> {
-        let tx = self.next_tx();
-        self.send_command(opcode, params, tx)?;
-        let (total_len, ctype, code, rx_tx, first) = self.read_container_packet()?;
-        if ctype == CONTAINER_RESPONSE {
-            let _ = self.finish_container(total_len, first, 4096, rx_tx)?;
-            bail!("MTP 操作 0x{opcode:04x} 失败：{}", response_name(code));
-        }
-        ensure!(
-            ctype == CONTAINER_DATA,
-            "期望 MTP Data 容器，收到类型 0x{ctype:04x}"
-        );
-        ensure!(
-            rx_tx == tx && code == opcode,
-            "MTP 数据事务编号或操作码不匹配"
-        );
-        let data = self.finish_container(total_len, first, 64 * 1024 * 1024, tx)?;
-        let resp = self.read_response(tx)?;
-        ensure!(
-            resp.code == RESP_OK,
-            "MTP 操作 0x{opcode:04x} 失败：{}",
-            response_name(resp.code)
-        );
-        Ok(data)
+        self.command_get_data_cancellable(opcode, params, None)
     }
 
-    fn command_send_data(
+    fn command_get_data_cancellable(
+        &mut self,
+        opcode: u16,
+        params: &[u32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>> {
+        for attempt in 0..3 {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("操作已取消");
+            }
+            let tx = self.next_tx();
+            self.send_command(opcode, params, tx)?;
+            let (total_len, ctype, code, rx_tx, first) =
+                match self.read_container_packet_cancellable(cancel) {
+                    Ok(pkt) => pkt,
+                    Err(err) => {
+                        if cancel.is_some_and(|c| c.load(Relaxed)) {
+                            self.abort_transaction(tx);
+                        }
+                        return Err(err);
+                    }
+                };
+            if ctype == CONTAINER_RESPONSE {
+                let _ = self.finish_container_cancellable(total_len, first, 4096, rx_tx, cancel)?;
+                if code == RESP_DEVICE_BUSY && attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                bail!("MTP 操作 0x{opcode:04x} 失败：{}", response_name(code));
+            }
+            ensure!(
+                ctype == CONTAINER_DATA,
+                "期望 MTP Data 容器，收到类型 0x{ctype:04x}"
+            );
+            ensure!(
+                rx_tx == tx && code == opcode,
+                "MTP 数据事务编号或操作码不匹配"
+            );
+            let data =
+                self.finish_container_cancellable(total_len, first, 64 * 1024 * 1024, tx, cancel)?;
+            let resp = self.read_response(tx)?;
+            if resp.code == RESP_DEVICE_BUSY && attempt < 2 {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            ensure!(
+                resp.code == RESP_OK,
+                "MTP 操作 0x{opcode:04x} 失败：{}",
+                response_name(resp.code)
+            );
+            return Ok(data);
+        }
+        unreachable!()
+    }
+
+    fn command_send_data_raw(
         &mut self,
         opcode: u16,
         params: &[u32],
@@ -444,7 +770,16 @@ impl Session {
         let tx = self.next_tx();
         self.send_command(opcode, params, tx)?;
         self.send_data_bytes(opcode, tx, payload)?;
-        let resp = self.read_response(tx)?;
+        self.read_response(tx)
+    }
+
+    fn command_send_data(
+        &mut self,
+        opcode: u16,
+        params: &[u32],
+        payload: &[u8],
+    ) -> Result<Response> {
+        let resp = self.command_send_data_raw(opcode, params, payload)?;
         ensure!(
             resp.code == RESP_OK,
             "MTP 操作 0x{opcode:04x} 失败：{}",
@@ -461,15 +796,17 @@ impl Session {
         let _vendor_ext_ver = r.u16()?;
         let _vendor_ext_desc = r.ptp_string()?;
         let _functional_mode = r.u16()?;
-        let _operations = r.u16_array()?;
+        let operations = r.u16_array()?;
         let _events = r.u16_array()?;
         let _device_props = r.u16_array()?;
         let _capture_formats = r.u16_array()?;
         let _image_formats = r.u16_array()?;
-        let _manufacturer = r.ptp_string()?;
+        let manufacturer = r.ptp_string()?;
         let model = r.ptp_string()?;
         let _version = r.ptp_string()?;
         let serial = r.ptp_string().unwrap_or_default();
+        self.caps.prop_list_supported = operations.contains(&OP_GET_OBJECT_PROP_LIST)
+            && !has_broken_prop_list_quirk(self.usb.usb_ids(), &manufacturer, &model);
         Ok(DeviceInfoData { model, serial })
     }
 
@@ -567,6 +904,79 @@ impl Session {
         Reader::new(&data).u64()
     }
 
+    /// List all immediate child objects of `parent_id` inside `storage_id`.
+    ///
+    /// Uses `GetObjectHandles` as the authoritative child list, then batches
+    /// metadata retrieval with a single `OP_GET_OBJECT_PROP_LIST (0x9805)`
+    /// (`depth = 1`) whenever supported — avoiding N per-file USB round-trips
+    /// while cross-checking completeness against `GetObjectHandles` so buggy
+    /// firmware can never silently drop files during a sync.
+    pub fn list_directory_objects(
+        &mut self,
+        storage_id: u32,
+        parent_id: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<(u32, ObjectInfoData)>> {
+        ensure!(!cancel.is_some_and(|c| c.load(Relaxed)), "操作已取消");
+        let handles = self.get_object_handles(storage_id, parent_id)?;
+        if handles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let is_root = parent_id == ROOT_HANDLE;
+        let try_batch = handles.len() > 2
+            && self.caps.prop_list_supported
+            && (!is_root || !self.caps.root_prop_list_broken);
+        let mut batched = if try_batch {
+            let query_handle = if is_root { 0u32 } else { parent_id };
+            let handle_set: std::collections::HashSet<u32> = handles.iter().copied().collect();
+            match self
+                .command_get_data_cancellable(
+                    OP_GET_OBJECT_PROP_LIST,
+                    &[query_handle, 0, 0xFFFF_FFFF, 0, 1],
+                    cancel,
+                )
+                .and_then(|bytes| parse_object_prop_list(&bytes, &handle_set))
+            {
+                Ok(map) if !map.is_empty() => map,
+                Ok(_) => {
+                    if is_root {
+                        self.caps.root_prop_list_broken = true;
+                    } else {
+                        self.caps.prop_list_supported = false;
+                    }
+                    std::collections::HashMap::new()
+                }
+                Err(_) if cancel.is_some_and(|c| c.load(Relaxed)) => {
+                    bail!("操作已取消");
+                }
+                Err(_) => {
+                    if is_root {
+                        self.caps.root_prop_list_broken = true;
+                    } else {
+                        self.caps.prop_list_supported = false;
+                    }
+                    std::collections::HashMap::new()
+                }
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            ensure!(!cancel.is_some_and(|c| c.load(Relaxed)), "操作已取消");
+            let info = match batched
+                .remove(&handle)
+                .and_then(|partial| partial.into_object_info(storage_id, parent_id))
+            {
+                Some(info) => info,
+                None => self.get_object_info(handle)?,
+            };
+            out.push((handle, info));
+        }
+        Ok(out)
+    }
+
     pub fn get_object_to_writer(
         &mut self,
         handle: u32,
@@ -577,9 +987,24 @@ impl Session {
         ensure!(!cancel.load(Relaxed), "操作已取消");
         let tx = self.next_tx();
         self.send_command(OP_GET_OBJECT, &[handle], tx)?;
-        let (total_len, ctype, code, rx_tx, first) = self.read_container_packet()?;
+        let (total_len, ctype, code, rx_tx, first) =
+            match self.read_container_packet_cancellable(Some(cancel)) {
+                Ok(pkt) => pkt,
+                Err(err) => {
+                    if cancel.load(Relaxed) {
+                        self.abort_transaction(tx);
+                    }
+                    return Err(err);
+                }
+            };
         if ctype == CONTAINER_RESPONSE {
-            let _ = self.finish_container(total_len, first, 4096, rx_tx)?;
+            let _ =
+                self.finish_container_cancellable(total_len, first, 4096, rx_tx, Some(cancel))?;
+            // Some Android / camera responders omit the DATA container entirely
+            // for 0-byte objects and send RESP_OK immediately.
+            if code == RESP_OK && rx_tx == tx && expected_size.is_none_or(|s| s == 0) {
+                return Ok(0);
+            }
             bail!("读取 MTP 文件失败：{}", response_name(code));
         }
         ensure!(
@@ -587,13 +1012,6 @@ impl Session {
             "MTP 文件数据头无效"
         );
         let mut written = 0u64;
-        let abort_transfer = |this: &mut Self| {
-            // The responder may still be in the data phase; mark the session
-            // closed so Drop does not block for timeout_ms on OP_CLOSE_SESSION.
-            this.session_open = false;
-            this.rx_extra.clear();
-            this.usb.clear_halt();
-        };
         let known_want = if total_len == u32::MAX {
             expected_size
         } else {
@@ -601,7 +1019,7 @@ impl Session {
                 .checked_sub(HEADER_LEN as u64)
                 .context("MTP 文件数据头长度无效")?;
             if expected_size.is_some_and(|expected| expected != size) {
-                abort_transfer(self);
+                self.abort_transaction(tx);
                 bail!("MTP 文件大小已改变");
             }
             Some(size)
@@ -610,7 +1028,7 @@ impl Session {
             let initial = (first.len() as u64).min(want) as usize;
             if initial > 0 {
                 if let Err(err) = dst.write_all(&first[..initial]) {
-                    abort_transfer(self);
+                    self.abort_transaction(tx);
                     return Err(err.into());
                 }
                 written += initial as u64;
@@ -618,43 +1036,38 @@ impl Session {
             if first.len() > initial {
                 self.stash_rx_front(&first[initial..]);
             }
-            let mut chunk = vec![0u8; CHUNK_SIZE];
-            while written < want {
-                if cancel.load(Relaxed) {
-                    abort_transfer(self);
-                    bail!("操作已取消");
+            if written < want && !self.rx_extra.is_empty() {
+                let take = (want - written).min(self.rx_extra.len() as u64) as usize;
+                let mut drained = vec![0u8; take];
+                for slot in &mut drained {
+                    *slot = self.rx_extra.pop_front().unwrap();
                 }
-                let rem = want - written;
-                let n = if !self.rx_extra.is_empty() {
-                    let ask = rem.min(chunk.len() as u64) as usize;
-                    match self.read_usb_or_extra(&mut chunk[..ask]) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            abort_transfer(self);
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    match self.usb.bulk_read(&mut chunk, self.timeout_ms) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            abort_transfer(self);
-                            return Err(err);
-                        }
-                    }
-                };
-                if n == 0 {
-                    abort_transfer(self);
-                    bail!("MTP 文件下载中断");
-                }
-                let take = rem.min(n as u64) as usize;
-                if let Err(err) = dst.write_all(&chunk[..take]) {
-                    abort_transfer(self);
+                if let Err(err) = dst.write_all(&drained) {
+                    self.abort_transaction(tx);
                     return Err(err.into());
                 }
                 written += take as u64;
-                if n > take {
-                    self.stash_rx_front(&chunk[take..n]);
+            }
+            if written < want {
+                let rem = want - written;
+                let extra = match self.usb.bulk_read_stream(
+                    rem,
+                    self.timeout_ms,
+                    Some(cancel),
+                    &mut |slice| {
+                        dst.write_all(slice)?;
+                        written += slice.len() as u64;
+                        Ok(())
+                    },
+                ) {
+                    Ok(extra) => extra,
+                    Err(err) => {
+                        self.abort_transaction(tx);
+                        return Err(err);
+                    }
+                };
+                if !extra.is_empty() {
+                    self.stash_rx_front(&extra);
                 }
             }
         } else {
@@ -665,7 +1078,7 @@ impl Session {
             } else {
                 if !first.is_empty() {
                     if let Err(err) = dst.write_all(&first) {
-                        abort_transfer(self);
+                        self.abort_transaction(tx);
                         return Err(err.into());
                     }
                     written += first.len() as u64;
@@ -674,13 +1087,13 @@ impl Session {
                     let mut chunk = vec![0u8; CHUNK_SIZE];
                     loop {
                         if cancel.load(Relaxed) {
-                            abort_transfer(self);
+                            self.abort_transaction(tx);
                             bail!("操作已取消");
                         }
-                        let n = match self.read_usb_or_extra(&mut chunk) {
+                        let n = match self.read_usb_or_extra_cancellable(&mut chunk, Some(cancel)) {
                             Ok(n) => n,
                             Err(err) => {
-                                abort_transfer(self);
+                                self.abort_transaction(tx);
                                 return Err(err);
                             }
                         };
@@ -692,7 +1105,7 @@ impl Session {
                             break;
                         }
                         if let Err(err) = dst.write_all(&chunk[..n]) {
-                            abort_transfer(self);
+                            self.abort_transaction(tx);
                             return Err(err.into());
                         }
                         written += n as u64;
@@ -726,23 +1139,43 @@ impl Session {
     ) -> Result<(u32, u64, Digest)> {
         ensure!(!cancel.load(Relaxed), "操作已取消");
         let new_handle = if size > MAX_PTP32_SEND_SIZE {
-            let prop_list = encode_send_object_prop_list(name, modified)?;
             // Per MTP 1.1 SendObjectPropList (0x9808): Param 4 is high 32 bits, Param 5 is low 32 bits.
             let size_hi = (size >> 32) as u32;
             let size_lo = (size & 0xFFFF_FFFF) as u32;
-            let resp = self
-                .command_send_data(
-                    OP_SEND_OBJECT_PROP_LIST,
-                    &[
-                        storage_id,
-                        parent,
-                        FORMAT_UNDEFINED as u32,
-                        size_hi,
-                        size_lo,
-                    ],
-                    &prop_list,
-                )
+            let params = [
+                storage_id,
+                parent,
+                FORMAT_UNDEFINED as u32,
+                size_hi,
+                size_lo,
+            ];
+            let prop_list =
+                encode_send_object_prop_list(name, modified, !self.caps.send_prop_list_no_date)?;
+            let mut resp = self
+                .command_send_data_raw(OP_SEND_OBJECT_PROP_LIST, &params, &prop_list)
                 .context("MTP 设备不支持 4 GiB 以上大文件上传（SendObjectPropList 失败）")?;
+            if !self.caps.send_prop_list_no_date
+                && matches!(
+                    resp.code,
+                    RESP_INVALID_OBJECT_PROP_CODE
+                        | RESP_INVALID_OBJECT_PROP_FORMAT
+                        | RESP_INVALID_OBJECT_PROP_VALUE
+                        | RESP_OBJECT_PROP_NOT_SUPPORTED
+                )
+            {
+                // Some responders reject DateModified inside SendObjectPropList;
+                // retry once with ObjectFileName only.
+                self.caps.send_prop_list_no_date = true;
+                let fallback_list = encode_send_object_prop_list(name, modified, false)?;
+                resp = self
+                    .command_send_data_raw(OP_SEND_OBJECT_PROP_LIST, &params, &fallback_list)
+                    .context("MTP 设备不支持 4 GiB 以上大文件上传（SendObjectPropList 失败）")?;
+            }
+            ensure!(
+                resp.code == RESP_OK,
+                "MTP 设备不支持 4 GiB 以上大文件上传（SendObjectPropList 失败：{}）",
+                response_name(resp.code)
+            );
             resp.params.get(2).copied().unwrap_or(0)
         } else {
             let info = encode_object_info(
@@ -775,95 +1208,61 @@ impl Session {
         header[6..8].copy_from_slice(&OP_SEND_OBJECT.to_le_bytes());
         header[8..12].copy_from_slice(&tx.to_le_bytes());
 
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        buf[..HEADER_LEN].copy_from_slice(&header);
-        let mut first_fill = HEADER_LEN;
+        let buf_len = (size.saturating_add(HEADER_LEN as u64))
+            .clamp(HEADER_LEN as u64, CHUNK_SIZE as u64) as usize;
         let mut sent = 0u64;
+        let mut first_chunk = true;
         let mut hasher = twox_hash::XxHash3_128::default();
 
-        let abort_send = |this: &mut Self| {
-            // OP_SEND_OBJECT is already in its data phase; do not let Drop
-            // send OP_CLOSE_SESSION into the payload stream and stall 30s.
-            this.session_open = false;
-            this.rx_extra.clear();
-            this.usb.clear_halt();
-        };
-
-        // Fill the first packet with header + initial file bytes
-        while first_fill < buf.len() && sent < size {
-            if cancel.load(Relaxed) {
-                abort_send(self);
-                bail!("操作已取消");
-            }
-            let ask = (size - sent).min((buf.len() - first_fill) as u64) as usize;
-            let n = match src.read(&mut buf[first_fill..first_fill + ask]) {
-                Ok(n) => n,
-                Err(err) => {
-                    abort_send(self);
-                    return Err(err.into());
-                }
-            };
-            if n == 0 {
-                break;
-            }
-            hasher.write(&buf[first_fill..first_fill + n]);
-            first_fill += n;
-            sent += n as u64;
-            counter.fetch_add(n as u64, Relaxed);
-        }
-        if sent < size && first_fill < buf.len() {
-            abort_send(self);
-            bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
-        }
-        if let Err(err) = self.write_all_usb(&buf[..first_fill]) {
-            abort_send(self);
+        if let Err(err) =
+            self.usb
+                .bulk_write_stream(buf_len, self.timeout_ms, Some(cancel), &mut |buf| {
+                    let mut filled = 0usize;
+                    if first_chunk {
+                        first_chunk = false;
+                        buf[..HEADER_LEN].copy_from_slice(&header);
+                        filled = HEADER_LEN;
+                        if size == 0 {
+                            return Ok(HEADER_LEN);
+                        }
+                    } else if sent >= size {
+                        return Ok(0);
+                    }
+                    let target = filled + (size - sent).min((buf.len() - filled) as u64) as usize;
+                    while filled < target {
+                        if cancel.load(Relaxed) {
+                            bail!("操作已取消");
+                        }
+                        let n = src.read(&mut buf[filled..target])?;
+                        if n == 0 {
+                            bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
+                        }
+                        hasher.write(&buf[filled..filled + n]);
+                        filled += n;
+                        sent += n as u64;
+                        counter.fetch_add(n as u64, Relaxed);
+                    }
+                    Ok(filled)
+                })
+        {
+            self.abort_transaction(tx);
             return Err(err);
         }
-
-        while sent < size {
-            let want = (size - sent).min(buf.len() as u64) as usize;
-            let mut filled = 0usize;
-            while filled < want {
-                if cancel.load(Relaxed) {
-                    abort_send(self);
-                    bail!("操作已取消");
-                }
-                let n = match src.read(&mut buf[filled..want]) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        abort_send(self);
-                        return Err(err.into());
-                    }
-                };
-                if n == 0 {
-                    break;
-                }
-                hasher.write(&buf[filled..filled + n]);
-                filled += n;
-                sent += n as u64;
-                counter.fetch_add(n as u64, Relaxed);
-            }
-            if filled < want {
-                break;
-            }
-            if let Err(err) = self.write_all_usb(&buf[..filled]) {
-                abort_send(self);
-                return Err(err);
-            }
-        }
         if sent < size {
-            abort_send(self);
+            self.abort_transaction(tx);
             bail!("上传源文件提前结束（预期 {size} 字节，实际读取 {sent} 字节）");
         }
         let source_grew = match src.read(&mut [0]) {
             Ok(n) => n != 0,
             Err(err) => {
-                abort_send(self);
+                self.abort_transaction(tx);
                 return Err(err.into());
             }
         };
-        if let Err(err) = self.maybe_send_zlp(sent.saturating_add(HEADER_LEN as u64)) {
-            abort_send(self);
+        if let Err(err) =
+            self.maybe_send_zlp_cancellable(sent.saturating_add(HEADER_LEN as u64), Some(cancel))
+        {
+            self.abort_transaction(tx);
             return Err(err);
         }
         let send_resp = self.read_response(tx)?;
@@ -1105,17 +1504,162 @@ fn parse_ptp_datetime(raw: &str) -> Option<SystemTime> {
     }
 }
 
-fn encode_send_object_prop_list(name: &str, modified: SystemTime) -> Result<Vec<u8>> {
+#[derive(Default)]
+struct PartialObjectInfo {
+    storage_id: Option<u32>,
+    parent: Option<u32>,
+    format: Option<u16>,
+    size: Option<u64>,
+    filename: Option<String>,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    added: Option<SystemTime>,
+}
+
+impl PartialObjectInfo {
+    fn into_object_info(
+        self,
+        expected_storage: u32,
+        expected_parent: u32,
+    ) -> Option<ObjectInfoData> {
+        let filename = self.filename?;
+        let format = self.format?;
+        let storage_id = self.storage_id.unwrap_or(expected_storage);
+        let parent = self.parent.unwrap_or(expected_parent);
+        let size = if format == FORMAT_ASSOCIATION {
+            0
+        } else {
+            self.size?
+        };
+        let modified = self
+            .modified
+            .or(self.created)
+            .or(self.added)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Some(ObjectInfoData {
+            storage_id,
+            parent,
+            format,
+            size,
+            filename,
+            modified,
+        })
+    }
+}
+
+fn mtp_scalar_size(datatype: u16) -> Option<usize> {
+    match datatype {
+        0x0000 => Some(0),
+        0x0001 | 0x0002 => Some(1),
+        0x0003 | 0x0004 => Some(2),
+        0x0005 | 0x0006 => Some(4),
+        0x0007 | 0x0008 => Some(8),
+        0x0009 | 0x000A => Some(16),
+        _ => None,
+    }
+}
+
+fn skip_prop_value(r: &mut Reader<'_>, datatype: u16) -> Result<()> {
+    if let Some(sz) = mtp_scalar_size(datatype) {
+        r.take(sz)?;
+        return Ok(());
+    }
+    if datatype == DATATYPE_STR {
+        let chars = usize::from(r.take(1)?[0]);
+        r.take(chars * 2)?;
+        return Ok(());
+    }
+    if (datatype & 0x4000) != 0
+        && let Some(elem_sz) = mtp_scalar_size(datatype & !0x4000)
+        && elem_sz > 0
+    {
+        let count = r.u32()? as usize;
+        let bytes = count.checked_mul(elem_sz).context("MTP 属性数组长度溢出")?;
+        r.take(bytes)?;
+        return Ok(());
+    }
+    bail!("未知 MTP 属性数据类型 0x{datatype:04x}")
+}
+
+fn parse_object_prop_list(
+    data: &[u8],
+    wanted: &std::collections::HashSet<u32>,
+) -> Result<std::collections::HashMap<u32, PartialObjectInfo>> {
+    let mut r = Reader::new(data);
+    let count = r.u32()? as usize;
+    let mut out = std::collections::HashMap::<u32, PartialObjectInfo>::with_capacity(wanted.len());
+    for _ in 0..count {
+        let handle = r.u32()?;
+        let prop_code = r.u16()?;
+        let datatype = r.u16()?;
+        if !wanted.contains(&handle) {
+            skip_prop_value(&mut r, datatype)?;
+            continue;
+        }
+        match (prop_code, datatype) {
+            (PROP_STORAGE_ID, 0x0006) => {
+                out.entry(handle).or_default().storage_id = Some(r.u32()?);
+            }
+            (PROP_OBJECT_FORMAT, 0x0004) => {
+                out.entry(handle).or_default().format = Some(r.u16()?);
+            }
+            (PROP_OBJECT_SIZE, 0x0008) => {
+                out.entry(handle).or_default().size = Some(r.u64()?);
+            }
+            (PROP_OBJECT_SIZE, 0x0006) => {
+                let sz = r.u32()?;
+                if sz != u32::MAX {
+                    out.entry(handle).or_default().size = Some(u64::from(sz));
+                }
+            }
+            (PROP_PARENT_OBJECT, 0x0006) => {
+                out.entry(handle).or_default().parent = Some(r.u32()?);
+            }
+            (PROP_OBJECT_FILE_NAME, DATATYPE_STR) => {
+                out.entry(handle).or_default().filename = Some(r.ptp_string()?);
+            }
+            (PROP_DATE_MODIFIED, DATATYPE_STR) => {
+                let raw = r.ptp_string()?;
+                if let Some(t) = parse_ptp_datetime(&raw) {
+                    out.entry(handle).or_default().modified = Some(t);
+                }
+            }
+            (PROP_DATE_CREATED, DATATYPE_STR) => {
+                let raw = r.ptp_string()?;
+                if let Some(t) = parse_ptp_datetime(&raw) {
+                    out.entry(handle).or_default().created = Some(t);
+                }
+            }
+            (PROP_DATE_ADDED, DATATYPE_STR) => {
+                let raw = r.ptp_string()?;
+                if let Some(t) = parse_ptp_datetime(&raw) {
+                    out.entry(handle).or_default().added = Some(t);
+                }
+            }
+            _ => skip_prop_value(&mut r, datatype)?,
+        }
+    }
+    Ok(out)
+}
+
+fn encode_send_object_prop_list(
+    name: &str,
+    modified: SystemTime,
+    include_date: bool,
+) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(&2u32.to_le_bytes());
+    let count: u32 = if include_date { 2 } else { 1 };
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&PROP_OBJECT_FILE_NAME.to_le_bytes());
     out.extend_from_slice(&DATATYPE_STR.to_le_bytes());
     write_ptp_string(&mut out, name)?;
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&PROP_DATE_MODIFIED.to_le_bytes());
-    out.extend_from_slice(&DATATYPE_STR.to_le_bytes());
-    write_ptp_string(&mut out, &format_ptp_datetime(modified))?;
+    if include_date {
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&PROP_DATE_MODIFIED.to_le_bytes());
+        out.extend_from_slice(&DATATYPE_STR.to_le_bytes());
+        write_ptp_string(&mut out, &format_ptp_datetime(modified))?;
+    }
     Ok(out)
 }
 
@@ -2107,5 +2651,608 @@ mod tests {
                 .is_err()
         );
         assert!(!session2.session_open);
+    }
+
+    #[test]
+    fn list_directory_objects_batches_with_prop_list_and_backfills_missing_entries() {
+        let make_pkt = |ctype: u16, code: u16, tx: u32, body: &[u8]| {
+            let total = (HEADER_LEN + body.len()) as u32;
+            let mut pkt = Vec::with_capacity(total as usize);
+            pkt.extend_from_slice(&total.to_le_bytes());
+            pkt.extend_from_slice(&ctype.to_le_bytes());
+            pkt.extend_from_slice(&code.to_le_bytes());
+            pkt.extend_from_slice(&tx.to_le_bytes());
+            pkt.extend_from_slice(body);
+            pkt
+        };
+        let push_prop = |out: &mut Vec<u8>, handle: u32, prop: u16, dt: u16, val: &[u8]| {
+            out.extend_from_slice(&handle.to_le_bytes());
+            out.extend_from_slice(&prop.to_le_bytes());
+            out.extend_from_slice(&dt.to_le_bytes());
+            out.extend_from_slice(val);
+        };
+        let ptp_str = |s: &str| {
+            let mut v = Vec::new();
+            write_ptp_string(&mut v, s).unwrap();
+            v
+        };
+
+        type OpLog = std::sync::Arc<std::sync::Mutex<Vec<(u16, Vec<u32>)>>>;
+        struct BatchUsb {
+            ops_seen: OpLog,
+            rx: VecDeque<Vec<u8>>,
+        }
+        impl UsbBulk for BatchUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                if data.len() >= HEADER_LEN {
+                    let ctype = u16::from_le_bytes([data[4], data[5]]);
+                    if ctype == CONTAINER_COMMAND {
+                        let code = u16::from_le_bytes([data[6], data[7]]);
+                        let params = data[HEADER_LEN..]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| u32::from_le_bytes(*c))
+                            .collect();
+                        self.ops_seen.lock().unwrap().push((code, params));
+                    }
+                }
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(mut front) = self.rx.pop_front() else {
+                    return Ok(0);
+                };
+                let take = buf.len().min(front.len());
+                buf[..take].copy_from_slice(&front[..take]);
+                if take < front.len() {
+                    self.rx.push_front(front.split_off(take));
+                }
+                Ok(take)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        // tx=2: GetObjectHandles(storage=1, parent=10) -> [101, 102, 103]
+        let mut handles_body = Vec::new();
+        handles_body.extend_from_slice(&3u32.to_le_bytes());
+        for h in [101u32, 102, 103] {
+            handles_body.extend_from_slice(&h.to_le_bytes());
+        }
+
+        // tx=3: GetObjectPropList(handle=10, fmt=0, prop=0xFFFF_FFFF, grp=0, depth=1)
+        // - handle 999 (foreign, ignored, with an array property to exercise skip_prop_value)
+        // - handle 101: >4 GiB file (5 GiB) + unknown u16 array prop + DateModified
+        // - handle 102: directory (FORMAT_ASSOCIATION)
+        // - handle 103: intentionally omitted -> triggers per-handle GetObjectInfo backfill (tx=4)
+        let mut props_body = Vec::new();
+        props_body.extend_from_slice(&10u32.to_le_bytes()); // 10 property tuples
+        // 1) foreign handle 999 with uint16 array (0x4004) of 2 items
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&2u32.to_le_bytes());
+        arr.extend_from_slice(&0x1234u16.to_le_bytes());
+        arr.extend_from_slice(&0x5678u16.to_le_bytes());
+        push_prop(&mut props_body, 999, 0xDC99, 0x4004, &arr);
+        // 2-7) handle 101 (5 GiB file)
+        let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+        push_prop(
+            &mut props_body,
+            101,
+            PROP_STORAGE_ID,
+            0x0006,
+            &1u32.to_le_bytes(),
+        );
+        push_prop(
+            &mut props_body,
+            101,
+            PROP_PARENT_OBJECT,
+            0x0006,
+            &10u32.to_le_bytes(),
+        );
+        push_prop(
+            &mut props_body,
+            101,
+            PROP_OBJECT_FORMAT,
+            0x0004,
+            &FORMAT_UNDEFINED.to_le_bytes(),
+        );
+        push_prop(
+            &mut props_body,
+            101,
+            PROP_OBJECT_SIZE,
+            0x0008,
+            &five_gib.to_le_bytes(),
+        );
+        push_prop(
+            &mut props_body,
+            101,
+            PROP_OBJECT_FILE_NAME,
+            DATATYPE_STR,
+            &ptp_str("big.mkv"),
+        );
+        push_prop(
+            &mut props_body,
+            101,
+            PROP_DATE_MODIFIED,
+            DATATYPE_STR,
+            &ptp_str("20250601T120000Z"),
+        );
+        // 8-10) handle 102 (folder)
+        push_prop(
+            &mut props_body,
+            102,
+            PROP_OBJECT_FORMAT,
+            0x0004,
+            &FORMAT_ASSOCIATION.to_le_bytes(),
+        );
+        push_prop(
+            &mut props_body,
+            102,
+            PROP_OBJECT_FILE_NAME,
+            DATATYPE_STR,
+            &ptp_str("docs"),
+        );
+        push_prop(&mut props_body, 102, 0xDC8B, 0x0004, &7u16.to_le_bytes()); // unknown scalar skipped
+
+        // tx=4: GetObjectInfo(103) backfill
+        let info103 = encode_object_info(
+            1,
+            FORMAT_UNDEFINED,
+            42,
+            10,
+            0,
+            "missing.txt",
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+
+        let ops_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let usb = BatchUsb {
+            ops_seen: ops_seen.clone(),
+            rx: VecDeque::from([
+                make_pkt(CONTAINER_DATA, OP_GET_OBJECT_HANDLES, 2, &handles_body),
+                make_pkt(CONTAINER_RESPONSE, RESP_OK, 2, &[]),
+                make_pkt(CONTAINER_DATA, OP_GET_OBJECT_PROP_LIST, 3, &props_body),
+                make_pkt(CONTAINER_RESPONSE, RESP_OK, 3, &[]),
+                make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 4, &info103),
+                make_pkt(CONTAINER_RESPONSE, RESP_OK, 4, &[]),
+            ]),
+        };
+        let mut session = Session::from_usb_for_test(Box::new(usb));
+        session.caps.prop_list_supported = true;
+
+        let items = session.list_directory_objects(1, 10, None).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].0, 101);
+        assert_eq!(items[0].1.filename, "big.mkv");
+        assert_eq!(items[0].1.size, five_gib);
+        assert!(!items[0].1.is_dir());
+        assert_eq!(items[1].0, 102);
+        assert_eq!(items[1].1.filename, "docs");
+        assert!(items[1].1.is_dir());
+        assert_eq!(items[2].0, 103);
+        assert_eq!(items[2].1.filename, "missing.txt");
+        assert_eq!(items[2].1.size, 42);
+
+        // Exactly 3 commands: GetObjectHandles, ONE GetObjectPropList, and ONE backfill GetObjectInfo(103).
+        let ops = ops_seen.lock().unwrap();
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].0, OP_GET_OBJECT_HANDLES);
+        assert_eq!(
+            ops[1],
+            (OP_GET_OBJECT_PROP_LIST, vec![10, 0, 0xFFFF_FFFF, 0, 1])
+        );
+        assert_eq!(ops[2], (OP_GET_OBJECT_INFO, vec![103]));
+    }
+
+    #[test]
+    fn list_directory_objects_latches_fallback_on_error_and_respects_quirk_devices() {
+        assert!(has_broken_prop_list_quirk(
+            Some((0x1949, 0x0004)),
+            "Amazon",
+            "Kindle"
+        ));
+        assert!(has_broken_prop_list_quirk(
+            Some((0x057e, 0x2000)),
+            "Nintendo",
+            "Switch"
+        ));
+        assert!(has_broken_prop_list_quirk(
+            Some((0x091e, 0x4b48)),
+            "Garmin",
+            "Fenix"
+        ));
+        assert!(!has_broken_prop_list_quirk(
+            Some((0x18d1, 0x4ee1)),
+            "Google",
+            "Pixel 9"
+        ));
+
+        let make_pkt = |ctype: u16, code: u16, tx: u32, body: &[u8]| {
+            let total = (HEADER_LEN + body.len()) as u32;
+            let mut pkt = Vec::with_capacity(total as usize);
+            pkt.extend_from_slice(&total.to_le_bytes());
+            pkt.extend_from_slice(&ctype.to_le_bytes());
+            pkt.extend_from_slice(&code.to_le_bytes());
+            pkt.extend_from_slice(&tx.to_le_bytes());
+            pkt.extend_from_slice(body);
+            pkt
+        };
+        struct ScriptUsb(VecDeque<Vec<u8>>);
+        impl UsbBulk for ScriptUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(mut front) = self.0.pop_front() else {
+                    return Ok(0);
+                };
+                let take = buf.len().min(front.len());
+                buf[..take].copy_from_slice(&front[..take]);
+                if take < front.len() {
+                    self.0.push_front(front.split_off(take));
+                }
+                Ok(take)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let mut handles = Vec::new();
+        handles.extend_from_slice(&3u32.to_le_bytes());
+        for h in [1u32, 2, 3] {
+            handles.extend_from_slice(&h.to_le_bytes());
+        }
+        let info = |name: &str, parent: u32| {
+            encode_object_info(
+                1,
+                FORMAT_UNDEFINED,
+                10,
+                parent,
+                0,
+                name,
+                SystemTime::UNIX_EPOCH,
+            )
+            .unwrap()
+        };
+
+        // Root directory: GetObjectPropList returns RESP_OPERATION_NOT_SUPPORTED.
+        // Should latch `root_prop_list_broken = true` while keeping `prop_list_supported = true`.
+        let mut session = Session::from_usb_for_test(Box::new(ScriptUsb(VecDeque::from([
+            // tx=2: GetObjectHandles(root)
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_HANDLES, 2, &handles),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 2, &[]),
+            // tx=3: GetObjectPropList(0, ...) fails
+            make_pkt(CONTAINER_RESPONSE, RESP_OPERATION_NOT_SUPPORTED, 3, &[]),
+            // tx=4,5,6: fallback GetObjectInfo
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 4, &info("a", 0)),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 4, &[]),
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 5, &info("b", 0)),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 5, &[]),
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 6, &info("c", 0)),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 6, &[]),
+            // tx=7: Subdir GetObjectHandles(parent=50)
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_HANDLES, 7, &handles),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 7, &[]),
+            // tx=8: Subdir GetObjectPropList returns error -> latches prop_list_supported = false
+            make_pkt(CONTAINER_RESPONSE, RESP_GENERAL_ERROR, 8, &[]),
+            // tx=9,10,11: fallback GetObjectInfo
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 9, &info("x", 50)),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 9, &[]),
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 10, &info("y", 50)),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 10, &[]),
+            make_pkt(CONTAINER_DATA, OP_GET_OBJECT_INFO, 11, &info("z", 50)),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 11, &[]),
+        ]))));
+        session.caps.prop_list_supported = true;
+
+        let root_items = session
+            .list_directory_objects(1, ROOT_HANDLE, None)
+            .unwrap();
+        assert_eq!(root_items.len(), 3);
+        assert!(session.caps.root_prop_list_broken);
+        assert!(session.caps.prop_list_supported);
+
+        let sub_items = session.list_directory_objects(1, 50, None).unwrap();
+        assert_eq!(sub_items.len(), 3);
+        assert!(!session.caps.prop_list_supported);
+    }
+
+    #[test]
+    fn abort_transaction_sends_ptp_cancel_polls_status_and_resets_when_stuck() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct CtrlCall {
+            req_type: u8,
+            req: u8,
+            index: u16,
+            payload: Vec<u8>,
+        }
+        struct CtrlMockUsb {
+            iface: u16,
+            calls: Arc<Mutex<Vec<CtrlCall>>>,
+            status_replies: VecDeque<Result<Vec<u8>>>,
+            halted: Arc<AtomicBool>,
+        }
+        impl UsbBulk for CtrlMockUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, _buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(0)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {
+                self.halted.store(true, Relaxed);
+            }
+            fn interface_number(&self) -> u16 {
+                self.iface
+            }
+            fn control_transfer(
+                &mut self,
+                request_type: u8,
+                request: u8,
+                _value: u16,
+                index: u16,
+                data: &mut [u8],
+                _timeout_ms: u32,
+            ) -> Result<usize> {
+                self.calls.lock().unwrap().push(CtrlCall {
+                    req_type: request_type,
+                    req: request,
+                    index,
+                    payload: data.to_vec(),
+                });
+                if request == SICD_REQ_GET_DEVICE_STATUS {
+                    let reply = self
+                        .status_replies
+                        .pop_front()
+                        .unwrap_or_else(|| bail!("no status"))?;
+                    let n = reply.len().min(data.len());
+                    data[..n].copy_from_slice(&reply[..n]);
+                    return Ok(n);
+                }
+                Ok(data.len())
+            }
+        }
+
+        // Case A: Cancel succeeds -> GetDeviceStatus returns BUSY then OK -> NO Reset needed.
+        let calls_a = Arc::new(Mutex::new(Vec::new()));
+        let halted_a = Arc::new(AtomicBool::new(false));
+        let busy_reply = [
+            4,
+            0,
+            (RESP_DEVICE_BUSY & 0xFF) as u8,
+            (RESP_DEVICE_BUSY >> 8) as u8,
+        ];
+        let ok_reply = [4, 0, (RESP_OK & 0xFF) as u8, (RESP_OK >> 8) as u8];
+        let mut s_a = Session::from_usb_for_test(Box::new(CtrlMockUsb {
+            iface: 2,
+            calls: calls_a.clone(),
+            status_replies: VecDeque::from([Ok(busy_reply.to_vec()), Ok(ok_reply.to_vec())]),
+            halted: halted_a.clone(),
+        }));
+        s_a.session_open = true;
+        s_a.abort_transaction(0x1122_3344);
+        assert!(!s_a.session_open);
+        assert!(halted_a.load(Relaxed));
+        let log_a = calls_a.lock().unwrap();
+        assert_eq!(log_a.len(), 3); // Cancel + 2x GetDeviceStatus, no Reset
+        assert_eq!(log_a[0].req_type, 0x21);
+        assert_eq!(log_a[0].req, SICD_REQ_CANCEL);
+        assert_eq!(log_a[0].index, 2);
+        assert_eq!(log_a[0].payload, vec![0x01, 0x40, 0x44, 0x33, 0x22, 0x11]);
+        assert_eq!(log_a[1].req, SICD_REQ_GET_DEVICE_STATUS);
+        assert_eq!(log_a[2].req, SICD_REQ_GET_DEVICE_STATUS);
+
+        // Case B: GetDeviceStatus errors -> falls back to Device Reset (0x21/0x66).
+        let calls_b = Arc::new(Mutex::new(Vec::new()));
+        let halted_b = Arc::new(AtomicBool::new(false));
+        let mut s_b = Session::from_usb_for_test(Box::new(CtrlMockUsb {
+            iface: 1,
+            calls: calls_b.clone(),
+            status_replies: VecDeque::from([Err(anyhow::anyhow!("stall"))]),
+            halted: halted_b.clone(),
+        }));
+        s_b.abort_transaction(7);
+        assert!(halted_b.load(Relaxed));
+        let log_b = calls_b.lock().unwrap();
+        assert_eq!(log_b.len(), 3); // Cancel + GetDeviceStatus(err) + Reset
+        assert_eq!(log_b[2].req_type, 0x21);
+        assert_eq!(log_b[2].req, SICD_REQ_RESET);
+        assert_eq!(log_b[2].index, 1);
+    }
+
+    #[test]
+    fn zero_byte_get_object_accepts_immediate_resp_ok_without_data_container() {
+        let make_hdr = |ctype: u16, code: u16, tx: u32| {
+            let mut b = Vec::with_capacity(12);
+            b.extend_from_slice(&12u32.to_le_bytes());
+            b.extend_from_slice(&ctype.to_le_bytes());
+            b.extend_from_slice(&code.to_le_bytes());
+            b.extend_from_slice(&tx.to_le_bytes());
+            b
+        };
+        struct ScriptUsb(VecDeque<Vec<u8>>);
+        impl UsbBulk for ScriptUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(pkt) = self.0.pop_front() else {
+                    return Ok(0);
+                };
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let mut session = Session::from_usb_for_test(Box::new(ScriptUsb(VecDeque::from([
+            make_hdr(CONTAINER_RESPONSE, RESP_OK, 2),
+            make_hdr(CONTAINER_RESPONSE, RESP_OK, 3),
+        ]))));
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        assert_eq!(
+            session
+                .get_object_to_writer(10, Some(0), &mut out, &cancel)
+                .unwrap(),
+            0
+        );
+        assert!(out.is_empty());
+        // If caller expected non-zero bytes, immediate RESP_OK without DATA must fail!
+        assert!(
+            session
+                .get_object_to_writer(11, Some(10), &mut out, &cancel)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn send_object_prop_list_retries_without_date_modified_and_latches() {
+        use std::sync::{Arc, Mutex};
+        let make_resp = |code: u16, tx: u32, params: &[u32]| {
+            let total = (HEADER_LEN + params.len() * 4) as u32;
+            let mut b = Vec::with_capacity(total as usize);
+            b.extend_from_slice(&total.to_le_bytes());
+            b.extend_from_slice(&CONTAINER_RESPONSE.to_le_bytes());
+            b.extend_from_slice(&code.to_le_bytes());
+            b.extend_from_slice(&tx.to_le_bytes());
+            for &p in params {
+                b.extend_from_slice(&p.to_le_bytes());
+            }
+            b
+        };
+        struct PropListMockUsb {
+            prop_counts: Arc<Mutex<Vec<u32>>>,
+            rx: VecDeque<Vec<u8>>,
+        }
+        impl UsbBulk for PropListMockUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                if data.len() >= HEADER_LEN + 4 {
+                    let ctype = u16::from_le_bytes([data[4], data[5]]);
+                    let code = u16::from_le_bytes([data[6], data[7]]);
+                    if ctype == CONTAINER_DATA && code == OP_SEND_OBJECT_PROP_LIST {
+                        let count = u32::from_le_bytes(data[12..16].try_into().unwrap());
+                        self.prop_counts.lock().unwrap().push(count);
+                    }
+                }
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(pkt) = self.rx.pop_front() else {
+                    return Ok(0);
+                };
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let prop_counts = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::from_usb_for_test(Box::new(PropListMockUsb {
+            prop_counts: prop_counts.clone(),
+            rx: VecDeque::from([
+                // tx=2: SendObjectPropList with DateModified rejected
+                make_resp(RESP_INVALID_OBJECT_PROP_CODE, 2, &[]),
+                // tx=3: retry SendObjectPropList without DateModified succeeds -> handle 77
+                make_resp(RESP_OK, 3, &[1, 10, 77]),
+            ]),
+        }));
+        let cancel = AtomicBool::new(false);
+        let counter = AtomicU64::new(0);
+        // Empty reader triggers premature EOF right after SendObjectPropList succeeds,
+        // without needing to stream 4 GiB in a unit test!
+        let mut empty_src: &[u8] = &[];
+        let err = session
+            .send_object(
+                1,
+                10,
+                "huge.iso",
+                MAX_PTP32_SEND_SIZE + 1024,
+                SystemTime::UNIX_EPOCH,
+                &mut empty_src,
+                &cancel,
+                &counter,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("提前结束"));
+        assert!(session.caps.send_prop_list_no_date);
+        assert_eq!(*prop_counts.lock().unwrap(), vec![2, 1]);
+    }
+
+    #[test]
+    fn device_busy_response_retries_automatically_and_align_bulk_in_len_is_mps_aligned() {
+        let make_pkt = |ctype: u16, code: u16, tx: u32, body: &[u8]| {
+            let total = (HEADER_LEN + body.len()) as u32;
+            let mut pkt = Vec::with_capacity(total as usize);
+            pkt.extend_from_slice(&total.to_le_bytes());
+            pkt.extend_from_slice(&ctype.to_le_bytes());
+            pkt.extend_from_slice(&code.to_le_bytes());
+            pkt.extend_from_slice(&tx.to_le_bytes());
+            pkt.extend_from_slice(body);
+            pkt
+        };
+        struct BusyUsb(VecDeque<Vec<u8>>);
+        impl UsbBulk for BusyUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let Some(pkt) = self.0.pop_front() else {
+                    return Ok(0);
+                };
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let mut ids_body = Vec::new();
+        ids_body.extend_from_slice(&1u32.to_le_bytes());
+        ids_body.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+
+        let mut session = Session::from_usb_for_test(Box::new(BusyUsb(VecDeque::from([
+            // delete_object: tx=2 BUSY -> tx=3 OK
+            make_pkt(CONTAINER_RESPONSE, RESP_DEVICE_BUSY, 2, &[]),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 3, &[]),
+            // get_storage_ids: tx=4 BUSY -> tx=5 DATA + OK
+            make_pkt(CONTAINER_RESPONSE, RESP_DEVICE_BUSY, 4, &[]),
+            make_pkt(CONTAINER_DATA, OP_GET_STORAGE_IDS, 5, &ids_body),
+            make_pkt(CONTAINER_RESPONSE, RESP_OK, 5, &[]),
+        ]))));
+
+        session.delete_object(42).unwrap();
+        assert_eq!(session.get_storage_ids().unwrap(), vec![0x0001_0001]);
+
+        for mps in [64usize, 512, 1024, 1000] {
+            for want in [1u64, 100, 512, 1000, 20_000, 500_000] {
+                let aligned = align_bulk_in_len(want, mps, CHUNK_SIZE);
+                assert_eq!(aligned % mps, 0);
+                assert!(aligned <= CHUNK_SIZE);
+                assert!(aligned >= mps);
+            }
+        }
     }
 }

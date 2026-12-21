@@ -2,16 +2,22 @@
 //! (`/dev/bus/usb/BBB/DDD` + `/sys/bus/usb/devices`).
 //!
 //! Zero external C library dependencies: no `libmtp`, no `libusb`, no `dlopen`.
-use super::ptp::UsbBulk;
+use super::ptp::{UsbBulk, align_bulk_in_len};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::c_void,
     fs::{self, File, OpenOptions},
+    marker::PhantomData,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::{Duration, Instant},
 };
 
 const MAX_USBFS_BUFFER: usize = 16 * 1024;
+const MAX_URB_BUFFER_SG: usize = 256 * 1024;
+const MAX_URB_BUFFER_FALLBACK: usize = 64 * 1024;
+const URB_POLL_SLICE_MS: i32 = 25;
 
 // Linux generic ioctl encoding (<asm-generic/ioctl.h>)
 const IOC_READ: u32 = 2;
@@ -41,6 +47,25 @@ struct UsbDevFsBulkTransfer {
     data: *mut c_void,
 }
 
+#[repr(C)]
+struct UsbDevFsUrb {
+    ty: u8,
+    endpoint: u8,
+    status: i32,
+    flags: u32,
+    buffer: *mut c_void,
+    buffer_length: i32,
+    actual_length: i32,
+    start_frame: i32,
+    number_of_packets: i32,
+    error_count: i32,
+    signr: u32,
+    usercontext: *mut c_void,
+}
+
+const USBDEVFS_URB_TYPE_BULK: u8 = 3;
+const USBDEVFS_CAP_BULK_SCATTER_GATHER: u32 = 0x8;
+
 const USBDEVFS_CONTROL: libc::Ioctl = ioc(
     IOC_READ | IOC_WRITE,
     b'U',
@@ -53,9 +78,14 @@ const USBDEVFS_BULK: libc::Ioctl = ioc(
     2,
     std::mem::size_of::<UsbDevFsBulkTransfer>(),
 );
+const USBDEVFS_SUBMITURB: libc::Ioctl = ioc(IOC_READ, b'U', 10, std::mem::size_of::<UsbDevFsUrb>());
+const USBDEVFS_DISCARDURB: libc::Ioctl = ioc(0, b'U', 11, 0);
+const USBDEVFS_REAPURBNDELAY: libc::Ioctl =
+    ioc(IOC_WRITE, b'U', 13, std::mem::size_of::<*mut c_void>());
 const USBDEVFS_CLAIMINTERFACE: libc::Ioctl = ioc(IOC_READ, b'U', 15, std::mem::size_of::<u32>());
 const USBDEVFS_RELEASEINTERFACE: libc::Ioctl = ioc(IOC_READ, b'U', 16, std::mem::size_of::<u32>());
 const USBDEVFS_CLEAR_HALT: libc::Ioctl = ioc(IOC_READ, b'U', 21, std::mem::size_of::<u32>());
+const USBDEVFS_GET_CAPABILITIES: libc::Ioctl = ioc(IOC_READ, b'U', 26, std::mem::size_of::<u32>());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct InterfaceCandidate {
@@ -315,6 +345,384 @@ pub(super) struct LinuxUsb {
     ep_in: u8,
     ep_out: u8,
     max_packet: usize,
+    vendor_id: u16,
+    product_id: u16,
+    max_urb_size: usize,
+    use_urb: bool,
+}
+
+/// Reusable DMA-safe slot for pipelined 2-URB async transfers.
+/// Owns both the kernel `UsbDevFsUrb` descriptor and its transfer buffer so
+/// `Drop` can guarantee neither is freed while the host controller owns them.
+struct UrbSlot {
+    buf: Option<Vec<u8>>,
+    urb: Option<Box<UsbDevFsUrb>>,
+    in_flight: bool,
+    submitted_len: usize,
+    submitted_at: Instant,
+    completed: Option<(i32, usize)>,
+}
+
+impl UrbSlot {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Some(vec![0u8; cap]),
+            urb: Some(Box::new(UsbDevFsUrb {
+                ty: USBDEVFS_URB_TYPE_BULK,
+                endpoint: 0,
+                status: 0,
+                flags: 0,
+                buffer: std::ptr::null_mut(),
+                buffer_length: 0,
+                actual_length: 0,
+                start_frame: 0,
+                number_of_packets: 0,
+                error_count: 0,
+                signr: 0,
+                usercontext: std::ptr::null_mut(),
+            })),
+            in_flight: false,
+            submitted_len: 0,
+            submitted_at: Instant::now(),
+            completed: None,
+        }
+    }
+
+    fn buf(&self) -> &[u8] {
+        debug_assert!(!self.in_flight);
+        self.buf.as_deref().unwrap()
+    }
+
+    fn buf_mut(&mut self) -> &mut [u8] {
+        debug_assert!(!self.in_flight);
+        self.buf.as_deref_mut().unwrap()
+    }
+
+    fn submit(&mut self, fd: i32, endpoint: u8, len: usize) -> std::io::Result<()> {
+        debug_assert!(!self.in_flight);
+        let buf = self.buf.as_mut().unwrap();
+        debug_assert!(len <= buf.len());
+        let urb = self.urb.as_deref_mut().unwrap();
+        urb.ty = USBDEVFS_URB_TYPE_BULK;
+        urb.endpoint = endpoint;
+        urb.status = 0;
+        urb.flags = 0;
+        urb.buffer = buf.as_mut_ptr().cast();
+        urb.buffer_length = len as i32;
+        urb.actual_length = 0;
+        urb.start_frame = 0;
+        urb.number_of_packets = 0;
+        urb.error_count = 0;
+        urb.signr = 0;
+        urb.usercontext = std::ptr::null_mut();
+        let ptr: *mut UsbDevFsUrb = urb;
+        // SAFETY: `fd` is an open usbfs descriptor, `urb` and `buf` are heap-allocated
+        // and stay alive and unaliased until `reap` clears `in_flight`.
+        let rc = unsafe { libc::ioctl(fd, USBDEVFS_SUBMITURB, ptr) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.in_flight = true;
+        self.submitted_len = len;
+        self.submitted_at = Instant::now();
+        self.completed = None;
+        Ok(())
+    }
+}
+
+struct UrbPair {
+    fd: i32,
+    slots: [UrbSlot; 2],
+}
+
+impl UrbPair {
+    fn new(fd: i32, cap: usize) -> Self {
+        Self {
+            fd,
+            slots: [UrbSlot::new(cap), UrbSlot::new(cap)],
+        }
+    }
+
+    fn try_reap_any(&mut self) -> std::io::Result<Option<(usize, i32, usize)>> {
+        let mut reaped: *mut UsbDevFsUrb = std::ptr::null_mut();
+        // SAFETY: `reaped` receives the pointer to a completed URB submitted on `self.fd`.
+        let rc = unsafe { libc::ioctl(self.fd, USBDEVFS_REAPURBNDELAY, &mut reaped) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EAGAIN) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.in_flight
+                && let Some(urb) = slot.urb.as_deref_mut()
+                && std::ptr::eq(reaped, urb as *mut UsbDevFsUrb)
+            {
+                slot.in_flight = false;
+                return Ok(Some((idx, urb.status, urb.actual_length.max(0) as usize)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn wait_reap_slot(
+        &mut self,
+        target: usize,
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(i32, usize)> {
+        if let Some(done) = self.slots[target].completed.take() {
+            return Ok(done);
+        }
+        let deadline =
+            self.slots[target].submitted_at + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            while let Some((idx, status, actual)) =
+                self.try_reap_any().context("USB Bulk 回收 URB 失败")?
+            {
+                if idx == target {
+                    return Ok((status, actual));
+                }
+                self.slots[idx].completed = Some((status, actual));
+            }
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                self.discard_all_collecting(None);
+                bail!("操作已取消");
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                self.discard_all_collecting(None);
+                bail!("USB Bulk 传输超时（{timeout_ms} ms）");
+            }
+            let rem_ms = deadline.saturating_duration_since(now).as_millis() as i32;
+            let wait_ms = rem_ms.clamp(1, URB_POLL_SLICE_MS);
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: valid single-element pollfd slice.
+            let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                self.discard_all_collecting(None);
+                return Err(err).context("USB Bulk 轮询失败");
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                while let Ok(Some((idx, status, actual))) = self.try_reap_any() {
+                    if idx == target && status == 0 {
+                        return Ok((status, actual));
+                    }
+                    self.slots[idx].completed = Some((status, actual));
+                }
+                self.discard_all_collecting(None);
+                bail!("USB MTP 设备已断开连接");
+            }
+        }
+    }
+
+    fn discard_all_collecting(&mut self, mut extra_out: Option<&mut Vec<u8>>) {
+        for slot in &mut self.slots {
+            if slot.in_flight
+                && let Some(urb) = slot.urb.as_deref_mut()
+            {
+                let ptr: *mut UsbDevFsUrb = urb;
+                // SAFETY: discarding our in-flight URB before reaping/dropping.
+                unsafe {
+                    let _ = libc::ioctl(self.fd, USBDEVFS_DISCARDURB, ptr);
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.slots.iter().any(|s| s.in_flight) && Instant::now() < deadline {
+            match self.try_reap_any() {
+                Ok(Some((idx, status, actual))) => {
+                    if let Some(extra) = extra_out.as_deref_mut()
+                        && actual > 0
+                        && matches!(status.abs(), 0 | libc::ECONNRESET | libc::ENOENT)
+                    {
+                        extra.extend_from_slice(&self.slots[idx].buf()[..actual]);
+                    }
+                }
+                Ok(None) => {
+                    let mut pfd = libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: valid single-element pollfd slice.
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 10) };
+                }
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::EBADF | libc::ENOENT)
+                    ) =>
+                {
+                    for slot in &mut self.slots {
+                        slot.in_flight = false;
+                    }
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        // If any slot was never reaped by a stuck host controller, leak both its
+        // URB descriptor and DMA buffer rather than risking use-after-free.
+        for slot in &mut self.slots {
+            if slot.in_flight {
+                if let Some(urb) = slot.urb.take() {
+                    std::mem::forget(urb);
+                }
+                if let Some(buf) = slot.buf.take() {
+                    std::mem::forget(buf);
+                }
+                slot.in_flight = false;
+            }
+        }
+    }
+}
+
+impl Drop for UrbPair {
+    fn drop(&mut self) {
+        self.discard_all_collecting(None);
+    }
+}
+
+fn map_urb_status(status: i32) -> anyhow::Error {
+    let code = status.abs();
+    if code == libc::EPIPE {
+        return anyhow::anyhow!("USB Bulk 端点阻塞（EPIPE）");
+    }
+    if code == libc::ENODEV || code == libc::ESHUTDOWN {
+        return anyhow::anyhow!("USB MTP 设备已断开连接");
+    }
+    if code == libc::ECONNRESET || code == libc::ENOENT {
+        return anyhow::anyhow!("操作已取消");
+    }
+    anyhow::Error::from(std::io::Error::from_raw_os_error(code)).context("USB Bulk 传输失败")
+}
+
+/// RAII guard ensuring an in-flight kernel URB is always reaped or discarded
+/// before its heap URB descriptor or caller buffer is dropped.
+struct ActiveUrb<'a> {
+    fd: i32,
+    urb: Option<Box<UsbDevFsUrb>>,
+    in_flight: bool,
+    _buf: PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> ActiveUrb<'a> {
+    unsafe fn submit(
+        fd: i32,
+        endpoint: u8,
+        buffer: *mut c_void,
+        buffer_length: i32,
+    ) -> std::io::Result<Self> {
+        let mut urb = Box::new(UsbDevFsUrb {
+            ty: USBDEVFS_URB_TYPE_BULK,
+            endpoint,
+            status: 0,
+            flags: 0,
+            buffer,
+            buffer_length,
+            actual_length: 0,
+            start_frame: 0,
+            number_of_packets: 0,
+            error_count: 0,
+            signr: 0,
+            usercontext: std::ptr::null_mut(),
+        });
+        let ptr: *mut UsbDevFsUrb = &mut *urb;
+        // SAFETY: `fd` is an open usbfs descriptor, `urb` is heap-pinned and
+        // stays alive until reaped; `buffer` is valid for `'a`.
+        let rc = unsafe { libc::ioctl(fd, USBDEVFS_SUBMITURB, ptr) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self {
+            fd,
+            urb: Some(urb),
+            in_flight: true,
+            _buf: PhantomData,
+        })
+    }
+
+    fn try_reap(&mut self) -> std::io::Result<Option<(i32, usize)>> {
+        if !self.in_flight {
+            return Ok(None);
+        }
+        let target: *mut UsbDevFsUrb = self.urb.as_deref_mut().unwrap();
+        let mut reaped: *mut UsbDevFsUrb = std::ptr::null_mut();
+        // SAFETY: `reaped` receives the pointer to a completed URB submitted on `self.fd`.
+        let rc = unsafe { libc::ioctl(self.fd, USBDEVFS_REAPURBNDELAY, &mut reaped) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EAGAIN) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if reaped == target {
+            self.in_flight = false;
+            let urb = self.urb.as_ref().unwrap();
+            return Ok(Some((urb.status, urb.actual_length.max(0) as usize)));
+        }
+        Ok(None)
+    }
+
+    fn discard_and_reap(&mut self) {
+        if !self.in_flight {
+            return;
+        }
+        let ptr: *mut UsbDevFsUrb = self.urb.as_deref_mut().unwrap();
+        // SAFETY: cancelling our still-in-flight URB before dropping it.
+        unsafe {
+            let _ = libc::ioctl(self.fd, USBDEVFS_DISCARDURB, ptr);
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while self.in_flight && Instant::now() < deadline {
+            match self.try_reap() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    let mut pfd = libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    // SAFETY: valid single-element pollfd slice.
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 10) };
+                }
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENODEV | libc::EBADF | libc::ENOENT)
+                    ) =>
+                {
+                    self.in_flight = false;
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        // If the kernel never reaped the URB, leak the 56-byte Box rather than
+        // risk freeing memory the host controller could still reference.
+        if self.in_flight
+            && let Some(urb) = self.urb.take()
+        {
+            std::mem::forget(urb);
+        }
+    }
+}
+
+impl Drop for ActiveUrb<'_> {
+    fn drop(&mut self) {
+        self.discard_and_reap();
+    }
 }
 
 impl LinuxUsb {
@@ -364,12 +772,25 @@ impl LinuxUsb {
                 }
                 continue;
             }
+            let mut caps: u32 = 0;
+            // SAFETY: querying optional usbfs capabilities into a valid u32.
+            let has_sg =
+                unsafe { libc::ioctl(file.as_raw_fd(), USBDEVFS_GET_CAPABILITIES, &mut caps) } == 0
+                    && (caps & USBDEVFS_CAP_BULK_SCATTER_GATHER) != 0;
             return Ok(Some(Self {
                 file,
                 interface_num: iface_cand.interface_num,
                 ep_in: iface_cand.ep_in,
                 ep_out: iface_cand.ep_out,
                 max_packet: iface_cand.max_packet,
+                vendor_id: c.vendor_id,
+                product_id: c.product_id,
+                max_urb_size: if has_sg {
+                    MAX_URB_BUFFER_SG
+                } else {
+                    MAX_URB_BUFFER_FALLBACK
+                },
+                use_urb: true,
             }));
         }
         if let Some(err) = first_err {
@@ -389,41 +810,404 @@ impl Drop for LinuxUsb {
     }
 }
 
-impl UsbBulk for LinuxUsb {
-    fn bulk_write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize> {
-        let len = data.len().min(MAX_USBFS_BUFFER);
+impl LinuxUsb {
+    fn sync_bulk_io(&self, ep: u8, ptr: *mut c_void, len: usize, timeout_ms: u32) -> Result<usize> {
+        let len = len.min(MAX_USBFS_BUFFER);
         let mut xfer = UsbDevFsBulkTransfer {
-            ep: self.ep_out as u32,
+            ep: ep as u32,
             len: len as u32,
             timeout: timeout_ms,
-            data: data.as_ptr() as *mut c_void,
+            data: ptr,
         };
-        // SAFETY: `xfer.data` is valid for `xfer.len` readable bytes during ioctl.
+        // SAFETY: `xfer.data` is valid for `xfer.len` bytes for the duration of this ioctl.
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), USBDEVFS_BULK, &mut xfer) };
         ensure!(
             rc >= 0,
-            "USB Bulk 写入失败：{}",
+            "USB Bulk 传输失败：{}",
             std::io::Error::last_os_error()
         );
         Ok(rc as usize)
     }
 
-    fn bulk_read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
-        let len = buf.len().min(MAX_USBFS_BUFFER);
-        let mut xfer = UsbDevFsBulkTransfer {
-            ep: self.ep_in as u32,
-            len: len as u32,
-            timeout: timeout_ms,
-            data: buf.as_mut_ptr().cast(),
+    fn urb_io(
+        &mut self,
+        ep: u8,
+        ptr: *mut c_void,
+        len: usize,
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            bail!("操作已取消");
+        }
+        if !self.use_urb {
+            return self.sync_bulk_io(ep, ptr, len, timeout_ms);
+        }
+        let fd = self.file.as_raw_fd();
+        let mut dummy = 0u8;
+        let (buf_ptr, mut chunk_len) = if len == 0 {
+            (&mut dummy as *mut u8 as *mut c_void, 0usize)
+        } else {
+            (ptr, len.min(self.max_urb_size))
         };
-        // SAFETY: `xfer.data` is valid for `xfer.len` writable bytes during ioctl.
-        let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), USBDEVFS_BULK, &mut xfer) };
+        let mut active = match unsafe { ActiveUrb::submit(fd, ep, buf_ptr, chunk_len as i32) } {
+            Ok(active) => active,
+            Err(e)
+                if chunk_len > MAX_USBFS_BUFFER
+                    && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOMEM)) =>
+            {
+                self.max_urb_size = MAX_USBFS_BUFFER;
+                chunk_len = len.min(MAX_USBFS_BUFFER);
+                match unsafe { ActiveUrb::submit(fd, ep, buf_ptr, chunk_len as i32) } {
+                    Ok(active) => active,
+                    Err(_) => {
+                        self.use_urb = false;
+                        return self.sync_bulk_io(ep, ptr, len, timeout_ms);
+                    }
+                }
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOTTY)) => {
+                self.use_urb = false;
+                return self.sync_bulk_io(ep, ptr, len, timeout_ms);
+            }
+            Err(e) => {
+                return Err(e).context("USB Bulk 提交 URB 失败");
+            }
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if let Some((status, actual)) = active.try_reap().context("USB Bulk 回收 URB 失败")?
+            {
+                if status == 0 {
+                    return Ok(actual);
+                }
+                return Err(map_urb_status(status));
+            }
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                active.discard_and_reap();
+                bail!("操作已取消");
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                active.discard_and_reap();
+                bail!("USB Bulk 传输超时（{timeout_ms} ms）");
+            }
+            let rem_ms = deadline.saturating_duration_since(now).as_millis() as i32;
+            let wait_ms = rem_ms.clamp(1, URB_POLL_SLICE_MS);
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: valid single-element pollfd slice.
+            let prc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                active.discard_and_reap();
+                return Err(err).context("USB Bulk 轮询失败");
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                // Reap once in case the final status is already queued.
+                if let Ok(Some((0, actual))) = active.try_reap() {
+                    return Ok(actual);
+                }
+                active.discard_and_reap();
+                bail!("USB MTP 设备已断开连接");
+            }
+        }
+    }
+}
+
+impl UsbBulk for LinuxUsb {
+    fn bulk_write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize> {
+        self.bulk_write_cancellable(data, timeout_ms, None)
+    }
+
+    fn bulk_read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+        self.bulk_read_cancellable(buf, timeout_ms, None)
+    }
+
+    fn bulk_write_cancellable(
+        &mut self,
+        data: &[u8],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        self.urb_io(
+            self.ep_out,
+            data.as_ptr() as *mut c_void,
+            data.len(),
+            timeout_ms,
+            cancel,
+        )
+    }
+
+    fn bulk_read_cancellable(
+        &mut self,
+        buf: &mut [u8],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        self.urb_io(
+            self.ep_in,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            timeout_ms,
+            cancel,
+        )
+    }
+
+    /// Double-buffered 2-URB async Bulk IN streaming: overlaps USB DMA of the
+    /// next 256 KiB chunk with `on_chunk` (local disk write) in strict FIFO order.
+    fn bulk_read_stream(
+        &mut self,
+        want: u64,
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let mps = self.max_packet.max(64);
+        let cap = (self.max_urb_size / mps).max(1) * mps;
+        if !self.use_urb || want <= cap as u64 {
+            let buf_len = align_bulk_in_len(want, mps, cap);
+            let mut chunk = vec![0u8; buf_len];
+            let mut got = 0u64;
+            let mut extra = Vec::new();
+            while got < want {
+                if cancel.is_some_and(|c| c.load(Relaxed)) {
+                    bail!("操作已取消");
+                }
+                let n = self.bulk_read_cancellable(&mut chunk, timeout_ms, cancel)?;
+                ensure!(n > 0, "MTP 文件下载中断");
+                let rem = want - got;
+                let take = rem.min(n as u64) as usize;
+                on_chunk(&chunk[..take])?;
+                got += take as u64;
+                if n > take {
+                    extra.extend_from_slice(&chunk[take..n]);
+                }
+            }
+            return Ok(extra);
+        }
+
+        let fd = self.file.as_raw_fd();
+        let ep_in = self.ep_in;
+        let mut pair = UrbPair::new(fd, cap);
+        let len0 = align_bulk_in_len(want, mps, cap);
+        if let Err(e) = pair.slots[0].submit(fd, ep_in, len0) {
+            if cap > MAX_USBFS_BUFFER
+                && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOMEM))
+            {
+                self.max_urb_size = MAX_USBFS_BUFFER;
+                return self.bulk_read_stream(want, timeout_ms, cancel, on_chunk);
+            }
+            if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOTTY)) {
+                self.use_urb = false;
+                return self.bulk_read_stream(want, timeout_ms, cancel, on_chunk);
+            }
+            return Err(e).context("USB Bulk 提交 URB 失败");
+        }
+        let rem_after_0 = want.saturating_sub(len0 as u64);
+        if rem_after_0 > 0 {
+            let len1 = align_bulk_in_len(rem_after_0, mps, cap);
+            // Best-effort second URB: if ENOMEM/EINVAL, degrade cleanly to 1-URB mode.
+            let _ = pair.slots[1].submit(fd, ep_in, len1);
+        }
+
+        let mut delivered = 0u64;
+        let mut extra = Vec::new();
+        let mut head = 0usize;
+        while delivered < want {
+            if !pair.slots[head].in_flight && pair.slots[head].completed.is_none() {
+                let other = 1 - head;
+                if pair.slots[other].in_flight || pair.slots[other].completed.is_some() {
+                    head = other;
+                } else {
+                    let next_len = align_bulk_in_len(want - delivered, mps, cap);
+                    pair.slots[head]
+                        .submit(fd, ep_in, next_len)
+                        .context("USB Bulk 提交 URB 失败")?;
+                }
+            }
+            let (status, actual) = pair.wait_reap_slot(head, timeout_ms, cancel)?;
+            if status != 0 {
+                return Err(map_urb_status(status));
+            }
+            ensure!(actual > 0, "MTP 文件下载中断");
+            let rem = want - delivered;
+            let take = rem.min(actual as u64) as usize;
+            on_chunk(&pair.slots[head].buf()[..take])?;
+            delivered += take as u64;
+            if actual > take {
+                extra.extend_from_slice(&pair.slots[head].buf()[take..actual]);
+            }
+            if delivered >= want {
+                // Collect any bytes already received by the second URB (e.g. coalesced response).
+                let other = 1 - head;
+                if let Some((ostatus, oactual)) = pair.slots[other].completed.take()
+                    && ostatus == 0
+                    && oactual > 0
+                {
+                    extra.extend_from_slice(&pair.slots[other].buf()[..oactual]);
+                }
+                pair.discard_all_collecting(Some(&mut extra));
+                break;
+            }
+            let other = 1 - head;
+            let other_reserved = if pair.slots[other].in_flight {
+                pair.slots[other].submitted_len as u64
+            } else if let Some((_, oactual)) = pair.slots[other].completed {
+                oactual as u64
+            } else {
+                0
+            };
+            let still_needed = (want - delivered).saturating_sub(other_reserved);
+            if still_needed > 0 {
+                let next_len = align_bulk_in_len(still_needed, mps, cap);
+                if let Err(e) = pair.slots[head].submit(fd, ep_in, next_len)
+                    && !pair.slots[other].in_flight
+                    && pair.slots[other].completed.is_none()
+                {
+                    return Err(e).context("USB Bulk 提交 URB 失败");
+                }
+            }
+            head = other;
+        }
+        Ok(extra)
+    }
+
+    /// Double-buffered 2-URB async Bulk OUT streaming: overlaps `fill_next`
+    /// (local disk read + xxHash3_128) on slot B while slot A is DMA-ing over USB.
+    fn bulk_write_stream(
+        &mut self,
+        buf_size: usize,
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+        fill_next: &mut dyn FnMut(&mut [u8]) -> Result<usize>,
+    ) -> Result<()> {
+        let cap = buf_size.clamp(12, self.max_urb_size);
+        if !self.use_urb || cap <= MAX_USBFS_BUFFER {
+            let mut buf = vec![0u8; cap];
+            loop {
+                let n = fill_next(&mut buf)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                let mut off = 0;
+                while off < n {
+                    let wrote = self.bulk_write_cancellable(&buf[off..n], timeout_ms, cancel)?;
+                    ensure!(wrote > 0, "USB Bulk 写入返回 0 字节");
+                    off += wrote;
+                }
+            }
+        }
+
+        let fd = self.file.as_raw_fd();
+        let ep_out = self.ep_out;
+        let mut pair = UrbPair::new(fd, cap);
+        let mut active_slot: Option<usize> = None;
+        let mut fill_slot = 0usize;
+        loop {
+            let n = fill_next(pair.slots[fill_slot].buf_mut())?;
+            if let Some(in_flight) = active_slot.take() {
+                let submitted = pair.slots[in_flight].submitted_len;
+                let (status, actual) = pair.wait_reap_slot(in_flight, timeout_ms, cancel)?;
+                if status != 0 {
+                    return Err(map_urb_status(status));
+                }
+                if actual < submitted {
+                    let mut off = actual;
+                    while off < submitted {
+                        let wrote = self.urb_io(
+                            ep_out,
+                            pair.slots[in_flight].buf()[off..submitted].as_ptr() as *mut c_void,
+                            submitted - off,
+                            timeout_ms,
+                            cancel,
+                        )?;
+                        ensure!(wrote > 0, "USB Bulk 写入返回 0 字节");
+                        off += wrote;
+                    }
+                }
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            if let Err(e) = pair.slots[fill_slot].submit(fd, ep_out, n) {
+                let downgrade = cap > MAX_USBFS_BUFFER
+                    && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOMEM));
+                let no_urb = matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOTTY));
+                if downgrade || no_urb {
+                    if downgrade {
+                        self.max_urb_size = MAX_USBFS_BUFFER;
+                    } else {
+                        self.use_urb = false;
+                    }
+                    // Flush already-filled chunk, then finish remaining chunks via fallback.
+                    let mut off = 0;
+                    while off < n {
+                        let wrote = self.bulk_write_cancellable(
+                            &pair.slots[fill_slot].buf()[off..n],
+                            timeout_ms,
+                            cancel,
+                        )?;
+                        ensure!(wrote > 0, "USB Bulk 写入返回 0 字节");
+                        off += wrote;
+                    }
+                    return self.bulk_write_stream(buf_size, timeout_ms, cancel, fill_next);
+                }
+                return Err(e).context("USB Bulk 提交 URB 失败");
+            }
+            active_slot = Some(fill_slot);
+            fill_slot = 1 - fill_slot;
+        }
+    }
+
+    fn control_transfer(
+        &mut self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize> {
+        let w_length = u16::try_from(data.len()).context("USB 控制传输数据过长")?;
+        let mut dummy = 0u8;
+        let ptr = if data.is_empty() {
+            (&mut dummy as *mut u8).cast()
+        } else {
+            data.as_mut_ptr().cast()
+        };
+        let mut ctrl = UsbDevFsCtrlTransfer {
+            b_request_type: request_type,
+            b_request: request,
+            w_value: value,
+            w_index: index,
+            w_length,
+            timeout: timeout_ms,
+            data: ptr,
+        };
+        // SAFETY: `ctrl.data` is valid for `ctrl.w_length` bytes during this synchronous ioctl.
+        let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), USBDEVFS_CONTROL, &mut ctrl) };
         ensure!(
             rc >= 0,
-            "USB Bulk 读取失败：{}",
+            "USB 控制传输失败：{}",
             std::io::Error::last_os_error()
         );
         Ok(rc as usize)
+    }
+
+    fn interface_number(&self) -> u16 {
+        self.interface_num as u16
+    }
+
+    fn usb_ids(&self) -> Option<(u16, u16)> {
+        Some((self.vendor_id, self.product_id))
     }
 
     fn max_packet_size(&self) -> usize {
@@ -451,7 +1235,18 @@ mod tests {
         {
             assert_eq!(USBDEVFS_CONTROL, 0xc018_5500);
             assert_eq!(USBDEVFS_BULK, 0xc018_5502);
+            assert_eq!(std::mem::size_of::<UsbDevFsUrb>(), 56);
+            assert_eq!(std::mem::offset_of!(UsbDevFsUrb, status), 4);
+            assert_eq!(std::mem::offset_of!(UsbDevFsUrb, flags), 8);
+            assert_eq!(std::mem::offset_of!(UsbDevFsUrb, buffer), 16);
+            assert_eq!(std::mem::offset_of!(UsbDevFsUrb, buffer_length), 24);
+            assert_eq!(std::mem::offset_of!(UsbDevFsUrb, actual_length), 28);
+            assert_eq!(std::mem::offset_of!(UsbDevFsUrb, usercontext), 48);
+            assert_eq!(USBDEVFS_SUBMITURB, 0x8038_550a);
+            assert_eq!(USBDEVFS_REAPURBNDELAY, 0x4008_550d);
         }
+        assert_eq!(USBDEVFS_DISCARDURB, 0x0000_550b);
+        assert_eq!(USBDEVFS_GET_CAPABILITIES, 0x8004_551a);
         assert_eq!(USBDEVFS_CLAIMINTERFACE, 0x8004_550f);
         assert_eq!(USBDEVFS_RELEASEINTERFACE, 0x8004_5510);
         assert_eq!(USBDEVFS_CLEAR_HALT, 0x8004_5515);

@@ -5,9 +5,13 @@
 //! Plugs directly into `ptp::Session` via the `UsbBulk` trait.
 
 use super::ptp::UsbBulk;
-use anyhow::{Result, bail};
-use std::ffi::{CStr, c_char, c_void};
-use std::ptr;
+use anyhow::{Context, Result, bail};
+use std::{
+    ffi::{CStr, c_char, c_void},
+    ptr,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::{Duration, Instant},
+};
 
 type CFTypeRef = *const c_void;
 type CFAllocatorRef = *const c_void;
@@ -166,7 +170,11 @@ struct IOUSBInterfaceInterface190 {
     _write_pipe_async: *const c_void,
     _read_isoch_pipe_async: *const c_void,
     _write_isoch_pipe_async: *const c_void,
-    _control_request_to: *const c_void,
+    control_request_to: unsafe extern "C" fn(
+        this: *mut c_void,
+        pipe_ref: u8,
+        req: *mut IOUSBDevRequestTO,
+    ) -> IOReturn,
     _control_request_async_to: *const c_void,
     read_pipe_to: unsafe extern "C" fn(
         this: *mut c_void,
@@ -588,9 +596,12 @@ pub(super) fn discover_candidates() -> Vec<MacUsbCandidate> {
 
 pub(super) struct MacUsb {
     intf: *mut *mut IOUSBInterfaceInterface190,
+    interface_num: u8,
     pipe_in: u8,
     pipe_out: u8,
     max_packet: usize,
+    vendor_id: u16,
+    product_id: u16,
 }
 
 // SAFETY: `IOUSBInterfaceInterface190` is owned exclusively by `MacUsb` and
@@ -757,9 +768,12 @@ impl MacUsb {
             if pipe_in != 0 && pipe_out != 0 && (has_intr || !cand.needs_os_desc_probe) {
                 opened = Some(Self {
                     intf,
+                    interface_num: if_num,
                     pipe_in,
                     pipe_out,
                     max_packet,
+                    vendor_id: cand.vendor_id,
+                    product_id: cand.product_id,
                 });
                 break;
             }
@@ -782,6 +796,22 @@ impl MacUsb {
 
 impl UsbBulk for MacUsb {
     fn bulk_write(&mut self, data: &[u8], timeout_ms: u32) -> Result<usize> {
+        self.bulk_write_cancellable(data, timeout_ms, None)
+    }
+
+    fn bulk_read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+        self.bulk_read_cancellable(buf, timeout_ms, None)
+    }
+
+    fn bulk_write_cancellable(
+        &mut self,
+        data: &[u8],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Relaxed)) {
+            bail!("操作已取消");
+        }
         if data.is_empty() {
             // IOKit WritePipeTO rejects a NULL buffer pointer with kIOReturnBadArgument
             // even for a 0-length ZLP; pass a valid stack pointer with size 0.
@@ -803,6 +833,9 @@ impl UsbBulk for MacUsb {
         }
         let mut total = 0usize;
         while total < data.len() {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("操作已取消");
+            }
             let chunk = &data[total..(total + MAX_BULK_CHUNK).min(data.len())];
             let kr = unsafe {
                 ((**self.intf).write_pipe_to)(
@@ -825,25 +858,97 @@ impl UsbBulk for MacUsb {
         Ok(total)
     }
 
-    fn bulk_read(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
-        let mut len = buf.len().min(MAX_BULK_CHUNK) as u32;
-        let kr = unsafe {
-            ((**self.intf).read_pipe_to)(
-                self.intf as *mut c_void,
-                self.pipe_in,
-                buf.as_mut_ptr() as *mut c_void,
-                &mut len,
-                timeout_ms,
-                timeout_ms,
-            )
-        };
-        if kr == K_IO_USB_TRANSACTION_TIMEOUT {
-            bail!("macOS USB 批量读取超时（{timeout_ms} ms）");
-        }
-        if kr != K_IO_RETURN_SUCCESS {
+    fn bulk_read_cancellable(
+        &mut self,
+        buf: &mut [u8],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("操作已取消");
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX)) as u32;
+            let slice_ms = if cancel.is_some() {
+                rem_ms.clamp(1, 500)
+            } else {
+                rem_ms.max(1)
+            };
+            let mut len = buf.len().min(MAX_BULK_CHUNK) as u32;
+            let kr = unsafe {
+                ((**self.intf).read_pipe_to)(
+                    self.intf as *mut c_void,
+                    self.pipe_in,
+                    buf.as_mut_ptr() as *mut c_void,
+                    &mut len,
+                    slice_ms,
+                    slice_ms,
+                )
+            };
+            if kr == K_IO_RETURN_SUCCESS {
+                return Ok(len as usize);
+            }
+            if kr == K_IO_USB_TRANSACTION_TIMEOUT {
+                if len > 0 {
+                    return Ok(len as usize);
+                }
+                if cancel.is_some_and(|c| c.load(Relaxed)) {
+                    bail!("操作已取消");
+                }
+                if Instant::now() < deadline && cancel.is_some() {
+                    continue;
+                }
+                bail!("macOS USB 批量读取超时（{timeout_ms} ms）");
+            }
             bail!("macOS USB 批量读取失败（IOReturn=0x{:08x}）", kr as u32);
         }
-        Ok(len as usize)
+    }
+
+    fn control_transfer(
+        &mut self,
+        request_type: u8,
+        request: u8,
+        value: u16,
+        index: u16,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize> {
+        let w_length = u16::try_from(data.len()).context("USB 控制传输数据过长")?;
+        let mut dummy = 0u8;
+        let ptr = if data.is_empty() {
+            (&mut dummy as *mut u8).cast()
+        } else {
+            data.as_mut_ptr().cast()
+        };
+        let mut req = IOUSBDevRequestTO {
+            bm_request_type: request_type,
+            b_request: request,
+            w_value: value,
+            w_index: index,
+            w_length,
+            p_data: ptr,
+            w_len_done: 0,
+            no_data_timeout: timeout_ms,
+            completion_timeout: timeout_ms,
+        };
+        let kr =
+            unsafe { ((**self.intf).control_request_to)(self.intf as *mut c_void, 0, &mut req) };
+        if kr != K_IO_RETURN_SUCCESS {
+            bail!("macOS USB 控制传输失败（IOReturn=0x{:08x}）", kr as u32);
+        }
+        Ok(req.w_len_done as usize)
+    }
+
+    fn interface_number(&self) -> u16 {
+        u16::from(self.interface_num)
+    }
+
+    fn usb_ids(&self) -> Option<(u16, u16)> {
+        Some((self.vendor_id, self.product_id))
     }
 
     fn max_packet_size(&self) -> usize {
@@ -889,6 +994,10 @@ mod tests {
         assert_eq!(
             std::mem::offset_of!(IOUSBInterfaceInterface190, abort_pipe),
             28 * ptr
+        );
+        assert_eq!(
+            std::mem::offset_of!(IOUSBInterfaceInterface190, control_request_to),
+            37 * ptr
         );
         assert_eq!(
             std::mem::offset_of!(IOUSBInterfaceInterface190, read_pipe_to),
