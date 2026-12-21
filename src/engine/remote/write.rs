@@ -58,12 +58,26 @@ impl Client {
 
 impl Remote {
     pub fn stat(&self, rel: &Path) -> Result<Option<Stamp>> {
+        self.stat_with_cache(rel, true)
+    }
+
+    pub(super) fn stat_fresh(&self, rel: &Path) -> Result<Option<Stamp>> {
+        self.stat_with_cache(rel, false)
+    }
+
+    fn stat_with_cache(&self, rel: &Path, allow_cache: bool) -> Result<Option<Stamp>> {
         let path = self.path(rel)?;
         self.with(|ftp| {
             let ftp = match ftp {
                 Client::Ftp(c) => c,
                 Client::Sftp(c) => return sftp::stat(c, &path, self.direct),
-                Client::Drive(c) => return c.stat(&path),
+                Client::Drive(c) => {
+                    return if allow_cache {
+                        c.stat(&path)
+                    } else {
+                        c.stat_fresh(&path)
+                    };
+                }
                 Client::Mtp(c) => return c.stat(&path),
             };
             let line = match ftp.mlst(Some(&path)) {
@@ -138,7 +152,7 @@ impl Remote {
     ) -> Result<()> {
         p.check()?;
         let actual = if self.sftp_parents(rel)? {
-            self.stat(rel)?
+            self.stat_fresh(rel)?
         } else {
             None
         };
@@ -214,13 +228,13 @@ impl Remote {
         let dst = self.path(to)?;
         let spelling =
             from != to && from.parent() == to.parent() && names::key(from) == names::key(to);
-        if let Some(existing) = self.stat(to)? {
+        if let Some(existing) = self.stat_fresh(to)? {
             // On case-insensitive servers both lookups may resolve to
             // the same entry. Never replace a second directory entry.
             ensure!(
                 spelling
                     && self.address.protocol != Protocol::Drive
-                    && self.stat(from)?.as_ref() == Some(&existing),
+                    && self.stat_fresh(from)?.as_ref() == Some(&existing),
                 "远程目标已存在：{dst}"
             );
             self.check_exact_spelling(from, &Progress::default())?;
@@ -289,7 +303,7 @@ impl Remote {
     // lookup. Never overwrite a visible entry while undoing a failed RNTO.
     pub(in crate::engine) fn confirm_absent(&self, path: &Path, p: &Progress) -> Result<()> {
         ensure!(
-            self.stat(path)?.is_none(),
+            self.stat_fresh(path)?.is_none(),
             "远程路径仍存在：{}",
             path.display()
         );
@@ -320,10 +334,10 @@ impl Remote {
             return self.confirm_absent(from, p);
         }
         ensure!(from != to, "远程原名称与目标相同");
-        if let Some(original) = self.stat(from)? {
+        if let Some(original) = self.stat_fresh(from)? {
             ensure!(
                 self.address.protocol != Protocol::Drive
-                    && self.stat(to)?.as_ref() == Some(&original),
+                    && self.stat_fresh(to)?.as_ref() == Some(&original),
                 "远程原名称仍存在"
             );
         }

@@ -204,10 +204,15 @@ pub(super) fn acquire_with_timing(
         };
         let root = Path::new(LOCK);
         // Release can race both MKD -> stat and stat -> list. Retry once
-        // on protocols with exclusive MKD. A missing Drive listing does
-        // not prove that a previous create failed.
-        match server.stat(root)? {
-            None if missing_retry => {
+        // on protocols with exclusive MKD, or on Drive when destination()
+        // failed its pre-POST existence check (no ambiguous POST was sent).
+        let can_retry_missing = missing_retry
+            || (drive
+                && error
+                    .chain()
+                    .any(|e| e.is::<drive::DriveDestinationExists>()));
+        match server.stat_fresh(root)? {
+            None if can_retry_missing => {
                 missing_retry = false;
                 previous.clear();
                 pause(true, None)?;
@@ -218,7 +223,9 @@ pub(super) fn acquire_with_timing(
         }
         let entries = match server.list(root, p) {
             Ok(entries) => entries,
-            Err(_) if missing_retry && p.check().is_ok() && server.stat(root)?.is_none() => {
+            Err(_)
+                if can_retry_missing && p.check().is_ok() && server.stat_fresh(root)?.is_none() =>
+            {
                 missing_retry = false;
                 previous.clear();
                 pause(true, None)?;
@@ -238,6 +245,9 @@ pub(super) fn acquire_with_timing(
             bail!("远程写入锁未初始化或格式未知，已保留");
         };
         empty_checks = 0;
+        if !drive {
+            missing_retry = true;
+        }
         let renewable = drive && name.starts_with(DRIVE_PREFIX);
         ensure!(
             meta.dir

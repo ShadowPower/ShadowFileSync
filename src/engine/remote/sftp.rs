@@ -310,8 +310,16 @@ pub(super) fn create_link(
         };
         let (probe, target) = if first { (&a, &b) } else { (&b, &a) };
         // The other name is just link text and can belong to another writer.
-        ensure!(s.readlink(probe)? == *target, "SFTP 服务器修改了链接目标");
-        s.unlink(probe)?;
+        let verified = s
+            .readlink(probe)
+            .map_err(anyhow::Error::from)
+            .and_then(|got| {
+                ensure!(got == *target, "SFTP 服务器修改了链接目标");
+                Ok(())
+            });
+        let removed = s.unlink(probe);
+        verified?;
+        removed?;
         let _ = symlink_first.set(first);
         first
     };

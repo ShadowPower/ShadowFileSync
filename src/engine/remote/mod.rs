@@ -984,11 +984,24 @@ impl Remote {
         } else {
             None
         };
-        let cached = {
+        let (cached, expired) = {
             let mut idle = self.idle.lock_ok();
-            idle.retain(|(_, at)| at.elapsed() < Duration::from_secs(20));
-            idle.pop()
+            let mut expired = Vec::new();
+            let mut keep = Vec::with_capacity(idle.len());
+            for entry in idle.drain(..) {
+                if entry.1.elapsed() < Duration::from_secs(20) {
+                    keep.push(entry);
+                } else {
+                    expired.push(entry);
+                }
+            }
+            *idle = keep;
+            (idle.pop(), expired)
         };
+        // Drop expired clients (whose SFTP Drop may perform blocking network
+        // shutdown I/O) outside `self.idle` so other workers and the lease
+        // heartbeat thread are never starved.
+        drop(expired);
         let mut client = if let Some((client, _)) = cached {
             client
         } else {
@@ -1012,9 +1025,18 @@ impl Remote {
             self.refresh_drive_auth(d)?;
         }
         let result = f(&mut client)?;
-        self.idle
-            .lock_ok()
-            .push((client, std::time::Instant::now()));
+        let overflow = {
+            let mut idle = self.idle.lock_ok();
+            const MAX_IDLE: usize = 16;
+            let evicted = if idle.len() >= MAX_IDLE {
+                Some(idle.remove(0))
+            } else {
+                None
+            };
+            idle.push((client, std::time::Instant::now()));
+            evicted
+        };
+        drop(overflow);
         Ok(result)
     }
     fn path(&self, rel: &Path) -> Result<String> {

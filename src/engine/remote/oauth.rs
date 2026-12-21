@@ -50,10 +50,17 @@ impl Grant {
             Credential::Google(Arc::new(Mutex::new(self))),
         );
     }
+    fn cache_if_absent(self) {
+        SECRETS
+            .lock_ok()
+            .entry(format!("oauth:{}", self.account))
+            .or_insert_with(|| Credential::Google(Arc::new(Mutex::new(self))));
+    }
     fn persist_rotation(&mut self) -> Result<()> {
         if self.pending_save
             && let Some(entry) = &self.store
         {
+            let _guard = super::KEYRING_LOCK.lock_ok();
             save(entry, &self.tokens)?;
             self.pending_save = false;
         }
@@ -246,15 +253,19 @@ impl Address {
             return Ok(false);
         }
         let client = DesktopClient::load()?;
-        let mut account = self.oauth_key();
-        let mut entry = client.entry(&account)?;
-        let mut refresh = stored(&entry)?;
-        if refresh.is_none() && account != self.key() {
-            // Older versions stored grants under the shared drive name.
-            account = self.key();
-            entry = client.entry(&account)?;
-            refresh = stored(&entry)?;
-        }
+        let (account, entry, refresh) = {
+            let _guard = super::KEYRING_LOCK.lock_ok();
+            let mut account = self.oauth_key();
+            let mut entry = client.entry(&account)?;
+            let mut refresh = stored(&entry)?;
+            if refresh.is_none() && account != self.key() {
+                // Older versions stored grants under the shared drive name.
+                account = self.key();
+                entry = client.entry(&account)?;
+                refresh = stored(&entry)?;
+            }
+            (account, entry, refresh)
+        };
         let Some(refresh) = refresh else {
             return Ok(false);
         };
@@ -271,7 +282,7 @@ impl Address {
                 scope: None,
             },
         }
-        .cache();
+        .cache_if_absent();
         Ok(true)
     }
     pub(super) fn clear_google(&self) -> Result<()> {
@@ -332,42 +343,61 @@ impl Address {
             };
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
             let mut line = String::new();
-            let mut reader = std::io::BufReader::new(&stream).take(16384);
-            // Ignore speculative preconnects, timed-out probes, or unrelated requests
-            // such as /favicon.ico so they cannot abort a live OAuth login.
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => continue,
-                Ok(_) => (),
+            {
+                let mut reader = std::io::BufReader::new(&stream).take(16384);
+                // Ignore speculative preconnects, timed-out probes, or unrelated requests
+                // such as /favicon.ico so they cannot abort a live OAuth login.
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => continue,
+                    Ok(_) => (),
+                }
+                // Drain remaining request headers so closing the socket sends FIN
+                // instead of TCP RST (which causes browsers to display ERR_CONNECTION_RESET).
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    match reader.read_line(&mut header) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if header == "\r\n" || header == "\n" => break,
+                        Ok(_) => continue,
+                    }
+                }
             }
+            let reply = |stream: &mut std::net::TcpStream, response: &str| {
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            };
             if !is_oauth_callback_request(&line) {
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNot Found"
+                reply(
+                    &mut stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nNot Found",
                 );
                 continue;
             }
             match parse_callback_outcome(&line, &state) {
                 CallbackOutcome::Code(code) => {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to ShadowFileSync."
+                    reply(
+                        &mut stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to ShadowFileSync.",
                     );
                     break code;
                 }
                 CallbackOutcome::Denied => {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nAuthorization cancelled."
+                    reply(
+                        &mut stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nAuthorization cancelled.",
                     );
                     bail!("Google 授权未获批准");
                 }
                 CallbackOutcome::InvalidState => {
                     // Reject stray/stale requests with mismatched state without
                     // aborting the active OAuth login session.
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nInvalid OAuth callback."
+                    reply(
+                        &mut stream,
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nInvalid OAuth callback.",
                     );
                     continue;
                 }
