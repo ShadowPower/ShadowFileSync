@@ -38,17 +38,16 @@ impl SecurityPolicy {
     /// Normalize a wire path (using `/` separators) into a native OS path.
     pub fn parse_wire_path(raw: &str) -> Result<PathBuf> {
         ensure!(!raw.chars().any(char::is_control), "路径包含无效控制字符");
-        let trimmed = raw.trim();
-        ensure!(!trimmed.is_empty(), "路径不能为空");
+        ensure!(!raw.is_empty(), "路径不能为空");
 
         #[cfg(windows)]
         {
             // Support `/C:/Users/...` or `C:/Users/...` or `C:\Users\...`. Reject UNC `\\` and bare `/`.
             ensure!(
-                !trimmed.starts_with(r"\\") && !trimmed.starts_with("//"),
+                !raw.starts_with(r"\\") && !raw.starts_with("//"),
                 "不支持通过联机路径访问 UNC 网络共享"
             );
-            let s = trimmed.strip_prefix('/').unwrap_or(trimmed);
+            let s = raw.strip_prefix('/').unwrap_or(raw);
             let normalized = s.replace('/', "\\");
             let bytes = normalized.as_bytes();
             ensure!(
@@ -64,10 +63,10 @@ impl SecurityPolicy {
 
         #[cfg(not(windows))]
         {
-            if trimmed.starts_with('/') {
-                Ok(PathBuf::from(trimmed))
+            if raw.starts_with('/') {
+                Ok(PathBuf::from(raw))
             } else {
-                Ok(PathBuf::from(format!("/{trimmed}")))
+                Ok(PathBuf::from(format!("/{raw}")))
             }
         }
     }
@@ -192,18 +191,18 @@ impl SecurityPolicy {
             return Ok(root.to_owned());
         }
         let mut cur = root.to_owned();
-        let parts: Vec<&str> = rel_wire.split('/').collect();
-        for (idx, part) in parts.iter().enumerate() {
+        let mut parts = rel_wire.split('/').peekable();
+        while let Some(part) = parts.next() {
             ensure!(
                 !part.is_empty()
-                    && *part != "."
-                    && *part != ".."
+                    && part != "."
+                    && part != ".."
                     && !part.contains('\\')
                     && (!cfg!(windows) || !part.contains(':')),
                 "非法的相对路径段：{part}"
             );
             cur.push(part);
-            let is_last = idx + 1 == parts.len();
+            let is_last = parts.peek().is_none();
             if let Ok(meta) = fs::symlink_metadata(&cur) {
                 if !is_last {
                     ensure!(
@@ -366,6 +365,7 @@ pub fn collect_roots(policy: &SecurityPolicy, device_name: &str) -> GetRootsResp
             .map(|q| q.path.clone())
             .unwrap_or_else(|| "/".into());
         return GetRootsResp {
+            first_page: None,
             os: PeerOs::current(),
             device_name: device_name.to_owned(),
             read_only: policy.read_only,
@@ -409,6 +409,7 @@ pub fn collect_roots(policy: &SecurityPolicy, device_name: &str) -> GetRootsResp
         .unwrap_or_else(|| "/".into());
 
     GetRootsResp {
+        first_page: None,
         os: PeerOs::current(),
         device_name: device_name.to_owned(),
         read_only: policy.read_only,
@@ -726,8 +727,8 @@ pub fn list_directory(policy: &SecurityPolicy, req: &ListDirReq) -> Result<ListD
         }
     }
 
-    dirs.sort_unstable_by_key(|a| a.name.to_lowercase());
-    files.sort_unstable_by_key(|a| a.name.to_lowercase());
+    dirs.sort_by_cached_key(|a| a.name.to_lowercase());
+    files.sort_by_cached_key(|a| a.name.to_lowercase());
     dirs.extend(files);
     if dirs.len() > max_entries {
         dirs.truncate(max_entries);
@@ -797,7 +798,15 @@ pub fn probe_root(policy: &SecurityPolicy, req: &ProbeRootReq) -> Result<ProbeRo
     let resolved = policy.authorize_root(&req.path, false)?;
     let (existing_anc, missing_suffix) = split_existing_ancestor(&resolved)?;
     let exists = missing_suffix.is_empty();
-    let is_dir = exists && fs::symlink_metadata(&resolved).is_ok_and(|m| m.is_dir());
+    let meta = fs::symlink_metadata(&existing_anc)?;
+    let is_dir = exists && meta.is_dir();
+    #[cfg(unix)]
+    let ancestor_id = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let ancestor_id = None;
     let medium = crate::storage::probe_medium(&existing_anc);
     let (_, free_bytes) = disk_space(&existing_anc);
     let case_sensitive = detect_case_sensitive(&existing_anc);
@@ -805,6 +814,7 @@ pub fn probe_root(policy: &SecurityPolicy, req: &ProbeRootReq) -> Result<ProbeRo
         exists,
         is_dir,
         existing_ancestor: SecurityPolicy::to_wire_path(&existing_anc),
+        ancestor_id,
         missing_suffix,
         os: PeerOs::current(),
         medium,
@@ -924,9 +934,6 @@ pub fn scan_tree_streaming(
 
     let scan_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
     let scan_error_bg = scan_error.clone();
-    let cancel_bg = cancel as *const AtomicBool as usize; // scoped thread safety below
-
-    let _ = cancel_bg;
     std::thread::scope(|outer| {
         let tx_walk = tx.clone();
         outer.spawn(move || {
@@ -1082,161 +1089,183 @@ fn walk_dir_task<'scope>(
     let mut entries = Vec::new();
     let mut subdirs: Vec<(u32, PathBuf, String)> = Vec::new();
 
-    // Read directory entries (use parallel lstat batching for wide directories on Linux)
-    let raw_entries: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
-    let meta_list: Vec<(fs::DirEntry, std::io::Result<Metadata>)> = if raw_entries.len() > 512 {
-        raw_entries
-            .into_par_iter()
-            .map(|e| {
-                let m = fs::symlink_metadata(e.path());
-                (e, m)
-            })
-            .collect()
-    } else {
-        raw_entries
-            .into_iter()
-            .map(|e| {
-                let m = fs::symlink_metadata(e.path());
-                (e, m)
-            })
-            .collect()
-    };
-
-    for (entry, meta_res) in meta_list {
-        if cancel.load(Relaxed) {
-            return;
+    // Keep wide directories bounded. Never drop a failed readdir or an
+    // unrepresentable name: a partial mirror source could authorize deletions.
+    let mut rd = rd.peekable();
+    while rd.peek().is_some() {
+        let mut window = Vec::with_capacity(64);
+        for entry in rd.by_ref().take(1024) {
+            match entry {
+                Ok(entry) => window.push(entry),
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow::Error::new(e)
+                        .context(format!("无法完整读取远程目录：{}", abs_dir.display()))));
+                    return;
+                }
+            }
         }
-        let name_os = entry.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue;
+        let stat = |e: fs::DirEntry| {
+            let m = fs::symlink_metadata(e.path());
+            (e, m)
         };
-        if name.eq_ignore_ascii_case(".shadowfilesync-lock.sfs_tmp")
-            || name.eq_ignore_ascii_case(".shadowfilesync-peer.lock")
-            || name.eq_ignore_ascii_case("sync.ffs_lock")
-        {
-            continue;
-        }
-        let full = entry.path();
-        if path_starts_with_os(&full, data_canon) {
-            continue;
-        }
-        match meta_res {
-            Err(e) => {
+        let meta_list: Vec<_> = if window.len() > 512 {
+            window.into_par_iter().map(stat).collect()
+        } else {
+            window.into_iter().map(stat).collect()
+        };
+        for (entry, meta_res) in meta_list {
+            if cancel.load(Relaxed) {
+                return;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                let _ = tx.send(Err(anyhow::anyhow!(
+                    "远程文件名无法用 UTF-8 表示：{}",
+                    entry.path().display()
+                )));
+                return;
+            };
+            if name.eq_ignore_ascii_case(".shadowfilesync-lock.sfs_tmp")
+                || name.eq_ignore_ascii_case(".shadowfilesync-peer.lock")
+                || name.eq_ignore_ascii_case("sync.ffs_lock")
+            {
+                continue;
+            }
+            let full = entry.path();
+            if path_starts_with_os(&full, data_canon) {
+                // Protect a matching entry on the opposite side too.
                 entries.push(ScanEntry {
                     name: name.to_owned(),
-                    flags: SCAN_FLAG_SCAN_ERROR,
+                    flags: SCAN_FLAG_SPECIAL,
                     size: 0,
                     mtime_sec: 0,
                     mtime_nsec: 0,
                     file_id: 0,
                     link_target: None,
-                    reason: Some(format!("读取文件属性失败：{e}")),
+                    reason: None,
                 });
+                continue;
             }
-            Ok(meta) => {
-                let ft = meta.file_type();
-                let (mtime_sec, mtime_nsec) = meta
-                    .modified()
-                    .ok()
-                    .map(system_time_to_sec_nsec)
-                    .unwrap_or((0, 0));
-
-                if ft.is_symlink() {
-                    #[cfg(windows)]
-                    let mut flags = SCAN_FLAG_SYMLINK;
-                    #[cfg(not(windows))]
-                    let flags = SCAN_FLAG_SYMLINK;
-                    let link_target = if link_mode == LinkMode::Direct {
-                        fs::read_link(&full)
-                            .ok()
-                            .and_then(|t| t.to_str().map(str::to_owned))
-                    } else {
-                        None
-                    };
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::FileTypeExt;
-                        if ft.is_symlink_dir() {
-                            flags |= SCAN_FLAG_SYMLINK_DIR;
-                        }
-                    }
+            match meta_res {
+                Err(e) => {
                     entries.push(ScanEntry {
                         name: name.to_owned(),
-                        flags,
+                        flags: SCAN_FLAG_SCAN_ERROR,
                         size: 0,
-                        mtime_sec,
-                        mtime_nsec,
-                        file_id: 0,
-                        link_target,
-                        reason: None,
-                    });
-                } else if ft.is_dir() {
-                    let child_id = next_id.fetch_add(1, Relaxed);
-                    entries.push(ScanEntry {
-                        name: name.to_owned(),
-                        flags: SCAN_FLAG_DIR,
-                        size: 0,
-                        mtime_sec,
-                        mtime_nsec,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
                         file_id: 0,
                         link_target: None,
-                        reason: None,
-                    });
-                    // Skip descending into pruned system/build directories (the dir entry itself is
-                    // still reported so Scanner::walk() records the exact Excluded reason locally!).
-                    if !non_recursive
-                        && !prune_dirs.contains(name)
-                        && !name.eq_ignore_ascii_case(".shadowfilesync")
-                    {
-                        let child_rel = if rel_path.is_empty() {
-                            name.to_owned()
-                        } else {
-                            format!("{rel_path}/{name}")
-                        };
-                        subdirs.push((child_id, full, child_rel));
-                    }
-                } else if ft.is_file() {
-                    entries.push(ScanEntry {
-                        name: name.to_owned(),
-                        flags: 0,
-                        size: meta.len(),
-                        mtime_sec,
-                        mtime_nsec,
-                        file_id: if need_file_id { meta_file_id(&meta) } else { 0 },
-                        link_target: None,
-                        reason: None,
-                    });
-                } else {
-                    entries.push(ScanEntry {
-                        name: name.to_owned(),
-                        flags: SCAN_FLAG_SPECIAL,
-                        size: 0,
-                        mtime_sec,
-                        mtime_nsec,
-                        file_id: 0,
-                        link_target: None,
-                        reason: None,
+                        reason: Some(format!("读取文件属性失败：{e}")),
                     });
                 }
+                Ok(meta) => {
+                    let ft = meta.file_type();
+                    let Ok(modified) = meta.modified() else {
+                        let _ = tx.send(Err(anyhow::anyhow!(
+                            "无法读取远程修改时间：{}",
+                            full.display()
+                        )));
+                        return;
+                    };
+                    let (mtime_sec, mtime_nsec) = system_time_to_sec_nsec(modified);
+
+                    if ft.is_symlink() {
+                        #[cfg(windows)]
+                        let mut flags = SCAN_FLAG_SYMLINK;
+                        #[cfg(not(windows))]
+                        let flags = SCAN_FLAG_SYMLINK;
+                        let link_target = if link_mode == LinkMode::Direct {
+                            fs::read_link(&full)
+                                .ok()
+                                .and_then(|t| t.to_str().map(str::to_owned))
+                        } else {
+                            None
+                        };
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::FileTypeExt;
+                            if ft.is_symlink_dir() {
+                                flags |= SCAN_FLAG_SYMLINK_DIR;
+                            }
+                        }
+                        entries.push(ScanEntry {
+                            name: name.to_owned(),
+                            flags,
+                            size: 0,
+                            mtime_sec,
+                            mtime_nsec,
+                            file_id: 0,
+                            link_target,
+                            reason: None,
+                        });
+                    } else if ft.is_dir() {
+                        let child_id = next_id.fetch_add(1, Relaxed);
+                        entries.push(ScanEntry {
+                            name: name.to_owned(),
+                            flags: SCAN_FLAG_DIR,
+                            size: 0,
+                            mtime_sec,
+                            mtime_nsec,
+                            file_id: 0,
+                            link_target: None,
+                            reason: None,
+                        });
+                        // Skip descending into pruned system/build directories (the dir entry itself is
+                        // still reported so Scanner::walk() records the exact Excluded reason locally!).
+                        if !non_recursive
+                            && !prune_dirs.contains(name)
+                            && !name.eq_ignore_ascii_case(".shadowfilesync")
+                        {
+                            let child_rel = if rel_path.is_empty() {
+                                name.to_owned()
+                            } else {
+                                format!("{rel_path}/{name}")
+                            };
+                            subdirs.push((child_id, full, child_rel));
+                        }
+                    } else if ft.is_file() {
+                        entries.push(ScanEntry {
+                            name: name.to_owned(),
+                            flags: 0,
+                            size: meta.len(),
+                            mtime_sec,
+                            mtime_nsec,
+                            file_id: if need_file_id { meta_file_id(&meta) } else { 0 },
+                            link_target: None,
+                            reason: None,
+                        });
+                    } else {
+                        entries.push(ScanEntry {
+                            name: name.to_owned(),
+                            flags: SCAN_FLAG_SPECIAL,
+                            size: 0,
+                            mtime_sec,
+                            mtime_nsec,
+                            file_id: 0,
+                            link_target: None,
+                            reason: None,
+                        });
+                    }
+                }
+            }
+
+            // Flush wide directories in 2,048-entry chunks for EVERY entry kind (including symlinks
+            // and stat errors) so a single huge directory never exceeds the 32 MiB uncompressed frame cap.
+            if entries.len() >= 2048
+                && tx
+                    .send(Ok(ScanDirBatch {
+                        dir_id,
+                        parent_dir_id,
+                        rel_path: rel_path.clone(),
+                        entries: std::mem::take(&mut entries),
+                    }))
+                    .is_err()
+            {
+                return;
             }
         }
-
-        // Flush wide directories in 2,048-entry chunks for EVERY entry kind (including symlinks
-        // and stat errors) so a single huge directory never exceeds the 32 MiB uncompressed frame cap.
-        if entries.len() >= 2048
-            && tx
-                .send(Ok(ScanDirBatch {
-                    dir_id,
-                    parent_dir_id,
-                    rel_path: rel_path.clone(),
-                    entries: std::mem::take(&mut entries),
-                }))
-                .is_err()
-        {
-            return;
-        }
     }
-
     if tx
         .send(Ok(ScanDirBatch {
             dir_id,
@@ -1351,9 +1380,14 @@ fn hash_one_file(
         let meta = f.metadata()?;
         ensure!(meta.is_file(), "目标不是普通文件");
         ensure!(meta.len() == item.expected_size, "文件大小已变化");
+        let expected = (item.expected_mtime_sec, item.expected_mtime_nsec);
+        ensure!(
+            system_time_to_sec_nsec(meta.modified()?) == expected,
+            "文件修改时间已变化"
+        );
         let mut xxh = XxHash3_128::new();
         let mut sha = dual_hash.then(Sha256::new);
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; item.expected_size.clamp(1, 256 * 1024) as usize];
         let mut read_total = 0u64;
         loop {
             ensure!(!cancel.load(Relaxed), "操作已取消");
@@ -1367,7 +1401,11 @@ fn hash_one_file(
             }
             read_total += n as u64;
         }
-        ensure!(read_total == item.expected_size, "哈希读取期间文件大小改变");
+        ensure!(
+            read_total == item.expected_size
+                && system_time_to_sec_nsec(f.metadata()?.modified()?) == expected,
+            "哈希读取期间文件已改变"
+        );
         let xxh_out = xxh.finish_128().to_le_bytes();
         let sha_out = sha.map(|s| {
             let d = s.finalize();
@@ -1397,6 +1435,149 @@ fn hash_one_file(
 
 // --- Batch Preflight Validation, Mkdir, Move, Delete, Flush ---
 
+impl FileExpectation {
+    pub fn check_metadata(&self, meta: &Metadata) -> Result<()> {
+        ensure!(
+            meta.is_file()
+                && meta.len() == self.size
+                && system_time_to_sec_nsec(meta.modified()?) == (self.mtime_sec, self.mtime_nsec)
+                && (self.file_id == 0 || self.file_id == meta_file_id(meta)),
+            "文件类型、大小、修改时间或标识已改变，请重新比较"
+        );
+        Ok(())
+    }
+
+    pub fn check_digest(&self, digest: [u8; 16]) -> Result<()> {
+        ensure!(
+            self.hash.is_none_or(|h| digest == h),
+            "文件内容已改变，请重新比较"
+        );
+        Ok(())
+    }
+
+    pub fn check_path(&self, path: &Path) -> Result<()> {
+        self.check_metadata(&fs::symlink_metadata(path)?)?;
+        if self.hash.is_some() {
+            let mut f = open_read_nofollow(path)?;
+            self.check_metadata(&f.metadata()?)?;
+            let mut hash = XxHash3_128::new();
+            let mut buf = vec![0; self.size.clamp(1, 256 * 1024) as usize];
+            let mut remaining = self.size;
+            while remaining != 0 {
+                let n = remaining.min(buf.len() as u64) as usize;
+                f.read_exact(&mut buf[..n])?;
+                hash.write(&buf[..n]);
+                remaining -= n as u64;
+            }
+            self.check_digest(hash.finish_128().to_le_bytes())?;
+            self.check_metadata(&fs::symlink_metadata(path)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Verify the original spelling and absence of aliases on the filesystem
+/// itself. Send only an acknowledgment instead of listing every sibling.
+pub fn check_names(policy: &SecurityPolicy, bytes: &[u8], cancel: &AtomicBool) -> Result<()> {
+    let mut r = BinReader::new(bytes);
+    let root = policy.authorize_root(&r.get_str()?, true)?;
+    while r.remaining() > 0 {
+        ensure!(!cancel.load(Relaxed), "操作已取消");
+        let parent = policy.resolve_rel(&root, &r.get_str()?, false)?;
+        let count = r.get_varu64()?;
+        ensure!(count <= 100_000, "名称检查条目过多");
+        let mut wanted = HashMap::new();
+        for _ in 0..count {
+            let exists = r.get_u8()? != 0;
+            let name = std::str::from_utf8(r.get_bytes()?)?;
+            let old = wanted.insert(crate::engine::canonical_name(name), (name, exists, false));
+            ensure!(
+                old.is_none_or(|(other, present, _)| other == name && present == exists),
+                "待同步名称冲突：{name}"
+            );
+        }
+        verify_siblings(&root, &parent, wanted, cancel)?;
+    }
+    Ok(())
+}
+
+/// Use the paths already in the compact request. The controller only
+/// requests this for ordinary items with no extra move destination.
+pub fn check_validation_names(
+    policy: &SecurityPolicy,
+    req: &BatchValidateReq,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let root = policy.authorize_root(&req.root_path, true)?;
+    let mut by_dir = HashMap::new();
+    for item in &req.items {
+        let (parent, name) = item
+            .rel_path
+            .rsplit_once('/')
+            .unwrap_or(("", item.rel_path.as_str()));
+        let wanted = by_dir.entry(parent).or_insert_with(HashMap::new);
+        let old = wanted.insert(
+            crate::engine::canonical_name(name),
+            (name, item.expect_exists, false),
+        );
+        ensure!(
+            old.is_none_or(|(other, present, _)| other == name && present == item.expect_exists),
+            "待同步名称冲突：{name}"
+        );
+    }
+    for (path, wanted) in by_dir {
+        ensure!(!cancel.load(Relaxed), "操作已取消");
+        verify_siblings(
+            &root,
+            &policy.resolve_rel(&root, path, false)?,
+            wanted,
+            cancel,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_siblings(
+    root: &Path,
+    parent: &Path,
+    mut wanted: HashMap<String, (&str, bool, bool)>,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    match fs::read_dir(parent) {
+        Ok(entries) => {
+            for entry in entries {
+                ensure!(!cancel.load(Relaxed), "操作已取消");
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_str().context("远程文件名不是有效 UTF-8")?;
+                if let Some((original, exists, found)) =
+                    wanted.get_mut(&crate::engine::canonical_name(name))
+                {
+                    let ty = entry.file_type()?;
+                    ensure!(
+                        *exists && !*found && *original == name && (ty.is_file() || ty.is_dir()),
+                        "远程名称已改变或出现同名项目，请重新比较：{}",
+                        entry.path().display()
+                    );
+                    *found = true;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && parent != root => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("无法检查远程目录：{}", parent.display()));
+        }
+    }
+    for (_, (name, exists, found)) in wanted {
+        ensure!(
+            exists == found,
+            "远程名称已改变，请重新比较：{}",
+            parent.join(name).display()
+        );
+    }
+    Ok(())
+}
+
 pub fn batch_validate(
     policy: &SecurityPolicy,
     req: &BatchValidateReq,
@@ -1415,6 +1596,19 @@ pub fn batch_validate(
                     });
                 }
             };
+            if let Some(hash) = item.expected_hash {
+                let file = FileExpectation {
+                    size: item.expect_size,
+                    mtime_sec: item.expect_mtime_sec,
+                    mtime_nsec: item.expect_mtime_nsec,
+                    file_id: item.expected_file_id,
+                    hash: Some(hash),
+                };
+                return file.check_path(&full).err().map(|e| ValidateMismatch {
+                    op_id: item.op_id,
+                    reason: format!("远程文件已改变或无法读取，请重新比较：{e:#}"),
+                });
+            }
             match fs::symlink_metadata(&full) {
                 Ok(m) => {
                     if !item.expect_exists {
@@ -1432,13 +1626,23 @@ pub fn batch_validate(
                         });
                     }
                     if !item.expect_dir {
-                        if m.len() != item.expect_size {
+                        if (!item.expect_symlink && !m.is_file())
+                            || m.len() != item.expect_size
+                            || (item.expected_file_id != 0
+                                && item.expected_file_id != meta_file_id(&m))
+                        {
                             return Some(ValidateMismatch {
                                 op_id: item.op_id,
                                 reason: "远程文件大小已改变，请重新比较".into(),
                             });
                         }
-                        if let Ok(mt) = m.modified() {
+                        let Ok(mt) = m.modified() else {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: "无法读取远程修改时间".into(),
+                            });
+                        };
+                        {
                             let (sec, nsec) = system_time_to_sec_nsec(mt);
                             let time_ok = if item.seconds_only {
                                 sec == item.expect_mtime_sec
@@ -1482,8 +1686,10 @@ pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<B
         fs::create_dir_all(&root)?;
     }
     let mut out = Vec::with_capacity(req.rel_dirs.len());
+    let mut stopped = false;
     for (op_id, rel) in &req.rel_dirs {
         let res = (|| -> Result<()> {
+            ensure!(!stopped, "前一个目录创建失败，已停止本批操作");
             let full = policy.resolve_rel_nonempty(&root, rel, false)?;
             if let Ok(m) = fs::symlink_metadata(&full) {
                 ensure!(m.is_dir(), "目标已存在且不是目录：{}", full.display());
@@ -1492,6 +1698,7 @@ pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<B
             }
             Ok(())
         })();
+        stopped |= res.is_err();
         out.push(match res {
             Ok(()) => BatchOpOutcome {
                 op_id: *op_id,
@@ -1527,6 +1734,11 @@ pub fn batch_move(policy: &SecurityPolicy, req: &BatchMoveReq) -> Result<Vec<Bat
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
+            if let Some(expected) = &item.expected {
+                expected.check_path(&src)?;
+            } else if item.is_dir {
+                ensure!(fs::symlink_metadata(&src)?.is_dir(), "待移动目录类型已改变");
+            }
             // Reject overwriting an unrelated existing destination unless case-only spelling rename
             // of the exact same filesystem object.
             let same_icase = item.from_rel.to_lowercase() == item.to_rel.to_lowercase();
@@ -1538,22 +1750,32 @@ pub fn batch_move(policy: &SecurityPolicy, req: &BatchMoveReq) -> Result<Vec<Bat
                 // Case-only rename on a case-insensitive filesystem (Windows/macOS/FAT32):
                 // hop via a unique sibling temp name so on-disk casing always updates reliably.
                 let parent = dst.parent().context("目标缺少父目录")?;
-                let mut hop = None;
-                for n in 0..32u32 {
-                    let cand = parent.join(format!(".sfs-case-{}-{n}.tmp", std::process::id()));
-                    if fs::symlink_metadata(&cand).is_err() {
-                        hop = Some(cand);
-                        break;
-                    }
+                // Two different hard links may also have the same identity.
+                for entry in fs::read_dir(parent)? {
+                    ensure!(
+                        Some(entry?.file_name().as_os_str()) != dst.file_name(),
+                        "移动目标已存在"
+                    );
                 }
-                let hop = hop.context("无法分配大小写改名临时路径")?;
-                fs::rename(&src, &hop)?;
-                if let Err(e) = fs::rename(&hop, &dst) {
-                    let _ = fs::rename(&hop, &src);
+                let hop_dir = tempfile::Builder::new()
+                    .prefix(".shadow-")
+                    .suffix(".sfs_tmp")
+                    .tempdir_in(parent)?
+                    .keep();
+                let hop = hop_dir.join("original");
+                let moved = crate::engine::rename_noreplace(&src, &hop);
+                if moved.is_ok()
+                    && let Err(e) = crate::engine::rename_noreplace(&hop, &dst)
+                {
+                    crate::engine::rename_noreplace(&hop, &src)
+                        .with_context(|| format!("更名失败，请从 {} 恢复原文件", hop.display()))?;
+                    let _ = fs::remove_dir(&hop_dir);
                     return Err(e.into());
                 }
+                let _ = fs::remove_dir(&hop_dir);
+                moved?;
             } else {
-                fs::rename(&src, &dst)?;
+                crate::engine::rename_noreplace(&src, &dst)?;
             }
             let meta = fs::symlink_metadata(&dst)?;
             let (sec, nsec) = meta
@@ -1613,9 +1835,6 @@ pub fn archive_or_trash_file(
     version_style: Style,
     timestamp_tag: &str,
 ) -> Result<bool> {
-    if fs::symlink_metadata(target).is_err() {
-        return Ok(true);
-    }
     match deletion {
         Deletion::Permanent => {
             let meta = fs::symlink_metadata(target)?;
@@ -1710,16 +1929,12 @@ pub fn archive_or_trash_file(
             } else {
                 dest
             };
-            if meta.file_type().is_symlink() {
-                // Never call fs::copy on a symlink (would follow target outside RestrictedRoots).
-                if fs::rename(target, &dest).is_err() {
-                    clear_readonly_windows(target);
-                    fs::remove_file(target)?;
-                }
-            } else if fs::rename(target, &dest).is_err() {
-                fs::copy(target, &dest)?;
-                clear_readonly_windows(target);
-                fs::remove_file(target)?;
+            // Never unlink the original on a failed archive move (including
+            // cross-volume moves). The engine handles external vault copies.
+            if version_style == Style::Replace {
+                fs::rename(target, &dest)?;
+            } else {
+                crate::engine::rename_noreplace(target, &dest)?;
             }
             Ok(true)
         }
@@ -1733,24 +1948,21 @@ pub fn batch_delete(policy: &SecurityPolicy, req: &BatchDeleteReq) -> Result<Vec
     for item in &req.items {
         let res = (|| -> Result<bool> {
             let target = policy.resolve_rel_nonempty(&root, &item.rel_path, true)?;
-            // Re-validate size/mtime right before deleting files when expectations were supplied
-            if !item.is_dir
-                && item.expected_mtime_sec != 0
-                && let Ok(meta) = fs::symlink_metadata(&target)
-            {
+            if item.is_dir {
                 ensure!(
-                    !meta.is_dir() && meta.len() == item.expected_size,
-                    "待删除远程文件已发生变化，请重新比较：{}",
-                    item.rel_path
+                    fs::symlink_metadata(&target)?.is_dir(),
+                    "待删除目录类型已改变"
                 );
-                if let Ok(mt) = meta.modified() {
-                    let (sec, _) = system_time_to_sec_nsec(mt);
-                    ensure!(
-                        sec == item.expected_mtime_sec,
-                        "待删除远程文件修改时间已变化，请重新比较：{}",
-                        item.rel_path
-                    );
+            } else {
+                FileExpectation {
+                    size: item.expected_size,
+                    mtime_sec: item.expected_mtime_sec,
+                    mtime_nsec: item.expected_mtime_nsec,
+                    file_id: item.expected_file_id,
+                    hash: item.expected_hash,
                 }
+                .check_path(&target)
+                .with_context(|| format!("待删除远程文件已发生变化：{}", item.rel_path))?;
             }
             archive_or_trash_file(
                 policy,
@@ -1788,130 +2000,278 @@ pub fn batch_delete(policy: &SecurityPolicy, req: &BatchDeleteReq) -> Result<Vec
 }
 
 /// Apply sanitized Unix file mode bits on a staged file before atomic publish.
-pub fn apply_unix_mode(path: &Path, mode: u32) {
+pub fn apply_unix_mode(file: &File, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let bits = if mode != 0 { mode & 0o777 } else { 0o644 };
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(bits));
+        file.set_permissions(fs::Permissions::from_mode(bits))?;
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    let _ = (file, mode);
+    Ok(())
 }
 
-/// Write a single unpacked small file atomically after verifying its xxHash3_128 digest.
-#[allow(clippy::too_many_arguments)]
-pub fn write_packed_file(
+/// Compare the stored bytes with the authenticated pack before the original
+/// destination can be replaced. Never needs a second transfer or a file-sized copy.
+pub fn verify_pack_stage(file: &mut File, data: &[u8]) -> Result<()> {
+    crate::engine::drop_page_cache(file);
+    file.rewind()?;
+    let mut buffer = [0; 16 * 1024];
+    for part in data.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..part.len()])?;
+        ensure!(&buffer[..part.len()] == part, "小文件写入后校验失败");
+    }
+    ensure!(file.read(&mut [0])? == 0, "小文件写入后长度不一致");
+    Ok(())
+}
+
+/// Re-read the flushed stage while we still own its handle and before
+/// replacing the destination. The sender need not download the file again.
+pub fn verify_file_stage(
+    file: &mut File,
+    size: u64,
+    digest: [u8; 16],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    file.rewind()?;
+    let mut hasher = XxHash3_128::new();
+    let mut buf = vec![0; size.clamp(1, 256 * 1024) as usize];
+    let mut remaining = size;
+    while remaining > 0 {
+        ensure!(!cancel.load(Relaxed), "会话已取消");
+        let n = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        hasher.write(&buf[..n]);
+        remaining -= n as u64;
+    }
+    ensure!(
+        file.read(&mut [0])? == 0 && hasher.finish_128().to_le_bytes() == digest,
+        "远程文件写入后校验失败"
+    );
+    Ok(())
+}
+
+pub fn pack_tempfile(parent: &Path) -> Result<tempfile::NamedTempFile> {
+    Ok(tempfile::Builder::new()
+        .prefix(".shadow-")
+        .suffix(".sfs_tmp")
+        .tempfile_in(parent)?)
+}
+
+/// Limit concurrent handles and keep an open descriptor from before the
+/// first write on each filesystem. Linux syncfs reports delayed write errors
+/// since the descriptor was opened. Read-back and publication come afterwards.
+pub fn apply_pack<T: Send, R: Send>(
+    files: &[PackedFile],
+    verify: bool,
+    flush_before_publish: bool,
+    create: impl Fn(&PackedFile) -> Result<(tempfile::NamedTempFile, T)> + Sync,
+    publish: impl Fn(&PackedFile, tempfile::NamedTempFile, T) -> Result<R> + Sync,
+) -> Vec<Result<R>> {
+    let prepare = |file: &PackedFile| {
+        ensure!(
+            XxHash3_128::oneshot(&file.data).to_le_bytes() == file.xxh3_128,
+            "小文件数据校验不匹配：{}",
+            file.name
+        );
+        create(file)
+    };
+    let write = |file: &PackedFile, tmp: &mut tempfile::NamedTempFile| -> Result<()> {
+        tmp.write_all(&file.data)?;
+        tmp.as_file()
+            .set_modified(sec_nsec_to_system_time(file.mtime_sec, file.mtime_nsec))?;
+        apply_unix_mode(tmp.as_file(), file.mode)?;
+        Ok(())
+    };
+    let finish = |file: &PackedFile, mut tmp: tempfile::NamedTempFile, target: T| {
+        if verify {
+            verify_pack_stage(tmp.as_file_mut(), &file.data)?;
+        }
+        publish(file, tmp, target)
+    };
+    #[cfg(target_os = "linux")]
+    if verify || flush_before_publish {
+        use std::os::unix::fs::MetadataExt;
+        let mut results = Vec::with_capacity(files.len());
+        for window in files.chunks(96) {
+            let mut stages: Vec<_> = window.par_iter().map(&prepare).collect();
+            stages.par_iter_mut().zip(window).for_each(|(stage, file)| {
+                if let Ok((tmp, _)) = stage
+                    && let Err(e) = write(file, tmp)
+                {
+                    *stage = Err(e);
+                }
+            });
+            let mut volumes = std::collections::HashSet::new();
+            let flushed = stages
+                .iter()
+                .flatten()
+                .try_for_each(|(tmp, _)| -> Result<()> {
+                    if volumes.insert(tmp.as_file().metadata()?.dev()) {
+                        rustix::fs::syncfs(tmp.as_file())?;
+                    }
+                    Ok(())
+                });
+            if let Err(e) = flushed {
+                results.extend(
+                    (results.len()..files.len())
+                        .map(|_| Err(anyhow::anyhow!("批量落盘失败，未提交文件：{e:#}"))),
+                );
+                break;
+            }
+            results.par_extend(stages.into_par_iter().zip(window).map(|(stage, file)| {
+                let (tmp, target) = stage?;
+                finish(file, tmp, target)
+            }));
+        }
+        return results;
+    }
+    files
+        .par_iter()
+        .map(|file| {
+            let (mut tmp, target) = prepare(file)?;
+            write(file, &mut tmp)?;
+            if flush_before_publish || verify || !cfg!(target_os = "linux") {
+                tmp.as_file().sync_all()?;
+            }
+            finish(file, tmp, target)
+        })
+        .collect()
+}
+
+pub fn write_packed_files(
     policy: &SecurityPolicy,
     root: &Path,
-    rel_dir: &str,
-    file: &PackedFile,
-    replace_existing: bool,
+    files: &[PackedFile],
+    init: &StreamPutInitReq,
+    cancel: &AtomicBool,
+) -> Vec<Result<(i64, u32, u64)>> {
+    apply_pack(
+        files,
+        init.verify,
+        true,
+        |file| {
+            policy.require_writable()?;
+            ensure!(!cancel.load(Relaxed), "会话已取消");
+            ensure!(!file.name.is_empty(), "文件名不能为空");
+            let dir = init
+                .dirs
+                .get(file.dir_id as usize)
+                .context("无效的目录索引")?;
+            let rel = if dir.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{dir}/{}", file.name)
+            };
+            let target = policy.resolve_rel_nonempty(root, &rel, false)?;
+            let parent = target.parent().context("目标缺少父目录")?;
+            Ok((pack_tempfile(parent)?, rel))
+        },
+        |file, tmp, rel| {
+            publish_stage(
+                policy,
+                root,
+                &rel,
+                tmp,
+                init.replace_existing,
+                init.expected.get(&file.op_id),
+                init.deletion,
+                &init.version_folder,
+                init.version_style,
+                &init.timestamp_tag,
+                cancel,
+            )
+        },
+    )
+}
+
+/// Durability and the destination precondition are checked before removing
+/// anything. After archiving, another writer must never be overwritten.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_stage(
+    policy: &SecurityPolicy,
+    root: &Path,
+    rel: &str,
+    tmp: tempfile::NamedTempFile,
+    replace: bool,
+    expected: Option<&FileExpectation>,
     deletion: Deletion,
     version_folder: &str,
     version_style: Style,
     timestamp_tag: &str,
+    cancel: &AtomicBool,
 ) -> Result<(i64, u32, u64)> {
     policy.require_writable()?;
-    ensure!(!file.name.is_empty(), "文件名不能为空");
-    // Verify integrity BEFORE touching disk!
-    let actual_digest = XxHash3_128::oneshot(&file.data).to_le_bytes();
-    ensure!(
-        actual_digest == file.xxh3_128,
-        "小文件数据校验不匹配：{}",
-        file.name
-    );
-
-    let rel = if rel_dir.is_empty() {
-        file.name.clone()
-    } else {
-        format!("{rel_dir}/{}", file.name)
-    };
-    let target = policy.resolve_rel_nonempty(root, &rel, false)?;
-    let parent = target.parent().context("目标缺少父目录")?;
-    if !parent.exists() {
-        fs::create_dir_all(parent)?;
+    let target = policy.resolve_rel_nonempty(root, rel, false)?;
+    if let Some(expected) = expected {
+        expected
+            .check_path(&target)
+            .with_context(|| format!("覆盖目标已改变：{rel}"))?;
     }
-
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".shadow-")
-        .suffix(".sfs_tmp")
-        .tempfile_in(parent)?;
-    tmp.write_all(&file.data)?;
-    tmp.flush()?;
-    let mtime = sec_nsec_to_system_time(file.mtime_sec, file.mtime_nsec);
-    let _ = tmp.as_file().set_modified(mtime);
-    #[cfg(not(target_os = "linux"))]
-    let _ = tmp.as_file().sync_all();
-    apply_unix_mode(tmp.path(), file.mode);
-
-    if let Ok(existing_meta) = fs::symlink_metadata(&target) {
-        ensure!(
-            !existing_meta.is_dir(),
-            "目标已存在同名目录，不能用文件覆盖：{rel}"
-        );
-        ensure!(replace_existing, "目标文件已存在且未允许覆盖：{rel}");
-        if deletion != Deletion::Permanent {
-            archive_or_trash_file(
-                policy,
-                root,
-                &target,
-                &rel,
-                deletion,
-                version_folder,
-                version_style,
-                timestamp_tag,
-            )?;
-        } else {
-            clear_readonly_windows(&target);
+    ensure!(!cancel.load(Relaxed), "会话已取消");
+    let overwrite = if replace {
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                ensure!(meta.is_file(), "不能覆盖非普通文件：{rel}");
+                if deletion == Deletion::Permanent {
+                    clear_readonly_windows(&target);
+                    true
+                } else {
+                    archive_or_trash_file(
+                        policy,
+                        root,
+                        &target,
+                        rel,
+                        deletion,
+                        version_folder,
+                        version_style,
+                        timestamp_tag,
+                    )?;
+                    false
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected.is_none() => false,
+            Err(e) => return Err(e.into()),
         }
-    }
-
-    let persisted = if replace_existing {
+    } else {
+        false
+    };
+    let persisted = if overwrite {
         tmp.persist(&target)
-            .map_err(|e| anyhow::anyhow!("原子提交文件失败 {rel}：{}", e.error))?
     } else {
         tmp.persist_noclobber(&target)
-            .map_err(|e| anyhow::anyhow!("原子提交文件失败（目标已存在）{rel}：{}", e.error))?
-    };
+    }
+    .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
     let meta = persisted.metadata()?;
-    let (sec, nsec) = meta
-        .modified()
-        .ok()
-        .map(system_time_to_sec_nsec)
-        .unwrap_or((file.mtime_sec, file.mtime_nsec));
+    let (sec, nsec) = system_time_to_sec_nsec(meta.modified()?);
     Ok((sec, nsec, meta_file_id(&meta)))
 }
 
 pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVolumesResp {
     for raw in &req.root_paths {
-        let Ok(root) = policy.authorize_root(raw, true) else {
-            continue;
-        };
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(dir) = File::options()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(&root)
-                && let Err(e) = rustix::fs::syncfs(&dir)
+        let result = (|| -> Result<()> {
+            let root = policy.authorize_root(raw, true)?;
+            #[cfg(target_os = "linux")]
             {
-                return FlushVolumesResp {
-                    ok: false,
-                    error: format!("远程卷落盘失败：{e}"),
-                };
+                use std::os::unix::fs::OpenOptionsExt;
+                let dir = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&root)?;
+                rustix::fs::syncfs(&dir)?;
             }
-        }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            if let Ok(dir) = File::open(&root) {
-                let _ = dir.sync_all();
-            }
-        }
-        #[cfg(not(unix))]
-        {
+            #[cfg(all(unix, not(target_os = "linux")))]
+            File::open(&root)?.sync_all()?;
+            #[cfg(not(unix))]
             let _ = root;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            return FlushVolumesResp {
+                ok: false,
+                error: format!("远程卷落盘失败 {raw}：{e:#}"),
+            };
         }
     }
     FlushVolumesResp {
@@ -1927,7 +2287,9 @@ pub fn compute_delta_signatures(path: &Path, block_size: u32) -> Result<DeltaSig
     let bs = block_size.clamp(16 * 1024, 1024 * 1024) as usize;
     let mut f = open_read_nofollow(path)?;
     let len = f.metadata()?.len();
-    let count = len.div_ceil(bs as u64) as usize;
+    let count = len.div_ceil(bs as u64);
+    ensure!(count <= 250_000, "文件过大，改用完整传输");
+    let count = count as usize;
     let mut hashes = Vec::with_capacity(count);
     let mut buf = vec![0u8; bs];
     loop {
@@ -1942,6 +2304,7 @@ pub fn compute_delta_signatures(path: &Path, block_size: u32) -> Result<DeltaSig
         if filled == 0 {
             break;
         }
+        ensure!(hashes.len() < count, "差分读取期间文件变大");
         hashes.push(XxHash3_128::oneshot(&buf[..filled]).to_le_bytes());
     }
     Ok(DeltaSigResp {
@@ -2012,7 +2375,12 @@ pub fn build_delta_ops(
             ops.push(DeltaOp::Literal(block.to_vec()));
         }
 
-        if pending_lit_bytes >= 1024 * 1024 || ops.len() >= 128 {
+        // Bound a coalesced copy too: a huge identical file otherwise leaves
+        // the connection idle until every single block has been hashed.
+        if pending_lit_bytes >= 1024 * 1024
+            || ops.len() >= 128
+            || matches!(ops.last(), Some(DeltaOp::CopyOld {len, ..}) if *len >= 8 * 1024 * 1024)
+        {
             emit(std::mem::take(&mut ops))?;
             pending_lit_bytes = 0;
         }

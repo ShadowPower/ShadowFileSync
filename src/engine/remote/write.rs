@@ -164,7 +164,9 @@ impl Remote {
                 (Some(a), Some(b)) if self.address.protocol == Protocol::Drive =>
                     a.matches_drive(b),
                 (Some(a), Some(b)) =>
-                    a.same(b) && a.extra().drive_revision == b.extra().drive_revision,
+                    (self.peer.is_none() || b.file_id.is_none() || a.file_id == b.file_id)
+                        && a.same(b)
+                        && a.extra().drive_revision == b.extra().drive_revision,
                 (None, None) => true,
                 _ => false,
             },
@@ -177,7 +179,10 @@ impl Remote {
         {
             let actual = match stamp.link_target() {
                 Some(id) => transfer::digest(id.as_bytes()),
-                None => self.download(rel, &mut std::io::sink(), stamp.size, p)?,
+                None => match &self.peer {
+                    Some(peer) => peer.hash_file(rel, stamp, p)?,
+                    None => self.download(rel, &mut std::io::sink(), stamp.size, p)?,
+                },
             };
             ensure!(actual == digest, "远程文件内容已改变");
         }
@@ -270,7 +275,7 @@ impl Remote {
         p: &Progress,
     ) -> Result<()> {
         if let Some(peer) = &self.peer {
-            let res = peer.rename_one(from, to, saved.is_some_and(|s| s.dir));
+            let res = peer.rename_one(from, to, saved);
             self.invalidate_verified_dir(from);
             self.invalidate_verified_dir(to);
             return res;
@@ -539,7 +544,7 @@ impl Remote {
 
     pub(in crate::engine) fn remove_file(&self, rel: &Path) -> Result<()> {
         if let Some(peer) = &self.peer {
-            return peer.remove_one(rel, false, Deletion::Permanent, "", Style::Folder, "");
+            return peer.remove_one(rel, None, Deletion::Permanent, "", Style::Folder, "");
         }
         ensure!(self.sftp_parents(rel)?, "SFTP 删除路径的父目录已消失");
         let path = self.path(rel)?;
@@ -563,7 +568,7 @@ impl Remote {
         if let Some(peer) = &self.peer {
             let res = peer.remove_one(
                 rel,
-                expected.dir,
+                Some(expected),
                 Deletion::Permanent,
                 "",
                 Style::Folder,
@@ -625,14 +630,7 @@ impl Remote {
     }
     fn recycle(&self, rel: &Path, original: &Path, expected: Option<&Stamp>) -> Result<()> {
         if let Some(peer) = &self.peer {
-            return peer.remove_one(
-                rel,
-                expected.is_some_and(|s| s.dir),
-                Deletion::Recycle,
-                "",
-                Style::Folder,
-                "",
-            );
+            return peer.remove_one(rel, expected, Deletion::Recycle, "", Style::Folder, "");
         }
         let path = self.path(rel)?;
         let name = original
@@ -680,7 +678,10 @@ impl Remote {
         if saved.hash.is_none() {
             saved.hash = Some(match stamp.link_target() {
                 Some(id) => transfer::digest(id.as_bytes()),
-                None => self.download(rel, &mut std::io::sink(), stamp.size, p)?,
+                None => match &self.peer {
+                    Some(peer) => peer.hash_file(rel, stamp, p)?,
+                    None => self.download(rel, &mut std::io::sink(), stamp.size, p)?,
+                },
             });
         }
         self.validate(rel, Some(stamp), false, p)?;
@@ -850,10 +851,11 @@ impl Remote {
         );
         if verify {
             let _verify = p.verifying();
-            ensure!(
-                self.download(staging, &mut std::io::sink(), stamp.size, p)? == hash,
-                "远程写后校验失败"
-            );
+            let stored = match &self.peer {
+                Some(peer) => peer.hash_file(staging, &saved, p)?,
+                None => self.download(staging, &mut std::io::sink(), stamp.size, p)?,
+            };
+            ensure!(stored == hash, "远程写后校验失败");
             p.verified.fetch_add(stamp.size, Relaxed);
         }
         saved.hash = Some(hash);
@@ -1056,6 +1058,12 @@ impl Remote {
                 };
                 let hash = if let Some(remote) = state.server(1 - t) {
                     remote.read_stream_with_progress(row.path(1 - t), p, send)?
+                } else if let Some(peer) = &self.peer
+                    && !plan.job.copy_locked
+                {
+                    // Keep the real source mode and avoid duplicating a large
+                    // local file on disk for interactive and versioned uploads.
+                    peer.upload_path(&staging, src, stamp, false, p)?
                 } else {
                     send(
                         &mut crate::safety::open_read_nofollow(src)

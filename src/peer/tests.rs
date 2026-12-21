@@ -12,7 +12,81 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+// Optional high-bandwidth loopback fixture. Each direction schedules bytes
+// by arrival time, so a continuous stream pays propagation delay only once.
+struct DelayedLink {
+    addr: std::net::SocketAddr,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DelayedLink {
+    fn new(server: std::net::SocketAddr, rtt_ms: u64) -> Self {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let active = running.clone();
+        let delay = Duration::from_micros(rtt_ms * 500);
+        let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((a, _)) = listener.accept() {
+                if !active.load(Relaxed) {
+                    break;
+                }
+                let b = TcpStream::connect(server).unwrap();
+                a.set_nodelay(true).unwrap();
+                b.set_nodelay(true).unwrap();
+                for (mut src, mut dst) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)]
+                {
+                    use std::io::{Read, Write};
+                    let (tx, rx) = crossbeam_channel::bounded::<(Instant, Vec<u8>)>(128);
+                    workers.push(std::thread::spawn(move || {
+                        let mut buf = vec![0; 64 * 1024];
+                        while let Ok(n) = src.read(&mut buf) {
+                            if n == 0
+                                || tx
+                                    .send((Instant::now() + delay, buf[..n].to_vec()))
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }));
+                    workers.push(std::thread::spawn(move || {
+                        for (at, bytes) in rx {
+                            if let Some(wait) = at.checked_duration_since(Instant::now()) {
+                                std::thread::sleep(wait);
+                            }
+                            if dst.write_all(&bytes).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = dst.shutdown(std::net::Shutdown::Write);
+                    }));
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Self {
+            addr,
+            running,
+            thread: Some(thread),
+        }
+    }
+}
+impl Drop for DelayedLink {
+    fn drop(&mut self) {
+        self.running.store(false, Relaxed);
+        let _ = std::net::TcpStream::connect(self.addr);
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
 struct TestPeerEnv {
+    _link: Option<DelayedLink>,
     _tmp: tempfile::TempDir,
     server_data: std::path::PathBuf,
     client_data: std::path::PathBuf,
@@ -24,6 +98,9 @@ struct TestPeerEnv {
 
 impl TestPeerEnv {
     fn new(access_scope: AccessScope, read_only: bool) -> Self {
+        Self::with_rtt(access_scope, read_only, 0)
+    }
+    fn with_rtt(access_scope: AccessScope, read_only: bool, rtt_ms: u64) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let server_data = tmp.path().join("server_data");
         let client_data = tmp.path().join("client_data");
@@ -62,8 +139,9 @@ impl TestPeerEnv {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             server.listen_addr.port(),
         );
+        let link = (rtt_ms > 0).then(|| DelayedLink::new(addr, rtt_ms));
         let session = PeerSession::connect(
-            &[addr],
+            &[link.as_ref().map_or(addr, |link| link.addr)],
             client_id.clone(),
             "TestClient".into(),
             Some(server_id.pubkey),
@@ -73,6 +151,7 @@ impl TestPeerEnv {
         register_session(session.clone());
 
         Self {
+            _link: link,
             _tmp: tmp,
             server_data,
             client_data,
@@ -210,9 +289,29 @@ fn access_scope_read_only_and_data_dir_security() {
     );
 
     // GetRoots should show restricted mode & only `allowed`
-    let roots = env.session.get_roots().unwrap();
+    use super::protocol::{ListDirReq, MsgType};
+    let roots = env
+        .session
+        .get_roots(Some(ListDirReq {
+            path: String::new(),
+            include_files: true,
+            include_hidden: true,
+            unlimited: false,
+        }))
+        .unwrap();
     assert!(roots.restricted);
     assert_eq!(roots.volumes.len(), 1);
+
+    // Opening the default share must reuse the first page, even when
+    // the wire path and canonical path differ (e.g. /tmp on macOS).
+    *env.server.state.drop_frame.lock().unwrap() = Some(MsgType::ListDirResp);
+    let cached = env
+        .session
+        .list_dir_cached(&roots.default_path, true, true, false)
+        .unwrap();
+    let pending = env.server.state.drop_frame.lock().unwrap().take();
+    assert_eq!(pending, Some(MsgType::ListDirResp));
+    assert!(cached.entries.iter().any(|e| e.name == "ok.txt"));
 
     // Listing allowed works; listing forbidden or server data_dir fails
     let allowed_wire = SecurityPolicy::to_wire_path(&allowed);
@@ -407,9 +506,17 @@ fn e2e_large_file_transfer_and_delta_update() {
     let now_plus = filetime::FileTime::from_unix_time(chrono::Utc::now().timestamp() + 2, 0);
     filetime::set_file_mtime(local_dir.join("disk.img"), now_plus).unwrap();
 
+    // The desktop path should verify the delta on the receiver, even
+    // when the commit receipt is lost. No file bytes need to come back.
+    job.verify = true;
+    let recv_before = env.session.bytes_recv.load(Relaxed);
     let plan2 = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
     assert_eq!(engine::Totals::calculate(&plan2.rows).right, 1);
-    plan2.apply(&Progress::default()).unwrap();
+    *env.server.state.drop_frame.lock().unwrap() =
+        Some(super::protocol::MsgType::PutFileFinishResp);
+    apply_like_desktop(&plan2);
+    assert!(env.server.state.drop_frame.lock().unwrap().is_none());
+    assert_eq!(env.session.bytes_recv.load(Relaxed), recv_before);
 
     let delta_sent = env.session.bytes_sent.load(Relaxed) - sent_before;
     // Delta wire transfer for a 4 KiB edit in an 18 MiB file must be well under 1 MiB!
@@ -807,6 +914,8 @@ fn non_empty_dir_delete_is_skipped_and_mtime_nsec_checked() {
             version_style: Style::Folder,
             timestamp_tag: String::new(),
             items: vec![BatchDeleteItem {
+                expected_file_id: 0,
+                expected_hash: None,
                 op_id: 1,
                 rel_path: "keep_me".into(),
                 is_dir: true,
@@ -830,33 +939,40 @@ fn non_empty_dir_delete_is_skipped_and_mtime_nsec_checked() {
     let wrong_nsec = if nsec == 0 { 500_000_000 } else { 0 };
     let val = env
         .session
-        .batch_validate(&BatchValidateReq {
-            root_path: root_wire,
-            items: vec![
-                ValidateItemReq {
-                    op_id: 10,
-                    rel_path: "precise.txt".into(),
-                    expect_exists: true,
-                    expect_dir: false,
-                    expect_size: 5,
-                    expect_mtime_sec: sec,
-                    expect_mtime_nsec: nsec,
-                    seconds_only: false,
-                    expect_symlink: false,
-                },
-                ValidateItemReq {
-                    op_id: 11,
-                    rel_path: "precise.txt".into(),
-                    expect_exists: true,
-                    expect_dir: false,
-                    expect_size: 5,
-                    expect_mtime_sec: sec,
-                    expect_mtime_nsec: wrong_nsec,
-                    seconds_only: false,
-                    expect_symlink: false,
-                },
-            ],
-        })
+        .batch_validate(
+            &BatchValidateReq {
+                root_path: root_wire,
+                items: vec![
+                    ValidateItemReq {
+                        expected_hash: None,
+                        expected_file_id: 0,
+                        op_id: 10,
+                        rel_path: "precise.txt".into(),
+                        expect_exists: true,
+                        expect_dir: false,
+                        expect_size: 5,
+                        expect_mtime_sec: sec,
+                        expect_mtime_nsec: nsec,
+                        seconds_only: false,
+                        expect_symlink: false,
+                    },
+                    ValidateItemReq {
+                        expected_hash: None,
+                        expected_file_id: 0,
+                        op_id: 11,
+                        rel_path: "precise.txt".into(),
+                        expect_exists: true,
+                        expect_dir: false,
+                        expect_size: 5,
+                        expect_mtime_sec: sec,
+                        expect_mtime_nsec: wrong_nsec,
+                        seconds_only: false,
+                        expect_symlink: false,
+                    },
+                ],
+            },
+            false,
+        )
         .unwrap();
     assert!(
         !val.mismatches.iter().any(|m| m.op_id == 10),
@@ -1003,10 +1119,12 @@ fn manual_connect_to_trusted_peer_and_asymmetric_trust_re_pairing() {
         &[addr],
         cid.clone(),
         "PeerA".into(),
+        0,
         None,
         move |dev, pk| dev == sid_id && *pk == sid_pub,
         None,
         None,
+        Arc::new(super::flow::Budget::new(super::flow::DEFAULT_MIB)),
         |_| panic!("trusted manual IP reconnect must not prompt"),
     )
     .unwrap();
@@ -1037,10 +1155,12 @@ fn manual_connect_to_trusted_peer_and_asymmetric_trust_re_pairing() {
         &[addr],
         cid,
         "PeerA".into(),
+        0,
         None,
         |_, _| false,
         None,
         None,
+        Arc::new(super::flow::Budget::new(super::flow::DEFAULT_MIB)),
         move |_| {
             prompted_bg.store(true, Relaxed);
         },
@@ -1156,6 +1276,7 @@ fn batch_move_does_not_clobber_different_case_file_on_case_sensitive_fs() {
             .batch_move(&BatchMoveReq {
                 root_path: SecurityPolicy::to_wire_path(&root),
                 items: vec![BatchMoveItem {
+                    expected: None,
                     op_id: 1,
                     from_rel: "foo.txt".into(),
                     to_rel: "Foo.txt".into(),
@@ -1207,10 +1328,12 @@ fn peer_manager_closes_listener_when_serving_ends_while_view_closed() {
         &[addr],
         cid,
         "Ctrl".into(),
+        0,
         None,
         |_, _| true,
         None,
         None,
+        Arc::new(super::flow::Budget::new(super::flow::DEFAULT_MIB)),
         |_| panic!("trusted controller should auto-connect"),
     )
     .unwrap();
@@ -1351,7 +1474,7 @@ fn wide_directory_chunks_over_2048_entries_and_non_recursive_scan_works() {
                 non_recursive: true,
             },
             &Progress::default(),
-            |batches| {
+            |_: &mut (), batches| {
                 for b in batches {
                     chunk_batches += 1;
                     assert!(
@@ -1448,4 +1571,648 @@ fn peer_symlinks_are_excluded_cleanly_in_mirror_and_twoway_sync() {
         fs::symlink_metadata(remote_dir.join("link_on_peer")).is_ok(),
         "excluded symlink on Peer must be preserved during Local -> Peer Mirror"
     );
+}
+
+fn mirror_pair(env: &TestPeerEnv, local: &std::path::Path, remote: &std::path::Path) -> Job {
+    let mut job = Job::default();
+    job.mode = Mode::Mirror;
+    job.protection.deletion = Deletion::Permanent;
+    job.pairs = vec![Pair {
+        left: local.display().to_string(),
+        right: format_peer_uri(
+            &env.server_id.device_id,
+            &SecurityPolicy::to_wire_path(remote),
+        ),
+        ..Default::default()
+    }];
+    job
+}
+
+#[test]
+fn peer_time_compare_checks_content_for_precision_loss_without_hiding_edits() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir_all(local.join("café")).unwrap();
+    fs::create_dir_all(remote.join("cafe\u{301}")).unwrap();
+    for (dir, ns) in [
+        (local.join("café"), 123_456_789),
+        (remote.join("cafe\u{301}"), 123_456_000),
+    ] {
+        for name in ["same", "edited", "empty"] {
+            let path = dir.join(name);
+            let data = match name {
+                "edited" if ns == 123_456_000 => "edit",
+                "empty" => "",
+                _ => "data",
+            };
+            fs::write(&path, data).unwrap();
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, ns))
+                .unwrap();
+        }
+    }
+    let job = mirror_pair(&env, &local, &remote);
+    let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(engine::Totals::calculate(&plan.rows).right, 1);
+    plan.apply(&Progress::default()).unwrap();
+    assert_eq!(
+        fs::read(remote.join("cafe\u{301}/edited")).unwrap(),
+        b"data"
+    );
+    let again = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(engine::Totals::calculate(&again.rows).count, 0);
+}
+
+#[test]
+fn peer_content_preflight_refuses_same_metadata_overwrite_and_delete() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.compare = Compare::Content;
+    for delete in [false, true] {
+        let file = remote.join("a");
+        fs::write(&file, b"old").unwrap();
+        if delete {
+            job.mode = Mode::TwoWay;
+            fs::write(local.join("a"), b"old").unwrap();
+            engine::compare(job.clone(), &env.client_data, &Progress::default())
+                .unwrap()
+                .apply(&Progress::default())
+                .unwrap();
+            fs::remove_file(local.join("a")).unwrap();
+        } else {
+            fs::write(local.join("a"), b"new").unwrap();
+        }
+        let original = fs::metadata(&file).unwrap().modified().unwrap();
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        assert_eq!(engine::Totals::calculate(&plan.rows).count, 1);
+        fs::write(&file, b"!!!").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(original)
+            .unwrap();
+        assert!(plan.apply(&Progress::default()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"!!!");
+    }
+}
+
+#[test]
+fn peer_control_recovers_lost_mutation_receipt_without_replaying_or_dropping_lock() {
+    use super::protocol::{BatchMoveItem, BatchMoveReq, MsgType};
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let dir = env._tmp.path().join("locked");
+    fs::create_dir_all(&dir).unwrap();
+    let root = SecurityPolicy::to_wire_path(&dir);
+    fs::write(dir.join("before"), "once").unwrap();
+    let lock = env.session.acquire_lock(&root).unwrap();
+    *env.server.state.drop_frame.lock().unwrap() = Some(MsgType::BatchMoveResp);
+    let results = env
+        .session
+        .batch_move(&BatchMoveReq {
+            root_path: root.clone(),
+            items: vec![BatchMoveItem {
+                op_id: 42,
+                from_rel: "before".into(),
+                to_rel: "after".into(),
+                is_dir: false,
+                expected: None,
+            }],
+        })
+        .unwrap();
+    assert!(results[0].ok, "{}", results[0].error);
+    assert_eq!(fs::read(dir.join("after")).unwrap(), b"once");
+    assert!(env.session.acquire_lock(&root).is_err());
+    env.session.release_lock(lock);
+    assert!(!dir.join(".shadowfilesync/writer.lock").exists());
+    assert!(env.session.ping().is_ok());
+}
+
+#[test]
+fn peer_data_lane_recovers_partial_streams_and_lost_receipts() {
+    use super::protocol::MsgType;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    env.session.budget.resize(4);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    let job = mirror_pair(&env, &local, &remote);
+    for (i, kind) in [
+        MsgType::BatchAck,
+        MsgType::FileDataChunk,
+        MsgType::PutFileFinishResp,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("f{i}");
+        let data = vec![i as u8; if i == 0 { 200 } else { 4 * 1024 * 1024 + 1 }];
+        fs::write(local.join(&name), &data).unwrap();
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        *env.server.state.drop_frame.lock().unwrap() = Some(kind);
+        let p = Progress::default();
+        plan.apply(&p).unwrap();
+        assert_eq!(p.bytes.load(Relaxed), data.len() as u64);
+        assert!(p.retries.load(Relaxed) > 0);
+        assert!(fs::read(remote.join(&name)).unwrap() == data);
+    }
+    fs::remove_file(local.join("f1")).unwrap();
+    let mut reverse = job;
+    reverse.mode = Mode::Reverse;
+    let plan = engine::compare(reverse, &env.client_data, &Progress::default()).unwrap();
+    *env.server.state.drop_frame.lock().unwrap() = Some(MsgType::GetFileInitResp);
+    let p = Progress::default();
+    plan.apply(&p).unwrap();
+    assert!(p.retries.load(Relaxed) > 0);
+    assert!(fs::read(remote.join("f1")).unwrap() == fs::read(local.join("f1")).unwrap());
+    assert_eq!(fs::read_dir(remote).unwrap().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_mirror_rejects_replaced_root_even_when_directory_locks_are_off() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    fs::write(local.join("precious"), "keep").unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    let pair = &mut job.pairs[0];
+    std::mem::swap(&mut pair.left, &mut pair.right);
+    job.lock_directories = false;
+    let plan = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(engine::Totals::calculate(&plan.rows).count, 1);
+    fs::rename(&remote, remote.with_extension("saved")).unwrap();
+    fs::create_dir(&remote).unwrap();
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert_eq!(fs::read(local.join("precious")).unwrap(), b"keep");
+}
+
+fn apply_like_desktop(plan: &engine::Plan) -> engine::Totals {
+    let p = Progress::default();
+    p.enable_questions();
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| plan.apply(&p));
+        while !task.is_finished() {
+            if let Some(issue) = p.file_issue() {
+                issue.answer(engine::Decision::Cancel);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        task.join().unwrap().unwrap()
+    })
+}
+
+#[test]
+fn peer_desktop_small_files_bidirectional() {
+    let rtt_ms = std::env::var("SFS_BENCH_RTT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1000);
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, rtt_ms);
+    if let Some(mib) = std::env::var("SFS_BENCH_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        env.session.budget.resize(mib);
+    }
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    let groups = std::env::var("SFS_BENCH_DIRS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(4);
+    fs::create_dir(&remote).unwrap();
+    let random = std::env::var_os("SFS_BENCH_RANDOM").is_some();
+    for dir in 0..groups {
+        let parent = local.join(dir.to_string());
+        fs::create_dir_all(&parent).unwrap();
+        for i in 0..100 {
+            let payload = if i == 0 {
+                Vec::new()
+            } else if random {
+                let mut bytes = vec![0u8; 1024];
+                getrandom::fill(&mut bytes).unwrap();
+                bytes
+            } else {
+                format!("{dir}/{i}").repeat(256).into_bytes()
+            };
+            fs::write(parent.join(i.to_string()), payload).unwrap();
+        }
+    }
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.verify = std::env::var_os("SFS_BENCH_VERIFY").is_some();
+    use super::protocol::traffic;
+    traffic::take();
+    for direction in ["upload", "download"] {
+        if direction == "download" {
+            fs::rename(&local, local.with_extension("original")).unwrap();
+            fs::create_dir(&local).unwrap();
+            job.mode = Mode::Reverse;
+        }
+        let start = Instant::now();
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        let scan = start.elapsed();
+        eprintln!("scan frames, bytes and breakdown {:?}", traffic::take());
+        let start = Instant::now();
+        let totals = apply_like_desktop(&plan);
+        assert_eq!(totals.count as usize, groups * 101);
+        eprintln!("sync frames, bytes and breakdown {:?}", traffic::take());
+        eprintln!(
+            "Desktop peer {direction}, {} files: scan={scan:?}, sync={:?}",
+            groups * 100,
+            start.elapsed()
+        );
+    }
+    let start = Instant::now();
+    let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(engine::Totals::calculate(&plan.rows).count, 0);
+    eprintln!(
+        "Same tree rescan: {:?}, {:?}",
+        start.elapsed(),
+        traffic::take()
+    );
+    if std::env::var_os("SFS_BENCH_CONTENT").is_some() {
+        drop(plan);
+        job.compare = Compare::Content;
+        let start = Instant::now();
+        let checked = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+        assert_eq!(engine::Totals::calculate(&checked.rows).count, 0);
+        eprintln!(
+            "Content rescan: {:?}, {:?}",
+            start.elapsed(),
+            traffic::take()
+        );
+    }
+    for dir in 0..groups {
+        for i in 0..100 {
+            let rel = format!("{dir}/{i}");
+            assert!(
+                fs::read(local.join(&rel)).unwrap()
+                    == fs::read(local.with_extension("original").join(&rel)).unwrap(),
+                "{rel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn peer_scan_and_content_comparison_recover_without_partial_results() {
+    use super::protocol::MsgType;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    for root in [&local, &remote] {
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/same"), b"same").unwrap();
+    }
+    fs::write(local.join("changed"), b"left").unwrap();
+    fs::write(remote.join("changed"), b"peer").unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.compare = Compare::Content;
+    for kind in [MsgType::ScanChunk, MsgType::HashChunk] {
+        *env.server.state.drop_frame.lock().unwrap() = Some(kind);
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        let totals = engine::Totals::calculate(&plan.rows);
+        assert!(env.server.state.drop_frame.lock().unwrap().is_none());
+        assert_eq!(totals.count, 1);
+        assert_eq!(totals.right, 1);
+        assert_eq!(totals.remove, 0);
+        assert!(env.session.ping().is_ok());
+    }
+}
+
+#[test]
+fn peer_desktop_create_recovers_missing_receipt_without_directory_lock() {
+    use super::protocol::MsgType;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(&remote).unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.lock_directories = false;
+    for i in 0..128 {
+        fs::write(local.join(i.to_string()), i.to_string()).unwrap();
+    }
+    let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    *env.server.state.drop_frame.lock().unwrap() = Some(MsgType::BatchAck);
+    assert_eq!(apply_like_desktop(&plan).count, 128);
+    assert!(env.server.state.drop_frame.lock().unwrap().is_none());
+    assert_eq!(fs::read_dir(&remote).unwrap().count(), 128);
+    for i in 0..128 {
+        assert_eq!(
+            fs::read_to_string(remote.join(i.to_string())).unwrap(),
+            i.to_string()
+        );
+    }
+    let again = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(engine::Totals::calculate(&again.rows).count, 0);
+}
+
+#[test]
+fn peer_name_check_refuses_alias_created_after_preview() {
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, 12);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    fs::write(local.join("Café"), "new").unwrap();
+    let plan = engine::compare(
+        mirror_pair(&env, &local, &remote),
+        &env.client_data,
+        &Progress::default(),
+    )
+    .unwrap();
+    fs::write(remote.join("cafe\u{301}"), "keep").unwrap();
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert_eq!(fs::read(remote.join("cafe\u{301}")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&remote).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_unreadable_filename_cannot_trigger_mirror_purge() {
+    use std::os::unix::ffi::OsStrExt;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    fs::write(local.join("precious"), "keep").unwrap();
+    fs::write(
+        remote.join(std::ffi::OsStr::from_bytes(b"invalid\xff")),
+        "file",
+    )
+    .unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.mode = Mode::Reverse;
+    if let Ok(plan) = engine::compare(job, &env.client_data, &Progress::default()) {
+        assert_eq!(engine::Totals::calculate(&plan.rows).remove, 0);
+    }
+    assert_eq!(fs::read(local.join("precious")).unwrap(), b"keep");
+}
+
+#[test]
+fn peer_compact_preflight_round_trip_and_receipt_validation() {
+    use super::protocol::*;
+    let req = BatchValidateReq {
+        root_path: "/目录".into(),
+        items: [i64::MIN, -1, 0, i64::MAX]
+            .into_iter()
+            .enumerate()
+            .map(|(i, sec)| ValidateItemReq {
+                expected_hash: (i == 0).then_some([19; 16]),
+                expected_file_id: u64::MAX,
+                op_id: if i == 1 { u32::MAX } else { i as u32 },
+                rel_path: format!("{i}/café"),
+                expect_exists: true,
+                expect_dir: i == 2,
+                expect_size: u64::MAX,
+                expect_mtime_sec: sec,
+                expect_mtime_nsec: 999_999_999,
+                seconds_only: false,
+                expect_symlink: i == 1,
+            })
+            .collect(),
+    };
+    let encoded = req.encode();
+    let decoded = BatchValidateReq::decode(&encoded).unwrap();
+    assert_eq!(
+        serde_json::to_value(&req).unwrap(),
+        serde_json::to_value(&decoded).unwrap()
+    );
+    for n in 0..encoded.len() {
+        assert!(BatchValidateReq::decode(&encoded[..n]).is_err());
+    }
+    assert!(decode_batch_ack(&[1, 0, 0, 0, 0, 3, 0, 0, 0]).is_err());
+    let mut ack = BinWriter::with_capacity(20);
+    ack.put_varu64(1);
+    ack.put_u32(42);
+    ack.put_u8(1);
+    ack.put_vari64(0);
+    ack.put_varu64(1_000_000_000);
+    ack.put_varu64(0);
+    assert!(decode_batch_ack(&ack.into_inner()).is_err());
+}
+
+#[test]
+fn peer_desktop_checked_replacements_do_not_replay_a_lost_ack() {
+    use super::protocol::MsgType;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.compare = Compare::Content;
+    job.verify = true;
+    for i in 0..64 {
+        fs::write(local.join(i.to_string()), "from").unwrap();
+        fs::write(remote.join(i.to_string()), "dest").unwrap();
+    }
+    let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    *env.server.state.drop_frame.lock().unwrap() = Some(MsgType::BatchAck);
+    assert_eq!(apply_like_desktop(&plan).count, 64);
+    assert!(env.server.state.drop_frame.lock().unwrap().is_none());
+    assert_eq!(fs::read_dir(&remote).unwrap().count(), 64);
+    for i in 0..64 {
+        assert_eq!(fs::read(remote.join(i.to_string())).unwrap(), b"from");
+        fs::write(remote.join(i.to_string()), "back").unwrap();
+    }
+    job.mode = Mode::Reverse;
+    let reverse = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(apply_like_desktop(&reverse).count, 64);
+    for i in 0..64 {
+        assert_eq!(fs::read(local.join(i.to_string())).unwrap(), b"back");
+    }
+}
+
+#[test]
+fn peer_pack_partial_failure_preserves_existing_target_and_counts_only_commits() {
+    use super::client::UploadFile;
+    use super::protocol::FileExpectation;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let root = env._tmp.path().join("remote");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("b"), b"keep original").unwrap();
+    let items: Vec<_> = ["a", "b", "c"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let path = env._tmp.path().join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            let meta = fs::metadata(&path).unwrap();
+            let (mtime_sec, mtime_nsec) =
+                super::fs_ops::system_time_to_sec_nsec(meta.modified().unwrap());
+            UploadFile {
+                op_id: i as u32,
+                rel: name.into(),
+                path,
+                target: None,
+                staged: false,
+                source: FileExpectation {
+                    size: 1,
+                    mtime_sec,
+                    mtime_nsec,
+                    file_id: super::fs_ops::meta_file_id(&meta),
+                    hash: None,
+                },
+            }
+        })
+        .collect();
+    let progress = Progress::default();
+    let outcomes = Mutex::new(Vec::new());
+    let result = env.session.stream_put_small_files(
+        &SecurityPolicy::to_wire_path(&root),
+        &items,
+        true,
+        Deletion::Permanent,
+        "",
+        crate::model::Style::Folder,
+        "",
+        1,
+        &progress,
+        &|acks| {
+            outcomes
+                .lock()
+                .unwrap()
+                .extend(acks.into_iter().map(|ack| ack.ok))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(*outcomes.lock().unwrap(), [true, false, true]);
+    assert_eq!(progress.bytes.load(Relaxed), 2);
+    assert_eq!(progress.verified.load(Relaxed), 2);
+    assert_eq!(fs::read(root.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read(root.join("b")).unwrap(), b"keep original");
+    assert_eq!(fs::read(root.join("c")).unwrap(), b"c");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 3);
+}
+
+#[test]
+fn peer_verify_stage_rejects_corruption_truncation_and_extra_bytes() {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"original").unwrap();
+    super::fs_ops::verify_pack_stage(&mut file, b"original").unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let verify = |f: &mut fs::File, data: &[u8]| {
+        let hash = twox_hash::XxHash3_128::oneshot(data).to_le_bytes();
+        super::fs_ops::verify_file_stage(f, data.len() as u64, hash, &cancel)
+    };
+    verify(&mut file, b"original").unwrap();
+    for bad in ["originaL", "original+", "orig", ""] {
+        assert!(super::fs_ops::verify_pack_stage(&mut file, bad.as_bytes()).is_err());
+        assert!(verify(&mut file, bad.as_bytes()).is_err());
+    }
+    cancel.store(true, Relaxed);
+    assert!(verify(&mut file, b"original").is_err());
+}
+
+#[test]
+fn peer_long_link_replays_all_pending_receipts_in_order() {
+    use super::client::UploadFile;
+    use super::protocol::{FileExpectation, MsgType};
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, 20);
+    assert!(env.session.long_link());
+    let root = env._tmp.path().join("remote");
+    fs::create_dir(&root).unwrap();
+    let path = env._tmp.path().join("source");
+    fs::write(&path, b"unique").unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    let (mtime_sec, mtime_nsec) = super::fs_ops::system_time_to_sec_nsec(meta.modified().unwrap());
+    let items: Vec<_> = (0..2080u32)
+        .map(|op_id| UploadFile {
+            op_id,
+            rel: op_id.to_string(),
+            path: path.clone(),
+            target: None,
+            staged: false,
+            source: FileExpectation {
+                size: 6,
+                mtime_sec,
+                mtime_nsec,
+                file_id: super::fs_ops::meta_file_id(&meta),
+                hash: None,
+            },
+        })
+        .collect();
+    let progress = Progress::default();
+    let results = Mutex::new(Vec::new());
+    *env.server.state.drop_frame.lock().unwrap() = Some(MsgType::PackFrame);
+    env.session
+        .stream_put_small_files(
+            &SecurityPolicy::to_wire_path(&root),
+            &items,
+            false,
+            Deletion::Permanent,
+            "",
+            crate::model::Style::Folder,
+            "",
+            1,
+            &progress,
+            &|acks| {
+                results
+                    .lock()
+                    .unwrap()
+                    .extend(acks.into_iter().map(|ack| ack.op_id))
+            },
+        )
+        .unwrap();
+    assert!(progress.retries.load(Relaxed) > 0);
+    assert_eq!(*results.lock().unwrap(), (0..2080u32).collect::<Vec<_>>());
+    assert_eq!(progress.bytes.load(Relaxed), 2080 * 6);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2080);
+}
+
+#[test]
+fn in_flight_preference_is_persistent_and_safe_on_save_failure() {
+    use super::PeerManager;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(PeerStore::path(dir.path()), r#"{"device_name":"Desktop"}"#).unwrap();
+    let manager = PeerManager::new(dir.path().to_owned());
+    assert_eq!(manager.in_flight_mib(), 32);
+    manager.set_in_flight_mib(49).unwrap();
+    let saved = PeerManager::new(dir.path().to_owned());
+    assert_eq!(saved.in_flight_mib(), 49);
+    assert_eq!(saved.store_snapshot().device_name, "Desktop");
+    let invalid = PeerManager::new(PeerStore::path(dir.path()));
+    assert!(invalid.set_in_flight_mib(8).is_err());
+    assert_eq!(invalid.in_flight_mib(), 32);
+}
+
+#[test]
+fn minimum_window_handles_packed_files_in_both_directions() {
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, 12);
+    env.session.budget.resize(4);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    for i in 0..17u8 {
+        fs::write(local.join(i.to_string()), vec![i; 512 * 1024]).unwrap();
+    }
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.verify = true;
+    for direction in [Mode::Mirror, Mode::Reverse] {
+        job.mode = direction;
+        if direction == Mode::Reverse {
+            fs::rename(&local, env._tmp.path().join("saved")).unwrap();
+            fs::create_dir(&local).unwrap();
+        }
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        assert_eq!(apply_like_desktop(&plan).count, 17);
+    }
+    for i in 0..17u8 {
+        assert!(fs::read(local.join(i.to_string())).unwrap() == vec![i; 512 * 1024]);
+    }
+    assert!(env.session.ping().is_ok());
 }

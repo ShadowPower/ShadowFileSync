@@ -20,6 +20,7 @@ pub const FLAG_EOS: u16 = 0x0002;
 pub const FLAG_ERROR: u16 = 0x0004;
 /// Signals receiver to truncate staged file to offset 0 instead of resuming.
 pub const FLAG_RESET_OFFSET: u16 = 0x0008;
+pub const FLAG_CHECK_NAMES: u16 = 0x0010;
 
 // Capabilities bitmask exchanged in Hello/HelloAck.
 pub const CAP_FAST_SCAN: u32 = 1 << 0;
@@ -29,6 +30,10 @@ pub const CAP_REMOTE_TRASH: u32 = 1 << 3;
 pub const CAP_DELTA_SYNC: u32 = 1 << 4;
 pub const CAP_FS_WATCH: u32 = 1 << 5;
 pub const CAP_LZ4: u32 = 1 << 6;
+/// Required for the bounded batch and file streams. Earlier v1 builds used different frames.
+pub const CAP_FLOW_CONTROL: u32 = 1 << 7;
+pub const MAX_IN_FLIGHT_PACKS: usize = 8;
+pub const MAX_VALIDATE_ITEMS: usize = 32768;
 
 pub const ALL_CAPABILITIES: u32 = CAP_FAST_SCAN
     | CAP_BATCH_STREAM
@@ -36,7 +41,20 @@ pub const ALL_CAPABILITIES: u32 = CAP_FAST_SCAN
     | CAP_REMOTE_TRASH
     | CAP_DELTA_SYNC
     | CAP_FS_WATCH
-    | CAP_LZ4;
+    | CAP_LZ4
+    | CAP_FLOW_CONTROL;
+
+pub fn check_protocol(version: u8, capabilities: u32) -> Result<()> {
+    ensure!(
+        version == PROTOCOL_VERSION,
+        "联机协议版本不一致，请将两台设备更新至相同版本（本机 v{PROTOCOL_VERSION}，对端 v{version}）"
+    );
+    ensure!(
+        capabilities & CAP_FLOW_CONTROL != 0,
+        "联机传输格式不一致，请在两台设备上重新下载并安装最新版本"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -83,6 +101,8 @@ pub enum MsgType {
     FlushVolumesResp = 52,
     StatPath = 53,
     StatPathResp = 54,
+    CheckNames = 55,
+    CheckNamesResp = 56,
 
     StreamPutInit = 60,
     PackFrame = 61,
@@ -98,6 +118,7 @@ pub enum MsgType {
     DeltaSigResp = 71,
     DeltaPatchFrame = 72,
     PutFileFinishResp = 73,
+    DataAck = 74,
 
     WatchStart = 80,
     WatchEvent = 81,
@@ -145,6 +166,8 @@ impl MsgType {
             52 => Self::FlushVolumesResp,
             53 => Self::StatPath,
             54 => Self::StatPathResp,
+            55 => Self::CheckNames,
+            56 => Self::CheckNamesResp,
             60 => Self::StreamPutInit,
             61 => Self::PackFrame,
             62 => Self::BatchAck,
@@ -159,6 +182,7 @@ impl MsgType {
             71 => Self::DeltaSigResp,
             72 => Self::DeltaPatchFrame,
             73 => Self::PutFileFinishResp,
+            74 => Self::DataAck,
             80 => Self::WatchStart,
             81 => Self::WatchEvent,
             82 => Self::WatchStop,
@@ -229,44 +253,99 @@ impl Frame {
     }
 }
 
-pub fn write_frame(w: &mut impl Write, frame: &Frame, allow_lz4: bool) -> Result<()> {
-    ensure!(
-        frame.payload.len() <= MAX_UNCOMPRESSED_LEN,
-        "联机数据帧解压前长度超出 32 MiB 上限（{} 字节）",
-        frame.payload.len()
-    );
-    let mut flags = frame.flags & !FLAG_LZ4;
-    let compressed_buf: Vec<u8>;
-    let wire_bytes: &[u8] = if allow_lz4 {
-        if let Some(c) = lz4::compress_if_smaller(&frame.payload) {
-            flags |= FLAG_LZ4;
-            let mut with_len = Vec::with_capacity(4 + c.len());
-            with_len.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
-            with_len.extend_from_slice(&c);
-            compressed_buf = with_len;
-            &compressed_buf
-        } else {
-            &frame.payload
-        }
-    } else {
-        &frame.payload
-    };
+/// Process counters for isolated, single-test loopback benchmarks, including
+/// framing in both directions after compression, excluding TLS and TCP.
+#[cfg(test)]
+pub mod traffic {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static COUNTS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    static BYTES: AtomicU64 = AtomicU64::new(0);
 
+    pub(super) fn record(kind: super::MsgType, bytes: usize) {
+        COUNTS[kind as usize].fetch_add(1, Relaxed);
+        BYTES.fetch_add(bytes as u64, Relaxed);
+    }
+
+    pub fn take() -> (u64, u64, Vec<(super::MsgType, u64)>) {
+        let counts: Vec<_> = COUNTS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let n = c.swap(0, Relaxed);
+                (n > 0).then(|| (super::MsgType::from_u8(i as u8).unwrap(), n))
+            })
+            .collect();
+        (
+            counts.iter().map(|(_, n)| n).sum(),
+            BYTES.swap(0, Relaxed),
+            counts,
+        )
+    }
+}
+
+pub fn write_frame(w: &mut impl Write, frame: &Frame, allow_lz4: bool) -> Result<()> {
+    write_payload(
+        w,
+        frame.msg_type,
+        frame.flags,
+        frame.stream_id,
+        &frame.payload,
+        allow_lz4,
+    )
+}
+
+/// File streams can reuse their read buffer even when a chunk is incompressible.
+pub fn write_payload(
+    w: &mut impl Write,
+    msg_type: MsgType,
+    mut flags: u16,
+    stream_id: u32,
+    payload: &[u8],
+    allow_lz4: bool,
+) -> Result<()> {
     ensure!(
-        wire_bytes.len() <= MAX_FRAME_LEN,
-        "联机数据帧超出 16 MiB 上限（{} 字节）",
-        wire_bytes.len()
+        payload.len() <= MAX_UNCOMPRESSED_LEN,
+        "联机数据帧解压前长度超出 32 MiB 上限（{} 字节）",
+        payload.len()
+    );
+    flags &= !FLAG_LZ4;
+    let compressed = if allow_lz4 {
+        lz4::compress_prefixed_if_smaller(payload, HEADER_LEN + 4)
+    } else {
+        None
+    };
+    let wire_len = if let Some(buf) = &compressed {
+        flags |= FLAG_LZ4;
+        buf.len() - HEADER_LEN
+    } else {
+        payload.len()
+    };
+    ensure!(
+        wire_len <= MAX_FRAME_LEN,
+        "联机数据帧超出 16 MiB 上限（{wire_len} 字节）"
     );
 
     let mut hdr = [0u8; HEADER_LEN];
     hdr[0] = FRAME_MAGIC;
-    hdr[1] = frame.msg_type as u8;
+    hdr[1] = msg_type as u8;
     hdr[2..4].copy_from_slice(&flags.to_le_bytes());
-    hdr[4..8].copy_from_slice(&frame.stream_id.to_le_bytes());
-    hdr[8..12].copy_from_slice(&(wire_bytes.len() as u32).to_le_bytes());
-    w.write_all(&hdr)?;
-    if !wire_bytes.is_empty() {
-        w.write_all(wire_bytes)?;
+    hdr[4..8].copy_from_slice(&stream_id.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(wire_len as u32).to_le_bytes());
+    #[cfg(test)]
+    traffic::record(msg_type, HEADER_LEN + wire_len);
+    // A separate tiny header write would cause rustls to send another record.
+    if let Some(mut buf) = compressed {
+        buf[..HEADER_LEN].copy_from_slice(&hdr);
+        buf[HEADER_LEN..HEADER_LEN + 4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        w.write_all(&buf)?;
+    } else if wire_len <= 2048 {
+        let mut buf = [0; HEADER_LEN + 2048];
+        buf[..HEADER_LEN].copy_from_slice(&hdr);
+        buf[HEADER_LEN..HEADER_LEN + wire_len].copy_from_slice(payload);
+        w.write_all(&buf[..HEADER_LEN + wire_len])?;
+    } else {
+        w.write_all(&hdr)?;
+        w.write_all(payload)?;
     }
     w.flush()?;
     Ok(())
@@ -427,6 +506,7 @@ pub struct DataAuthMsg {
 pub enum LaneKind {
     SmallBatch,
     LargeFile,
+    ResumeControl,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -473,6 +553,8 @@ pub struct VolumeEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetRootsResp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_page: Option<ListDirResp>,
     pub os: PeerOs,
     pub device_name: String,
     pub read_only: bool,
@@ -536,6 +618,9 @@ pub struct ProbeRootResp {
     pub exists: bool,
     pub is_dir: bool,
     pub existing_ancestor: String,
+    /// Volume and directory identity of the existing ancestor, when available.
+    #[serde(default)]
+    pub ancestor_id: Option<(u64, u64)>,
     pub missing_suffix: Vec<String>,
     pub os: PeerOs,
     pub medium: Medium,
@@ -610,6 +695,10 @@ pub struct StatPathResp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ValidateItemReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<[u8; 16]>,
+    #[serde(default)]
+    pub expected_file_id: u64,
     pub op_id: u32,
     pub rel_path: String,
     pub expect_exists: bool,
@@ -626,6 +715,92 @@ pub struct ValidateItemReq {
 pub struct BatchValidateReq {
     pub root_path: String,
     pub items: Vec<ValidateItemReq>,
+}
+
+/// Missing entries only need a path and
+/// flags, and the ordered requests normally have implicit sequential IDs.
+impl BatchValidateReq {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = BinWriter::with_capacity(self.items.len() * 32);
+        w.put_str(&self.root_path);
+        w.put_varu64(self.items.len() as u64);
+        for (index, item) in self.items.iter().enumerate() {
+            let explicit_id = item.op_id as usize != index;
+            let flags = u8::from(item.expect_exists)
+                | (u8::from(item.expect_dir) << 1)
+                | (u8::from(item.expect_symlink) << 2)
+                | (u8::from(item.seconds_only) << 3)
+                | (u8::from(explicit_id) << 4)
+                | (u8::from(item.expected_hash.is_some()) << 5);
+            w.put_u8(flags);
+            if explicit_id {
+                w.put_u32(item.op_id);
+            }
+            w.put_str(&item.rel_path);
+            if let Some(digest) = item.expected_hash {
+                w.put_fixed(&digest);
+            }
+            if item.expect_exists {
+                w.put_varu64(item.expect_size);
+                w.put_vari64(item.expect_mtime_sec);
+                w.put_varu64(item.expect_mtime_nsec.into());
+                w.put_varu64(item.expected_file_id);
+            }
+        }
+        w.into_inner()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = BinReader::new(bytes);
+        let root_path = r.get_str()?;
+        let count = r.get_varu64()?;
+        ensure!(count <= MAX_VALIDATE_ITEMS as u64, "预检条目过多");
+        let mut items = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let flags = r.get_u8()?;
+            ensure!(flags & !63 == 0, "预检标志无效");
+            let op_id = if flags & 16 != 0 {
+                r.get_u32()?
+            } else {
+                index as u32
+            };
+            let rel_path = r.get_str()?;
+            let expect_exists = flags & 1 != 0;
+            let expected_hash = if flags & 32 != 0 {
+                ensure!(flags & 15 == 1, "文件摘要预检标志无效");
+                Some(r.get_fixed::<16>()?)
+            } else {
+                None
+            };
+            let (expect_size, expect_mtime_sec, expect_mtime_nsec, expected_file_id) =
+                if expect_exists {
+                    (
+                        r.get_varu64()?,
+                        r.get_vari64()?,
+                        u32::try_from(r.get_varu64()?)?,
+                        r.get_varu64()?,
+                    )
+                } else {
+                    (0, 0, 0, 0)
+                };
+            ensure!(expect_mtime_nsec < 1_000_000_000, "预检时间无效");
+            items.push(ValidateItemReq {
+                expected_hash,
+                op_id,
+                rel_path,
+                expect_exists,
+                expect_dir: flags & 2 != 0,
+                expect_symlink: flags & 4 != 0,
+                seconds_only: flags & 8 != 0,
+                expect_size,
+                expect_mtime_sec,
+                expect_mtime_nsec,
+                expected_file_id,
+            });
+        }
+        ensure!(r.remaining() == 0, "预检数据长度无效");
+        Ok(Self { root_path, items })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -658,7 +833,18 @@ pub struct BatchOpOutcome {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileExpectation {
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub file_id: u64,
+    pub hash: Option<[u8; 16]>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchMoveItem {
+    #[serde(default)]
+    pub expected: Option<FileExpectation>,
     pub op_id: u32,
     pub from_rel: String,
     pub to_rel: String,
@@ -673,6 +859,10 @@ pub struct BatchMoveReq {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchDeleteItem {
+    #[serde(default)]
+    pub expected_file_id: u64,
+    #[serde(default)]
+    pub expected_hash: Option<[u8; 16]>,
     pub op_id: u32,
     pub rel_path: String,
     pub is_dir: bool,
@@ -706,6 +896,10 @@ pub struct FlushVolumesResp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamPutInitReq {
+    #[serde(default)]
+    pub verify: bool,
+    #[serde(default)]
+    pub expected: std::collections::HashMap<u32, FileExpectation>,
     pub root_path: String,
     pub replace_existing: bool,
     pub deletion: Deletion,
@@ -718,6 +912,7 @@ pub struct StreamPutInitReq {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamGetInitReq {
+    pub window_bytes: u32,
     pub root_path: String,
     pub dirs: Vec<String>,
     pub files: Vec<StreamGetItem>,
@@ -733,6 +928,10 @@ pub struct StreamGetItem {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PutFileInitReq {
+    #[serde(default)]
+    pub verify: bool,
+    #[serde(default)]
+    pub expected: Option<FileExpectation>,
     pub root_path: String,
     pub rel_path: String,
     pub size: u64,
@@ -767,6 +966,7 @@ pub struct PutFileFinishReq {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetFileInitReq {
+    pub window_bytes: u32,
     pub root_path: String,
     pub rel_path: String,
     pub offset: u64,
@@ -776,6 +976,8 @@ pub struct GetFileInitReq {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetFileInitResp {
+    #[serde(default)]
+    pub file_id: u64,
     pub size: u64,
     pub mtime_sec: i64,
     pub mtime_nsec: u32,
@@ -882,7 +1084,7 @@ impl<'a> BinReader<'a> {
         let mut shift = 0u32;
         loop {
             let b = self.get_u8()?;
-            ensure!(shift < 64, "varint 溢出");
+            ensure!(shift < 63 || (shift == 63 && b <= 1), "varint 溢出");
             out |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
                 return Ok(out);
@@ -980,8 +1182,8 @@ pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
     ensure!(count <= 250_000, "ScanChunk 目录数超限");
     let mut out = Vec::with_capacity(count.min(r.remaining().min(4096)));
     for _ in 0..count {
-        let dir_id = r.get_varu64()? as u32;
-        let parent_dir_id = r.get_varu64()? as u32;
+        let dir_id = u32::try_from(r.get_varu64()?)?;
+        let parent_dir_id = u32::try_from(r.get_varu64()?)?;
         let rel_path = r.get_str()?;
         let n = r.get_varu64()? as usize;
         ensure!(n <= 1_000_000, "ScanChunk 条目数超限");
@@ -991,7 +1193,8 @@ pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
             let flags = r.get_u8()?;
             let size = r.get_varu64()?;
             let mtime_sec = r.get_vari64()?;
-            let mtime_nsec = r.get_varu64()? as u32;
+            let mtime_nsec = u32::try_from(r.get_varu64()?)?;
+            ensure!(mtime_nsec < 1_000_000_000, "远程修改时间无效");
             let file_id = r.get_varu64()?;
             let link_target = if flags & SCAN_FLAG_SYMLINK != 0 {
                 let s = r.get_str()?;
@@ -1022,6 +1225,7 @@ pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
             entries,
         });
     }
+    ensure!(r.remaining() == 0, "联机数据中存在多余记录");
     Ok(out)
 }
 
@@ -1090,6 +1294,7 @@ pub fn decode_hash_chunk(bytes: &[u8]) -> Result<Vec<HashResultItem>> {
             });
         }
     }
+    ensure!(r.remaining() == 0, "联机数据中存在多余记录");
     Ok(out)
 }
 
@@ -1131,11 +1336,12 @@ pub fn decode_pack_frame(bytes: &[u8]) -> Result<Vec<PackedFile>> {
     let mut out = Vec::with_capacity(n.min(r.remaining().min(4096)));
     for _ in 0..n {
         let op_id = r.get_u32()?;
-        let dir_id = r.get_varu64()? as u32;
+        let dir_id = u32::try_from(r.get_varu64()?)?;
         let name = r.get_str()?;
         let mtime_sec = r.get_vari64()?;
-        let mtime_nsec = r.get_varu64()? as u32;
-        let mode = r.get_varu64()? as u32;
+        let mtime_nsec = u32::try_from(r.get_varu64()?)?;
+        ensure!(mtime_nsec < 1_000_000_000, "远程修改时间无效");
+        let mode = u32::try_from(r.get_varu64()?)?;
         let xxh3_128 = r.get_fixed::<16>()?;
         let data = r.get_bytes()?.to_vec();
         out.push(PackedFile {
@@ -1149,6 +1355,7 @@ pub fn decode_pack_frame(bytes: &[u8]) -> Result<Vec<PackedFile>> {
             data,
         });
     }
+    ensure!(r.remaining() == 0, "联机数据中存在多余记录");
     Ok(out)
 }
 
@@ -1184,11 +1391,13 @@ pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
     for _ in 0..n {
         let op_id = r.get_u32()?;
         let status = r.get_u8()?;
+        ensure!(status <= 2, "无效的批量确认状态");
         let ok = status != 0;
         let skipped = status == 2;
         if ok {
             let published_mtime_sec = r.get_vari64()?;
-            let published_mtime_nsec = r.get_varu64()? as u32;
+            let published_mtime_nsec = u32::try_from(r.get_varu64()?)?;
+            ensure!(published_mtime_nsec < 1_000_000_000, "无效的批量确认时间");
             let published_file_id = r.get_varu64()?;
             out.push(BatchOpOutcome {
                 op_id,
@@ -1212,6 +1421,7 @@ pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
             });
         }
     }
+    ensure!(r.remaining() == 0, "批量确认包含多余数据");
     Ok(out)
 }
 
@@ -1232,7 +1442,10 @@ pub fn decode_delta_sig(bytes: &[u8]) -> Result<DeltaSigResp> {
     let block_size = r.get_u32()?;
     let n = r.get_varu64()? as usize;
     ensure!(
-        n <= 1_000_000 && n.saturating_mul(16) <= r.remaining(),
+        (16 * 1024..=1024 * 1024).contains(&block_size)
+            && n <= 250_000
+            && n * 16 == r.remaining()
+            && file_size.div_ceil(block_size as u64) == n as u64,
         "DeltaSig 块数量无效"
     );
     let mut block_hashes = Vec::with_capacity(n);
@@ -1301,6 +1514,14 @@ pub fn decode_delta_ops(bytes: &[u8]) -> Result<Vec<DeltaOp>> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn v1_handshake_requires_flow_control() {
+        check_protocol(1, ALL_CAPABILITIES).unwrap();
+        check_protocol(1, ALL_CAPABILITIES | (1 << 31)).unwrap();
+        assert!(check_protocol(1, ALL_CAPABILITIES & !CAP_FLOW_CONTROL).is_err());
+        assert!(check_protocol(2, ALL_CAPABILITIES).is_err());
+    }
 
     #[test]
     fn frame_roundtrip_with_and_without_lz4() {

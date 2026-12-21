@@ -67,7 +67,7 @@ fn push_canonical(out: &mut String, s: &str) {
         }
     }
 }
-pub(super) fn canonical(s: &str) -> String {
+pub(crate) fn canonical(s: &str) -> String {
     let s = trim_canonical(s);
     if s.is_ascii() {
         s.to_ascii_uppercase()
@@ -362,6 +362,10 @@ pub(super) fn check_spelling(
     if plan.pairs.iter().any(PairState::remote) {
         check_remote_entries(plan, actions, p, workers)?;
     }
+    check_local_spelling(plan, actions, p)
+}
+
+pub(super) fn check_local_spelling(plan: &Plan, actions: &[&Row], p: &Progress) -> Result<()> {
     let mut directories = HashMap::<PathBuf, HashMap<String, &std::ffi::OsStr>>::new();
     for row in actions.iter().filter(|r| r.changes_name()) {
         for (side, root) in plan.pairs[row.pair].roots.iter().enumerate() {
@@ -449,6 +453,77 @@ fn check_remote_entries(
                     .or_default()
                     .push((dst_name, false));
             }
+        }
+    }
+    // On a link with many directories avoid a stat + listing round trip for
+    // each one. Preserve the same canonical-name collision check on the peer.
+    let mut by_endpoint = HashMap::<(usize, usize), Vec<(&Path, ExpectedEntries<'_>)>>::new();
+    directories.retain(|&(pair, side, parent), expected| {
+        if plan.pairs[pair]
+            .server(side)
+            .is_some_and(|s| s.peer.is_some())
+        {
+            by_endpoint
+                .entry((pair, side))
+                .or_default()
+                .push((parent, std::mem::take(expected)));
+            false
+        } else {
+            true
+        }
+    });
+    for ((pair, side), mut dirs) in by_endpoint {
+        use crate::peer::protocol::BinWriter;
+        let peer = plan.pairs[pair]
+            .server(side)
+            .unwrap()
+            .peer
+            .as_ref()
+            .unwrap();
+        let sess = peer.session()?;
+        dirs.sort_unstable_by_key(|(path, _)| *path);
+        let new_request = || {
+            let mut w = BinWriter::with_capacity(4096);
+            w.put_str(&peer.root_wire);
+            w
+        };
+        let mut w = new_request();
+        let mut n = 0;
+        for (parent, expected) in dirs {
+            let path = remote::peer::rel_to_wire(parent)?;
+            let mut rest = expected.as_slice();
+            while !rest.is_empty() {
+                // Avoid listing wide directories repeatedly while bounding both
+                // the encoded request and the peer's name table.
+                let mut size = 0;
+                let count = rest
+                    .iter()
+                    .take(100_000)
+                    .take_while(|(name, _)| {
+                        size += name.len() + 6;
+                        size <= 4 * 1024 * 1024
+                    })
+                    .count();
+                ensure!(count > 0, "远程文件名过长");
+                let part = &rest[..count];
+                rest = &rest[count..];
+                p.check()?;
+                if n != 0 && (n + part.len() > 100_000 || w.0.len() + size > 4 * 1024 * 1024) {
+                    sess.check_names(w.into_inner())?;
+                    w = new_request();
+                    n = 0;
+                }
+                w.put_str(&path);
+                w.put_varu64(part.len() as u64);
+                for &(name, exists) in part {
+                    w.put_u8(u8::from(exists));
+                    w.put_str(name);
+                }
+                n += part.len();
+            }
+        }
+        if n > 0 {
+            sess.check_names(w.into_inner())?;
         }
     }
     let pairs = &plan.pairs;

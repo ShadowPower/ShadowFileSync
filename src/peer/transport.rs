@@ -269,8 +269,12 @@ pub fn tune_socket(stream: &TcpStream, data_lane: bool) {
     } else {
         CONTROL_BUF_BYTES
     };
-    let _ = sock.set_send_buffer_size(buf_size);
-    let _ = sock.set_recv_buffer_size(buf_size);
+    // Setting SO_RCVBUF/SO_SNDBUF disables Linux TCP autotuning. Leave
+    // the kernel free to grow buffers to the bandwidth-delay product.
+    if !cfg!(target_os = "linux") {
+        let _ = sock.set_send_buffer_size(buf_size);
+        let _ = sock.set_recv_buffer_size(buf_size);
+    }
     let ka = TcpKeepalive::new()
         .with_time(Duration::from_secs(10))
         .with_interval(Duration::from_secs(5));

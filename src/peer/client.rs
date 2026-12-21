@@ -1,6 +1,7 @@
 //! Controller-side PeerSession client: manages mTLS control stream + parallel Data TCP lanes,
 //! directory browser cache/prefetch, streaming tree scan, remote batch hashing, zero-RTT
 //! small-file PackFrame pipelines, and large-file adaptive/delta transfers.
+use super::flow::{self, Budget, SendWindow};
 use super::fs_ops::{self, DELTA_MIN_FILE_SIZE};
 use super::identity::{LocalIdentity, PeerOs, SasCode};
 use super::lz4;
@@ -14,11 +15,123 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use twox_hash::XxHash3_128;
+
+fn interrupted(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::*;
+    error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        matches!(
+            e.kind(),
+            UnexpectedEof
+                | TimedOut
+                | WouldBlock
+                | ConnectionAborted
+                | ConnectionReset
+                | ConnectionRefused
+                | BrokenPipe
+                | NotConnected
+                | HostUnreachable
+                | NetworkUnreachable
+                | NetworkDown
+        )
+    })
+}
+
+fn checked_ack(
+    frame: &Frame,
+    kind: MsgType,
+    ids: impl Iterator<Item = u32>,
+) -> Result<Vec<BatchOpOutcome>> {
+    frame.check_error()?;
+    ensure!(frame.msg_type == kind, "批量确认类型不匹配");
+    let outcomes = decode_batch_ack(&frame.payload)?;
+    ensure!(
+        outcomes.iter().map(|o| o.op_id).eq(ids),
+        "批量确认缺失、重复或编号不匹配"
+    );
+    ensure!(
+        kind == MsgType::BatchDeleteResp || !outcomes.iter().any(|o| o.skipped),
+        "远程操作未完成"
+    );
+    Ok(outcomes)
+}
+
+/// Chunk large tables without scheduling more concurrent network streams
+/// than the volume's lane limit. Each lane serializes its own windows.
+fn for_data_lanes<T: Sync>(
+    files: &[T],
+    lanes: usize,
+    wide: bool,
+    send: impl Fn(&[T], usize) -> Result<()> + Sync,
+) -> Result<()> {
+    let count = lanes.clamp(1, 6).min(files.len().div_ceil(32).max(1));
+    let per_lane = files.len().div_ceil(count).max(1);
+    // A lane waiting for the shared budget must never block a disk
+    // worker needed to complete and release another reservation.
+    let chunk = if wide { 8192 } else { 2048 };
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::with_capacity(count);
+        for lane in files.chunks(per_lane) {
+            let send = &send;
+            jobs.push(
+                std::thread::Builder::new()
+                    .name("peer-batch".into())
+                    .spawn_scoped(scope, move || {
+                        lane.chunks(chunk).try_for_each(|items| send(items, count))
+                    })?,
+            );
+        }
+        for job in jobs {
+            job.join()
+                .map_err(|_| anyhow::anyhow!("小文件传输线程中断"))??;
+        }
+        Ok(())
+    })
+}
+
+pub struct UploadFile {
+    pub op_id: u32,
+    pub rel: String,
+    pub path: std::path::PathBuf,
+    pub source: FileExpectation,
+    pub target: Option<FileExpectation>,
+    /// The engine may have already checked and staged a stream locally.
+    pub staged: bool,
+}
+
+impl UploadFile {
+    fn check_source(&self, file: Option<&std::fs::File>) -> Result<std::fs::Metadata> {
+        let meta = match file {
+            Some(file) => file.metadata()?,
+            None => std::fs::symlink_metadata(&self.path)?,
+        };
+        if self.staged {
+            return Ok(meta);
+        }
+        // Windows metadata does not expose the file ID. Check it through
+        // a handle instead of comparing an NTFS file index with zero.
+        #[cfg(windows)]
+        if self.source.file_id != 0 {
+            ensure!(
+                crate::engine::source_file_id(&self.path, file).map(|v| v.get())
+                    == Some(self.source.file_id),
+                "源文件已被替换，请重新比较：{}",
+                self.path.display()
+            );
+            FileExpectation {
+                file_id: 0,
+                ..self.source.clone()
+            }
+            .check_metadata(&meta)?;
+            return Ok(meta);
+        }
+        self.source.check_metadata(&meta)?;
+        Ok(meta)
+    }
+}
 
 /// An authorized, live mTLS 1.3 connection to a remote ShadowFileSync Peer.
 pub struct PeerSession {
@@ -28,10 +141,10 @@ pub struct PeerSession {
     pub os: PeerOs,
     pub remote_addr: SocketAddr,
     pub rtt: Duration,
-    pub capabilities: u32,
     pub read_only: AtomicBool,
     pub restricted: AtomicBool,
     pub alive: AtomicBool,
+    pub reconnecting: AtomicBool,
     /// Incremented whenever the remote peer pushes a `StatusEvent` (ReadOnly / AccessScope change).
     pub policy_epoch: AtomicU64,
     pub bytes_sent: AtomicU64,
@@ -42,9 +155,11 @@ pub struct PeerSession {
     control: Mutex<PeerStream>,
     control_raw: Mutex<Option<std::net::TcpStream>>,
     data_pool: Mutex<Vec<(PeerStream, Instant)>>,
+    pub(super) budget: Arc<Budget>,
     next_stream_id: AtomicU32,
     /// Short-term directory browse cache (10s TTL) for instant Back/Forward & Prefetch.
     dir_cache: DirCache,
+    listing: Mutex<()>,
 }
 
 type DirCacheKey = (String, bool, bool);
@@ -76,10 +191,12 @@ impl PeerSession {
             addrs,
             local_identity,
             local_device_name,
+            0,
             expected_pubkey,
             |_, _| false,
             None,
             None,
+            Arc::new(Budget::new(flow::DEFAULT_MIB)),
             on_pair_prompt,
         )
     }
@@ -89,10 +206,12 @@ impl PeerSession {
         addrs: &[SocketAddr],
         local_identity: LocalIdentity,
         local_device_name: String,
+        listen_port: u16,
         expected_pubkey: Option<[u8; 32]>,
         is_locally_trusted: impl Fn(&str, &[u8; 32]) -> bool,
         cancel_flag: Option<Arc<AtomicBool>>,
         cancel_sock: Option<Arc<Mutex<Option<std::net::TcpStream>>>>,
+        budget: Arc<Budget>,
         on_pair_prompt: impl FnOnce(OutgoingPairState),
     ) -> Result<Arc<Self>> {
         if cancel_flag.as_ref().is_some_and(|c| c.load(Relaxed)) {
@@ -128,9 +247,10 @@ impl PeerSession {
             device_name: local_device_name.clone(),
             os: PeerOs::current(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            listen_port: super::discovery::DEFAULT_TCP_PORT,
+            listen_port,
             client_trusts_peer,
         };
+        let hello_start = Instant::now();
         write_frame(
             &mut hs.stream,
             &Frame::json(MsgType::Hello, 1, &hello)?,
@@ -138,7 +258,13 @@ impl PeerSession {
         )?;
 
         let ack_frame = read_frame(&mut hs.stream)?;
+        let rtt = rtt.max(hello_start.elapsed());
+        ensure!(
+            ack_frame.msg_type == MsgType::HelloAck && ack_frame.stream_id == 1,
+            "联机握手响应不匹配"
+        );
         let ack: HelloAckMsg = ack_frame.decode_json()?;
+        check_protocol(ack.protocol_version, ack.capabilities)?;
         ensure!(
             ack.device_id == hs.peer_device_id,
             "远程设备标识与证书公钥不一致"
@@ -199,10 +325,10 @@ impl PeerSession {
             os: ack.os,
             remote_addr,
             rtt,
-            capabilities: ack.capabilities,
             read_only: AtomicBool::new(read_only),
             restricted: AtomicBool::new(restricted),
             alive: AtomicBool::new(true),
+            reconnecting: AtomicBool::new(false),
             policy_epoch: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             bytes_recv: AtomicU64::new(0),
@@ -211,8 +337,10 @@ impl PeerSession {
             control: Mutex::new(hs.stream),
             control_raw: Mutex::new(control_raw),
             data_pool: Mutex::new(Vec::new()),
+            budget,
             next_stream_id: AtomicU32::new(10),
             dir_cache: Mutex::new(HashMap::new()),
+            listing: Mutex::new(()),
         });
 
         // Background control watcher: drains async `StatusEvent` (ReadOnly / AccessScope toggle)
@@ -231,7 +359,7 @@ impl PeerSession {
                         }
                         match read_frame_poll(
                             &mut ctrl,
-                            Duration::from_millis(40),
+                            Duration::from_millis(2),
                             Duration::from_secs(10),
                         ) {
                             Ok(Some(frame)) => {
@@ -240,9 +368,11 @@ impl PeerSession {
                                 }
                             }
                             Ok(None) => {}
-                            Err(_) => {
-                                sess.mark_dead_locked(&mut ctrl);
-                                break;
+                            Err(e) => {
+                                if !sess.recover_control(&mut ctrl, &e) {
+                                    sess.mark_dead_locked(&mut ctrl);
+                                    break;
+                                }
                             }
                         }
                         let _ = ctrl.set_read_timeout(Some(Duration::from_secs(30)));
@@ -286,32 +416,79 @@ impl PeerSession {
         allow_lz4: bool,
         read_timeout: Duration,
     ) -> Result<Frame> {
-        ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
-        let mut ctrl = self.control.lock_ok();
-        let _ = ctrl.set_read_timeout(Some(read_timeout));
-        let res = (|| -> Result<Frame> {
-            if let Err(e) = write_frame(&mut *ctrl, req, allow_lz4) {
-                self.mark_dead_locked(&mut ctrl);
-                return Err(e).context("发送联机请求失败");
-            }
+        self.control_request(req, allow_lz4, read_timeout, |ctrl| {
             loop {
-                let resp = match read_frame(&mut *ctrl) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        self.mark_dead_locked(&mut ctrl);
-                        return Err(e).context("读取联机响应失败");
-                    }
-                };
-                if self.handle_async_control(&resp)? {
+                let frame = read_frame(ctrl)?;
+                if self.handle_async_control(&frame)? {
                     continue;
                 }
-                if resp.stream_id == req.stream_id {
-                    return Ok(resp);
-                }
+                ensure!(frame.stream_id == req.stream_id, "联机响应编号不匹配");
+                return Ok(frame);
             }
-        })();
-        let _ = ctrl.set_read_timeout(Some(Duration::from_secs(30)));
-        res
+        })
+    }
+
+    fn recover_control(&self, ctrl: &mut PeerStream, error: &anyhow::Error) -> bool {
+        if !interrupted(error) {
+            return false;
+        }
+        self.reconnecting.store(true, Relaxed);
+        let recovered = self.replace_control(ctrl);
+        self.reconnecting.store(false, Relaxed);
+        recovered
+    }
+
+    fn replace_control(&self, ctrl: &mut PeerStream) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.alive.load(Relaxed) && Instant::now() < deadline {
+            match self.open_lane(LaneKind::ResumeControl) {
+                Ok(next) => {
+                    let Ok(raw) = next.try_clone_socket() else {
+                        return false;
+                    };
+                    let mut slot = self.control_raw.lock_ok();
+                    if !self.alive.load(Relaxed) {
+                        return false;
+                    }
+                    *slot = Some(raw);
+                    *ctrl = next;
+                    self.dir_cache.lock_ok().clear();
+                    return true;
+                }
+                Err(e) if interrupted(&e) => std::thread::sleep(Duration::from_millis(250)),
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    // Reuse the request ID only on an authenticated replacement of the same
+    // session. The peer retains the last mutation receipt until the next RPC.
+    fn control_request<T>(
+        &self,
+        req: &Frame,
+        compress: bool,
+        timeout: Duration,
+        mut receive: impl FnMut(&mut PeerStream) -> Result<T>,
+    ) -> Result<T> {
+        let mut ctrl = self.control.lock_ok();
+        for attempt in 0..=2 {
+            ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
+            ctrl.set_read_timeout(Some(timeout))?;
+            let result = write_frame(&mut *ctrl, req, compress).and_then(|_| receive(&mut ctrl));
+            let _ = ctrl.set_read_timeout(Some(Duration::from_secs(30)));
+            match result {
+                Err(e) if attempt < 2 && self.recover_control(&mut ctrl, &e) => continue,
+                Err(e) => {
+                    if interrupted(&e) {
+                        self.mark_dead_locked(&mut ctrl);
+                    }
+                    return Err(e);
+                }
+                Ok(v) => return Ok(v),
+            }
+        }
+        unreachable!()
     }
 
     fn handle_async_control(&self, frame: &Frame) -> Result<bool> {
@@ -326,8 +503,8 @@ impl PeerSession {
                         ),
                         Relaxed,
                     );
-                    self.dir_cache.lock_ok().clear();
                     self.policy_epoch.fetch_add(1, Relaxed);
+                    self.dir_cache.lock_ok().clear();
                 }
                 Ok(true)
             }
@@ -384,18 +561,31 @@ impl PeerSession {
 
     // --- Remote Directory Browser RPCs ---
 
-    pub fn get_roots(&self) -> Result<GetRootsResp> {
-        let sid = self.next_id();
+    pub fn get_roots(&self, first: Option<ListDirReq>) -> Result<GetRootsResp> {
+        let epoch = self.policy_epoch.load(Relaxed);
+        let payload = match &first {
+            Some(req) => serde_json::to_vec(req)?,
+            _ => Vec::new(),
+        };
         let resp = self.control_rpc(
             &Frame {
                 msg_type: MsgType::GetRoots,
                 flags: FLAG_EOS,
-                stream_id: sid,
-                payload: Vec::new(),
+                stream_id: self.next_id(),
+                payload,
             },
             false,
         )?;
-        resp.decode_json()
+        let mut roots: GetRootsResp = resp.decode_json()?;
+        if let (Some(page), Some(req)) = (roots.first_page.take(), first) {
+            let path = if req.path.is_empty() {
+                roots.default_path.clone()
+            } else {
+                req.path
+            };
+            self.cache_listing(epoch, (path, req.include_files, req.include_hidden), &page);
+        }
+        Ok(roots)
     }
 
     pub fn list_dir_cached(
@@ -406,13 +596,15 @@ impl PeerSession {
         bypass_cache: bool,
     ) -> Result<ListDirResp> {
         let key = (path.to_owned(), include_files, include_hidden);
-        if !bypass_cache {
-            let cache = self.dir_cache.lock_ok();
-            if let Some((at, resp)) = cache.get(&key)
-                && at.elapsed() < Duration::from_secs(10)
-            {
-                return Ok(resp.clone());
-            }
+        // If a click races a prefetch, re-use its result. Other cached
+        // directories still open immediately even during a slow request.
+        if !bypass_cache && let Some(hit) = self.cached_listing(&key) {
+            return Ok(hit);
+        }
+        let _gate = self.listing.lock_ok();
+        let epoch = self.policy_epoch.load(Relaxed);
+        if !bypass_cache && let Some(hit) = self.cached_listing(&key) {
+            return Ok(hit);
         }
         let sid = self.next_id();
         let req = ListDirReq {
@@ -423,18 +615,44 @@ impl PeerSession {
         };
         let resp_frame = self.control_rpc(&Frame::json(MsgType::ListDir, sid, &req)?, false)?;
         let resp: ListDirResp = resp_frame.decode_json()?;
-        {
-            let mut cache = self.dir_cache.lock_ok();
-            if cache.len() > 64 {
-                cache.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(10));
-            }
-            cache.insert(key, (Instant::now(), resp.clone()));
-            cache.insert(
-                (resp.canonical_path.clone(), include_files, include_hidden),
-                (Instant::now(), resp.clone()),
-            );
-        }
+        self.cache_listing(epoch, key, &resp);
         Ok(resp)
+    }
+
+    fn cached_listing(&self, key: &DirCacheKey) -> Option<ListDirResp> {
+        self.dir_cache
+            .lock_ok()
+            .get(key)
+            .filter(|(when, _)| when.elapsed() < Duration::from_secs(10))
+            .map(|(_, page)| page.clone())
+    }
+
+    fn cache_listing(&self, epoch: u64, key: DirCacheKey, resp: &ListDirResp) {
+        let mut cache = self.dir_cache.lock_ok();
+        if self.policy_epoch.load(Relaxed) != epoch {
+            return;
+        }
+        cache.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(10));
+        // Include aliases in the budget. A directory alone can have 20,000 entries.
+        let canonical = (resp.canonical_path.clone(), key.1, key.2);
+        let cost = resp.entries.len() * if canonical == key { 1 } else { 2 };
+        let mut used = cache.values().map(|(_, r)| r.entries.len()).sum::<usize>();
+        while cache.len() > 62 || used + cost > 50_000 {
+            let Some(old) = cache
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((_, removed)) = cache.remove(&old) {
+                used -= removed.entries.len();
+            }
+        }
+        if canonical != key {
+            cache.insert(canonical, (Instant::now(), resp.clone()));
+        }
+        cache.insert(key, (Instant::now(), resp.clone()));
     }
 
     /// Uncapped, uncached directory listing (used in tests; sync engine streams via non-recursive ScanTree).
@@ -504,89 +722,70 @@ impl PeerSession {
         resp.decode_json()
     }
 
-    pub fn scan_tree(
+    fn receive_chunks<T: Default>(
         &self,
-        req: &ScanTreeReq,
-        progress: &Progress,
-        mut on_chunk: impl FnMut(Vec<ScanDirBatch>) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
-        let sid = self.next_id();
-        let mut ctrl = self.control.lock_ok();
-        let res = (|| -> Result<()> {
-            if let Err(e) =
-                write_frame(&mut *ctrl, &Frame::json(MsgType::ScanTree, sid, req)?, true)
-            {
-                self.mark_dead_locked(&mut ctrl);
-                return Err(e).context("发送远程目录扫描请求失败");
-            }
-            let mut last_activity = Instant::now();
+        req: Frame,
+        kind: MsgType,
+        p: &Progress,
+        mut consume: impl FnMut(&mut T, &[u8]) -> Result<()>,
+    ) -> Result<T> {
+        let timeout = Duration::from_secs(180);
+        self.control_request(&req, true, timeout, |ctrl| {
+            // Never merge a partial listing or hashes with a second attempt.
+            let mut out = T::default();
+            let mut last = Instant::now();
             loop {
-                if progress.cancel.load(Relaxed) {
-                    let _ = write_frame(
-                        &mut *ctrl,
-                        &Frame {
-                            msg_type: MsgType::Cancel,
-                            flags: FLAG_EOS,
-                            stream_id: sid,
-                            payload: Vec::new(),
-                        },
-                        false,
-                    );
-                    // Close desynchronized stream so unread trailing ScanChunks never corrupt later RPCs
-                    self.mark_dead_locked(&mut ctrl);
+                if p.cancel.load(Relaxed) {
+                    self.mark_dead_locked(ctrl);
                     bail!("操作已取消");
                 }
-                let frame = match read_frame_poll(
-                    &mut ctrl,
-                    Duration::from_millis(250),
-                    Duration::from_secs(180),
-                ) {
-                    Ok(Some(f)) => {
-                        last_activity = Instant::now();
-                        f
+                let Some(frame) = read_frame_poll(ctrl, Duration::from_millis(250), timeout)?
+                else {
+                    if last.elapsed() > timeout {
+                        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
                     }
-                    Ok(None) => {
-                        if last_activity.elapsed() > Duration::from_secs(180) {
-                            self.mark_dead_locked(&mut ctrl);
-                            bail!("接收远程目录扫描流超时");
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        self.mark_dead_locked(&mut ctrl);
-                        return Err(e).context("接收远程目录扫描流失败");
-                    }
+                    continue;
                 };
+                last = Instant::now();
                 if self.handle_async_control(&frame)? {
                     continue;
                 }
-                if frame.stream_id != sid {
-                    continue;
-                }
-                let eos = frame.is_eos();
-                let step_res = (|| -> Result<()> {
+                let step = (|| {
                     frame.check_error()?;
-                    ensure!(frame.msg_type == MsgType::ScanChunk, "扫描流收到意外帧");
+                    ensure!(
+                        frame.stream_id == req.stream_id && frame.msg_type == kind,
+                        "联机数据流收到意外帧"
+                    );
                     if !frame.payload.is_empty() {
-                        let batches = decode_scan_chunk(&frame.payload)?;
-                        on_chunk(batches)?;
+                        consume(&mut out, &frame.payload)?;
                     }
                     Ok(())
                 })();
-                if let Err(e) = step_res {
-                    if !eos {
-                        self.mark_dead_locked(&mut ctrl);
+                if let Err(e) = step {
+                    if !frame.is_eos() {
+                        self.mark_dead_locked(ctrl);
                     }
                     return Err(e);
                 }
-                if eos {
-                    return Ok(());
+                if frame.is_eos() {
+                    return Ok(out);
                 }
             }
-        })();
-        let _ = ctrl.set_read_timeout(Some(Duration::from_secs(30)));
-        res
+        })
+    }
+
+    pub fn scan_tree<T: Default>(
+        &self,
+        req: &ScanTreeReq,
+        progress: &Progress,
+        mut on_chunk: impl FnMut(&mut T, Vec<ScanDirBatch>) -> Result<()>,
+    ) -> Result<T> {
+        self.receive_chunks(
+            Frame::json(MsgType::ScanTree, self.next_id(), req)?,
+            MsgType::ScanChunk,
+            progress,
+            |out, bytes| on_chunk(out, decode_scan_chunk(bytes)?),
+        )
     }
 
     pub fn batch_hash(
@@ -597,74 +796,26 @@ impl PeerSession {
         if req.items.is_empty() {
             return Ok(Vec::new());
         }
-        ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
-        let sid = self.next_id();
-        let mut ctrl = self.control.lock_ok();
-        let res = (|| -> Result<Vec<HashResultItem>> {
-            if let Err(e) = write_frame(
-                &mut *ctrl,
-                &Frame::json(MsgType::BatchHash, sid, req)?,
-                true,
-            ) {
-                self.mark_dead_locked(&mut ctrl);
-                return Err(e).context("发送远程内容摘要请求失败");
-            }
-            let mut results = Vec::with_capacity(req.items.len());
-            let mut last_activity = Instant::now();
-            loop {
-                if progress.cancel.load(Relaxed) {
-                    self.mark_dead_locked(&mut ctrl);
-                    bail!("操作已取消");
-                }
-                let frame = match read_frame_poll(
-                    &mut ctrl,
-                    Duration::from_millis(250),
-                    Duration::from_secs(180),
-                ) {
-                    Ok(Some(f)) => {
-                        last_activity = Instant::now();
-                        f
-                    }
-                    Ok(None) => {
-                        if last_activity.elapsed() > Duration::from_secs(180) {
-                            self.mark_dead_locked(&mut ctrl);
-                            bail!("接收远程内容摘要流超时");
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        self.mark_dead_locked(&mut ctrl);
-                        return Err(e).context("接收远程内容摘要流失败");
-                    }
-                };
-                if self.handle_async_control(&frame)? {
-                    continue;
-                }
-                if frame.stream_id != sid {
-                    continue;
-                }
-                let eos = frame.is_eos();
-                let step_res = (|| -> Result<()> {
-                    frame.check_error()?;
-                    ensure!(frame.msg_type == MsgType::HashChunk, "摘要流收到意外帧");
-                    if !frame.payload.is_empty() {
-                        results.extend(decode_hash_chunk(&frame.payload)?);
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = step_res {
-                    if !eos {
-                        self.mark_dead_locked(&mut ctrl);
-                    }
-                    return Err(e);
-                }
-                if eos {
-                    return Ok(results);
-                }
-            }
-        })();
-        let _ = ctrl.set_read_timeout(Some(Duration::from_secs(30)));
-        res
+        let results = self.receive_chunks(
+            Frame::json(MsgType::BatchHash, self.next_id(), req)?,
+            MsgType::HashChunk,
+            progress,
+            |out: &mut Vec<_>, bytes| {
+                out.extend(decode_hash_chunk(bytes)?);
+                ensure!(out.len() <= req.items.len(), "摘要数量超出请求范围");
+                Ok(())
+            },
+        )?;
+        let mut ids: std::collections::HashSet<_> = req.items.iter().map(|i| i.item_id).collect();
+        ensure!(
+            results.len() == req.items.len()
+                && results
+                    .iter()
+                    .all(|h| ids.remove(&h.item_id)
+                        && (!h.ok || !req.dual_hash || h.sha256.is_some())),
+            "远程摘要缺失、重复或编号不匹配"
+        );
+        Ok(results)
     }
 
     pub fn acquire_lock(&self, root_path: &str) -> Result<u64> {
@@ -693,19 +844,47 @@ impl PeerSession {
         }
     }
 
-    pub fn batch_validate(&self, req: &BatchValidateReq) -> Result<BatchValidateResp> {
+    pub fn batch_validate(&self, req: &BatchValidateReq, names: bool) -> Result<BatchValidateResp> {
         if req.items.is_empty() {
             return Ok(BatchValidateResp {
                 mismatches: Vec::new(),
             });
         }
         let sid = self.next_id();
-        let resp = self.control_rpc_with_timeout(
-            &Frame::json(MsgType::BatchValidate, sid, req)?,
-            true,
-            Duration::from_secs(180),
-        )?;
-        resp.decode_json()
+        ensure!(req.items.len() <= MAX_VALIDATE_ITEMS, "预检条目过多");
+        let frame = Frame {
+            msg_type: MsgType::BatchValidate,
+            stream_id: sid,
+            flags: FLAG_EOS | if names { FLAG_CHECK_NAMES } else { 0 },
+            payload: req.encode(),
+        };
+        let resp = self.control_rpc_with_timeout(&frame, true, Duration::from_secs(180))?;
+        ensure!(
+            resp.msg_type == MsgType::BatchValidateResp,
+            "预检响应类型不匹配"
+        );
+        let result: BatchValidateResp = resp.decode_json()?;
+        ensure!(
+            !names || !result.mismatches.is_empty() || resp.flags & FLAG_CHECK_NAMES != 0,
+            "远程名称检查未确认"
+        );
+        Ok(result)
+    }
+
+    pub fn check_names(&self, payload: Vec<u8>) -> Result<()> {
+        let frame = Frame {
+            msg_type: MsgType::CheckNames,
+            stream_id: self.next_id(),
+            flags: FLAG_EOS,
+            payload,
+        };
+        let resp = self.control_rpc_with_timeout(&frame, true, Duration::from_secs(180))?;
+        resp.check_error()?;
+        ensure!(
+            resp.msg_type == MsgType::CheckNamesResp && resp.is_eos(),
+            "远程名称检查未完成"
+        );
+        Ok(())
     }
 
     pub fn batch_mkdir(&self, req: &BatchMkdirReq) -> Result<Vec<BatchOpOutcome>> {
@@ -718,8 +897,12 @@ impl PeerSession {
             true,
             Duration::from_secs(180),
         )?;
-        resp.check_error()?;
-        decode_batch_ack(&resp.payload)
+        self.dir_cache.lock_ok().clear();
+        checked_ack(
+            &resp,
+            MsgType::BatchMkdirResp,
+            req.rel_dirs.iter().map(|i| i.0),
+        )
     }
 
     pub fn batch_move(&self, req: &BatchMoveReq) -> Result<Vec<BatchOpOutcome>> {
@@ -732,8 +915,12 @@ impl PeerSession {
             true,
             Duration::from_secs(180),
         )?;
-        resp.check_error()?;
-        decode_batch_ack(&resp.payload)
+        self.dir_cache.lock_ok().clear();
+        checked_ack(
+            &resp,
+            MsgType::BatchMoveResp,
+            req.items.iter().map(|i| i.op_id),
+        )
     }
 
     pub fn batch_delete(&self, req: &BatchDeleteReq) -> Result<Vec<BatchOpOutcome>> {
@@ -746,8 +933,12 @@ impl PeerSession {
             true,
             Duration::from_secs(180),
         )?;
-        resp.check_error()?;
-        decode_batch_ack(&resp.payload)
+        self.dir_cache.lock_ok().clear();
+        checked_ack(
+            &resp,
+            MsgType::BatchDeleteResp,
+            req.items.iter().map(|i| i.op_id),
+        )
     }
 
     pub fn flush_volumes(&self, root_paths: Vec<String>) -> Result<()> {
@@ -767,6 +958,57 @@ impl PeerSession {
 
     // --- Data Lane Pool ---
 
+    // Only retry a read with a known offset, or a write whose receipt is
+    // retained by this same peer session. Do not retry application errors.
+    fn retry_lane<T>(&self, p: &Progress, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut retries = 0;
+        loop {
+            p.check()?;
+            ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
+            match f() {
+                Err(e) if retries < 5 && interrupted(&e) => {
+                    let wait = Duration::from_millis(150 << retries);
+                    let start = Instant::now();
+                    while start.elapsed() < wait && self.alive.load(Relaxed) {
+                        p.check()?;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    retries += 1;
+                    p.retries.fetch_add(1, Relaxed);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    pub(crate) fn long_link(&self) -> bool {
+        self.rtt >= Duration::from_millis(8)
+    }
+
+    /// Overlap authentication with the existing read-only preflight work.
+    /// Speculative lanes never send file operations. Failed opens are ignored.
+    pub(crate) fn prewarm(self: &Arc<Self>, lanes: usize) {
+        if !self.long_link() || !self.alive.load(Relaxed) {
+            return;
+        }
+        let ready = self
+            .data_pool
+            .lock_ok()
+            .iter()
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(20))
+            .count();
+        for _ in ready..lanes.min(6).min(self.budget.max_lanes()) {
+            let session = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("peer-warm".into())
+                .spawn(move || {
+                    if let Ok(stream) = session.open_lane(LaneKind::SmallBatch) {
+                        session.checkin_data_lane(stream);
+                    }
+                });
+        }
+    }
+
     fn checkout_data_lane(&self, kind: LaneKind) -> Result<PeerStream> {
         ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
         loop {
@@ -781,29 +1023,24 @@ impl PeerSession {
                 lane.shutdown();
                 continue;
             }
-            // Probe idle pooled sockets older than 2s so NAT/peer-closed sockets never fail a transfer
-            if at.elapsed() >= Duration::from_secs(2) {
-                let ping = Frame {
-                    msg_type: MsgType::Ping,
-                    flags: FLAG_EOS,
-                    stream_id: 0,
-                    payload: Vec::new(),
-                };
-                if write_frame(&mut lane, &ping, false).is_err() || read_frame(&mut lane).is_err() {
-                    lane.shutdown();
-                    continue;
-                }
-            }
             return Ok(lane);
         }
-        let sock = std::net::TcpStream::connect_timeout(&self.remote_addr, Duration::from_secs(8))
-            .with_context(|| format!("建立高速数据通道失败：{}", self.remote_addr))?;
+        self.open_lane(kind)
+    }
+
+    fn open_lane(&self, kind: LaneKind) -> Result<PeerStream> {
+        let resuming = kind == LaneKind::ResumeControl;
+        let sock = std::net::TcpStream::connect_timeout(
+            &self.remote_addr,
+            Duration::from_secs(if resuming { 2 } else { 8 }),
+        )
+        .with_context(|| format!("建立高速数据通道失败：{}", self.remote_addr))?;
         let mut hs = transport::handshake_client(
             sock,
             &self.local_identity,
             Some(self.pubkey),
-            true,
-            Duration::from_secs(15),
+            !resuming,
+            Duration::from_secs(if resuming { 3 } else { 15 }),
         )?;
         let auth = DataAuthMsg {
             session_token: self.session_token.clone(),
@@ -815,6 +1052,10 @@ impl PeerSession {
             false,
         )?;
         let ack_frame = read_frame(&mut hs.stream)?;
+        ensure!(
+            ack_frame.msg_type == MsgType::DataAuthAck && ack_frame.stream_id == 1,
+            "联机通道确认不匹配"
+        );
         let ack: DataAuthAckMsg = ack_frame.decode_json()?;
         ensure!(ack.ok, "数据通道鉴权失败：{}", ack.message);
         hs.stream.set_read_timeout(Some(Duration::from_secs(60)))?;
@@ -841,8 +1082,8 @@ impl PeerSession {
     pub fn stream_put_small_files(
         &self,
         root_path: &str,
-        files: &[(u32, String, std::path::PathBuf, u64, i64, u32)], // (op_id, rel_path, local_abs, size, mtime_sec, mtime_nsec)
-        replace_existing: bool,
+        files: &[UploadFile],
+        verify: bool,
         deletion: Deletion,
         version_folder: &str,
         version_style: Style,
@@ -854,46 +1095,42 @@ impl PeerSession {
         if files.is_empty() {
             return Ok(());
         }
-        let lane_count = lanes.clamp(1, 6).min(files.len().div_ceil(32).max(1));
-        let chunk_size = files.len().div_ceil(lane_count);
-
-        files
-            .par_chunks(chunk_size)
-            .try_for_each(|slice| -> Result<()> {
+        for_data_lanes(
+            files,
+            lanes.min(self.budget.max_lanes()),
+            self.long_link(),
+            |slice, count| -> Result<()> {
+                let reservation = self.budget.reserve(count, progress)?;
                 // Build deduplicated directory table for this lane
                 let mut dir_index: HashMap<String, u32> = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert(String::new(), 0);
 
-                let mut mapped: Vec<(u32, u32, String, &Path, u64, i64, u32)> =
-                    Vec::with_capacity(slice.len());
-                for (op_id, rel, abs, size, sec, nsec) in slice {
-                    let (dir_str, name) = match rel.rsplit_once('/') {
-                        Some((d, n)) => (d, n),
-                        None => ("", rel.as_str()),
-                    };
-                    let dir_id = if let Some(&id) = dir_index.get(dir_str) {
-                        id
-                    } else {
-                        let id = dirs.len() as u32;
+                let mut mapped = Vec::with_capacity(slice.len());
+                let replace_existing = slice[0].target.is_some();
+                let mut expected = HashMap::new();
+                for file in slice {
+                    ensure!(
+                        replace_existing == file.target.is_some(),
+                        "上传批次覆盖规则不一致"
+                    );
+                    if let Some(target) = &file.target {
+                        expected.insert(file.op_id, target.clone());
+                    }
+                    let (dir_str, name) =
+                        file.rel.rsplit_once('/').unwrap_or(("", file.rel.as_str()));
+                    let dir_id = *dir_index.entry(dir_str.to_owned()).or_insert_with(|| {
                         dirs.push(dir_str.to_owned());
-                        dir_index.insert(dir_str.to_owned(), id);
-                        id
-                    };
-                    mapped.push((
-                        *op_id,
-                        dir_id,
-                        name.to_owned(),
-                        abs.as_path(),
-                        *size,
-                        *sec,
-                        *nsec,
-                    ));
+                        (dirs.len() - 1) as u32
+                    });
+                    mapped.push((file, dir_id, name));
                 }
 
-                let mut lane = self.checkout_data_lane(LaneKind::SmallBatch)?;
+                let mut lane = None;
                 let sid = self.next_id();
                 let init = StreamPutInitReq {
+                    verify,
+                    expected,
                     root_path: root_path.to_owned(),
                     replace_existing,
                     deletion,
@@ -902,104 +1139,187 @@ impl PeerSession {
                     timestamp_tag: timestamp_tag.to_owned(),
                     dirs,
                 };
-                write_frame(
-                    &mut lane,
-                    &Frame::json(MsgType::StreamPutInit, sid, &init)?,
-                    true,
-                )?;
+                let init_frame = Frame::json(MsgType::StreamPutInit, sid, &init)?;
 
                 const TARGET_PACK_BYTES: usize = 1536 * 1024;
-                const MAX_PACK_FILES: usize = 128;
+                let windowed = self.long_link();
+                let max_pack_files = if windowed { 1024 } else { 512 };
 
-                // Read and pack in windows, sending PackFrames and reading BatchAcks
+                // Send immediately and keep a bounded window in flight. The peer
+                // retains every receipt in this window, including across reconnects.
+                let depth = if windowed { MAX_IN_FLIGHT_PACKS } else { 1 };
+                let mut pending = std::collections::VecDeque::with_capacity(depth);
+                let mut queued = 0usize;
+                let mut sent = 0usize;
+                let mut failure = None;
                 let mut idx = 0usize;
-                while idx < mapped.len() {
-                    ensure!(!progress.cancel.load(Relaxed), "操作已取消");
+                loop {
                     let mut pack_end = idx;
                     let mut acc_bytes = 0usize;
-                    while pack_end < mapped.len()
-                        && (pack_end - idx) < MAX_PACK_FILES
-                        && (acc_bytes == 0
-                            || acc_bytes + mapped[pack_end].4 as usize <= TARGET_PACK_BYTES)
+                    let mut bound = 10; // varint item count
+                    while failure.is_none()
+                        && pack_end < mapped.len()
+                        && pack_end - idx < max_pack_files
+                        && pending.len() < depth
                     {
-                        acc_bytes += mapped[pack_end].4 as usize;
+                        let (file, _, name) = mapped[pack_end];
+                        let size = usize::try_from(file.source.size)?;
+                        if pack_end != idx && acc_bytes + size > TARGET_PACK_BYTES {
+                            break;
+                        }
+                        // Upper bound on all fields of encode_pack_frame, before
+                        // allocating data. Never overshoot by a final pack.
+                        bound += 64 + name.len() + size;
+                        if queued + bound > reservation.bytes {
+                            // Drain a receipt instead of splitting a regular
+                            // pack into tiny fragments to fill the last gap.
+                            if !pending.is_empty() {
+                                pack_end = idx;
+                            }
+                            break;
+                        }
+                        acc_bytes += size;
                         pack_end += 1;
                     }
-                    let window = &mapped[idx..pack_end];
-                    idx = pack_end;
-                    let is_last = idx >= mapped.len();
-
-                    // Parallel disk read + hash within this pack window
-                    let packed: Result<Vec<PackedFile>> = window
-                        .par_iter()
-                        .map(
-                            |(op_id, dir_id, name, abs, expected_size, mtime_sec, mtime_nsec)| {
-                                let f = open_read_nofollow(abs).with_context(|| {
+                    let enqueue = pack_end > idx;
+                    if enqueue {
+                        progress.check()?;
+                        let window = &mapped[idx..pack_end];
+                        // Parallel disk read + hash within this pack window
+                        let packed: Result<Vec<PackedFile>> = window
+                            .par_iter()
+                            .map(|(file, dir_id, name)| {
+                                let abs = &file.path;
+                                let mut f = open_read_nofollow(abs).with_context(|| {
                                     format!("读取本地文件失败：{}", abs.display())
                                 })?;
-                                let meta = f.metadata()?;
+                                let _meta = file.check_source(Some(&f))?;
+                                let mut data = vec![0; file.source.size as usize];
+                                f.read_exact(&mut data)?;
                                 ensure!(
-                                    meta.len() == *expected_size,
-                                    "本地文件大小在读取期间改变：{}",
-                                    abs.display()
-                                );
-                                let mut data = Vec::with_capacity(*expected_size as usize);
-                                f.take(*expected_size + 1).read_to_end(&mut data)?;
-                                ensure!(
-                                    data.len() as u64 == *expected_size,
-                                    "本地文件大小在读取期间改变：{}",
+                                    f.read(&mut [0])? == 0,
+                                    "上传期间文件变大：{}",
                                     abs.display()
                                 );
                                 let digest = XxHash3_128::oneshot(&data).to_le_bytes();
+                                file.source.check_digest(digest)?;
+                                file.check_source(None)?;
                                 #[cfg(unix)]
                                 let mode = {
                                     use std::os::unix::fs::PermissionsExt;
-                                    meta.permissions().mode()
+                                    _meta.permissions().mode()
                                 };
                                 #[cfg(not(unix))]
                                 let mode = 0u32;
                                 Ok(PackedFile {
-                                    op_id: *op_id,
+                                    op_id: file.op_id,
                                     dir_id: *dir_id,
-                                    name: name.clone(),
-                                    mtime_sec: *mtime_sec,
-                                    mtime_nsec: *mtime_nsec,
+                                    name: (*name).to_owned(),
+                                    mtime_sec: file.source.mtime_sec,
+                                    mtime_nsec: file.source.mtime_nsec,
                                     mode,
                                     xxh3_128: digest,
                                     data,
                                 })
-                            },
-                        )
-                        .collect();
-                    let packed = packed?;
-                    let batch_bytes: u64 = packed.iter().map(|p| p.data.len() as u64).sum();
-                    let payload = encode_pack_frame(&packed);
-                    write_frame(
-                        &mut lane,
-                        &Frame {
-                            msg_type: MsgType::PackFrame,
-                            flags: if is_last { FLAG_EOS } else { 0 },
-                            stream_id: sid,
-                            payload,
-                        },
-                        true,
-                    )?;
-                    self.bytes_sent.fetch_add(batch_bytes, Relaxed);
-                    progress.bytes.fetch_add(batch_bytes, Relaxed);
-
-                    let ack_frame = read_frame(&mut lane)?;
-                    ack_frame.check_error()?;
-                    ensure!(
-                        ack_frame.msg_type == MsgType::BatchAck,
-                        "小文件批量确认消息类型不匹配"
-                    );
-                    let outcomes = decode_batch_ack(&ack_frame.payload)?;
+                            })
+                            .collect();
+                        match packed {
+                            Ok(packed) => {
+                                let frame = Frame {
+                                    msg_type: MsgType::PackFrame,
+                                    flags: if pack_end == mapped.len() {
+                                        FLAG_EOS
+                                    } else {
+                                        0
+                                    },
+                                    stream_id: sid,
+                                    payload: encode_pack_frame(&packed),
+                                };
+                                queued += frame.payload.len();
+                                ensure!(queued <= reservation.bytes, "联机数据包超出传输窗口");
+                                pending.push_back((frame, idx..pack_end, acc_bytes as u64));
+                                idx = pack_end;
+                            }
+                            Err(e) => failure = Some(e),
+                        }
+                    }
+                    let Some((head, range, _)) = pending.front() else {
+                        ensure!(
+                            failure.is_some() || idx == mapped.len(),
+                            "联机数据包超出传输窗口"
+                        );
+                        break;
+                    };
+                    let window = &mapped[range.clone()];
+                    let drain = failure.is_some()
+                        || idx == mapped.len()
+                        || pending.len() == depth
+                        || !enqueue;
+                    let response = self.retry_lane(progress, || {
+                        let mut stream = if let Some(s) = lane.take() {
+                            s
+                        } else {
+                            sent = 0;
+                            let mut s = self.checkout_data_lane(LaneKind::SmallBatch)?;
+                            write_frame(&mut s, &init_frame, true)?;
+                            s
+                        };
+                        for (frame, _, bytes) in pending.iter().skip(sent) {
+                            write_frame(&mut stream, frame, true)?;
+                            self.bytes_sent.fetch_add(*bytes, Relaxed);
+                        }
+                        sent = pending.len();
+                        let result = if drain {
+                            let ack = read_frame(&mut stream)?;
+                            ack.check_error()?;
+                            ensure!(
+                                ack.stream_id == sid && ack.is_eos() == head.is_eos(),
+                                "小文件批量确认不匹配"
+                            );
+                            Some(checked_ack(
+                                &ack,
+                                MsgType::BatchAck,
+                                window.iter().map(|w| w.0.op_id),
+                            )?)
+                        } else {
+                            None
+                        };
+                        lane = Some(stream);
+                        Ok(result)
+                    })?;
+                    let Some(outcomes) = response else {
+                        continue;
+                    };
+                    queued -= head.payload.len();
+                    pending.pop_front();
+                    sent -= 1;
+                    let committed: u64 = outcomes
+                        .iter()
+                        .zip(window)
+                        .filter(|(o, _)| o.ok)
+                        .map(|(_, item)| item.0.source.size)
+                        .sum();
+                    progress.bytes.fetch_add(committed, Relaxed);
+                    if verify {
+                        progress.verified.fetch_add(committed, Relaxed);
+                    }
+                    if failure.is_none()
+                        && let Some(o) = outcomes.iter().find(|o| !o.ok)
+                    {
+                        failure = Some(anyhow::anyhow!("远程小文件上传失败：{}", o.error));
+                    }
                     on_ack(outcomes);
                 }
-
-                self.checkin_data_lane(lane);
+                if let Some(e) = failure {
+                    return Err(e);
+                }
+                self.dir_cache.lock_ok().clear();
+                if let Some(lane) = lane {
+                    self.checkin_data_lane(lane);
+                }
                 Ok(())
-            })
+            },
+        )
     }
 
     // --- High-Throughput Small-File Packed Download (Zero Per-File RTT) ---
@@ -1010,17 +1330,17 @@ impl PeerSession {
         files: &[(u32, String, u64)], // (op_id, rel_path, expected_size)
         lanes: usize,
         progress: &Progress,
-        on_file: &(dyn Fn(PackedFile) -> Result<()> + Sync),
+        on_pack: &(dyn Fn(&[PackedFile]) -> Result<()> + Sync),
     ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
-        let lane_count = lanes.clamp(1, 6).min(files.len().div_ceil(32).max(1));
-        let chunk_size = files.len().div_ceil(lane_count);
-
-        files
-            .par_chunks(chunk_size)
-            .try_for_each(|slice| -> Result<()> {
+        for_data_lanes(
+            files,
+            lanes.min(self.budget.max_lanes()),
+            self.long_link(),
+            |slice, count| -> Result<()> {
+                let reservation = self.budget.reserve(count, progress)?;
                 let mut dir_index: HashMap<String, u32> = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert(String::new(), 0);
@@ -1046,44 +1366,68 @@ impl PeerSession {
                     });
                 }
 
-                let mut lane = self.checkout_data_lane(LaneKind::SmallBatch)?;
-                let sid = self.next_id();
-                let init = StreamGetInitReq {
-                    root_path: root_path.to_owned(),
-                    dirs,
-                    files: items,
-                };
-                write_frame(
-                    &mut lane,
-                    &Frame::json(MsgType::StreamGetInit, sid, &init)?,
-                    true,
-                )?;
-
+                let mut received = 0;
+                let mut lane = None;
                 loop {
-                    ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-                    let frame = read_frame(&mut lane)?;
+                    let (frame, sid) = self.retry_lane(progress, || {
+                        let (mut stream, sid) = if let Some(pair) = lane.take() {
+                            pair
+                        } else {
+                            let mut stream = self.checkout_data_lane(LaneKind::SmallBatch)?;
+                            let sid = self.next_id();
+                            let init = StreamGetInitReq {
+                                window_bytes: reservation.bytes as u32,
+                                root_path: root_path.to_owned(),
+                                dirs: dirs.clone(),
+                                files: items[received..].to_vec(),
+                            };
+                            write_frame(
+                                &mut stream,
+                                &Frame::json(MsgType::StreamGetInit, sid, &init)?,
+                                true,
+                            )?;
+                            (stream, sid)
+                        };
+                        let frame = read_frame(&mut stream)?;
+                        if frame.stream_id == sid && frame.msg_type == MsgType::PackFrame {
+                            flow::acknowledge(&mut stream, &frame)?;
+                        }
+                        lane = Some((stream, sid));
+                        Ok((frame, sid))
+                    })?;
                     frame.check_error()?;
                     ensure!(
-                        frame.msg_type == MsgType::PackFrame,
+                        frame.stream_id == sid && frame.msg_type == MsgType::PackFrame,
                         "小文件下载流收到意外帧"
                     );
                     if !frame.payload.is_empty() {
                         let packed = decode_pack_frame(&frame.payload)?;
+                        for pf in &packed {
+                            let item = items.get(received).context("下载批次文件过多")?;
+                            ensure!(
+                                pf.op_id == item.op_id
+                                    && pf.name == item.name
+                                    && pf.dir_id == item.dir_id
+                                    && pf.data.len() as u64 == item.expected_size,
+                                "下载批次与请求不符"
+                            );
+                            received += 1;
+                        }
                         let bytes: u64 = packed.iter().map(|p| p.data.len() as u64).sum();
                         self.bytes_recv.fetch_add(bytes, Relaxed);
-                        packed.into_par_iter().try_for_each(|pf| {
-                            let actual = XxHash3_128::oneshot(&pf.data).to_le_bytes();
-                            ensure!(actual == pf.xxh3_128, "下载小文件摘要不匹配：{}", pf.name);
-                            on_file(pf)
-                        })?;
+                        on_pack(&packed)?;
                     }
                     if frame.is_eos() {
+                        ensure!(received == items.len(), "下载批次缺少文件");
                         break;
                     }
                 }
-                self.checkin_data_lane(lane);
+                if let Some((stream, _)) = lane {
+                    self.checkin_data_lane(stream);
+                }
                 Ok(())
-            })
+            },
+        )
     }
 
     // --- Large-File Upload (Adaptive LZ4 + Block-Level Delta Sync + Resume) ---
@@ -1092,214 +1436,256 @@ impl PeerSession {
     pub fn put_large_file(
         &self,
         root_path: &str,
-        rel_path: &str,
-        src_path: &Path,
-        size: u64,
-        mtime_sec: i64,
-        mtime_nsec: u32,
-        replace_existing: bool,
+        file: &UploadFile,
         deletion: Deletion,
         version_folder: &str,
         version_style: Style,
         timestamp_tag: &str,
         transfer_token: &str,
+        verify: bool,
         progress: &Progress,
-    ) -> Result<BatchOpOutcome> {
-        let mut lane = self.checkout_data_lane(LaneKind::LargeFile)?;
+    ) -> Result<(BatchOpOutcome, [u8; 16])> {
         let sid = self.next_id();
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::symlink_metadata(src_path)
-                .map(|m| m.permissions().mode())
-                .unwrap_or(0o644)
-        };
-        #[cfg(not(unix))]
-        let mode = 0u32;
-
-        let want_delta = replace_existing
-            && size >= DELTA_MIN_FILE_SIZE
-            && (self.capabilities & CAP_DELTA_SYNC != 0);
-
-        // Fetch delta signatures on the SAME lane BEFORE `PutFileInit` so slow HDD hashing never
-        // times out an idle `PutFileInit` or opens a second concurrent lane.
-        let prefetched_sig = if want_delta {
-            match self.fetch_delta_signatures_on_lane(&mut lane, root_path, rel_path) {
-                Ok(sig) => sig,
-                Err(_) => {
-                    lane.shutdown();
-                    lane = self.checkout_data_lane(LaneKind::LargeFile)?;
-                    None
+        let reservation = self.budget.reserve(4, progress)?;
+        let mut sent_digest = None;
+        let mut counted = 0u64;
+        let result = self.retry_lane(progress, || {
+            let mut position = 0u64;
+            let mut report = |n| {
+                position += n;
+                if position > counted {
+                    progress.bytes.fetch_add(position - counted, Relaxed);
+                    counted = position;
                 }
+            };
+            let rel_path = file.rel.as_str();
+            let src_path = file.path.as_path();
+            let replace_existing = file.target.is_some();
+            let FileExpectation {
+                size,
+                mtime_sec,
+                mtime_nsec,
+                ..
+            } = file.source;
+            file.check_source(None)?;
+            let mut lane = self.checkout_data_lane(LaneKind::LargeFile)?;
+
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::symlink_metadata(src_path)
+                    .map(|m| m.permissions().mode())
+                    .unwrap_or(0o644)
+            };
+            #[cfg(not(unix))]
+            let mode = 0u32;
+
+            // After a lost finish receipt, ask for the cached result before
+            // doing any more work on the (possibly already replaced) target.
+            let want_delta =
+                sent_digest.is_none() && replace_existing && size >= DELTA_MIN_FILE_SIZE;
+
+            // Fetch delta signatures on the SAME lane BEFORE `PutFileInit` so slow HDD hashing never
+            // times out an idle `PutFileInit` or opens a second concurrent lane.
+            let prefetched_sig = if want_delta {
+                match self.fetch_delta_signatures_on_lane(&mut lane, root_path, rel_path) {
+                    Ok(sig) => sig,
+                    Err(_) => {
+                        lane.shutdown();
+                        lane = self.checkout_data_lane(LaneKind::LargeFile)?;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let init = PutFileInitReq {
+                verify,
+                expected: file.target.clone(),
+                root_path: root_path.to_owned(),
+                rel_path: rel_path.to_owned(),
+                size,
+                mtime_sec,
+                mtime_nsec,
+                mode,
+                replace_existing,
+                transfer_token: transfer_token.to_owned(),
+                want_delta: prefetched_sig.is_some(),
+                deletion,
+                version_folder: version_folder.to_owned(),
+                version_style,
+                timestamp_tag: timestamp_tag.to_owned(),
+            };
+            write_frame(
+                &mut lane,
+                &Frame::json(MsgType::PutFileInit, sid, &init)?,
+                false,
+            )?;
+            let resp_frame = read_frame(&mut lane)?;
+            ensure!(resp_frame.stream_id == sid, "上传确认编号不匹配");
+            if resp_frame.msg_type == MsgType::PutFileFinishResp {
+                let receipt = resp_frame.decode_json()?;
+                self.checkin_data_lane(lane);
+                return Ok(receipt);
             }
-        } else {
-            None
-        };
+            ensure!(
+                resp_frame.msg_type == MsgType::PutFileInitResp,
+                "上传确认类型不匹配"
+            );
+            let resp: PutFileInitResp = resp_frame.decode_json()?;
 
-        let init = PutFileInitReq {
-            root_path: root_path.to_owned(),
-            rel_path: rel_path.to_owned(),
-            size,
-            mtime_sec,
-            mtime_nsec,
-            mode,
-            replace_existing,
-            transfer_token: transfer_token.to_owned(),
-            want_delta: prefetched_sig.is_some(),
-            deletion,
-            version_folder: version_folder.to_owned(),
-            version_style,
-            timestamp_tag: timestamp_tag.to_owned(),
-        };
-        write_frame(
-            &mut lane,
-            &Frame::json(MsgType::PutFileInit, sid, &init)?,
-            false,
-        )?;
-        let resp_frame = read_frame(&mut lane)?;
-        let resp: PutFileInitResp = resp_frame.decode_json()?;
+            let delta_sig = if resp.can_delta && resp.resume_offset == 0 {
+                prefetched_sig
+            } else {
+                None
+            };
 
-        let delta_sig = if resp.can_delta && resp.resume_offset == 0 {
-            prefetched_sig
-        } else {
-            None
-        };
+            // The encoded length of a delta is unknown until the last block.
+            let upper_bound = if delta_sig.is_some() { u64::MAX } else { size };
+            let mut window = SendWindow::new(sid, reservation.bytes as u32, upper_bound)?;
+            let (total_size, xxh3_128) = if let Some(sig) = delta_sig {
+                let mut use_lz4 = !lz4::is_precompressed_name(rel_path);
+                let (total, hash, _matched) =
+                    fs_ops::build_delta_ops(src_path, &sig, &progress.cancel, |ops| {
+                        let payload = encode_delta_ops(&ops);
+                        let wire_len = payload.len() as u64;
+                        window.send(&mut lane, MsgType::DeltaPatchFrame, 0, &payload, use_lz4)?;
+                        self.bytes_sent.fetch_add(wire_len, Relaxed);
+                        let logical: u64 = ops
+                            .iter()
+                            .map(|op| match op {
+                                DeltaOp::CopyOld { len, .. } => *len as u64,
+                                DeltaOp::Literal(d) => d.len() as u64,
+                            })
+                            .sum();
+                        report(logical);
+                        use_lz4 = !lz4::is_precompressed_name(rel_path);
+                        Ok(())
+                    })?;
+                (total, hash)
+            } else {
+                let mut src = open_read_nofollow(src_path)?;
+                file.check_source(Some(&src))?;
+                let mut hasher = XxHash3_128::new();
+                let mut start_offset = 0u64;
+                let mut need_reset_offset = false;
 
-        let (total_size, xxh3_128) = if let Some(sig) = delta_sig {
-            let mut use_lz4 = !lz4::is_precompressed_name(rel_path);
-            let (total, hash, _matched) =
-                fs_ops::build_delta_ops(src_path, &sig, &progress.cancel, |ops| {
-                    let payload = encode_delta_ops(&ops);
-                    let wire_len = payload.len() as u64;
-                    write_frame(
+                // Verify resume tail before trusting resume_offset
+                if resp.resume_offset > 0 {
+                    let mut ok_resume = false;
+                    if let Some(expected_tail) = resp.resume_tail_hash
+                        && resp.resume_offset < size
+                    {
+                        let tail_len = resp.resume_offset.min(64 * 1024);
+                        let mut tail = vec![0u8; tail_len as usize];
+                        src.seek(SeekFrom::Start(resp.resume_offset - tail_len))?;
+                        if src.read_exact(&mut tail).is_ok()
+                            && XxHash3_128::oneshot(&tail).to_le_bytes() == expected_tail
+                        {
+                            src.seek(SeekFrom::Start(0))?;
+                            let mut buf = vec![0u8; 256 * 1024];
+                            let mut rem = resp.resume_offset;
+                            while rem > 0 {
+                                progress.check()?;
+                                let take = (rem as usize).min(buf.len());
+                                src.read_exact(&mut buf[..take])?;
+                                hasher.write(&buf[..take]);
+                                rem -= take as u64;
+                            }
+                            start_offset = resp.resume_offset;
+                            report(start_offset);
+                            ok_resume = true;
+                        }
+                    }
+                    if !ok_resume {
+                        src.seek(SeekFrom::Start(0))?;
+                        need_reset_offset = true;
+                    }
+                }
+
+                let mut use_lz4 = !lz4::is_precompressed_name(rel_path);
+                let mut probed = false;
+                let mut remaining = size.saturating_sub(start_offset);
+                let mut buf = vec![0u8; size.clamp(1, 1024 * 1024) as usize];
+                let mut total = start_offset;
+
+                while remaining > 0 {
+                    ensure!(!progress.cancel.load(Relaxed), "操作已取消");
+                    let want = (remaining as usize).min(buf.len());
+                    let mut filled = 0usize;
+                    while filled < want {
+                        let n = src.read(&mut buf[filled..want])?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    ensure!(filled > 0, "源文件提前结束：{}", src_path.display());
+                    hasher.write(&buf[..filled]);
+                    total += filled as u64;
+                    remaining -= filled as u64;
+
+                    if use_lz4 && !probed {
+                        probed = true;
+                        let sample = &buf[..filled.min(64 * 1024)];
+                        if lz4::compress_if_smaller(sample).is_none() {
+                            use_lz4 = false;
+                        }
+                    }
+
+                    let flags = if need_reset_offset {
+                        need_reset_offset = false;
+                        FLAG_RESET_OFFSET
+                    } else {
+                        0
+                    };
+                    window.send(
                         &mut lane,
-                        &Frame {
-                            msg_type: MsgType::DeltaPatchFrame,
-                            flags: 0,
-                            stream_id: sid,
-                            payload,
-                        },
+                        MsgType::FileDataChunk,
+                        flags,
+                        &buf[..filled],
                         use_lz4,
                     )?;
-                    self.bytes_sent.fetch_add(wire_len, Relaxed);
-                    let logical: u64 = ops
-                        .iter()
-                        .map(|op| match op {
-                            DeltaOp::CopyOld { len, .. } => *len as u64,
-                            DeltaOp::Literal(d) => d.len() as u64,
-                        })
-                        .sum();
-                    progress.bytes.fetch_add(logical, Relaxed);
-                    use_lz4 = !lz4::is_precompressed_name(rel_path);
-                    Ok(())
-                })?;
-            (total, hash)
-        } else {
-            let mut src = open_read_nofollow(src_path)?;
-            let mut hasher = XxHash3_128::new();
-            let mut start_offset = 0u64;
-            let mut need_reset_offset = false;
-
-            // Verify resume tail before trusting resume_offset
-            if resp.resume_offset > 0 {
-                let mut ok_resume = false;
-                if let Some(expected_tail) = resp.resume_tail_hash
-                    && resp.resume_offset < size
-                {
-                    let tail_len = resp.resume_offset.min(64 * 1024);
-                    let mut tail = vec![0u8; tail_len as usize];
-                    src.seek(SeekFrom::Start(resp.resume_offset - tail_len))?;
-                    if src.read_exact(&mut tail).is_ok()
-                        && XxHash3_128::oneshot(&tail).to_le_bytes() == expected_tail
-                    {
-                        src.seek(SeekFrom::Start(0))?;
-                        let mut buf = vec![0u8; 256 * 1024];
-                        let mut rem = resp.resume_offset;
-                        while rem > 0 {
-                            let take = (rem as usize).min(buf.len());
-                            src.read_exact(&mut buf[..take])?;
-                            hasher.write(&buf[..take]);
-                            rem -= take as u64;
-                        }
-                        start_offset = resp.resume_offset;
-                        progress.bytes.fetch_add(start_offset, Relaxed);
-                        ok_resume = true;
-                    }
+                    self.bytes_sent.fetch_add(filled as u64, Relaxed);
+                    report(filled as u64);
                 }
-                if !ok_resume {
-                    src.seek(SeekFrom::Start(0))?;
-                    need_reset_offset = true;
-                }
-            }
+                (total, hasher.finish_128().to_le_bytes())
+            };
 
-            let mut use_lz4 = !lz4::is_precompressed_name(rel_path);
-            let mut probed = false;
-            let mut remaining = size.saturating_sub(start_offset);
-            let mut buf = vec![0u8; 1024 * 1024];
-            let mut total = start_offset;
-
-            while remaining > 0 {
-                ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-                let want = (remaining as usize).min(buf.len());
-                let mut filled = 0usize;
-                while filled < want {
-                    let n = src.read(&mut buf[filled..want])?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                ensure!(filled > 0, "源文件提前结束：{}", src_path.display());
-                hasher.write(&buf[..filled]);
-                total += filled as u64;
-                remaining -= filled as u64;
-
-                if use_lz4 && !probed {
-                    probed = true;
-                    let sample = &buf[..filled.min(64 * 1024)];
-                    if lz4::compress_if_smaller(sample).is_none() {
-                        use_lz4 = false;
-                    }
-                }
-
-                let flags = if need_reset_offset {
-                    need_reset_offset = false;
-                    FLAG_RESET_OFFSET
-                } else {
-                    0
-                };
-                write_frame(
-                    &mut lane,
-                    &Frame {
-                        msg_type: MsgType::FileDataChunk,
-                        flags,
-                        stream_id: sid,
-                        payload: buf[..filled].to_vec(),
+            progress.check()?;
+            ensure!(total_size == size, "上传期间文件大小改变");
+            file.source.check_digest(xxh3_128)?;
+            sent_digest = Some(xxh3_128);
+            file.check_source(None)?;
+            write_frame(
+                &mut lane,
+                &Frame::json(
+                    MsgType::PutFileFinish,
+                    sid,
+                    &PutFileFinishReq {
+                        total_size,
+                        xxh3_128,
                     },
-                    use_lz4,
-                )?;
-                self.bytes_sent.fetch_add(filled as u64, Relaxed);
-                progress.bytes.fetch_add(filled as u64, Relaxed);
-            }
-            (total, hasher.finish_128().to_le_bytes())
-        };
-
-        write_frame(
-            &mut lane,
-            &Frame::json(
-                MsgType::PutFileFinish,
-                sid,
-                &PutFileFinishReq {
-                    total_size,
-                    xxh3_128,
-                },
-            )?,
-            false,
-        )?;
-        let fin_frame = read_frame(&mut lane)?;
-        let outcome: BatchOpOutcome = fin_frame.decode_json()?;
-        self.checkin_data_lane(lane);
-        Ok(outcome)
+                )?,
+                false,
+            )?;
+            window.finish(&mut lane)?;
+            let fin_frame = read_frame(&mut lane)?;
+            ensure!(
+                fin_frame.msg_type == MsgType::PutFileFinishResp && fin_frame.stream_id == sid,
+                "大文件提交确认不匹配"
+            );
+            let outcome: BatchOpOutcome = fin_frame.decode_json()?;
+            self.checkin_data_lane(lane);
+            Ok(outcome)
+        });
+        self.dir_cache.lock_ok().clear();
+        if !result.as_ref().is_ok_and(|outcome| outcome.ok) {
+            // A desktop retry may restart this file via the staged path.
+            progress.bytes.fetch_sub(counted, Relaxed);
+        }
+        Ok((result?, sent_digest.context("未发送完整文件摘要")?))
     }
 
     fn fetch_delta_signatures_on_lane(
@@ -1345,54 +1731,104 @@ impl PeerSession {
         dst: &mut impl Write,
         expected_size: u64,
         progress: &Progress,
-    ) -> Result<[u8; 16]> {
-        let mut lane = self.checkout_data_lane(LaneKind::LargeFile)?;
-        let sid = self.next_id();
-        let init = GetFileInitReq {
-            root_path: root_path.to_owned(),
-            rel_path: rel_path.to_owned(),
-            offset: 0,
-            expected_size,
-            allow_lz4: true,
-        };
-        write_frame(
-            &mut lane,
-            &Frame::json(MsgType::GetFileInit, sid, &init)?,
-            false,
-        )?;
-        let resp_frame = read_frame(&mut lane)?;
-        let resp: GetFileInitResp = resp_frame.decode_json()?;
-        ensure!(
-            resp.size == expected_size,
-            "远程文件大小与预览不一致（预期 {}，实际 {}）",
-            expected_size,
-            resp.size
-        );
-
+    ) -> Result<([u8; 16], GetFileInitResp)> {
         let mut hasher = XxHash3_128::new();
         let mut total = 0u64;
+        let reservation = self.budget.reserve(4, progress)?;
+        let mut original: Option<GetFileInitResp> = None;
+        let mut lane = None;
+        let mut resumed = false;
         loop {
-            ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-            let frame = read_frame(&mut lane)?;
-            frame.check_error()?;
-            ensure!(
-                frame.msg_type == MsgType::FileDataChunk,
-                "下载文件收到意外帧"
-            );
-            if !frame.payload.is_empty() {
+            // Only socket I/O is retryable. A partial destination write must
+            // fail the entire stage rather than append the same bytes twice.
+            let frame = self.retry_lane(progress, || {
+                let (mut stream, sid) = if let Some(pair) = lane.take() {
+                    pair
+                } else {
+                    let mut stream = self.checkout_data_lane(LaneKind::LargeFile)?;
+                    let sid = self.next_id();
+                    let init = GetFileInitReq {
+                        window_bytes: reservation.bytes as u32,
+                        root_path: root_path.to_owned(),
+                        rel_path: rel_path.to_owned(),
+                        offset: total,
+                        expected_size,
+                        allow_lz4: true,
+                    };
+                    write_frame(
+                        &mut stream,
+                        &Frame::json(MsgType::GetFileInit, sid, &init)?,
+                        false,
+                    )?;
+                    let first = read_frame(&mut stream)?;
+                    ensure!(
+                        first.stream_id == sid && first.msg_type == MsgType::GetFileInitResp,
+                        "下载确认不匹配"
+                    );
+                    let resp: GetFileInitResp = first.decode_json()?;
+                    ensure!(resp.size == expected_size, "远程文件大小与预览不一致");
+                    if let Some(old) = &original {
+                        ensure!(
+                            old.mtime_sec == resp.mtime_sec
+                                && old.mtime_nsec == resp.mtime_nsec
+                                && old.file_id == resp.file_id,
+                            "续传时远程来源已改变"
+                        );
+                        resumed |= total > 0;
+                    } else {
+                        original = Some(resp);
+                    }
+                    (stream, sid)
+                };
+                let frame = read_frame(&mut stream)?;
+                frame.check_error()?;
+                ensure!(
+                    frame.stream_id == sid && frame.msg_type == MsgType::FileDataChunk,
+                    "下载文件收到意外帧"
+                );
+                flow::acknowledge(&mut stream, &frame)?;
+                lane = Some((stream, sid));
+                Ok(frame)
+            })?;
+            let len = frame.payload.len() as u64;
+            ensure!(len <= expected_size - total, "下载文件超出预览大小");
+            if len != 0 {
                 dst.write_all(&frame.payload)?;
                 hasher.write(&frame.payload);
-                total += frame.payload.len() as u64;
-                self.bytes_recv
-                    .fetch_add(frame.payload.len() as u64, Relaxed);
-                progress.read.fetch_add(frame.payload.len() as u64, Relaxed);
+                total += len;
+                self.bytes_recv.fetch_add(len, Relaxed);
+                progress.read.fetch_add(len, Relaxed);
             }
             if frame.is_eos() {
                 break;
             }
         }
         ensure!(total == expected_size, "下载远程文件不完整");
-        self.checkin_data_lane(lane);
-        Ok(hasher.finish_128().to_le_bytes())
+        if let Some((lane, _)) = lane {
+            self.checkin_data_lane(lane);
+        }
+        let digest = hasher.finish_128().to_le_bytes();
+        let meta = original.context("缺少来源文件信息")?;
+        if resumed {
+            let check = self.batch_hash(
+                &BatchHashReq {
+                    root_path: root_path.to_owned(),
+                    dual_hash: false,
+                    items: vec![HashItemReq {
+                        item_id: 0,
+                        rel_path: rel_path.to_owned(),
+                        expected_size,
+                        expected_mtime_sec: meta.mtime_sec,
+                        expected_mtime_nsec: meta.mtime_nsec,
+                    }],
+                },
+                progress,
+            )?;
+            ensure!(
+                check[0].ok && check[0].xxh3_128 == digest,
+                "续传文件校验失败"
+            );
+        }
+        Ok((digest, meta))
     }
 }

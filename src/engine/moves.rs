@@ -903,7 +903,7 @@ pub(super) fn matching_files(a: &Path, b: &Path, left: &Stamp, right: &Stamp) ->
     Ok(meta[0].permissions() == meta[1].permissions())
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::{
         fs::{CWD, RenameFlags, renameat_with},
         io::Errno,
@@ -922,7 +922,7 @@ pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(windows)]
-pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |p: &Path| {
@@ -939,7 +939,7 @@ pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::hard_link(from, to)?;
     fs::remove_file(from)
 }

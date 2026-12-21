@@ -1,34 +1,87 @@
 //! High-throughput Peer-to-Peer batch execution paths for `apply.rs`:
-//! - Single-RTT `BatchValidate` preflight
+//! - Windowed metadata and digest preflight
 //! - Single-RTT `BatchMkdir` directory creation
-//! - Zero-RTT pipelined small-file `StreamPutBatch` / `StreamGetBatch` across parallel Data TCP lanes
+//! - Packed small-file `StreamPutBatch` / `StreamGetBatch` across parallel Data TCP lanes
 //! - Large-file dedicated lanes with adaptive LZ4, block-level `DeltaPatch`, and resume tokens
 //! - Single-RTT `BatchMove`, `BatchDelete` (with remote OS Recycle Bin & Versions), and `FlushVolumes`
 use super::*;
 use crate::engine::remote::peer::{PeerRemote, SMALL_FILE_THRESHOLD, rel_to_wire};
+use crate::peer::client::UploadFile;
 use crate::peer::fs_ops;
 use crate::peer::protocol::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
 
 pub(super) fn pair_has_peer(state: &PairState) -> bool {
     state.server(0).is_some_and(|s| s.peer.is_some())
         || state.server(1).is_some_and(|s| s.peer.is_some())
 }
 
+pub(super) fn warm_data_lanes(plan: &Plan) {
+    let mut seen = std::collections::HashSet::new();
+    for (i, state) in plan.pairs.iter().enumerate() {
+        for side in 0..2 {
+            if let Some(peer) = state.server(side).and_then(|s| s.peer.as_ref())
+                && let Ok(sess) = peer.session()
+                && sess.long_link()
+                && !seen.contains(&peer.device_id)
+            {
+                let files = plan
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        r.pair == i
+                            && r.active()
+                            && !r.action.deletes()
+                            && !r.is_dir()
+                            && !r.moves_only()
+                    })
+                    .take(192)
+                    .count();
+                if files != 0 {
+                    seen.insert(&peer.device_id);
+                    sess.prewarm(peer.preferred_lanes().min(files.div_ceil(32)));
+                }
+            }
+        }
+    }
+}
+
+fn wide_windows(state: &PairState) -> bool {
+    (0..2).any(|side| {
+        state
+            .server(side)
+            .and_then(|s| s.peer.as_ref())
+            .is_some_and(|peer| peer.session().is_ok_and(|s| s.long_link()))
+    })
+}
+
+pub(super) fn combine_names(plan: &Plan, actions: &[&Row]) -> bool {
+    // Keep the independent name pass after questions or for very large
+    // directories, where re-enumerating siblings per window would cost more.
+    if plan.pairs.len() != 1 || actions.len() > MAX_VALIDATE_ITEMS * 2 {
+        return false;
+    }
+    wide_windows(&plan.pairs[0])
+}
+
 fn timestamp_tag(at: crate::paths::Instant) -> String {
     at.format("%Y-%m-%d %H%M%S").to_string()
 }
 
-/// Batch preflight validation for a Peer pair: validates all remote Peer items in 1 RPC
+/// Batch preflight validation for a Peer pair: validate remote metadata and content together
 /// while validating local entries in parallel with rayon.
 /// Returns `Ok(true)` if handled completely, `Ok(false)` to fall back to per-row validation.
-pub(super) fn peer_preflight(plan: &Plan, group: &[&Row], p: &Progress) -> Result<bool> {
+pub(super) fn peer_preflight(
+    plan: &Plan,
+    group: &[&Row],
+    p: &Progress,
+    names: bool,
+) -> Result<bool> {
     let Some(first) = group.first() else {
         return Ok(false);
     };
     let state = &plan.pairs[first.pair];
-    if !pair_has_peer(state) || plan.job.continue_on_error || p.can_prompt() {
+    if !pair_has_peer(state) {
         return Ok(false);
     }
     // If the opposite side is a non-Peer Remote (FTP/SFTP/Drive/MTP), fall back to standard preflight.
@@ -39,7 +92,42 @@ pub(super) fn peer_preflight(plan: &Plan, group: &[&Row], p: &Progress) -> Resul
         return Ok(false);
     }
 
-    // Build per-side remote BatchValidate requests and validate local side in parallel
+    let limit = if wide_windows(state) {
+        MAX_VALIDATE_ITEMS
+    } else {
+        8192
+    };
+    let mut rest = group;
+    while !rest.is_empty() {
+        // Limit aggregate path bytes as well as row count for very deep trees.
+        let mut bytes = 0;
+        let count = rest
+            .iter()
+            .take(limit)
+            .take_while(|row| {
+                bytes += row.path(0).as_os_str().len() + row.path(1).as_os_str().len();
+                bytes <= 4 * 1024 * 1024
+            })
+            .count()
+            .max(1);
+        let (window, tail) = rest.split_at(count);
+        rest = tail;
+        if !validate_window(plan, state, window, p, false, names)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn validate_window(
+    plan: &Plan,
+    state: &PairState,
+    group: &[&Row],
+    p: &Progress,
+    remote_only: bool,
+    names: bool,
+) -> Result<bool> {
+    // Bound transient path copies, expected metadata and the parent cache together.
     let mut remote_reqs: [Vec<ValidateItemReq>; 2] = [Vec::new(), Vec::new()];
     let mut local_checks: Vec<(usize, &Row)> = Vec::new();
 
@@ -55,6 +143,8 @@ pub(super) fn peer_preflight(plan: &Plan, group: &[&Row], p: &Progress) -> Resul
                     .map(|s| fs_ops::system_time_to_sec_nsec(s.modified))
                     .unwrap_or((0, 0));
                 remote_reqs[side].push(ValidateItemReq {
+                    expected_hash: stamp.and_then(|s| s.hash),
+                    expected_file_id: stamp.and_then(|s| s.file_id).map_or(0, |v| v.get()),
                     op_id: idx as u32,
                     rel_path: rel,
                     expect_exists: stamp.is_some(),
@@ -65,34 +155,73 @@ pub(super) fn peer_preflight(plan: &Plan, group: &[&Row], p: &Progress) -> Resul
                     seconds_only: stamp.is_some_and(|s| s.seconds_only),
                     expect_symlink: stamp.is_some_and(|s| s.extra().link.is_some()),
                 });
-            } else if state.server(side).is_none() {
+            } else if !remote_only && state.server(side).is_none() {
                 local_checks.push((side, *row));
             }
         }
     }
 
-    let _parents = CheckedParents::prepare_rows(&plan.pairs, group);
+    let parents = (!remote_only).then(|| CheckedParents::prepare_rows(&plan.pairs, group));
 
     let (remote_res, local_res) = rayon::join(
         || -> Result<()> {
-            for (side, reqs) in remote_reqs.iter().enumerate() {
+            for (side, reqs) in remote_reqs.into_iter().enumerate() {
                 if reqs.is_empty() {
                     continue;
                 }
                 let peer = state.server(side).unwrap().peer.as_ref().unwrap();
                 let sess = peer.session()?;
-                for chunk in reqs.chunks(8192) {
-                    p.check()?;
-                    let resp = sess.batch_validate(&BatchValidateReq {
-                        root_path: peer.root_wire.clone(),
-                        items: chunk.to_vec(),
-                    })?;
-                    if let Some(m) = resp.mismatches.first() {
-                        let path = group
-                            .get(m.op_id as usize)
-                            .map(|r| r.rel.display().to_string())
-                            .unwrap_or_default();
-                        bail!("{}：{path}", m.reason);
+                p.check()?;
+                // Keep a bounded amount of I/O in the metadata request.
+                // Larger content checks use the streamed RPC.
+                let mut budget = 128 * 1024 * 1024u64;
+                let mut deferred = Vec::new();
+                let mut request = BatchValidateReq {
+                    root_path: peer.root_wire.clone(),
+                    items: reqs,
+                };
+                for item in &mut request.items {
+                    if item.expected_hash.is_some() {
+                        if !item.seconds_only && !item.expect_symlink && item.expect_size <= budget
+                        {
+                            budget -= item.expect_size;
+                        } else {
+                            item.expected_hash = None;
+                            deferred.push(HashItemReq {
+                                item_id: item.op_id,
+                                rel_path: item.rel_path.clone(),
+                                expected_size: item.expect_size,
+                                expected_mtime_sec: item.expect_mtime_sec,
+                                expected_mtime_nsec: item.expect_mtime_nsec,
+                            });
+                        }
+                    }
+                }
+                let resp = sess.batch_validate(&request, names)?;
+                if let Some(m) = resp.mismatches.first() {
+                    let path = group
+                        .get(m.op_id as usize)
+                        .map(|r| r.rel.display().to_string())
+                        .unwrap_or_default();
+                    bail!("{}：{path}", m.reason);
+                }
+                for items in deferred.chunks(4096) {
+                    for h in sess.batch_hash(
+                        &BatchHashReq {
+                            root_path: peer.root_wire.clone(),
+                            items: items.to_vec(),
+                            dual_hash: false,
+                        },
+                        p,
+                    )? {
+                        let row = group[h.item_id as usize];
+                        ensure!(
+                            h.ok && row.sides[side].as_ref().and_then(|s| s.hash)
+                                == Some(h.xxh3_128),
+                            "远程文件内容已改变或无法读取，请重新比较：{} {}",
+                            row.path(side).display(),
+                            h.error
+                        );
                     }
                 }
             }
@@ -101,19 +230,58 @@ pub(super) fn peer_preflight(plan: &Plan, group: &[&Row], p: &Progress) -> Resul
         || -> Result<()> {
             local_checks.par_iter().try_for_each(|(side, row)| {
                 p.check()?;
-                row.validate_side(state, *side, p, true)
+                Plan::validate_side_with_parents(row, state, *side, p, true, parents.as_ref())
             })
         },
     );
 
+    // A failed read-only batch can be retried through the per-file path
+    // to preserve the desktop retry/skip decisions.
+    if (remote_res.is_err() || local_res.is_err()) && (p.can_prompt() || plan.job.continue_on_error)
+    {
+        p.check()?;
+        return Ok(false);
+    }
     remote_res?;
     local_res?;
     Ok(true)
 }
 
-/// Batch directory creation targeting a Peer side in 1 RPC.
+/// Recheck remote source directories together just before local creation.
+/// The normal path still validates each destination and handles any retries.
+pub(super) fn check_download_dirs(
+    plan: &Plan,
+    group: &[Operation<'_>],
+    p: &Progress,
+) -> Result<bool> {
+    if group.len() < 2 || plan.copy_destination.is_some() || p.decisions.failed.load(Relaxed) {
+        return Ok(false);
+    }
+    let state = &plan.pairs[group[0].pair];
+    if !pair_has_peer(state)
+        || !group.iter().all(|op| {
+            op.independent_copy()
+                && op.action.target().is_some_and(|t| {
+                    state.server(t).is_none()
+                        && op.sides[t].is_none()
+                        && state.server(1 - t).is_some_and(|s| s.peer.is_some())
+                })
+        })
+    {
+        return Ok(false);
+    }
+    for chunk in group.chunks(4096) {
+        let rows: Vec<_> = chunk.iter().map(|op| op.row).collect();
+        if !validate_window(plan, state, &rows, p, true, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Create peer directories in depth order.
 pub(super) fn peer_batch_dirs(plan: &Plan, group: &[Operation<'_>], p: &Progress) -> Result<bool> {
-    if plan.copy_destination.is_some() || plan.job.continue_on_error || p.can_prompt() {
+    if plan.copy_destination.is_some() || p.decisions.failed.load(Relaxed) {
         return Ok(false);
     }
     let Some(first) = group.first() else {
@@ -130,7 +298,12 @@ pub(super) fn peer_batch_dirs(plan: &Plan, group: &[Operation<'_>], p: &Progress
         let Some(t) = op.action.target() else {
             return Ok(false);
         };
-        if state.server(t).and_then(|s| s.peer.as_ref()).is_none() || op.follows_links() {
+        if state.server(t).and_then(|s| s.peer.as_ref()).is_none()
+            || state.server(1 - t).is_some()
+            || op.sides[t].is_some()
+            || !op.independent_copy()
+            || plan.job.copy_locked
+        {
             return Ok(false);
         }
         by_side[t].push((idx, rel_to_wire(op.path(t))?));
@@ -141,19 +314,34 @@ pub(super) fn peer_batch_dirs(plan: &Plan, group: &[Operation<'_>], p: &Progress
             continue;
         }
         let peer = state.server(side).unwrap().peer.as_ref().unwrap();
-        peer.check_lock()?;
+        state.server(side).unwrap().check_writer()?;
         let sess = peer.session()?;
+        // A failed parent must gate descendants until the user has responded.
+        // The peer stops the ordered list at the first failed parent.
         for chunk in dirs.chunks(4096) {
             p.check()?;
+            let source_check = chunk
+                .par_iter()
+                .try_for_each(|(i, _)| group[*i].validate_side(state, 1 - side, p, false));
+            if source_check.is_err() && (p.can_prompt() || plan.job.continue_on_error) {
+                p.check()?;
+                return Ok(false);
+            }
+            source_check?;
             let rel_dirs: Vec<(u32, String)> =
                 chunk.iter().map(|(i, s)| (*i as u32, s.clone())).collect();
             let outcomes = sess.batch_mkdir(&BatchMkdirReq {
                 root_path: peer.root_wire.clone(),
                 rel_dirs,
             })?;
-            for o in outcomes {
-                ensure!(o.ok, "创建远程目录失败：{}", o.error);
+            for o in outcomes.iter().filter(|o| o.ok) {
                 group[o.op_id as usize].finish(p, None);
+            }
+            if let Some(failed) = outcomes.iter().find(|o| !o.ok) {
+                if p.can_prompt() || plan.job.continue_on_error {
+                    return Ok(false);
+                }
+                bail!("创建远程目录失败：{}", failed.error);
             }
         }
     }
@@ -173,30 +361,84 @@ pub(super) fn peer_batch_files(
     commit: &Commit<'_>,
     p: &Progress,
 ) -> Result<Option<Vec<usize>>> {
-    if plan.copy_destination.is_some() || plan.job.continue_on_error || p.can_prompt() {
+    if plan.copy_destination.is_some()
+        || plan.job.copy_locked
+        || group.is_empty()
+        || !pair_has_peer(&plan.pairs[group[0].pair])
+    {
         return Ok(None);
     }
-    let Some(first) = group.first() else {
-        return Ok(None);
+    let interactive = p.can_prompt() || plan.job.continue_on_error;
+    let mut fallback = Vec::new();
+    let window_size = if wide_windows(&plan.pairs[group[0].pair]) {
+        32768
+    } else {
+        8192
     };
-    let pair_idx = first.pair;
-    let state = &plan.pairs[pair_idx];
-    if !pair_has_peer(state) {
-        return Ok(None);
+    for (index, window) in group.chunks(window_size).enumerate() {
+        let base = index * window_size;
+        p.check()?;
+        match transfer_window(plan, window, commit, p, interactive) {
+            Ok(indices) => fallback.extend(indices.into_iter().map(|i| base + i)),
+            Err(e) if interactive && !p.cancel.load(Relaxed) && !p.lock_lost.load(Relaxed) => {
+                // Never replay confirmed writes. If any replacement has an
+                // uncertain outcome, require an intact, unchanged destination
+                // before the normal file-step handler can offer retry or skip.
+                let state = &plan.pairs[window[0].pair];
+                for anchor in &state.anchors {
+                    anchor.verify_local()?;
+                    if let Some(peer) = anchor.server.as_ref().and_then(|s| s.peer.as_ref()) {
+                        peer.check_root()?;
+                    }
+                }
+                if window
+                    .iter()
+                    .any(|op| op.partial.load(Relaxed) && op.completed.get().is_none())
+                {
+                    return Err(e);
+                }
+                for op in window.iter().filter(|op| op.completed.get().is_none()) {
+                    if let Some(t) = op.action.target()
+                        && op.sides[t].is_some()
+                        && op.independent_copy()
+                    {
+                        if let Some(peer) = state.server(t) {
+                            peer.check_writer()?;
+                        }
+                        if let Err(changed) = op.validate_side(state, t, p, true) {
+                            return Err(e)
+                                .context(format!("无法确认提交后的文件状态：{changed:#}"));
+                        }
+                    }
+                }
+                fallback
+                    .extend((base..group.len()).filter(|&i| group[i].completed.get().is_none()));
+                break;
+            }
+            Err(e) => return Err(e),
+        }
     }
+    Ok(Some(fallback))
+}
 
+fn transfer_window(
+    plan: &Plan,
+    group: &[Operation<'_>],
+    commit: &Commit<'_>,
+    p: &Progress,
+    interactive: bool,
+) -> Result<Vec<usize>> {
+    let pair_idx = group[0].pair;
+    let state = &plan.pairs[pair_idx];
     let rule = plan.job.protection_for(pair_idx);
     let tag = timestamp_tag(plan.at);
     let mut unhandled = Vec::new();
 
-    type SmallUploadItem = (usize, String, PathBuf, u64, i64, u32);
-    type UploadedVerifyItem = (usize, String, PathBuf, u64, Published);
-
     // Classify every operation in `group`
     let mut peer_moves: [Vec<(usize, BatchMoveItem)>; 2] = [Vec::new(), Vec::new()];
     // Split Local -> Peer small files into create-only (`replace=false`) vs overwrite (`replace=true`)
-    let mut put_small_create: [Vec<SmallUploadItem>; 2] = [Vec::new(), Vec::new()];
-    let mut put_small_replace: [Vec<SmallUploadItem>; 2] = [Vec::new(), Vec::new()];
+    let mut put_small_create: [Vec<UploadFile>; 2] = [Vec::new(), Vec::new()];
+    let mut put_small_replace: [Vec<UploadFile>; 2] = [Vec::new(), Vec::new()];
     let mut put_large: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     let mut get_small: [Vec<(usize, String, u64)>; 2] = [Vec::new(), Vec::new()];
 
@@ -206,15 +448,31 @@ pub(super) fn peer_batch_files(
             continue;
         };
         let src = 1 - t;
-        if op.follows_links()
+        if plan.skipped_copy(p, op) {
+            continue;
+        }
+        let replacing = op.sides[t].is_some();
+        // Archive decisions stay on the normal path. A direct desktop
+        // upload requires replayable receipts and a checked publication.
+        let needs_prompt = interactive
+            && (!op.independent_copy() || (replacing && rule.deletion != Deletion::Permanent));
+        // Bound the read-back time before the final data-lane receipt.
+        // Larger stages use the separate long-running hash RPC.
+        let needs_stage = plan.job.verify
+            && state.server(t).is_some()
+            && op.sides[src]
+                .as_ref()
+                .is_some_and(|s| s.size > 128 * 1024 * 1024);
+        let needs_archive = replacing
+            && (commit.archives.external(op)
+                || (state.server(t).is_some_and(|s| s.peer.is_some())
+                    && rule.deletion == Deletion::Versions));
+        if needs_prompt
+            || needs_stage
+            || needs_archive
+            || op.follows_links()
             || op.changes_name()
             || op.sides.iter().flatten().any(|s| s.extra().link.is_some())
-            || (op.sides[t].is_some() && commit.archives.external(op))
-            // For Peer targets with `Deletion::Versions` overwrites, delegate to standard remote
-            // upload so `versions::server` layout, portable catalog, and retention limits apply.
-            || (state.server(t).is_some_and(|s| s.peer.is_some())
-                && op.sides[t].is_some()
-                && rule.deletion == Deletion::Versions)
         {
             unhandled.push(idx);
             continue;
@@ -237,6 +495,10 @@ pub(super) fn peer_batch_files(
                 peer_moves[t].push((
                     idx,
                     BatchMoveItem {
+                        expected: op.sides[t]
+                            .as_ref()
+                            .filter(|s| !s.dir)
+                            .map(FileExpectation::from),
                         op_id: idx as u32,
                         from_rel: from,
                         to_rel: to,
@@ -259,22 +521,29 @@ pub(super) fn peer_batch_files(
             let rel_wire = rel_to_wire(op.path(t))?;
             if src_stamp.size <= SMALL_FILE_THRESHOLD {
                 let abs = op.physical(state, src, false);
-                let (sec, nsec) = fs_ops::system_time_to_sec_nsec(src_stamp.modified);
-                if op.sides[t].is_some() {
-                    put_small_replace[t].push((idx, rel_wire, abs, src_stamp.size, sec, nsec));
+                let file = UploadFile {
+                    op_id: idx as u32,
+                    rel: rel_wire,
+                    path: abs,
+                    staged: false,
+                    source: src_stamp.into(),
+                    target: op.sides[t].as_ref().map(FileExpectation::from),
+                };
+                if file.target.is_some() {
+                    put_small_replace[t].push(file);
                 } else {
-                    put_small_create[t].push((idx, rel_wire, abs, src_stamp.size, sec, nsec));
+                    put_small_create[t].push(file);
                 }
             } else {
                 put_large[t].push(idx);
             }
         } else if src_is_peer && dst_is_local {
             // Peer -> Local download
-            if src_stamp.size <= SMALL_FILE_THRESHOLD && !plan.job.verify {
+            if src_stamp.size <= SMALL_FILE_THRESHOLD {
                 let rel_wire = rel_to_wire(op.path(src))?;
                 get_small[src].push((idx, rel_wire, src_stamp.size));
             } else {
-                // Large Peer -> Local downloads (or verified downloads) use standard `transfer_file`
+                // Large Peer -> Local downloads use standard `transfer_file`
                 unhandled.push(idx);
             }
         } else {
@@ -289,7 +558,7 @@ pub(super) fn peer_batch_files(
             continue;
         }
         let peer = state.server(target_side).unwrap().peer.as_ref().unwrap();
-        peer.check_lock()?;
+        state.server(target_side).unwrap().check_writer()?;
         let sess = peer.session()?;
         let items: Vec<BatchMoveItem> = moves.iter().map(|(_, item)| item.clone()).collect();
         for chunk in items.chunks(4096) {
@@ -298,8 +567,7 @@ pub(super) fn peer_batch_files(
                 root_path: peer.root_wire.clone(),
                 items: chunk.to_vec(),
             })?;
-            for o in outcomes {
-                ensure!(o.ok, "远程移动失败：{}", o.error);
+            for o in outcomes.iter().filter(|o| o.ok) {
                 let op = &group[o.op_id as usize];
                 op.finish(
                     p,
@@ -312,11 +580,13 @@ pub(super) fn peer_batch_files(
                     }),
                 );
             }
+            if let Some(failed) = outcomes.iter().find(|o| !o.ok) {
+                bail!("远程移动失败：{}", failed.error);
+            }
         }
     }
 
     // 2. Execute Local -> Peer small files via zero-RTT PackFrame streaming across parallel Data lanes
-    let mut uploaded_for_verify: [Vec<UploadedVerifyItem>; 2] = [Vec::new(), Vec::new()];
     for target_side in 0..2 {
         let peer = match state.server(target_side).and_then(|s| s.peer.as_ref()) {
             Some(p) => p,
@@ -325,31 +595,20 @@ pub(super) fn peer_batch_files(
         let sess = peer.session()?;
         let lanes = peer.preferred_lanes();
 
-        for (batch, replace_existing) in [
-            (&mut put_small_create[target_side], false),
-            (&mut put_small_replace[target_side], true),
+        for batch in [
+            &mut put_small_create[target_side],
+            &mut put_small_replace[target_side],
         ] {
             if batch.is_empty() {
                 continue;
             }
-            batch.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            peer.check_lock()?;
-
-            let wire_files: Vec<(u32, String, PathBuf, u64, i64, u32)> = batch
-                .iter()
-                .map(|(idx, rel, abs, size, sec, nsec)| {
-                    (*idx as u32, rel.clone(), abs.clone(), *size, *sec, *nsec)
-                })
-                .collect();
-
-            let first_err: Mutex<Option<String>> = Mutex::new(None);
-            let verified_pending: Mutex<Vec<(usize, Published)>> = Mutex::new(Vec::new());
-            let defer_verify = plan.job.verify;
+            batch.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
+            state.server(target_side).unwrap().check_writer()?;
 
             sess.stream_put_small_files(
                 &peer.root_wire,
-                &wire_files,
-                replace_existing,
+                batch,
+                plan.job.verify,
                 rule.deletion,
                 &rule.folder,
                 rule.style,
@@ -366,45 +625,11 @@ pub(super) fn peer_batch_files(
                                 ),
                                 file_id: std::num::NonZeroU64::new(a.published_file_id),
                             };
-                            if defer_verify {
-                                verified_pending
-                                    .lock_ok()
-                                    .push((a.op_id as usize, pub_info));
-                            } else {
-                                group[a.op_id as usize].finish(p, Some(pub_info));
-                            }
-                        } else {
-                            let mut slot = first_err.lock_ok();
-                            if slot.is_none() {
-                                *slot = Some(a.error);
-                            }
+                            group[a.op_id as usize].finish(p, Some(pub_info));
                         }
                     }
                 },
             )?;
-            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                bail!("小文件批量上传失败：{err}");
-            }
-            if defer_verify {
-                let by_idx: HashMap<usize, (&String, &PathBuf, u64)> = batch
-                    .iter()
-                    .map(|(idx, rel, abs, size, _, _)| (*idx, (rel, abs, *size)))
-                    .collect();
-                for (idx, pub_info) in verified_pending
-                    .into_inner()
-                    .unwrap_or_else(|e| e.into_inner())
-                {
-                    if let Some((rel, abs, size)) = by_idx.get(&idx) {
-                        uploaded_for_verify[target_side].push((
-                            idx,
-                            (*rel).clone(),
-                            (*abs).clone(),
-                            *size,
-                            pub_info,
-                        ));
-                    }
-                }
-            }
         }
     }
 
@@ -437,58 +662,77 @@ pub(super) fn peer_batch_files(
             .map(|(idx, rel, size)| (*idx as u32, rel.clone(), *size))
             .collect();
 
-        sess.stream_get_small_files(&peer.root_wire, &wire_files, lanes, p, &|pf| {
-            let op = &group[pf.op_id as usize];
-            let dst = target_root.join(op.path(target_side));
-            let parent = dst.parent().context("目标缺少父目录")?;
-            let mut tmp = tempfile::Builder::new()
-                .prefix(".shadow-")
-                .suffix(".sfs_tmp")
-                .tempfile_in(parent)?;
-            tmp.write_all(&pf.data)?;
-            tmp.flush()?;
-            let mtime = fs_ops::sec_nsec_to_system_time(pf.mtime_sec, pf.mtime_nsec);
-            let _ = tmp.as_file().set_modified(mtime);
-            #[cfg(not(target_os = "linux"))]
-            let _ = tmp.as_file().sync_all();
-            fs_ops::apply_unix_mode(tmp.path(), pf.mode);
+        sess.stream_get_small_files(&peer.root_wire, &wire_files, lanes, p, &|files| {
+            let replace = files
+                .iter()
+                .any(|file| group[file.op_id as usize].sides[target_side].is_some());
+            let outcomes = fs_ops::apply_pack(
+                files,
+                plan.job.verify,
+                replace,
+                |pf| {
+                    p.check()?;
+                    let op = &group[pf.op_id as usize];
+                    let source = op.sides[src_side].as_ref().context("缺少来源文件信息")?;
+                    ensure!(
+                        fs_ops::system_time_to_sec_nsec(source.modified)
+                            == (pf.mtime_sec, pf.mtime_nsec)
+                            && source.hash.is_none_or(|h| h == pf.xxh3_128),
+                        "远程来源文件已改变：{}",
+                        pf.name
+                    );
+                    let dst = target_root.join(op.path(target_side));
+                    let parent = dst.parent().context("目标缺少父目录")?;
+                    Ok((fs_ops::pack_tempfile(parent)?, dst))
+                },
+                |pf, tmp, dst| {
+                    let op = &group[pf.op_id as usize];
+                    op.validate_side(state, target_side, p, true)?;
 
-            let mut persisted_file: Option<fs::File> = None;
-            let mut tmp_opt = Some(tmp);
-            plan.publish(op, commit.archives, p, &dst, |overwrite| {
-                let t = tmp_opt.take().context("临时文件缺失")?;
-                if overwrite {
-                    fs_ops::clear_readonly_windows(&dst);
-                    persisted_file = Some(t.persist(&dst).map_err(|e| {
-                        anyhow::anyhow!("提交本地小文件失败 {}：{}", dst.display(), e.error)
-                    })?);
-                } else {
-                    persisted_file = Some(t.persist_noclobber(&dst).map_err(|e| {
-                        anyhow::anyhow!(
-                            "提交本地小文件失败（目标已存在）{}：{}",
-                            dst.display(),
-                            e.error
-                        )
-                    })?);
-                }
-                Ok(())
-            })?;
-            let persisted = persisted_file.context("提交本地小文件未返回句柄")?;
-            let meta = persisted.metadata()?;
-            let modified = meta.modified().unwrap_or(mtime);
-            #[cfg(windows)]
-            let fid = file_id::handle(&persisted);
-            #[cfg(not(windows))]
-            let fid = file_id::metadata(&meta);
-            p.bytes.fetch_add(pf.data.len() as u64, Relaxed);
-            op.finish(
-                p,
-                Some(Published {
-                    modified,
-                    file_id: fid,
-                }),
+                    p.check()?;
+                    let mut persisted_file: Option<fs::File> = None;
+                    let mut tmp_opt = Some(tmp);
+                    plan.publish(op, commit.archives, p, &dst, |overwrite| {
+                        let t = tmp_opt.take().context("临时文件缺失")?;
+                        if overwrite {
+                            fs_ops::clear_readonly_windows(&dst);
+                            persisted_file = Some(t.persist(&dst).map_err(|e| {
+                                anyhow::anyhow!("提交本地小文件失败 {}：{}", dst.display(), e.error)
+                            })?);
+                        } else {
+                            persisted_file = Some(t.persist_noclobber(&dst).map_err(|e| {
+                                anyhow::anyhow!(
+                                    "提交本地小文件失败（目标已存在）{}：{}",
+                                    dst.display(),
+                                    e.error
+                                )
+                            })?);
+                        }
+                        Ok(())
+                    })?;
+                    op.partial.store(true, Relaxed);
+                    let persisted = persisted_file.context("提交本地小文件未返回句柄")?;
+                    let meta = persisted.metadata()?;
+                    let modified = meta.modified()?;
+                    #[cfg(windows)]
+                    let fid = file_id::handle(&persisted);
+                    #[cfg(not(windows))]
+                    let fid = file_id::metadata(&meta);
+                    p.bytes.fetch_add(pf.data.len() as u64, Relaxed);
+                    if plan.job.verify {
+                        p.verified.fetch_add(pf.data.len() as u64, Relaxed);
+                    }
+                    op.finish(
+                        p,
+                        Some(Published {
+                            modified,
+                            file_id: fid,
+                        }),
+                    );
+                    Ok(())
+                },
             );
-            Ok(())
+            outcomes.into_iter().collect()
         })?;
     }
 
@@ -501,7 +745,6 @@ pub(super) fn peer_batch_files(
         let src_side = 1 - target_side;
         let peer = state.server(target_side).unwrap().peer.as_ref().unwrap();
         let sess = peer.session()?;
-        let verified_large: Mutex<Vec<UploadedVerifyItem>> = Mutex::new(Vec::new());
         // Cap concurrent large-file lanes to `preferred_lanes` so high-core machines never exceed
         // the server's concurrent connection cap or thrash HDD heads.
         let max_lanes = peer.preferred_lanes().clamp(1, 6);
@@ -512,38 +755,38 @@ pub(super) fn peer_batch_files(
         pool.install(|| {
             large_indices.par_iter().try_for_each(|&idx| -> Result<()> {
                 p.check()?;
-                peer.check_lock()?;
+                state.server(target_side).unwrap().check_writer()?;
                 let op = &group[idx];
                 let _file = p.track(plan.file_task(op));
                 let src_stamp = op.sides[src_side].as_ref().unwrap();
                 let src_abs = op.physical(state, src_side, false);
                 let rel_wire = rel_to_wire(op.path(target_side))?;
-                let (sec, nsec) = fs_ops::system_time_to_sec_nsec(src_stamp.modified);
-                let replace = op.sides[target_side].is_some();
-                // Cryptographically random per-file transfer token (eliminates cross-run collisions)
+                let file = UploadFile {
+                    op_id: idx as u32,
+                    rel: rel_wire.clone(),
+                    path: src_abs.clone(),
+                    staged: false,
+                    source: src_stamp.into(),
+                    target: op.sides[target_side].as_ref().map(FileExpectation::from),
+                };
                 let mut tok_bytes = [0u8; 16];
-                let _ = getrandom::fill(&mut tok_bytes);
-                let token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+                getrandom::fill(&mut tok_bytes)?;
+                let token = format!("{:032x}", u128::from_le_bytes(tok_bytes));
 
-                let outcome = retry::run(&plan.job, p, || {
-                    let out = sess.put_large_file(
-                        &peer.root_wire,
-                        &rel_wire,
-                        &src_abs,
-                        src_stamp.size,
-                        sec,
-                        nsec,
-                        replace,
-                        rule.deletion,
-                        &rule.folder,
-                        rule.style,
-                        &tag,
-                        &token,
-                        p,
-                    )?;
-                    ensure!(out.ok, "{}", out.error);
-                    Ok(out)
-                })?;
+                // The session retries the same transfer ID. Starting a new
+                // publication after a lost response could archive the file twice.
+                let (outcome, _) = sess.put_large_file(
+                    &peer.root_wire,
+                    &file,
+                    rule.deletion,
+                    &rule.folder,
+                    rule.style,
+                    &tag,
+                    &token,
+                    plan.job.verify,
+                    p,
+                )?;
+                ensure!(outcome.ok, "{}", outcome.error);
                 let pub_info = Published {
                     modified: fs_ops::sec_nsec_to_system_time(
                         outcome.published_mtime_sec,
@@ -552,96 +795,15 @@ pub(super) fn peer_batch_files(
                     file_id: std::num::NonZeroU64::new(outcome.published_file_id),
                 };
                 if plan.job.verify {
-                    verified_large.lock_ok().push((
-                        idx,
-                        rel_wire,
-                        src_abs,
-                        src_stamp.size,
-                        pub_info,
-                    ));
-                } else {
-                    op.finish(p, Some(pub_info));
+                    p.verified.fetch_add(src_stamp.size, Relaxed);
                 }
+                op.finish(p, Some(pub_info));
                 Ok(())
             })
         })?;
-        if plan.job.verify {
-            uploaded_for_verify[target_side].extend(
-                verified_large
-                    .into_inner()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-        }
     }
 
-    // 5. Post-write remote read-back verification when `plan.job.verify` is enabled
-    if plan.job.verify {
-        for (target_side, items) in uploaded_for_verify.iter().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            let _verify = p.verifying();
-            let peer = state.server(target_side).unwrap().peer.as_ref().unwrap();
-            let sess = peer.session()?;
-            let req_items: Vec<HashItemReq> = items
-                .iter()
-                .enumerate()
-                .map(|(i, (_, rel, _, size, pub_info))| {
-                    let (sec, nsec) = fs_ops::system_time_to_sec_nsec(pub_info.modified);
-                    HashItemReq {
-                        item_id: i as u32,
-                        rel_path: rel.clone(),
-                        expected_size: *size,
-                        expected_mtime_sec: sec,
-                        expected_mtime_nsec: nsec,
-                    }
-                })
-                .collect();
-            let (remote_res, local_res) = rayon::join(
-                || -> Result<HashMap<usize, [u8; 16]>> {
-                    let mut out = HashMap::new();
-                    for chunk in req_items.chunks(4096) {
-                        for h in sess.batch_hash(
-                            &BatchHashReq {
-                                root_path: peer.root_wire.clone(),
-                                items: chunk.to_vec(),
-                                dual_hash: false,
-                            },
-                            p,
-                        )? {
-                            ensure!(h.ok, "远程写后校验读取失败：{}", h.error);
-                            out.insert(h.item_id as usize, h.xxh3_128);
-                        }
-                    }
-                    Ok(out)
-                },
-                || -> Result<Vec<[u8; 16]>> {
-                    items
-                        .par_iter()
-                        .map(|(_, _, abs, _, _)| transfer::fingerprint(abs, p, 256 * 1024))
-                        .collect()
-                },
-            );
-            let remote_hashes = remote_res?;
-            let local_hashes = local_res?;
-            for (i, (idx, rel, _, size, pub_info)) in items.iter().enumerate() {
-                let rh = remote_hashes
-                    .get(&i)
-                    .with_context(|| format!("缺少远程写后校验摘要：{rel}"))?;
-                ensure!(*rh == local_hashes[i], "远程写后内容校验不匹配：{rel}");
-                p.verified.fetch_add(*size, Relaxed);
-                group[*idx].finish(
-                    p,
-                    Some(Published {
-                        modified: pub_info.modified,
-                        file_id: pub_info.file_id,
-                    }),
-                );
-            }
-        }
-    }
-
-    Ok(Some(unhandled))
+    Ok(unhandled)
 }
 
 /// Batch remote deletes targeting Peer sides (files + empty dirs, already sorted deepest-first).
@@ -679,6 +841,9 @@ pub(super) fn peer_batch_deletes(
         if state.server(t).and_then(|s| s.peer.as_ref()).is_none() {
             continue;
         }
+        // The copy wave can be long. Recheck that the opposite entry
+        // is still absent before allowing a mirror purge.
+        op.validate_side(state, 1 - t, p, true)?;
         if op.follows_links()
             || archives.external(op)
             // Delegate `Deletion::Versions` deletes to standard `archives.remove` so version
@@ -690,6 +855,8 @@ pub(super) fn peer_batch_deletes(
         let stamp = op.entry_stamp(t);
         let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
         let item = BatchDeleteItem {
+            expected_file_id: stamp.file_id.map_or(0, |v| v.get()),
+            expected_hash: stamp.hash,
             op_id: idx as u32,
             rel_path: rel_to_wire(op.path(t))?,
             is_dir: stamp.dir,
@@ -704,7 +871,7 @@ pub(super) fn peer_batch_deletes(
     for ((pair_idx, target_side), entries) in buckets {
         let state = &plan.pairs[pair_idx];
         let peer = state.server(target_side).unwrap().peer.as_ref().unwrap();
-        peer.check_lock()?;
+        state.server(target_side).unwrap().check_writer()?;
         let sess = peer.session()?;
         let rule = plan.job.protection_for(pair_idx);
 
@@ -726,8 +893,7 @@ pub(super) fn peer_batch_deletes(
                 timestamp_tag: tag.clone(),
                 items: chunk.to_vec(),
             })?;
-            for o in outcomes {
-                ensure!(o.ok, "远程批量删除失败：{}", o.error);
+            for o in outcomes.iter().filter(|o| o.ok) {
                 let idx = o.op_id as usize;
                 if o.skipped {
                     totals.count = totals.count.saturating_sub(1);
@@ -736,6 +902,9 @@ pub(super) fn peer_batch_deletes(
                     deletes[idx].finish(p, None);
                 }
                 handled.insert(idx);
+            }
+            if let Some(failed) = outcomes.iter().find(|o| !o.ok) {
+                bail!("远程批量删除失败：{}", failed.error);
             }
         }
     }

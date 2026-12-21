@@ -5,7 +5,7 @@
 //! - Native remote OS locking (`AcquireLock` / `ReleaseLock`)
 //! - Fast batch operations (preflight, mkdir, small-file PackFrame streams, large-file delta/resume, move, delete, flush)
 use super::*;
-use crate::peer::client::PeerSession;
+use crate::peer::client::{PeerSession, UploadFile};
 use crate::peer::fs_ops;
 use crate::peer::protocol::*;
 use crate::safety::MutexExt;
@@ -28,6 +28,19 @@ pub(crate) struct PeerRemote {
     scan_cache: Mutex<Option<ScanTreeMap>>,
     /// Active remote OS lock ID acquired via `AcquireLock`.
     pub(crate) lock_id: Mutex<Option<u64>>,
+}
+
+impl From<&Stamp> for FileExpectation {
+    fn from(stamp: &Stamp) -> Self {
+        let (mtime_sec, mtime_nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
+        Self {
+            size: stamp.size,
+            mtime_sec,
+            mtime_nsec,
+            file_id: stamp.file_id.map_or(0, |v| v.get()),
+            hash: stamp.hash,
+        }
+    }
 }
 
 impl PeerRemote {
@@ -101,8 +114,7 @@ impl PeerRemote {
             sub_path: String::new(),
             non_recursive: false,
         };
-        let mut tree: ScanTreeMap = HashMap::new();
-        sess.scan_tree(&req, progress, |batches| {
+        let tree = sess.scan_tree(&req, progress, |tree: &mut ScanTreeMap, batches| {
             for batch in batches {
                 let mut items = Vec::with_capacity(batch.entries.len());
                 let mut scan_err: Option<String> = None;
@@ -126,7 +138,6 @@ impl PeerRemote {
                     let stamp = scan_entry_to_stamp(&entry);
                     items.push((entry.name, stamp));
                 }
-                progress.scanned.fetch_add(items.len() as u64, Relaxed);
                 // Merge chunks for wide directories (flushed in 2,048-entry chunks)
                 match tree.entry(batch.rel_path) {
                     std::collections::hash_map::Entry::Vacant(v) => {
@@ -165,13 +176,12 @@ impl PeerRemote {
         p.check()?;
         let rel_wire = rel_to_wire(rel)?;
         {
-            let guard = self.scan_cache.lock_ok();
-            if let Some(tree) = guard.as_ref() {
-                return match tree.get(&rel_wire) {
-                    Some(Ok(items)) => Ok(items.clone()),
-                    Some(Err(msg)) => bail!("{msg}"),
-                    None => Ok(Vec::new()),
-                };
+            // Consume each directory once. A retry or a directory pruned on the
+            // server must get a fresh listing, never an invented empty directory.
+            if let Some(tree) = self.scan_cache.lock_ok().as_mut()
+                && let Some(items) = tree.remove(&rel_wire)
+            {
+                return items.map_err(anyhow::Error::msg);
             }
         }
         // Fallback for standalone engine listings outside a prefetched scan: stream via
@@ -186,32 +196,34 @@ impl PeerRemote {
             sub_path: rel_wire,
             non_recursive: true,
         };
-        let mut out = Vec::new();
-        let mut first_err: Option<String> = None;
-        sess.scan_tree(&req, p, |batches| {
-            for batch in batches {
-                for entry in batch.entries {
-                    if entry.flags & SCAN_FLAG_SCAN_ERROR != 0 {
-                        if first_err.is_none() {
-                            let reason = entry
-                                .reason
-                                .unwrap_or_else(|| "远程读取目录或文件失败".into());
-                            first_err = Some(if entry.name.is_empty() {
-                                reason
-                            } else {
-                                format!("{}：{reason}", entry.name)
-                            });
+        let (out, first_err) = sess.scan_tree(
+            &req,
+            p,
+            |(out, first_err): &mut (Vec<_>, Option<String>), batches| {
+                for batch in batches {
+                    for entry in batch.entries {
+                        if entry.flags & SCAN_FLAG_SCAN_ERROR != 0 {
+                            if first_err.is_none() {
+                                let reason = entry
+                                    .reason
+                                    .unwrap_or_else(|| "远程读取目录或文件失败".into());
+                                *first_err = Some(if entry.name.is_empty() {
+                                    reason
+                                } else {
+                                    format!("{}：{reason}", entry.name)
+                                });
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if first_err.is_none() {
-                        let stamp = scan_entry_to_stamp(&entry);
-                        out.push((entry.name, stamp));
+                        if first_err.is_none() {
+                            let stamp = scan_entry_to_stamp(&entry);
+                            out.push((entry.name, stamp));
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         if let Some(err) = first_err {
             bail!("{err}");
         }
@@ -273,7 +285,7 @@ impl PeerRemote {
     pub fn remove_one(
         &self,
         rel: &Path,
-        is_dir: bool,
+        expected: Option<&Stamp>,
         deletion: crate::model::Deletion,
         version_folder: &str,
         version_style: crate::model::Style,
@@ -281,6 +293,15 @@ impl PeerRemote {
     ) -> Result<()> {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
+        let current;
+        let stamp = if let Some(stamp) = expected {
+            stamp
+        } else {
+            current = self.stat(rel)?.context("远程文件已消失")?;
+            ensure!(!current.dir, "不能将目录作为文件删除");
+            &current
+        };
+        let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
         let outcomes = sess.batch_delete(&BatchDeleteReq {
             root_path: self.root_wire.clone(),
             deletion,
@@ -290,10 +311,12 @@ impl PeerRemote {
             items: vec![BatchDeleteItem {
                 op_id: 0,
                 rel_path: rel_wire,
-                is_dir,
-                expected_size: 0,
-                expected_mtime_sec: 0,
-                expected_mtime_nsec: 0,
+                is_dir: stamp.dir,
+                expected_size: stamp.size,
+                expected_mtime_sec: sec,
+                expected_mtime_nsec: nsec,
+                expected_file_id: stamp.file_id.map_or(0, |v| v.get()),
+                expected_hash: stamp.hash,
             }],
         })?;
         if let Some(o) = outcomes.first() {
@@ -303,7 +326,7 @@ impl PeerRemote {
         Ok(())
     }
 
-    pub fn rename_one(&self, from: &Path, to: &Path, is_dir: bool) -> Result<()> {
+    pub fn rename_one(&self, from: &Path, to: &Path, expected: Option<&Stamp>) -> Result<()> {
         let sess = self.session()?;
         let from_wire = rel_to_wire(from)?;
         let to_wire = rel_to_wire(to)?;
@@ -313,7 +336,8 @@ impl PeerRemote {
                 op_id: 0,
                 from_rel: from_wire,
                 to_rel: to_wire,
-                is_dir,
+                is_dir: expected.is_some_and(|s| s.dir),
+                expected: expected.filter(|s| !s.dir).map(FileExpectation::from),
             }],
         })?;
         if let Some(o) = outcomes.first() {
@@ -331,7 +355,85 @@ impl PeerRemote {
     ) -> Result<Digest> {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
-        sess.get_file_to_writer(&self.root_wire, &rel_wire, dst, expected_size, p)
+        Ok(sess
+            .get_file_to_writer(&self.root_wire, &rel_wire, dst, expected_size, p)?
+            .0)
+    }
+
+    pub fn download_checked(
+        &self,
+        rel: &Path,
+        dst: &mut fs::File,
+        stamp: &Stamp,
+        p: &Progress,
+    ) -> Result<Digest> {
+        let (digest, meta) = self.session()?.get_file_to_writer(
+            &self.root_wire,
+            &rel_to_wire(rel)?,
+            dst,
+            stamp.size,
+            p,
+        )?;
+        ensure!(
+            fs_ops::system_time_to_sec_nsec(stamp.modified) == (meta.mtime_sec, meta.mtime_nsec)
+                && (meta.file_id == 0 || stamp.file_id.is_none_or(|id| id.get() == meta.file_id)),
+            "远程来源文件已改变，请重新比较"
+        );
+        fs_ops::apply_unix_mode(dst, meta.mode)?;
+        Ok(digest)
+    }
+
+    pub fn hash_file(&self, rel: &Path, stamp: &Stamp, p: &Progress) -> Result<Digest> {
+        let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
+        let results = self.session()?.batch_hash(
+            &BatchHashReq {
+                root_path: self.root_wire.clone(),
+                dual_hash: false,
+                items: vec![HashItemReq {
+                    item_id: 0,
+                    rel_path: rel_to_wire(rel)?,
+                    expected_size: stamp.size,
+                    expected_mtime_sec: sec,
+                    expected_mtime_nsec: nsec,
+                }],
+            },
+            p,
+        )?;
+        let result = &results[0];
+        ensure!(result.ok, "{}", result.error);
+        Ok(result.xxh3_128)
+    }
+
+    pub fn upload_path(
+        &self,
+        rel: &Path,
+        path: &Path,
+        stamp: &Stamp,
+        staged: bool,
+        p: &Progress,
+    ) -> Result<Digest> {
+        let file = UploadFile {
+            op_id: 0,
+            rel: rel_to_wire(rel)?,
+            path: path.to_owned(),
+            source: stamp.into(),
+            target: None,
+            staged,
+        };
+        let token = super::temporary_name()?;
+        let (outcome, digest) = self.session()?.put_large_file(
+            &self.root_wire,
+            &file,
+            crate::model::Deletion::Permanent,
+            "",
+            crate::model::Style::Folder,
+            "",
+            &token,
+            false,
+            p,
+        )?;
+        ensure!(outcome.ok, "{}", outcome.error);
+        Ok(digest)
     }
 
     pub fn upload_stream_single(
@@ -340,100 +442,22 @@ impl PeerRemote {
         file: &mut (dyn Read + Send),
         stamp: &Stamp,
         p: &Progress,
-        counter: &AtomicU64,
+        _counter: &AtomicU64,
     ) -> Result<Digest> {
-        // Stage to a small temp file or buffer so PeerSession::put_large_file / stream_put can run
-        let sess = self.session()?;
-        let rel_wire = rel_to_wire(rel)?;
-        let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
-
-        if stamp.size <= SMALL_FILE_THRESHOLD {
-            let mut data = Vec::with_capacity(stamp.size as usize);
-            let mut buf = [0u8; 64 * 1024];
-            let mut limited = file.take(stamp.size + 1);
-            loop {
-                p.check()?;
-                let n = limited.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&buf[..n]);
-            }
-            // Note: `stream_put_small_files` updates `p.bytes` once transmitted; avoid double counting.
-            let _ = counter;
-            ensure!(data.len() as u64 == stamp.size, "上传期间文件大小改变");
-            let digest = transfer::digest(&data);
-            ensure!(
-                stamp.hash.is_none_or(|expected| expected == digest),
-                "上传期间文件内容改变"
-            );
-            let tmp_dir = tempfile::tempdir()?;
-            let tmp_path = tmp_dir.path().join("upload.bin");
-            fs::write(&tmp_path, &data)?;
-            let err_slot: Mutex<Option<String>> = Mutex::new(None);
-            sess.stream_put_small_files(
-                &self.root_wire,
-                &[(0, rel_wire, tmp_path, stamp.size, sec, nsec)],
-                true,
-                crate::model::Deletion::Permanent,
-                "",
-                crate::model::Style::Folder,
-                "",
-                1,
-                p,
-                &|acks| {
-                    for a in acks {
-                        if !a.ok {
-                            *err_slot.lock_ok() = Some(a.error);
-                        }
-                    }
-                },
-            )?;
-            if let Some(e) = err_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                bail!("{e}");
-            }
-            return Ok(digest);
-        }
-
-        // Large stream fallback: stage to local temp file then put_large_file
+        // Non-seekable remote sources need a private rewindable stage for retries.
         let mut tmp = tempfile::NamedTempFile::new()?;
-        let mut hasher = twox_hash::XxHash3_128::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut total = 0u64;
-        loop {
+        let mut buf = vec![0u8; stamp.size.clamp(1, 256 * 1024) as usize];
+        let mut remaining = stamp.size;
+        while remaining > 0 {
             p.check()?;
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
+            let n = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..n])?;
             tmp.write_all(&buf[..n])?;
-            hasher.write(&buf[..n]);
-            total += n as u64;
+            remaining -= n as u64;
         }
+        ensure!(file.read(&mut [0])? == 0, "上传期间文件大小改变");
         tmp.flush()?;
-        ensure!(total == stamp.size, "上传期间文件大小改变");
-        let digest = hasher.finish_128().to_le_bytes();
-        ensure!(
-            stamp.hash.is_none_or(|expected| expected == digest),
-            "上传期间文件内容改变"
-        );
-        let outcome = sess.put_large_file(
-            &self.root_wire,
-            &rel_wire,
-            tmp.path(),
-            stamp.size,
-            sec,
-            nsec,
-            true,
-            crate::model::Deletion::Permanent,
-            "",
-            crate::model::Style::Folder,
-            "",
-            "",
-            p,
-        )?;
-        ensure!(outcome.ok, "{}", outcome.error);
-        Ok(digest)
+        self.upload_path(rel, tmp.path(), stamp, true, p)
     }
 
     pub fn acquire_lock(&self) -> Result<()> {
@@ -451,9 +475,26 @@ impl PeerRemote {
         }
     }
 
+    pub fn check_root(&self) -> Result<()> {
+        let before = self.probe()?;
+        let current = self.session()?.probe_root(&self.root_wire)?;
+        ensure!(
+            current.is_dir
+                && (!before.exists
+                    || (current.existing_ancestor == before.existing_ancestor
+                        && current.ancestor_id == before.ancestor_id)),
+            "远程根目录或挂载卷已改变，请重新比较：{}",
+            self.root_wire
+        );
+        Ok(())
+    }
+
     pub fn check_lock(&self) -> Result<()> {
-        let sess = self.session()?;
-        ensure!(sess.alive.load(Relaxed), "与远程设备的联机已断开");
+        self.session()?;
+        ensure!(
+            self.lock_id.lock_ok().is_some(),
+            "联机目录写入锁未取得或已释放"
+        );
         Ok(())
     }
 

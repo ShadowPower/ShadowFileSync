@@ -1956,7 +1956,7 @@ impl Desktop {
                                                 let modified = m
                                                     .local_time()
                                                     .map(|t| {
-                                                        t.format("%Y-%m-%d %H:%M:%S").to_string()
+                                                        t.format("%Y-%m-%d %H:%M:%S%.f").to_string()
                                                     })
                                                     .unwrap_or_else(|| tr("时间超出范围").into());
                                                 ui.text(tf("修改时间：{0}", &[&modified]))
@@ -1999,7 +1999,7 @@ impl Desktop {
         let right = self.drop_right(ui);
         let mut pick = None;
         let mut pick_peer: Option<bool> = None;
-        let peer_sess = self.peer.active_controller_session();
+        let has_peer = self.peer.has_controller();
         ui.row().fill().children(|ui| {
             for (side, ready) in filled.into_iter().enumerate() {
                 let left = side == 0;
@@ -2028,10 +2028,10 @@ impl Desktop {
                             if ui.button(label).outline().clicked() {
                                 pick = Some((left, label));
                             }
-                            if peer_sess.is_some()
+                            if has_peer
                                 && ui
                                     .button(tr("选择联机设备目录"))
-                                    .icon(I::ArrowLeftRight)
+                                    .icon(I::Network)
                                     .small()
                                     .ghost()
                                     .clicked()
@@ -2050,10 +2050,12 @@ impl Desktop {
                 (task_idx, pair_idx),
                 FileDialog::open_folder().title(label),
             );
-        } else if let Some(left) = pick_peer
-            && let Some(sess) = peer_sess
-        {
-            self.open_peer_browser(ui, sess, left, None);
+        } else if let Some(left) = pick_peer {
+            if let Some(sess) = self.peer.single_controller_session() {
+                self.open_peer_browser(ui, sess, left, None);
+            } else {
+                self.choose_peer_for_side(ui, left);
+            }
         }
     }
 }

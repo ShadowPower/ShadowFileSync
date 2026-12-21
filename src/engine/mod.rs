@@ -10,6 +10,13 @@ mod dir_lock;
 pub use copy_to::CopyTo;
 mod ffs_history;
 mod file_id;
+#[cfg(windows)]
+pub(crate) fn source_file_id(path: &Path, file: Option<&File>) -> Option<std::num::NonZeroU64> {
+    match file {
+        Some(handle) => file_id::handle(handle),
+        None => file_id::exact_at(path),
+    }
+}
 mod filter;
 mod follow;
 mod history;
@@ -21,7 +28,9 @@ pub(crate) mod remote;
 pub use manual::{EditMode, EditRequest, Edits};
 mod masks;
 mod moves;
+pub(crate) use moves::rename as rename_noreplace;
 mod names;
+pub(crate) use names::canonical as canonical_name;
 mod native;
 mod parallel;
 mod permissions;
@@ -34,6 +43,7 @@ mod selection;
 pub use selection::{Selection, SelectionBackup};
 mod timestamp;
 mod transfer;
+pub(crate) use transfer::drop_page_cache;
 pub mod versions;
 pub mod watch;
 use crate::storage::{Policy, Workers};
@@ -187,7 +197,7 @@ impl Progress {
     pub fn toggle_pause(&self) {
         self.paused.fetch_xor(true, Relaxed);
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         // Wait only at safe boundaries. A paused job keeps its writer
         // locks and can be cancelled without having to resume it first.
         while (self.paused() || self.decisions.asking.load(Relaxed))
@@ -705,9 +715,15 @@ impl Row {
                 let close = self.close_time(job, l, r);
                 let equal = l.size == r.size
                     && match job.compare_for(self.pair) {
-                        Compare::Time => close,
+                        Compare::Time => {
+                            close
+                                || (l.hash.is_some()
+                                    && l.hash == r.hash
+                                    && timestamp::seconds(l.modified)
+                                        == timestamp::seconds(r.modified))
+                        }
                         Compare::Size => true,
-                        Compare::Content => l.hash == r.hash,
+                        Compare::Content => l.hash.is_some() && l.hash == r.hash,
                     };
                 if equal {
                     Equal
@@ -1214,7 +1230,33 @@ impl Scanner<'_> {
             merged
         };
         if self.peer_content_mode() {
-            self.batch_hash_peer_content(&mut rows)?;
+            // Batch only the files that need hashes. Sparse timestamp
+            // mismatches in a large tree should share the same request.
+            let wide = (0..2).any(|side| {
+                self.state
+                    .server(side)
+                    .and_then(|r| r.peer.as_ref())
+                    .is_some_and(|peer| peer.session().is_ok_and(|s| s.long_link()))
+            });
+            let limit = if wide { 16_384 } else { 4096 };
+            let mut candidates = Vec::new();
+            let mut bytes = 0;
+            for idx in 0..rows.len() {
+                let row = &rows[idx];
+                if self.needs_peer_hash(row) {
+                    bytes += row.path(0).as_os_str().len() + row.path(1).as_os_str().len();
+                    candidates.push(idx);
+                    // Bound escaped JSON path bytes, even for deep trees.
+                    if candidates.len() == limit || bytes >= 2 * 1024 * 1024 {
+                        self.batch_hash_peer_content(&mut rows, &candidates)?;
+                        candidates.clear();
+                        bytes = 0;
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                self.batch_hash_peer_content(&mut rows, &candidates)?;
+            }
         }
         let pruned = pruned_set.into_inner().unwrap_or_else(|e| e.into_inner());
         // The parent already emitted a row for each tagged directory.
@@ -1783,6 +1825,9 @@ impl Scanner<'_> {
                 };
                 return Ok(());
             }
+            if self.peer_content_mode() && self.needs_peer_hash(row) {
+                return Ok(());
+            }
             let before = self.index.previous(self.state, row)?;
             let comparable = matches!(&row.sides,[Some(l),Some(r)] if l.size==r.size);
             if self.job.compare_for(self.pair) == Compare::Content
@@ -1790,10 +1835,6 @@ impl Scanner<'_> {
                 && !row.sides.iter().flatten().any(|v| v.extra().link.is_some())
                 && (comparable || self.state.tracked)
             {
-                if self.peer_content_mode() {
-                    // Deferred to high-speed remote BatchHash pass after walk completes
-                    return Ok(());
-                }
                 let policy = row.policy(self.state);
                 let compute = |side| row.content_hash(self.state, side, self.progress);
                 let Some(hashes) = self.read_step(&row.rel, "读取文件", || {
@@ -1850,8 +1891,27 @@ impl Scanner<'_> {
         })
     }
 
+    fn needs_peer_hash(&self, row: &Row) -> bool {
+        if row.browse_only
+            || row.omitted
+            || row.diff == Diff::Ambiguous
+            || row.is_dir()
+            || row.sides.iter().flatten().any(|s| s.extra().link.is_some())
+        {
+            return false;
+        }
+        if self.job.compare_for(self.pair) == Compare::Time {
+            // A file may have crossed a filesystem with lower timestamp precision.
+            // Do not round preflight timestamps or hide a real same-second edit.
+            return matches!(&row.sides, [Some(l), Some(r)] if l.size == r.size
+                && timestamp::seconds(l.modified) == timestamp::seconds(r.modified)
+                && !row.close_time(self.job, l, r));
+        }
+        self.state.tracked || matches!(&row.sides, [Some(l), Some(r)] if l.size == r.size)
+    }
+
     fn peer_content_mode(&self) -> bool {
-        if self.job.compare_for(self.pair) != Compare::Content {
+        if self.job.compare_for(self.pair) == Compare::Size {
             return false;
         }
         let has_peer = self.state.server(0).is_some_and(|s| s.peer.is_some())
@@ -1861,7 +1921,7 @@ impl Scanner<'_> {
         }
         // In exact_content mode, fall back to byte-by-byte `exact_row` when paired with a non-Peer
         // remote (SFTP/WebDAV/Drive/MTP) because non-Peer remotes don't provide a remote SHA-256.
-        if self.job.exact_content
+        if (self.job.exact_content || self.job.compare_for(self.pair) == Compare::Time)
             && (self.state.server(0).is_some_and(|s| s.peer.is_none())
                 || self.state.server(1).is_some_and(|s| s.peer.is_none()))
         {
@@ -1872,39 +1932,21 @@ impl Scanner<'_> {
 
     /// Compute content hashes in parallel: remote Peer computes xxHash3_128 (+ optional SHA-256)
     /// locally via `BatchHash` RPC (16 bytes/file on the wire) while local side hashes with rayon.
-    fn batch_hash_peer_content(&self, rows: &mut [Row]) -> Result<()> {
-        let candidates: Vec<usize> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                !r.browse_only
-                    && !r.omitted
-                    && r.diff != Diff::Ambiguous
-                    && !r.is_dir()
-                    && !r.sides.iter().flatten().any(|v| v.extra().link.is_some())
-                    && (matches!(&r.sides, [Some(l), Some(r)] if l.size == r.size)
-                        || self.state.tracked)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        if candidates.is_empty() {
-            return Ok(());
-        }
-
+    fn batch_hash_peer_content(&self, rows: &mut [Row], candidates: &[usize]) -> Result<()> {
         type SideHashEntry = Result<(Digest, Option<[u8; 32]>)>;
         type SideHashMap = HashMap<usize, SideHashEntry>;
 
-        let dual = self.job.exact_content;
+        let dual = self.job.exact_content || self.job.compare_for(self.pair) == Compare::Time;
         let compute_side = |side: usize| -> Result<SideHashMap> {
             let mut out = HashMap::new();
             if let Some(peer) = self.state.server(side).and_then(|s| s.peer.as_ref()) {
                 let sess = peer.session()?;
                 let mut req_items = Vec::new();
-                for &idx in &candidates {
+                for &idx in candidates {
                     if let Some(st) = &rows[idx].sides[side] {
                         let (sec, nsec) = crate::peer::fs_ops::system_time_to_sec_nsec(st.modified);
                         req_items.push(crate::peer::protocol::HashItemReq {
-                            item_id: idx as u32,
+                            item_id: u32::try_from(idx)?,
                             rel_path: remote::peer::rel_to_wire(rows[idx].path(side))?,
                             expected_size: st.size,
                             expected_mtime_sec: sec,
@@ -1912,12 +1954,12 @@ impl Scanner<'_> {
                         });
                     }
                 }
-                for chunk in req_items.chunks(4096) {
+                if !req_items.is_empty() {
                     self.progress.check()?;
                     let resp = sess.batch_hash(
                         &crate::peer::protocol::BatchHashReq {
                             root_path: peer.root_wire.clone(),
-                            items: chunk.to_vec(),
+                            items: req_items,
                             dual_hash: dual,
                         },
                         self.progress,
@@ -1948,7 +1990,8 @@ impl Scanner<'_> {
                                 let mut f = read_nofollow(&path)?;
                                 let mut xxh = twox_hash::XxHash3_128::new();
                                 let mut sha = Sha256::new();
-                                let mut buf = vec![0u8; 256 * 1024];
+                                let mut buf =
+                                    vec![0u8; expected_size.clamp(1, 256 * 1024) as usize];
                                 let mut read_total = 0u64;
                                 loop {
                                     self.progress.check()?;
@@ -1966,6 +2009,7 @@ impl Scanner<'_> {
                                     "本地文件大小在内容校验期间发生变化：{}",
                                     path.display()
                                 );
+                                rows[idx].validate_side(self.state, side, self.progress, false)?;
                                 let mut sarr = [0u8; 32];
                                 sarr.copy_from_slice(&sha.finalize());
                                 Ok((xxh.finish_128().to_le_bytes(), Some(sarr)))
@@ -1988,7 +2032,7 @@ impl Scanner<'_> {
         let mut left_map = left_res?;
         let mut right_map = right_res?;
 
-        for idx in candidates {
+        for &idx in candidates {
             let row = &mut rows[idx];
             let l = left_map.remove(&idx);
             let r = right_map.remove(&idx);

@@ -134,7 +134,9 @@ impl Desktop {
                         };
                         let peer_active = ui.is_dialog_open("peer") || peer_live;
                         let peer_clicked = if peer_live {
-                            let tint = green(t);
+                            let reconnecting =
+                                active_peers.iter().any(|s| s.reconnecting.load(Relaxed));
+                            let tint = if reconnecting { orange(t) } else { green(t) };
                             let (_, r) = ui
                                 .row()
                                 .h(31)
@@ -146,13 +148,17 @@ impl Desktop {
                                 .bg(tint.alpha(0.13))
                                 .hover(|s| s.bg(tint.alpha(0.19)))
                                 .children_with_response(|ui| {
-                                    ui.icon(I::ArrowLeftRight).size(16).text_color(tint);
-                                    ui.text(&peer_label)
-                                        .text_size(13)
-                                        .font_medium()
-                                        .text_color(tint)
-                                        .w_fill()
-                                        .truncate();
+                                    ui.icon(I::Network).size(16).text_color(tint);
+                                    ui.text(if reconnecting {
+                                        tr("正在重新连接…")
+                                    } else {
+                                        &peer_label
+                                    })
+                                    .text_size(13)
+                                    .font_medium()
+                                    .text_color(tint)
+                                    .w_fill()
+                                    .truncate();
                                     ui.row().size(7, 7).rounded(4).bg(tint);
                                 });
                             ui.tooltip(&r, &peer_tip);
@@ -161,7 +167,7 @@ impl Desktop {
                             }
                             r.clicked()
                         } else {
-                            nav(ui, I::ArrowLeftRight, &peer_label, peer_active)
+                            nav(ui, I::Network, &peer_label, peer_active)
                         };
                         if peer_clicked {
                             self.open_peer_sheet(ui);
@@ -779,12 +785,12 @@ impl Desktop {
                                 } else {
                                     ui.toast(tr("该设备尚未联机，请先在「设备联机」中连接"))
                                         .warning();
-                                    self.open_peer_sheet(ui);
+                                    self.choose_peer_for_side(ui, side_left);
                                 }
-                            } else if let Some(sess) = self.peer.active_controller_session() {
+                            } else if let Some(sess) = self.peer.single_controller_session() {
                                 self.open_peer_browser(ui, sess, side_left, None);
                             } else {
-                                self.open_peer_sheet(ui);
+                                self.choose_peer_for_side(ui, side_left);
                             }
                         }
                     });
@@ -1379,7 +1385,7 @@ fn path_box(
                                 Some((left, Some((dev_id.clone(), init_path.clone()))));
                         }
                     } else {
-                        let badge = format!("{name} · 未联机");
+                        let badge = tf("{0} · 未联机", &[&name]);
                         ui.row()
                             .h(20)
                             .px(7)
@@ -1407,14 +1413,17 @@ fn path_box(
                 } else {
                     ui.spacer();
                 }
-                let has_peer = peer_mgr.active_controller_session().is_some();
+                let has_peer = parsed_peer.as_ref().map_or_else(
+                    || peer_mgr.has_controller(),
+                    |(id, _)| crate::peer::get_active_session(id).is_some(),
+                );
                 if ui
                     .button(if has_peer {
                         tr("联机目录")
                     } else {
                         tr("联机")
                     })
-                    .icon(I::ArrowLeftRight)
+                    .icon(I::Network)
                     .small()
                     .ghost()
                     .tooltip(if has_peer {
@@ -1424,12 +1433,7 @@ fn path_box(
                     })
                     .clicked()
                 {
-                    // If `parsed_peer` points to an online device, open it at its path; otherwise
-                    // let `"联机目录"` open the currently connected peer instead of failing on an old offline URI.
-                    let target = parsed_peer.as_ref().and_then(|(id, p)| {
-                        crate::peer::get_active_session(id).map(|_| (id.clone(), p.clone()))
-                    });
-                    *open_peer_for = Some((left, target));
+                    *open_peer_for = Some((left, parsed_peer.clone()));
                 }
                 if ui
                     .button(tr("远程"))

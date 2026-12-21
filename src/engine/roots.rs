@@ -80,6 +80,7 @@ pub(crate) struct Anchor {
     #[cfg(windows)]
     wide: Option<(u64, [u8; 16])>,
     drive: Option<std::sync::Arc<remote::DrivePath>>,
+    peer_ancestor: Option<(String, Option<(u64, u64)>)>,
     pub(crate) server: Option<std::sync::Arc<remote::Remote>>,
 }
 
@@ -162,6 +163,7 @@ impl Anchor {
                 existing,
                 identity: None,
                 drive: None,
+                peer_ancestor: None,
                 #[cfg(windows)]
                 wide: None,
                 server: Some(std::sync::Arc::new(remote::Remote::new(address))),
@@ -289,10 +291,17 @@ impl Anchor {
             );
             let mut missing = PathBuf::new();
             let mut existing = server.address.folder.clone();
-            if server.address.folder != "/" {
+            if server.address.folder != "/" || server.peer.is_some() {
                 p.check()?;
-                match server.stat(Path::new(""))? {
-                    Some(item) => ensure!(item.dir, "远程根路径不是目录"),
+                let is_dir = if let Some(peer) = &server.peer {
+                    let root = peer.probe()?;
+                    anchor.peer_ancestor = Some((root.existing_ancestor.clone(), root.ancestor_id));
+                    root.exists.then_some(root.is_dir)
+                } else {
+                    server.stat(Path::new(""))?.map(|item| item.dir)
+                };
+                match is_dir {
+                    Some(is_dir) => ensure!(is_dir, "远程根路径不是目录"),
                     None => {
                         let (parent, suffix) = remote::destination(server.address.clone(), p)?;
                         ensure!(
@@ -352,6 +361,7 @@ impl Anchor {
             identity: Some(identity),
             server: None,
             drive: None,
+            peer_ancestor: None,
         })
     }
     pub fn path(&self) -> &Path {
@@ -365,6 +375,7 @@ impl Anchor {
         self.existing == other.existing
             && self.identity == other.identity
             && self.drive == other.drive
+            && self.peer_ancestor == other.peer_ancestor
     }
     pub fn same_directory(&self, other: &Self) -> bool {
         #[cfg(windows)]

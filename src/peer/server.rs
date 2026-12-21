@@ -1,6 +1,7 @@
 //! Controlled-peer (serving) mTLS 1.3 TCP listener and RPC / Data Lane server.
 //! Runs ONLY while active in the Peer UI (or while serving an authorized controller).
 //! Automatically stops and releases all OS locks & temp files on disconnect or drop.
+use super::flow::{self, SendWindow};
 use super::fs_ops::{self, DELTA_BLOCK_SIZE, DELTA_MIN_FILE_SIZE, SecurityPolicy};
 use super::identity::{AccessScope, LocalIdentity, PeerOs, PeerStore, SasCode};
 use super::lz4;
@@ -57,7 +58,10 @@ pub struct UserPairReply {
     pub access_scope: AccessScope,
 }
 
+type UploadReceipt = Arc<Mutex<std::collections::VecDeque<(u32, Frame)>>>;
+
 struct ActiveController {
+    receipts: Mutex<std::collections::VecDeque<(u32, UploadReceipt)>>,
     device_id: String,
     pubkey: [u8; 32],
     session_token: String,
@@ -65,10 +69,30 @@ struct ActiveController {
     next_sock_id: AtomicU64,
     sockets: Mutex<HashMap<u64, TcpStream>>,
     resumable: Mutex<HashMap<String, StagedResume>>,
+    resume_control: crossbeam_channel::Sender<PeerStream>,
+}
+
+impl ActiveController {
+    // Keep a bounded receipt window for each stream. Serialize a retry with a
+    // previous attempt that may still be committing, even on a different lane.
+    fn receipt(&self, sid: u32) -> UploadReceipt {
+        let mut entries = self.receipts.lock_ok();
+        if let Some((_, receipt)) = entries.iter().find(|(id, _)| *id == sid) {
+            return receipt.clone();
+        }
+        if entries.len() >= 64
+            && let Some(index) = entries.iter().position(|(_, r)| Arc::strong_count(r) == 1)
+        {
+            entries.remove(index);
+        }
+        let receipt = UploadReceipt::default();
+        entries.push_back((sid, receipt.clone()));
+        receipt
+    }
 }
 
 struct StagedResume {
-    temp_path: PathBuf,
+    temp: tempfile::NamedTempFile,
     target_path: PathBuf,
     created: Instant,
     size: u64,
@@ -83,9 +107,24 @@ pub struct ServerConfigState {
     pub bytes_recv: AtomicU64,
     pub items_processed: AtomicU64,
     pub policy_generation: AtomicU64,
+    #[cfg(test)]
+    pub drop_frame: Mutex<Option<MsgType>>,
 }
 
 impl ServerConfigState {
+    #[cfg(test)]
+    fn interrupt_once(&self, stream: &mut PeerStream, kind: MsgType) -> Result<()> {
+        let mut slot = self.drop_frame.lock_ok();
+        if *slot == Some(kind) {
+            *slot = None;
+            stream
+                .try_clone_socket()?
+                .shutdown(std::net::Shutdown::Both)?;
+            return Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into());
+        }
+        Ok(())
+    }
+
     pub fn security_policy(&self) -> SecurityPolicy {
         let s = self.store.read().unwrap_or_else(|e| e.into_inner());
         SecurityPolicy {
@@ -144,6 +183,8 @@ impl PeerServerHandle {
             bytes_recv: AtomicU64::new(0),
             items_processed: AtomicU64::new(0),
             policy_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            drop_frame: Mutex::new(None),
         });
 
         let stop_bg = stop_accept.clone();
@@ -221,10 +262,7 @@ impl Drop for PeerServerHandle {
 }
 
 fn cleanup_resumables(ctrl: &ActiveController) {
-    let mut map = ctrl.resumable.lock_ok();
-    for (_, staged) in map.drain() {
-        let _ = fs::remove_file(&staged.temp_path);
-    }
+    ctrl.resumable.lock_ok().clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,7 +312,22 @@ fn accept_loop(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(40));
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    use std::os::fd::AsRawFd;
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: pfd points at a single live pollfd, and the
+                    // listener outlives this bounded wait.
+                    unsafe {
+                        libc::poll(&mut pfd, 1, 40);
+                    }
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(80));
@@ -283,15 +336,15 @@ fn accept_loop(
     }
 }
 
-fn generate_session_token() -> String {
+fn generate_session_token() -> Result<String> {
     let mut raw = [0u8; 24];
-    let _ = getrandom::fill(&mut raw);
+    getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("无法初始化联机会话：{e}"))?;
     let mut out = String::with_capacity(48);
     for b in raw {
         use std::fmt::Write as _;
         let _ = write!(out, "{b:02x}");
     }
-    out
+    Ok(out)
 }
 
 fn handle_incoming_socket(
@@ -394,17 +447,14 @@ fn handle_control_session(
     let Ok(hello) = hello_frame.decode_json::<HelloMsg>() else {
         return;
     };
-    if hello.protocol_version != PROTOCOL_VERSION {
+    if let Err(error) = check_protocol(hello.protocol_version, hello.capabilities) {
         let _ = write_frame(
             &mut stream,
             &Frame::error(
                 MsgType::HelloAck,
                 hello_frame.stream_id,
                 "ERR_VERSION",
-                format!(
-                    "协议版本不兼容（本机 v{PROTOCOL_VERSION}，对端 v{}）",
-                    hello.protocol_version
-                ),
+                error.to_string(),
             ),
             false,
         );
@@ -447,10 +497,21 @@ fn handle_control_session(
         )
     };
 
-    let session_token = if is_trusted_auto {
-        generate_session_token()
-    } else {
-        String::new()
+    let session_token = match generate_session_token() {
+        Ok(token) => token,
+        Err(error) => {
+            let _ = write_frame(
+                &mut stream,
+                &Frame::error(
+                    MsgType::HelloAck,
+                    hello_frame.stream_id,
+                    "ERR_SESSION",
+                    error.to_string(),
+                ),
+                false,
+            );
+            return;
+        }
     };
 
     let ack = HelloAckMsg {
@@ -463,7 +524,11 @@ fn handle_control_session(
         authorized: is_trusted_auto,
         read_only,
         restricted,
-        session_token: session_token.clone(),
+        session_token: if is_trusted_auto {
+            session_token.clone()
+        } else {
+            String::new()
+        },
     };
     if let Ok(f) = Frame::json(MsgType::HelloAck, hello_frame.stream_id, &ack) {
         if write_frame(&mut stream, &f, false).is_err() {
@@ -586,7 +651,7 @@ fn handle_control_session(
             }
         }
 
-        let tok = generate_session_token();
+        let tok = session_token;
         {
             let mut s = state.store.write().unwrap_or_else(|e| e.into_inner());
             s.read_only = decision.read_only;
@@ -625,7 +690,10 @@ fn handle_control_session(
     if let Ok(s) = stream.try_clone_socket() {
         initial_socks.insert(0, s);
     }
+    let (resume_control, replacements) = crossbeam_channel::bounded(1);
     let ctrl = Arc::new(ActiveController {
+        resume_control,
+        receipts: Mutex::default(),
         device_id: peer_device_id.clone(),
         pubkey: peer_pubkey,
         session_token: final_token,
@@ -682,56 +750,106 @@ fn handle_control_session(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
-    while !cancel.load(Relaxed) {
-        // Push policy update notification if local user toggled ReadOnly / AccessScope
-        let cur_gen = state.policy_generation.load(Relaxed);
-        if cur_gen != last_policy_gen {
-            last_policy_gen = cur_gen;
-            let p = state.security_policy();
-            let ev = StatusEventMsg {
-                read_only: p.read_only,
-                access_scope: p.access_scope,
-                message: if p.read_only {
-                    "远程设备已切换为只读模式".into()
-                } else {
-                    "远程设备已更新访问权限".into()
-                },
+    let mut last_reply = None;
+    let mut last_cleanup = Instant::now();
+    'session: loop {
+        while !cancel.load(Relaxed) {
+            if last_cleanup.elapsed() >= Duration::from_secs(10) {
+                ctrl.resumable
+                    .lock_ok()
+                    .retain(|_, v| v.created.elapsed() < Duration::from_secs(120));
+                last_cleanup = Instant::now();
+            }
+            // Push policy update notification if local user toggled ReadOnly / AccessScope
+            let cur_gen = state.policy_generation.load(Relaxed);
+            if cur_gen != last_policy_gen {
+                last_policy_gen = cur_gen;
+                let p = state.security_policy();
+                let ev = StatusEventMsg {
+                    read_only: p.read_only,
+                    access_scope: p.access_scope,
+                    message: if p.read_only {
+                        "远程设备已切换为只读模式".into()
+                    } else {
+                        "远程设备已更新访问权限".into()
+                    },
+                };
+                if let Ok(f) = Frame::json(MsgType::StatusEvent, 0, &ev)
+                    && write_frame(&mut stream, &f, false).is_err()
+                {
+                    break;
+                }
+            }
+
+            let frame = match read_frame_poll(
+                &mut stream,
+                Duration::from_millis(250),
+                Duration::from_secs(30),
+            ) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(_) => break,
             };
-            if let Ok(f) = Frame::json(MsgType::StatusEvent, 0, &ev)
-                && write_frame(&mut stream, &f, false).is_err()
-            {
+
+            if frame.msg_type == MsgType::Disconnect {
+                break 'session;
+            }
+            if frame.msg_type == MsgType::Cancel {
+                // Cancel signal applies to ongoing streamed op if any
+                continue;
+            }
+
+            if let Err(_e) = dispatch_control_rpc(
+                &mut stream,
+                frame,
+                &state,
+                &cancel,
+                &mut held_locks,
+                &mut next_lock_id,
+                &mut last_reply,
+            ) {
                 break;
             }
         }
 
-        let frame = match read_frame_poll(
-            &mut stream,
-            Duration::from_millis(250),
-            Duration::from_secs(30),
-        ) {
-            Ok(Some(f)) => f,
-            Ok(None) => continue,
-            Err(_) => break,
-        };
-
-        if frame.msg_type == MsgType::Disconnect {
+        // A replacement socket must authenticate against this exact live session.
+        // Hold its locks and private stages for a short, bounded grace period.
+        if cancel.load(Relaxed) {
             break;
         }
-        if frame.msg_type == MsgType::Cancel {
-            // Cancel signal applies to ongoing streamed op if any
-            continue;
+        state.set_activity("网络中断，正在等待恢复联机");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !cancel.load(Relaxed) && Instant::now() < deadline {
+            let Ok(mut next) = replacements.recv_timeout(Duration::from_millis(100)) else {
+                continue;
+            };
+            let Ok(raw) = next.try_clone_socket() else {
+                continue;
+            };
+            ctrl.sockets.lock_ok().insert(0, raw);
+            if cancel.load(Relaxed) {
+                break;
+            }
+            let ack = DataAuthAckMsg {
+                ok: true,
+                message: String::new(),
+            };
+            if write_frame(
+                &mut next,
+                &Frame::json(MsgType::DataAuthAck, 1, &ack).unwrap(),
+                false,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            stream = next;
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+            last_policy_gen = state.policy_generation.load(Relaxed).wrapping_sub(1);
+            state.set_activity("已恢复联机");
+            continue 'session;
         }
-
-        if let Err(_e) = dispatch_control_rpc(
-            &mut stream,
-            frame,
-            &state,
-            &cancel,
-            &mut held_locks,
-            &mut next_lock_id,
-        ) {
-            break;
-        }
+        break;
     }
 
     // Cleanup on exit: notify peer if server-initiated, then cancel and shut down all data lanes
@@ -772,13 +890,38 @@ fn dispatch_control_rpc(
     session_cancel: &Arc<AtomicBool>,
     held_locks: &mut HashMap<u64, HeldPeerLock>,
     next_lock_id: &mut u64,
+    last_reply: &mut Option<Frame>,
 ) -> Result<()> {
     let policy = state.security_policy();
     let sid = frame.stream_id;
 
+    // The control mutex permits one outstanding request. Retain its mutation
+    // receipt before writing it, so losing the reply never replays a mutation.
+    if let Some(reply) = last_reply.as_ref().filter(|r| r.stream_id == sid) {
+        return write_frame(stream, reply, true);
+    }
+    *last_reply = None;
+    let mut respond = |stream: &mut PeerStream, response: &Frame, compress| {
+        if matches!(
+            frame.msg_type,
+            MsgType::Mkdir
+                | MsgType::AcquireLock
+                | MsgType::ReleaseLock
+                | MsgType::BatchMkdir
+                | MsgType::BatchMove
+                | MsgType::BatchDelete
+                | MsgType::FlushVolumes
+        ) {
+            *last_reply = Some(response.clone());
+        }
+        #[cfg(test)]
+        state.interrupt_once(stream, response.msg_type)?;
+        write_frame(stream, response, compress)
+    };
+
     match frame.msg_type {
         MsgType::Ping => {
-            write_frame(
+            respond(
                 stream,
                 &Frame {
                     msg_type: MsgType::Pong,
@@ -797,8 +940,17 @@ fn dispatch_control_rpc(
                 .unwrap_or_else(|e| e.into_inner())
                 .device_name
                 .clone();
-            let resp = fs_ops::collect_roots(&policy, &dev_name);
-            write_frame(
+            let mut resp = fs_ops::collect_roots(&policy, &dev_name);
+            if !frame.payload.is_empty() && (!resp.restricted || !resp.quick.is_empty()) {
+                let mut req: ListDirReq = frame.decode_json()?;
+                req.unlimited = false;
+                if req.path.is_empty() {
+                    req.path.clone_from(&resp.default_path);
+                }
+                // An unavailable last folder must not hide the other shares.
+                resp.first_page = fs_ops::list_directory(&policy, &req).ok();
+            }
+            respond(
                 stream,
                 &Frame::json(MsgType::GetRootsResp, sid, &resp)?,
                 true,
@@ -809,14 +961,14 @@ fn dispatch_control_rpc(
             state.set_activity(format!("正在浏览 {}", req.path));
             match fs_ops::list_directory(&policy, &req) {
                 Ok(resp) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::json(MsgType::ListDirResp, sid, &resp)?,
                         true,
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::ListDirResp, sid, "ERR_LIST", format!("{e:#}")),
                         false,
@@ -829,10 +981,10 @@ fn dispatch_control_rpc(
             state.set_activity(format!("正在创建目录 {}", req.name));
             match fs_ops::create_directory(&policy, &req) {
                 Ok(resp) => {
-                    write_frame(stream, &Frame::json(MsgType::MkdirResp, sid, &resp)?, false)?;
+                    respond(stream, &Frame::json(MsgType::MkdirResp, sid, &resp)?, false)?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::MkdirResp, sid, "ERR_MKDIR", format!("{e:#}")),
                         false,
@@ -844,14 +996,14 @@ fn dispatch_control_rpc(
             let req: ProbeRootReq = frame.decode_json()?;
             match fs_ops::probe_root(&policy, &req) {
                 Ok(resp) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::json(MsgType::ProbeRootResp, sid, &resp)?,
                         false,
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::ProbeRootResp, sid, "ERR_PROBE", format!("{e:#}")),
                         false,
@@ -863,14 +1015,14 @@ fn dispatch_control_rpc(
             let req: StatPathReq = frame.decode_json()?;
             match fs_ops::stat_path(&policy, &req) {
                 Ok(resp) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::json(MsgType::StatPathResp, sid, &resp)?,
                         false,
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::StatPathResp, sid, "ERR_STAT", format!("{e:#}")),
                         false,
@@ -896,7 +1048,7 @@ fn dispatch_control_rpc(
                     req.root_path, total_scanned
                 ));
                 let payload = encode_scan_chunk(&batches);
-                write_frame(
+                respond(
                     stream,
                     &Frame {
                         msg_type: MsgType::ScanChunk,
@@ -909,7 +1061,7 @@ fn dispatch_control_rpc(
             });
             match res {
                 Ok(()) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame {
                             msg_type: MsgType::ScanChunk,
@@ -922,7 +1074,7 @@ fn dispatch_control_rpc(
                     state.set_activity("扫描完成，等待主控端操作");
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::ScanChunk, sid, "ERR_SCAN", format!("{e:#}")),
                         false,
@@ -936,7 +1088,7 @@ fn dispatch_control_rpc(
             let res = fs_ops::compute_batch_hashes(&policy, &req, session_cancel, |items| {
                 state.items_processed.fetch_add(items.len() as u64, Relaxed);
                 let payload = encode_hash_chunk(&items);
-                write_frame(
+                respond(
                     stream,
                     &Frame {
                         msg_type: MsgType::HashChunk,
@@ -949,7 +1101,7 @@ fn dispatch_control_rpc(
             });
             match res {
                 Ok(()) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame {
                             msg_type: MsgType::HashChunk,
@@ -962,7 +1114,7 @@ fn dispatch_control_rpc(
                     state.set_activity("摘要计算完成，等待主控端操作");
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::HashChunk, sid, "ERR_HASH", format!("{e:#}")),
                         false,
@@ -1015,14 +1167,14 @@ fn dispatch_control_rpc(
             })();
             match res {
                 Ok(lock_id) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::json(MsgType::AcquireLockResp, sid, &AcquireLockResp { lock_id })?,
                         false,
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::AcquireLockResp, sid, "ERR_LOCK", format!("{e:#}")),
                         false,
@@ -1033,7 +1185,7 @@ fn dispatch_control_rpc(
         MsgType::ReleaseLock => {
             let req: ReleaseLockReq = frame.decode_json()?;
             held_locks.remove(&req.lock_id);
-            write_frame(
+            respond(
                 stream,
                 &Frame {
                     msg_type: MsgType::Pong,
@@ -1044,19 +1196,38 @@ fn dispatch_control_rpc(
                 false,
             )?;
         }
+        MsgType::CheckNames => {
+            let reply = match fs_ops::check_names(&policy, &frame.payload, session_cancel) {
+                Ok(()) => Frame {
+                    msg_type: MsgType::CheckNamesResp,
+                    stream_id: sid,
+                    flags: FLAG_EOS,
+                    payload: Vec::new(),
+                },
+                Err(e) => Frame::error(MsgType::CheckNamesResp, sid, "ERR_NAMES", format!("{e:#}")),
+            };
+            respond(stream, &reply, false)?;
+        }
         MsgType::BatchValidate => {
-            let req: BatchValidateReq = frame.decode_json()?;
+            let req = BatchValidateReq::decode(&frame.payload)?;
             state.set_activity(format!("正在批量校验 {} 项文件状态", req.items.len()));
-            match fs_ops::batch_validate(&policy, &req) {
+            let check_names = frame.flags & FLAG_CHECK_NAMES != 0;
+            let result = fs_ops::batch_validate(&policy, &req).and_then(|resp| {
+                if check_names && resp.mismatches.is_empty() {
+                    fs_ops::check_validation_names(&policy, &req, session_cancel)?;
+                }
+                Ok(resp)
+            });
+            match result {
                 Ok(resp) => {
-                    write_frame(
-                        stream,
-                        &Frame::json(MsgType::BatchValidateResp, sid, &resp)?,
-                        true,
-                    )?;
+                    let mut reply = Frame::json(MsgType::BatchValidateResp, sid, &resp)?;
+                    if check_names && resp.mismatches.is_empty() {
+                        reply.flags |= FLAG_CHECK_NAMES;
+                    }
+                    respond(stream, &reply, true)?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(
                             MsgType::BatchValidateResp,
@@ -1074,7 +1245,7 @@ fn dispatch_control_rpc(
             state.set_activity(format!("正在批量创建 {} 个目录", req.rel_dirs.len()));
             match fs_ops::batch_mkdir(&policy, &req) {
                 Ok(outcomes) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame {
                             msg_type: MsgType::BatchMkdirResp,
@@ -1086,7 +1257,7 @@ fn dispatch_control_rpc(
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::BatchMkdirResp, sid, "ERR_MKDIR", format!("{e:#}")),
                         false,
@@ -1099,7 +1270,7 @@ fn dispatch_control_rpc(
             state.set_activity(format!("正在批量移动/重命名 {} 项", req.items.len()));
             match fs_ops::batch_move(&policy, &req) {
                 Ok(outcomes) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame {
                             msg_type: MsgType::BatchMoveResp,
@@ -1111,7 +1282,7 @@ fn dispatch_control_rpc(
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(MsgType::BatchMoveResp, sid, "ERR_MOVE", format!("{e:#}")),
                         false,
@@ -1124,7 +1295,7 @@ fn dispatch_control_rpc(
             state.set_activity(format!("正在批量清理 {} 项", req.items.len()));
             match fs_ops::batch_delete(&policy, &req) {
                 Ok(outcomes) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame {
                             msg_type: MsgType::BatchDeleteResp,
@@ -1136,7 +1307,7 @@ fn dispatch_control_rpc(
                     )?;
                 }
                 Err(e) => {
-                    write_frame(
+                    respond(
                         stream,
                         &Frame::error(
                             MsgType::BatchDeleteResp,
@@ -1153,7 +1324,7 @@ fn dispatch_control_rpc(
             let req: FlushVolumesReq = frame.decode_json()?;
             state.set_activity("正在刷盘确认数据持久化");
             let resp = fs_ops::flush_volumes(&policy, &req);
-            write_frame(
+            respond(
                 stream,
                 &Frame::json(MsgType::FlushVolumesResp, sid, &resp)?,
                 false,
@@ -1161,7 +1332,7 @@ fn dispatch_control_rpc(
             state.set_activity("同步完成，等待主控端操作");
         }
         _ => {
-            write_frame(
+            respond(
                 stream,
                 &Frame::error(
                     frame.msg_type,
@@ -1212,6 +1383,20 @@ fn handle_data_lane(
         return;
     };
 
+    if ctrl.cancel.load(Relaxed) {
+        return;
+    }
+    if auth.lane_kind == LaneKind::ResumeControl {
+        // Wake the old reader even if only one direction of TCP failed.
+        let sockets = ctrl.sockets.lock_ok();
+        if ctrl.resume_control.try_send(stream).is_ok()
+            && let Some(old) = sockets.get(&0)
+        {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
+        return;
+    }
+
     if write_frame(
         &mut stream,
         &Frame::json(
@@ -1230,6 +1415,9 @@ fn handle_data_lane(
         return;
     }
 
+    if let Ok(socket) = stream.try_clone_socket() {
+        transport::tune_socket(&socket, true);
+    }
     // Register lane socket keyed by unique ID so emergency disconnect wakes blocked reads
     // and exiting lanes cleanly remove their socket FD without leaking.
     let sock_id = ctrl.next_sock_id.fetch_add(1, Relaxed);
@@ -1348,77 +1536,91 @@ fn handle_stream_put(
     };
 
     state.set_activity("正在接收小文件打包流");
+    let receipt = ctrl.receipt(sid);
 
     loop {
         ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
         let frame = read_frame(stream)?;
-        ensure!(frame.msg_type == MsgType::PackFrame, "期望 PackFrame");
+        ensure!(
+            frame.stream_id == sid && frame.msg_type == MsgType::PackFrame,
+            "期望 PackFrame"
+        );
         let eos = frame.is_eos();
         if !frame.payload.is_empty() {
             let files = decode_pack_frame(&frame.payload)?;
+            let first = files.first().context("空文件批次")?.op_id;
+            let mut last = receipt.lock_ok();
+            if let Some((_, reply)) = last.iter().find(|(id, _)| *id == first) {
+                write_frame(stream, reply, true)?;
+                if eos {
+                    break;
+                }
+                continue;
+            }
             let batch_bytes: u64 = files.iter().map(|f| f.data.len() as u64).sum();
             state.bytes_recv.fetch_add(batch_bytes, Relaxed);
             state.items_processed.fetch_add(files.len() as u64, Relaxed);
 
             // Re-check write permission per batch in case user clicked "切换为只读" mid-sync
             let cur_policy = state.security_policy();
+            let writes =
+                fs_ops::write_packed_files(&cur_policy, &root, &files, &init, &ctrl.cancel);
+            // Bound the queued replies even if every file fails with a long
+            // path. The controller reports the first error and checks every ID.
+            let mut detail_budget = 16 * 1024usize;
             let outcomes: Vec<BatchOpOutcome> = files
-                .par_iter()
-                .map(|f| {
-                    let Some(rel_dir) = init.dirs.get(f.dir_id as usize).map(String::as_str) else {
-                        return BatchOpOutcome {
-                            op_id: f.op_id,
-                            ok: false,
-                            skipped: false,
-                            error: format!("无效的目录索引：{}", f.dir_id),
-                            published_mtime_sec: 0,
-                            published_mtime_nsec: 0,
-                            published_file_id: 0,
-                        };
-                    };
-                    match fs_ops::write_packed_file(
-                        &cur_policy,
-                        &root,
-                        rel_dir,
-                        f,
-                        init.replace_existing,
-                        init.deletion,
-                        &init.version_folder,
-                        init.version_style,
-                        &init.timestamp_tag,
-                    ) {
-                        Ok((sec, nsec, fid)) => BatchOpOutcome {
-                            op_id: f.op_id,
-                            ok: true,
-                            skipped: false,
-                            error: String::new(),
-                            published_mtime_sec: sec,
-                            published_mtime_nsec: nsec,
-                            published_file_id: fid,
+                .iter()
+                .zip(writes)
+                .map(|(f, result)| match result {
+                    Ok((sec, nsec, fid)) => BatchOpOutcome {
+                        op_id: f.op_id,
+                        ok: true,
+                        skipped: false,
+                        error: String::new(),
+                        published_mtime_sec: sec,
+                        published_mtime_nsec: nsec,
+                        published_file_id: fid,
+                    },
+                    Err(e) => BatchOpOutcome {
+                        op_id: f.op_id,
+                        ok: false,
+                        skipped: false,
+                        error: if detail_budget == 0 {
+                            "写入失败".into()
+                        } else {
+                            let text = format!("{e:#}");
+                            detail_budget = detail_budget.saturating_sub(text.len());
+                            text
                         },
-                        Err(e) => BatchOpOutcome {
-                            op_id: f.op_id,
-                            ok: false,
-                            skipped: false,
-                            error: format!("{e:#}"),
-                            published_mtime_sec: 0,
-                            published_mtime_nsec: 0,
-                            published_file_id: 0,
-                        },
-                    }
+                        published_mtime_sec: 0,
+                        published_mtime_nsec: 0,
+                        published_file_id: 0,
+                    },
                 })
                 .collect();
 
-            write_frame(
-                stream,
-                &Frame {
-                    msg_type: MsgType::BatchAck,
-                    flags: if eos { FLAG_EOS } else { 0 },
-                    stream_id: sid,
-                    payload: encode_batch_ack(&outcomes),
-                },
-                true,
-            )?;
+            let reply = Frame {
+                msg_type: MsgType::BatchAck,
+                flags: if eos { FLAG_EOS } else { 0 },
+                stream_id: sid,
+                payload: encode_batch_ack(&outcomes),
+            };
+            if last.len() >= MAX_IN_FLIGHT_PACKS {
+                last.pop_front();
+            }
+            last.push_back((first, reply.clone()));
+            drop(last);
+            #[cfg(test)]
+            {
+                // Simulate several durable packs with no acknowledgments
+                // delivered before the entire socket is lost.
+                if !eos && *state.drop_frame.lock_ok() == Some(MsgType::PackFrame) {
+                    continue;
+                }
+                state.interrupt_once(stream, MsgType::PackFrame)?;
+                state.interrupt_once(stream, MsgType::BatchAck)?;
+            }
+            write_frame(stream, &reply, true)?;
         } else if eos {
             write_frame(
                 stream,
@@ -1448,18 +1650,38 @@ fn handle_stream_get(
     let policy = state.security_policy();
     let sid = init_frame.stream_id;
     let init: StreamGetInitReq = init_frame.decode_json()?;
+    // Include all integer fields, names, hashes and per-pack counts.
+    let upper_bound = init.files.iter().fold(0u64, |bytes, item| {
+        bytes
+            .saturating_add(item.expected_size)
+            .saturating_add(80 + item.name.len() as u64)
+    });
+    let mut flow = SendWindow::new(sid, init.window_bytes, upper_bound)?;
     let root = policy.authorize_root(&init.root_path, true)?;
     state.set_activity(format!("正在打包发送 {} 个小文件", init.files.len()));
 
-    // Process in windows of 256 files using rayon parallel reads so disk I/O overlaps network send
-    const WINDOW: usize = 256;
+    // Limit retained file bytes as well as entry count (per data lane).
+    const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
     const TARGET_PACK_BYTES: usize = 1536 * 1024; // 1.5 MiB per PackFrame
 
     let mut current_pack: Vec<PackedFile> = Vec::new();
     let mut current_bytes = 0usize;
 
     const MAX_STREAM_GET_FILE: u64 = 4 * 1024 * 1024;
-    for window in init.files.chunks(WINDOW) {
+    let mut pending = init.files.as_slice();
+    while !pending.is_empty() {
+        let mut bytes = 0u64;
+        let n = pending
+            .iter()
+            .take(128)
+            .take_while(|it| {
+                bytes = bytes.saturating_add(it.expected_size);
+                bytes <= WINDOW_BYTES
+            })
+            .count()
+            .max(1);
+        let (window, rest) = pending.split_at(n);
+        pending = rest;
         ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
         let read_results: Vec<Result<PackedFile>> = window
             .par_iter()
@@ -1487,18 +1709,15 @@ fn handle_stream_get(
                     meta.len() == item.expected_size,
                     "文件大小在读取时发生变化：{rel}"
                 );
-                let mut data = Vec::with_capacity(item.expected_size as usize);
-                f.take(item.expected_size + 1).read_to_end(&mut data)?;
+                let mut data = vec![0; item.expected_size as usize];
+                (&f).read_exact(&mut data)?;
+                let after = f.metadata()?;
                 ensure!(
-                    data.len() as u64 == item.expected_size,
+                    after.len() == item.expected_size && after.modified()? == meta.modified()?,
                     "文件大小在读取时发生变化：{rel}"
                 );
                 let digest = XxHash3_128::oneshot(&data).to_le_bytes();
-                let (mtime_sec, mtime_nsec) = meta
-                    .modified()
-                    .ok()
-                    .map(fs_ops::system_time_to_sec_nsec)
-                    .unwrap_or((0, 0));
+                let (mtime_sec, mtime_nsec) = fs_ops::system_time_to_sec_nsec(meta.modified()?);
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt;
@@ -1535,18 +1754,9 @@ fn handle_stream_get(
             state.items_processed.fetch_add(1, Relaxed);
             current_bytes += pf.data.len();
             current_pack.push(pf);
-            if current_bytes >= TARGET_PACK_BYTES || current_pack.len() >= 128 {
+            if current_bytes >= TARGET_PACK_BYTES || current_pack.len() >= 1024 {
                 let payload = encode_pack_frame(&current_pack);
-                write_frame(
-                    stream,
-                    &Frame {
-                        msg_type: MsgType::PackFrame,
-                        flags: 0,
-                        stream_id: sid,
-                        payload,
-                    },
-                    true,
-                )?;
+                flow.send(stream, MsgType::PackFrame, 0, &payload, true)?;
                 current_pack.clear();
                 current_bytes = 0;
             }
@@ -1558,17 +1768,14 @@ fn handle_stream_get(
     } else {
         encode_pack_frame(&current_pack)
     };
-    write_frame(
+    flow.send(
         stream,
-        &Frame {
-            msg_type: MsgType::PackFrame,
-            flags: FLAG_EOS,
-            stream_id: sid,
-            payload: final_payload,
-        },
+        MsgType::PackFrame,
+        FLAG_EOS,
+        &final_payload,
         !current_pack.is_empty(),
     )?;
-    Ok(())
+    flow.finish(stream)
 }
 
 /// Receive a single large file (supports full stream, resume from offset, and block-level DeltaPatch).
@@ -1581,6 +1788,11 @@ fn handle_put_file(
     let policy = state.security_policy();
     let sid = init_frame.stream_id;
     let init: PutFileInitReq = init_frame.decode_json()?;
+    let receipt = ctrl.receipt(sid);
+    let mut last = receipt.lock_ok();
+    if let Some((_, reply)) = last.front() {
+        return write_frame(stream, reply, false);
+    }
     if let Err(e) = policy.require_writable() {
         write_frame(
             stream,
@@ -1629,54 +1841,39 @@ fn handle_put_file(
         && existing_size >= DELTA_MIN_FILE_SIZE
         && init.size >= DELTA_MIN_FILE_SIZE;
 
-    // Check resumable staged temp file (strictly bound to same target_path & expected_total_size!)
-    let mut resume_stage: Option<(PathBuf, u64, [u8; 16])> = None;
-    if !init.transfer_token.is_empty() {
+    // Keep the owned file handle across retries, never reopen a temporary
+    // pathname. Dropping an expired or failed transfer cleans up its stage.
+    let resume = {
         let mut map = ctrl.resumable.lock_ok();
-        map.retain(|_, v| {
-            let keep = v.created.elapsed() < Duration::from_secs(120);
-            if !keep {
-                let _ = fs::remove_file(&v.temp_path);
-            }
-            keep
-        });
-        if let Some(staged) = map.remove(&init.transfer_token) {
-            if staged.target_path == target
-                && staged.expected_total_size == init.size
-                && let Ok(meta) = fs::symlink_metadata(&staged.temp_path)
-                && meta.is_file()
-                && meta.len() == staged.size
-                && staged.size > 0
-                && staged.size < init.size
-            {
-                if let Ok(mut f) = File::open(&staged.temp_path) {
-                    let tail_len = staged.size.min(64 * 1024);
-                    let mut tail = vec![0u8; tail_len as usize];
-                    if f.seek(SeekFrom::Start(staged.size - tail_len)).is_ok()
-                        && f.read_exact(&mut tail).is_ok()
-                    {
-                        let tail_hash = XxHash3_128::oneshot(&tail).to_le_bytes();
-                        resume_stage = Some((staged.temp_path, staged.size, tail_hash));
-                    } else {
-                        let _ = fs::remove_file(&staged.temp_path);
-                    }
-                } else {
-                    let _ = fs::remove_file(&staged.temp_path);
-                }
-            } else {
-                let _ = fs::remove_file(&staged.temp_path);
-            }
-        }
-    }
-
-    let (temp_path, resume_offset, resume_tail_hash) = if let Some((p, off, th)) = resume_stage {
-        (p, off, Some(th))
+        map.retain(|_, v| v.created.elapsed() < Duration::from_secs(120));
+        map.remove(&init.transfer_token).filter(|s| {
+            s.target_path == target
+                && s.expected_total_size == init.size
+                && s.size > 0
+                && s.size < init.size
+                && s.temp.as_file().metadata().is_ok_and(|m| m.len() == s.size)
+        })
+    };
+    let (mut temp, resume_offset, resume_tail_hash) = if let Some(mut staged) = resume {
+        let tail_len = staged.size.min(64 * 1024);
+        let mut tail = vec![0; tail_len as usize];
+        staged.temp.seek(SeekFrom::Start(staged.size - tail_len))?;
+        staged.temp.read_exact(&mut tail)?;
+        (
+            staged.temp,
+            staged.size,
+            Some(XxHash3_128::oneshot(&tail).to_le_bytes()),
+        )
     } else {
         let parent = target.parent().context("目标缺少父目录")?;
-        let mut rand_bytes = [0u8; 12];
-        let _ = getrandom::fill(&mut rand_bytes);
-        let hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        (parent.join(format!(".shadow-{hex}.sfs_tmp")), 0u64, None)
+        (
+            tempfile::Builder::new()
+                .prefix(".shadow-")
+                .suffix(".sfs_tmp")
+                .tempfile_in(parent)?,
+            0,
+            None,
+        )
     };
 
     write_frame(
@@ -1694,25 +1891,20 @@ fn handle_put_file(
         false,
     )?;
 
-    let mut dst_file = if resume_offset > 0 {
-        let mut f = File::options().read(true).write(true).open(&temp_path)?;
-        f.seek(SeekFrom::Start(resume_offset))?;
-        f
-    } else {
-        File::create(&temp_path)?
-    };
-    prepare_nocache_before_io(&dst_file);
+    let dst_file = temp.as_file_mut();
+    prepare_nocache_before_io(dst_file);
 
     // Pre-hash existing resumed prefix if resuming
     let mut hasher = XxHash3_128::new();
     let mut written = 0u64;
     if resume_offset > 0 {
-        let mut rf = File::open(&temp_path)?;
+        dst_file.rewind()?;
         let mut buf = vec![0u8; 256 * 1024];
         let mut rem = resume_offset;
         while rem > 0 {
             let take = (rem as usize).min(buf.len());
-            rf.read_exact(&mut buf[..take])?;
+            ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
+            dst_file.read_exact(&mut buf[..take])?;
             hasher.write(&buf[..take]);
             rem -= take as u64;
         }
@@ -1725,6 +1917,7 @@ fn handle_put_file(
         loop {
             ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
             let frame = read_frame(stream)?;
+            ensure!(frame.stream_id == sid, "文件传输编号不匹配");
             match frame.msg_type {
                 MsgType::FileDataChunk => {
                     if frame.flags & FLAG_RESET_OFFSET != 0 && written > 0 {
@@ -1745,6 +1938,8 @@ fn handle_put_file(
                     dst_file.write_all(&frame.payload)?;
                     hasher.write(&frame.payload);
                     written += frame.payload.len() as u64;
+                    #[cfg(test)]
+                    state.interrupt_once(stream, MsgType::FileDataChunk)?;
                 }
                 MsgType::DeltaPatchFrame => {
                     ensure!(can_delta, "当前文件传输未启用差分补丁");
@@ -1757,7 +1952,7 @@ fn handle_put_file(
                         .fetch_add(frame.payload.len() as u64, Relaxed);
                     fs_ops::apply_delta_ops(
                         old_file_for_delta.as_mut().unwrap(),
-                        &mut dst_file,
+                        dst_file,
                         &ops,
                         &mut hasher,
                         &mut written,
@@ -1773,50 +1968,38 @@ fn handle_put_file(
                 }
                 other => bail!("大文件接收阶段收到意外消息：{other:?}"),
             }
+            flow::acknowledge(stream, &frame)?;
         }
     })();
 
     let finish = match receive_result {
         Ok(fin) => fin,
         Err(e) => {
-            let _ = dst_file.flush();
-            drop(dst_file);
             // Hold resumable lock while checking cancel so control-exit cleanup never races.
             let mut map = ctrl.resumable.lock_ok();
             if !ctrl.cancel.load(Relaxed)
                 && !init.transfer_token.is_empty()
                 && written > 0
                 && written < init.size
+                && map.len() < 16
             {
                 map.insert(
                     init.transfer_token.clone(),
                     StagedResume {
-                        temp_path,
+                        temp,
                         target_path: target,
                         created: Instant::now(),
                         size: written,
                         expected_total_size: init.size,
                     },
                 );
-            } else {
-                let _ = fs::remove_file(&temp_path);
             }
             return Err(e);
         }
     };
 
     drop(old_file_for_delta);
-    dst_file.flush()?;
-    let mtime = fs_ops::sec_nsec_to_system_time(init.mtime_sec, init.mtime_nsec);
-    let _ = dst_file.set_modified(mtime);
-    #[cfg(not(target_os = "linux"))]
-    let _ = dst_file.sync_all();
-    drop_file_page_cache(&dst_file);
-    drop(dst_file);
-
     let publish_res: Result<(i64, u32, u64)> = (|| {
-        let cur_policy = state.security_policy();
-        cur_policy.require_writable()?;
         ensure!(
             written == finish.total_size && written == init.size,
             "大文件写入长度不匹配（预期 {}，实际 {}）",
@@ -1825,39 +2008,35 @@ fn handle_put_file(
         );
         let actual_hash = hasher.finish_128().to_le_bytes();
         ensure!(actual_hash == finish.xxh3_128, "大文件传输后摘要校验不匹配");
-        fs_ops::apply_unix_mode(&temp_path, init.mode);
-
-        if let Ok(existing_meta) = fs::symlink_metadata(&target) {
-            ensure!(
-                !existing_meta.is_dir(),
-                "目标已存在同名目录，不能用文件覆盖：{}",
-                init.rel_path
-            );
-            ensure!(init.replace_existing, "目标文件已存在且未允许覆盖");
-            if init.deletion != crate::model::Deletion::Permanent {
-                fs_ops::archive_or_trash_file(
-                    &cur_policy,
-                    &root,
-                    &target,
-                    &init.rel_path,
-                    init.deletion,
-                    &init.version_folder,
-                    init.version_style,
-                    &init.timestamp_tag,
-                )?;
-            } else {
-                fs_ops::clear_readonly_windows(&target);
-            }
+        temp.flush()?;
+        temp.as_file()
+            .set_modified(fs_ops::sec_nsec_to_system_time(
+                init.mtime_sec,
+                init.mtime_nsec,
+            ))?;
+        fs_ops::apply_unix_mode(temp.as_file(), init.mode)?;
+        temp.as_file().sync_all()?;
+        drop_file_page_cache(temp.as_file());
+        if init.verify {
+            fs_ops::verify_file_stage(temp.as_file_mut(), written, actual_hash, &ctrl.cancel)?;
+            drop_file_page_cache(temp.as_file());
         }
-        fs::rename(&temp_path, &target)?;
-        let meta = fs::symlink_metadata(&target)?;
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .map(fs_ops::system_time_to_sec_nsec)
-            .unwrap_or((init.mtime_sec, init.mtime_nsec));
+        let cur_policy = state.security_policy();
+        let published = fs_ops::publish_stage(
+            &cur_policy,
+            &root,
+            &init.rel_path,
+            temp,
+            init.replace_existing,
+            init.expected.as_ref(),
+            init.deletion,
+            &init.version_folder,
+            init.version_style,
+            &init.timestamp_tag,
+            &ctrl.cancel,
+        )?;
         state.items_processed.fetch_add(1, Relaxed);
-        Ok((sec, nsec, fs_ops::meta_file_id(&meta)))
+        Ok(published)
     })();
 
     let outcome = match publish_res {
@@ -1870,24 +2049,22 @@ fn handle_put_file(
             published_mtime_nsec: nsec,
             published_file_id: fid,
         },
-        Err(e) => {
-            let _ = fs::remove_file(&temp_path);
-            BatchOpOutcome {
-                op_id: 0,
-                ok: false,
-                skipped: false,
-                error: format!("{e:#}"),
-                published_mtime_sec: 0,
-                published_mtime_nsec: 0,
-                published_file_id: 0,
-            }
-        }
+        Err(e) => BatchOpOutcome {
+            op_id: 0,
+            ok: false,
+            skipped: false,
+            error: format!("{e:#}"),
+            published_mtime_sec: 0,
+            published_mtime_nsec: 0,
+            published_file_id: 0,
+        },
     };
-    write_frame(
-        stream,
-        &Frame::json(MsgType::PutFileFinishResp, sid, &outcome)?,
-        false,
-    )?;
+    let reply = Frame::json(MsgType::PutFileFinishResp, sid, &outcome)?;
+    last.push_back((0, reply.clone()));
+    drop(last);
+    #[cfg(test)]
+    state.interrupt_once(stream, MsgType::PutFileFinishResp)?;
+    write_frame(stream, &reply, false)?;
     Ok(())
 }
 
@@ -1950,11 +2127,19 @@ fn handle_get_file(
         return Ok(());
     }
     let size = meta.len();
-    let (mtime_sec, mtime_nsec) = meta
-        .modified()
-        .ok()
-        .map(fs_ops::system_time_to_sec_nsec)
-        .unwrap_or((0, 0));
+    if size != init.expected_size || init.offset > size {
+        return write_frame(
+            stream,
+            &Frame::error(
+                MsgType::GetFileInitResp,
+                sid,
+                "ERR_SIZE",
+                "远程文件大小与预览不一致",
+            ),
+            false,
+        );
+    }
+    let (mtime_sec, mtime_nsec) = fs_ops::system_time_to_sec_nsec(meta.modified()?);
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -1969,6 +2154,7 @@ fn handle_get_file(
             MsgType::GetFileInitResp,
             sid,
             &GetFileInitResp {
+                file_id: fs_ops::meta_file_id(&meta),
                 size,
                 mtime_sec,
                 mtime_nsec,
@@ -1986,7 +2172,8 @@ fn handle_get_file(
     let mut use_lz4 = init.allow_lz4 && !lz4::is_precompressed_name(&init.rel_path);
     let mut probed = false;
     let mut remaining = size.saturating_sub(init.offset);
-    let mut buf = vec![0u8; 1024 * 1024]; // 1 MiB chunks
+    let mut flow = SendWindow::new(sid, init.window_bytes, remaining)?;
+    let mut buf = vec![0u8; size.clamp(1, 1024 * 1024) as usize];
 
     while remaining > 0 {
         ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
@@ -2003,6 +2190,21 @@ fn handle_get_file(
             break;
         }
         remaining -= filled as u64;
+        if remaining == 0 {
+            let end = file.metadata()?;
+            if end.len() != size || end.modified()? != meta.modified()? {
+                return write_frame(
+                    stream,
+                    &Frame::error(
+                        MsgType::FileDataChunk,
+                        sid,
+                        "ERR_CHANGE",
+                        "远程文件读取期间改变",
+                    ),
+                    false,
+                );
+            }
+        }
         state.bytes_sent.fetch_add(filled as u64, Relaxed);
 
         // Adaptive compressibility probe on first 64 KiB block
@@ -2014,16 +2216,15 @@ fn handle_get_file(
             }
         }
 
-        write_frame(
+        flow.send(
             stream,
-            &Frame {
-                msg_type: MsgType::FileDataChunk,
-                flags: if remaining == 0 { FLAG_EOS } else { 0 },
-                stream_id: sid,
-                payload: buf[..filled].to_vec(),
-            },
+            MsgType::FileDataChunk,
+            if remaining == 0 { FLAG_EOS } else { 0 },
+            &buf[..filled],
             use_lz4,
         )?;
+        #[cfg(test)]
+        state.interrupt_once(stream, MsgType::GetFileInitResp)?;
     }
 
     if remaining > 0 {
@@ -2053,6 +2254,7 @@ fn handle_get_file(
         )?;
     }
 
+    flow.finish(stream)?;
     drop_file_page_cache(&file);
     state.items_processed.fetch_add(1, Relaxed);
     Ok(())

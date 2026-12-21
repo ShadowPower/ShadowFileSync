@@ -9,6 +9,7 @@
 //! - Accepting an incoming peer enters `PeerServing`, showing live status & emergency controls.
 pub mod client;
 pub mod discovery;
+pub(crate) mod flow;
 pub mod fs_ops;
 pub mod identity;
 pub mod lz4;
@@ -76,6 +77,7 @@ pub fn list_active_sessions() -> Vec<Arc<PeerSession>> {
 
 /// High-level Peer Manager owned by `Desktop` UI.
 pub struct PeerManager {
+    budget: Arc<flow::Budget>,
     data_dir: PathBuf,
     identity: Option<LocalIdentity>,
     /// Shared with `PeerServerHandle` so server and UI never overwrite each other's updates.
@@ -103,8 +105,11 @@ pub struct OutgoingConnectJob {
 
 impl PeerManager {
     pub fn new(data_dir: PathBuf) -> Self {
-        let store = Arc::new(RwLock::new(PeerStore::load(&data_dir)));
+        let prefs = PeerStore::load(&data_dir);
+        let budget = Arc::new(flow::Budget::new(prefs.in_flight_mib));
+        let store = Arc::new(RwLock::new(prefs));
         Self {
+            budget,
             data_dir,
             identity: None,
             store,
@@ -161,8 +166,16 @@ impl PeerManager {
         st.serving.then_some(st)
     }
 
-    pub fn active_controller_session(&self) -> Option<Arc<PeerSession>> {
-        list_active_sessions().into_iter().next()
+    /// Only auto-select when the destination is unambiguous.
+    pub fn single_controller_session(&self) -> Option<Arc<PeerSession>> {
+        let mut sessions = list_active_sessions();
+        (sessions.len() == 1).then(|| sessions.pop().unwrap())
+    }
+
+    pub fn has_controller(&self) -> bool {
+        self.owned_sessions
+            .iter()
+            .any(|id| get_active_session(id).is_some())
     }
 
     pub fn discovered_peers(&self) -> Vec<DiscoveredPeer> {
@@ -277,6 +290,25 @@ impl PeerManager {
         }
     }
 
+    pub fn in_flight_mib(&self) -> u32 {
+        self.store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_mib
+    }
+
+    pub fn set_in_flight_mib(&self, mib: u32) -> Result<()> {
+        let mut prefs = self.store.write().unwrap_or_else(|e| e.into_inner());
+        let value = mib.clamp(flow::MIN_MIB, flow::MAX_MIB);
+        let old = std::mem::replace(&mut prefs.in_flight_mib, value);
+        if let Err(e) = prefs.save(&self.data_dir) {
+            prefs.in_flight_mib = old;
+            return Err(e);
+        }
+        self.budget.resize(value);
+        Ok(())
+    }
+
     pub fn set_read_only(&mut self, read_only: bool) {
         {
             let mut s = self.store.write().unwrap_or_else(|e| e.into_inner());
@@ -370,7 +402,7 @@ impl PeerManager {
             .and_then(|t| t.pubkey_bytes());
         self.start_connect(
             peer.device_name.clone(),
-            peer.addrs.clone(),
+            Some(peer.addrs.clone()),
             expected_pubkey,
         );
     }
@@ -408,14 +440,14 @@ impl PeerManager {
             !addrs.is_empty(),
             "没有可用的历史地址，请先在局域网发现或手动输入 IP"
         );
-        self.start_connect(tp.name, addrs, Some(pubkey));
+        self.start_connect(tp.name, Some(addrs), Some(pubkey));
         Ok(())
     }
 
     /// Initiate connection to a manual `IP` or `IP:port` (for cross-subnet / Tailscale / ZeroTier).
     pub fn connect_manual(&mut self, raw: &str) -> Result<()> {
-        let addrs = parse_manual_socket_addrs(raw)?;
-        self.start_connect(raw.trim().to_owned(), addrs, None);
+        ensure!(!raw.trim().is_empty(), "请输入目标设备 IP 地址");
+        self.start_connect(raw.trim().to_owned(), None, None);
         Ok(())
     }
 
@@ -433,7 +465,7 @@ impl PeerManager {
     fn start_connect(
         &mut self,
         label: String,
-        addrs: Vec<SocketAddr>,
+        addrs: Option<Vec<SocketAddr>>,
         expected_pubkey: Option<[u8; 32]>,
     ) {
         // Cancel any previous in-flight connect attempt cleanly before starting a new one.
@@ -448,7 +480,9 @@ impl PeerManager {
             }
         };
         let local_name = self.store_snapshot().device_name;
+        let listen_port = self.listen_port().unwrap_or(DEFAULT_TCP_PORT);
         let store_ref = self.store.clone();
+        let budget = self.budget.clone();
         let pair_state = Arc::new(Mutex::new(None));
         let pair_state_bg = pair_state.clone();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -461,7 +495,7 @@ impl PeerManager {
         self.last_notice.clear();
         self.unseen_connect_error = None;
         self.outgoing_connect = Some(OutgoingConnectJob {
-            target_label: label,
+            target_label: label.clone(),
             pair_state,
             result_rx: rx,
             cancel,
@@ -471,10 +505,23 @@ impl PeerManager {
         std::thread::Builder::new()
             .name("peer-connect".into())
             .spawn(move || {
+                // Hostname resolution may block. Keep it off the desktop thread.
+                let addrs = if let Some(resolved) = addrs {
+                    resolved
+                } else {
+                    match parse_manual_socket_addrs(&label) {
+                        Ok(addrs) => addrs,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                };
                 let res = PeerSession::connect_cancellable(
                     &addrs,
                     identity,
                     local_name,
+                    listen_port,
                     expected_pubkey,
                     move |dev_id, pubkey| {
                         store_ref
@@ -484,6 +531,7 @@ impl PeerManager {
                     },
                     Some(cancel_bg),
                     Some(cancel_sock_bg),
+                    budget,
                     move |state| {
                         *pair_state_bg.lock_ok() = Some(state);
                     },
@@ -584,7 +632,9 @@ impl PeerManager {
                     self.owned_sessions.insert(session.device_id.clone());
                     register_session(session.clone());
                     // Stop our own discovery/listener now that we are the active Controller
-                    self.stop_discovery_and_listener();
+                    if !self.is_serving() {
+                        self.stop_discovery_and_listener();
+                    }
                     self.last_notice = format!("已连接到 {}", session.device_name);
                     return Some(session);
                 }

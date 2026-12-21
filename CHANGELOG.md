@@ -10,12 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - 2026-12-21
 
 ### Added
-- **Peer-to-Peer LAN Sync (Device Link)**: Pair two machines running ShadowFileSync on the same LAN (or across subnets / Tailscale / ZeroTier via direct IP) and control comparisons and syncs entirely from one device.
-  - **On-demand LAN discovery & mTLS 1.3 security**: Automatic mDNS + UDP broadcast discovery and TCP listening start only while the Device Link panel is open (or while actively serving a connected controller), with Ed25519 self-signed identity pinning, 6-digit + 3-color SAS confirmation on first pairing, one-click trusted reconnection, and zero public relays.
-  - **Flexible remote access controls**: Defaults to full local disk access for frictionless personal dual-machine sync, with instant switches for restricted folder allowlists, live read-only mode, and immediate disconnect from the controlled side.
-  - **Native-grade Remote Directory Browser**: Browse remote quick locations, volumes/drives with capacity bars, pinned favorites, and recent folders; supports clickable breadcrumbs, inline path editing, instant directory filtering, sortable columns (name, modified time, size), keyboard navigation, prefetching, and remote folder creation.
-  - **High-throughput engine**: Single-RPC parallel remote tree scanning (`ScanTree`), remote parallel content hashing (`BatchHash` with `XXH3-128` + optional `SHA-256`), zero-RTT pipelined small-file `PackFrame` streaming over multi-lane TCP with adaptive LZ4 compression, parallel large-file streaming with block-level `DeltaPatch` and resumable staging, and post-write verification.
-  - **Workspace integration & four-language localization**: Clean remote path editing (hiding raw device IDs behind clickable online device badges), sidebar and footer live connection indicators, empty-pane quick peer folder picker, and complete Simplified Chinese, English, Traditional Chinese, and Japanese translations.
+- Device Link (protocol v1) lets you pair two computers and run comparisons and syncs from one device. Find peers on the LAN or connect by IP across subnets, Tailscale or ZeroTier. Discovery and listening start when you open Device Link.
+- Connections use mutual TLS 1.3 and pinned device identities. Confirm six digits and three colors on first pairing. The remote computer can restrict access to selected folders, enable read-only mode or disconnect at any time.
+- The remote folder picker shows which side you are choosing and the full destination path. Browse drives, favorites and recent folders, filter large directories, create folders and navigate by keyboard. Device Link is available in Simplified Chinese, English, Traditional Chinese and Japanese.
+- Remote scans and content checks run on the peer. Batched preflight checks, pipelined small-file transfers, adaptive LZ4 compression and resumable large-file transfers reduce network traffic and round trips.
+- Set the shared upload and download in-flight limit in Preferences → Peer transfers or in Device Link. The default is 32 MiB, adjustable from 4 to 256 MiB before LZ4 compression.
+
+### Fixed
+- Device Link checks file contents when a loss of subsecond timestamp precision could cause a false update. File details now show fractional seconds.
+- Transfers can recover from short interruptions and recognize a lost commit receipt. The receiver rechecks destinations before replacement and verifies staged data when verification is enabled. Incomplete copies stop subsequent mirror deletions.
 
 ## [0.1.14] - 2026-12-21
 

@@ -978,6 +978,7 @@ impl Plan {
                 }
             }
         }
+        peer_batch::warm_data_lanes(self);
         // Wait for remote roots before acquiring the local data lock so other
         // jobs sharing `self.data` are not blocked while waiting on a remote lock.
         self.verify_roots(p, true)?;
@@ -998,6 +999,11 @@ impl Plan {
         let local_roots = roots::probe::local(&self.job, self.at, p)?;
         for (state, pair) in self.pairs.iter().zip(&self.job.pairs) {
             for (i, phrase) in [&pair.left, &pair.right].into_iter().enumerate() {
+                // A peer has no external lock wait. Probe it under the local
+                // lock, once, including canonical path and volume identity.
+                if wait && state.server(i).is_some_and(|s| s.peer.is_some()) {
+                    continue;
+                }
                 let (root, anchor) = match local_roots.get(phrase) {
                     Some(found) => found.clone(),
                     None => roots::Anchor::sync_endpoint(phrase, self.at, p)?,
@@ -1009,7 +1015,7 @@ impl Plan {
             }
             for side in 0..2 {
                 if let Some(remote) = state.server(side) {
-                    if state.exists(side) && self.job.lock_directories {
+                    if state.exists(side) && self.job.lock_directories && remote.peer.is_none() {
                         if wait {
                             waited |= remote.wait_root(p)?;
                         } else {
@@ -1189,6 +1195,8 @@ impl Plan {
         // A failed preflight must prevent publication in every pair.
         // Interactive checks retain parent-before-child ordering per pair.
         let groups: Vec<_> = actions.chunk_by(|a, b| a.pair == b.pair).collect();
+        let combine_names = groups.len() == 1 && peer_batch::combine_names(self, &actions);
+        let names_checked = AtomicBool::new(false);
         parallel::run(
             &self.job,
             &self.pairs,
@@ -1197,7 +1205,8 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
-                    if peer_batch::peer_preflight(self, group, p)? {
+                    if peer_batch::peer_preflight(self, group, p, combine_names)? {
+                        names_checked.store(combine_names, Relaxed);
                         return Ok(());
                     }
                     let parents = CheckedParents::prepare_rows(&self.pairs, group);
@@ -1271,7 +1280,11 @@ impl Plan {
             &actions
         };
         retry::run(&self.job, p, || {
-            names::check_spelling(self, visible, p, Some(&mut workers))
+            if names_checked.load(Relaxed) && !p.decisions.failed.load(Relaxed) {
+                names::check_local_spelling(self, visible, p)
+            } else {
+                names::check_spelling(self, visible, p, Some(&mut workers))
+            }
         })?;
         // Root creation, writer locks and interactive retries can all wait.
         // Never authorize file operations with a scan made before that wait.
@@ -1729,8 +1742,12 @@ impl Plan {
                     if peer_batch::peer_batch_dirs(self, group, p)? {
                         return Ok(());
                     }
+                    let checked_sources = peer_batch::check_download_dirs(self, group, p)?;
                     let mut dir_parents = CheckedParents::default();
                     for row in *group {
+                        if row.completed.get().is_some() {
+                            continue;
+                        }
                         let t = row.action.target().unwrap();
                         let state = &self.pairs[row.pair];
                         if !row.follows_links() {
@@ -1746,7 +1763,16 @@ impl Plan {
                             retry::run(&self.job, p, || {
                                 let cache = first.then_some(&dir_parents);
                                 first = false;
-                                self.validate_with_parents(row, p, false, cache)?;
+                                if checked_sources
+                                    && cache.is_some()
+                                    && !p.decisions.failed.load(Relaxed)
+                                {
+                                    Self::validate_side_with_parents(
+                                        row, state, t, p, false, cache,
+                                    )?;
+                                } else {
+                                    self.validate_with_parents(row, p, false, cache)?;
+                                }
                                 // copyToAlternateFolderFrom counts a selected directory
                                 // even when it already exists. Do not change its metadata.
                                 if self.copy_destination.is_some()
@@ -1865,6 +1891,7 @@ impl Plan {
         }
         if !deletes.is_empty() {
             commit.flush(self, copies)?;
+            peer_batch::peer_flush_volumes(self, copies).context(FlushFailure)?;
         }
         self.verify_operation_roots(deletes, writers, p, true)?;
         let mut created_parents = std::collections::HashSet::new();
@@ -2616,7 +2643,11 @@ impl Plan {
                     metadata: self.job.metadata,
                 };
                 if let Some(remote) = state.server(1 - t) {
-                    let hash = remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?;
+                    let hash = if let Some(peer) = &remote.peer {
+                        peer.download_checked(row.path(1 - t), tmp.as_file_mut(), stamp, p)?
+                    } else {
+                        remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?
+                    };
                     ensure!(
                         stamp.hash.is_none_or(|h| h == hash),
                         "远程来源内容已改变，请重新比较"

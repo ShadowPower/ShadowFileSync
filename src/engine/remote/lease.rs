@@ -60,11 +60,12 @@ impl Remote {
     // After acquiring a writer lease or starting publication, never wait
     // on a second application. A new lock invalidates the preflight.
     pub fn check_root(&self, p: &Progress) -> Result<()> {
+        if let Some(peer) = &self.peer {
+            p.check()?;
+            return peer.check_root();
+        }
         if self.lock_disabled.load(Relaxed) {
             return Ok(());
-        }
-        if let Some(peer) = &self.peer {
-            return peer.check_lock();
         }
         ensure!(
             self.root_marker(p)?.is_none(),

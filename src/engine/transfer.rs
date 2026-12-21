@@ -57,7 +57,7 @@ fn open_input(path: &Path) -> std::io::Result<File> {
     #[cfg(not(windows))]
     crate::safety::open_nofollow(path, &mut opts)
 }
-pub(super) fn drop_page_cache(file: &File) {
+pub(crate) fn drop_page_cache(file: &File) {
     #[cfg(target_os = "linux")]
     {
         let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);

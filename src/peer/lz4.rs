@@ -29,11 +29,17 @@ fn write_len(out: &mut Vec<u8>, mut len: usize) {
 }
 
 /// Compress `src` using the standard LZ4 block format.
+#[cfg(test)]
 pub fn compress(src: &[u8]) -> Vec<u8> {
+    compress_with_prefix(src, 0)
+}
+
+fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
     if src.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(src.len() + (src.len() / 255) + 16);
+    let mut out = Vec::with_capacity(prefix + src.len() + (src.len() / 255) + 16);
+    out.resize(prefix, 0);
     if src.len() < MF_LIMIT {
         emit_last_literals(&mut out, src);
         return out;
@@ -85,6 +91,17 @@ pub fn compress(src: &[u8]) -> Vec<u8> {
 
         // Extend match forwards up to match_limit.
         let mut match_len = MIN_MATCH;
+        while pos + match_len + 8 <= match_limit {
+            let i = pos + match_len;
+            let j = match_pos + match_len;
+            let a = u64::from_le_bytes(src[i..i + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(src[j..j + 8].try_into().unwrap());
+            if a != b {
+                match_len += (a ^ b).trailing_zeros() as usize / 8;
+                break;
+            }
+            match_len += 8;
+        }
         while pos + match_len < match_limit && src[pos + match_len] == src[match_pos + match_len] {
             match_len += 1;
         }
@@ -130,7 +147,7 @@ pub fn decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>> {
     if src.is_empty() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::with_capacity(src.len().saturating_mul(2).min(max_output));
+    let mut out = Vec::with_capacity(max_output.min(4 * 1024 * 1024));
     let mut pos = 0usize;
 
     while pos < src.len() {
@@ -208,11 +225,14 @@ pub fn decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>> {
         if offset >= match_len {
             out.extend_from_within(start..start + match_len);
         } else {
-            // Overlapping RLE-style copy (e.g. offset == 1 repeating a byte).
+            // Copy whole repetitions of the available prefix, doubling
+            // the usable length each time even for a one-byte run.
             out.reserve(match_len);
-            for i in 0..match_len {
-                let b = out[start + i];
-                out.push(b);
+            let mut remaining = match_len;
+            while remaining > 0 {
+                let n = remaining.min(out.len() - start);
+                out.extend_from_within(start..start + n);
+                remaining -= n;
             }
         }
     }
@@ -225,11 +245,16 @@ pub fn decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>> {
 
 /// Compress only if the result shrinks the payload by at least 12%.
 pub fn compress_if_smaller(src: &[u8]) -> Option<Vec<u8>> {
+    compress_prefixed_if_smaller(src, 0)
+}
+
+/// Reserve header space so the caller can send the block in a single write.
+pub fn compress_prefixed_if_smaller(src: &[u8], prefix: usize) -> Option<Vec<u8>> {
     if src.len() < 128 {
         return None;
     }
-    let compressed = compress(src);
-    if compressed.len() * 100 < src.len() * 88 {
+    let compressed = compress_with_prefix(src, prefix);
+    if (compressed.len() - prefix) * 100 < src.len() * 88 {
         Some(compressed)
     } else {
         None
