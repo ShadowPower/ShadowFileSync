@@ -28,8 +28,70 @@ struct Saved {
     time: DateTime<Local>,
     style: Style,
     pid: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scoped: bool,
 }
+// Keep legacy latest/<path> receipts in place. If a previous file is now
+// a directory (or vice versa), separate new receipts by component count.
+// Equal-depth files can never be each other's parent.
+#[derive(Default)]
+struct ReplaceLayout {
+    files: HashMap<String, bool>,
+    dirs: std::collections::HashSet<String>,
+}
+
+impl ReplaceLayout {
+    fn register(&mut self, item: &Saved) {
+        if item.style != Style::Replace {
+            return;
+        }
+        let key = names::key(&item.rel);
+        if !item.scoped {
+            self.dirs.extend(
+                Path::new(&key)
+                    .ancestors()
+                    .skip(1)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_str().unwrap().to_owned()),
+            );
+        }
+        self.files.insert(key, item.scoped);
+    }
+
+    fn scoped(&self, rel: &Path) -> bool {
+        let key = names::key(rel);
+        self.files.get(&key).copied().unwrap_or_else(|| {
+            self.dirs.contains(&key)
+                || Path::new(&key)
+                    .ancestors()
+                    .skip(1)
+                    .any(|p| self.files.get(p.to_str().unwrap()) == Some(&false))
+        })
+    }
+}
+
+fn replace_path(rel: &Path, scoped: bool) -> PathBuf {
+    if scoped {
+        PathBuf::from(format!("latest-{}", rel.components().count())).join(rel)
+    } else {
+        Path::new("latest").join(rel)
+    }
+}
+
 impl Saved {
+    fn choose_layout(&mut self, layout: &ReplaceLayout) -> Result<()> {
+        match self.style {
+            Style::Replace => self.scoped = layout.scoped(&self.rel),
+            // Keep the complete original name in a timestamped folder when
+            // the suffix would exceed the common 255-byte component limit.
+            Style::File if self.archived()?.file_name().unwrap().len() > 255 => {
+                self.style = Style::Folder;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
     fn archived(&self) -> Result<PathBuf> {
         ensure!(!self.rel.as_os_str().is_empty() && self.rel.components().all(|c| matches!(c, Component::Normal(s) if !s.eq_ignore_ascii_case(".shadowfilesync"))), "历史版本索引含无效路径");
         let tag = format!(
@@ -39,7 +101,7 @@ impl Saved {
         );
         Ok(match self.style {
             Style::Folder => PathBuf::from(tag).join(&self.rel),
-            Style::Replace => Path::new("latest").join(&self.rel),
+            Style::Replace => replace_path(&self.rel, self.scoped),
             Style::File => {
                 let mut name = self.rel.file_name().unwrap().to_owned();
                 name.push(format!(" {tag}"));
@@ -148,6 +210,7 @@ pub(super) struct Store {
     // Previous Style::Replace backup parked to a temp name until the new live
     // file is published (or restored if live publication fails and rolls back).
     displaced: Mutex<HashMap<PathBuf, (PathBuf, PathBuf, Stamp)>>,
+    layout: ReplaceLayout,
     latest: HashMap<PathBuf, Stamp>,
     latest_by_key: HashMap<String, Vec<PathBuf>>,
     portable: bool,
@@ -321,6 +384,7 @@ fn version_cutoff_is_inclusive_and_uses_elapsed_days_across_clock_changes() {
         linked_parent: None,
         style: Style::Folder,
         time: Local::now(),
+        scoped: false,
         pid: 0,
     };
     let parse = |s| DateTime::parse_from_rfc3339(s).unwrap();
@@ -492,11 +556,13 @@ impl Store {
                 );
             }
         }
+        let mut layout = ReplaceLayout::default();
         let mut latest = HashMap::new();
         let mut latest_by_key: HashMap<String, Vec<PathBuf>> = HashMap::new();
         if rule.style == Style::Replace {
             for entry in loc.load()? {
                 if entry.style == Style::Replace {
+                    layout.register(&entry);
                     let key = names::key(&entry.rel);
                     let list = latest_by_key.entry(key).or_default();
                     if !list.contains(&entry.rel) {
@@ -521,6 +587,7 @@ impl Store {
             retired: Mutex::default(),
             displaced: Mutex::default(),
             latest,
+            layout,
             latest_by_key,
             portable: plan.job.portable_history
                 && plan.pairs[pair].tracked
@@ -536,7 +603,10 @@ impl Store {
             if old_rel == rel {
                 continue;
             }
-            let old_backup = self.loc.prefix.join("latest").join(old_rel);
+            let old_backup = self
+                .loc
+                .prefix
+                .join(replace_path(old_rel, self.layout.scoped(old_rel)));
             if same_local_alias(&self.loc.base, &old_backup, backup)?
                 && let Some(stamp) = self.latest.get(old_rel)
             {
@@ -561,8 +631,10 @@ impl Store {
             file: stamp.clone(),
             style: self.rule.style,
             time: self.time,
+            scoped: false,
             pid: std::process::id(),
         };
+        saved.choose_layout(&self.layout)?;
         let backup = self.loc.rel(&saved)?;
         check_parents(&self.loc.base, &backup, true)?;
         let dst = self.loc.base.join(&backup);
@@ -623,9 +695,11 @@ impl Store {
             getrandom::fill(&mut bytes).context("无法生成临时备份名")?;
             let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
             let old_dst = if let Some(old_rel) = &replaced_rel {
-                self.loc
-                    .base
-                    .join(self.loc.prefix.join("latest").join(old_rel))
+                self.loc.base.join(
+                    self.loc
+                        .prefix
+                        .join(replace_path(old_rel, self.layout.scoped(old_rel))),
+                )
             } else {
                 dst.clone()
             };
@@ -651,51 +725,58 @@ impl Store {
             }
             Ok::<_, anyhow::Error>(())
         };
-        let archive_result: Result<Removal> = (|| match links::publish_entry(&src, &dst, None, p) {
-            Ok(()) => Ok(Removal::Moved(dst.clone())),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::CrossesDevices) =>
-            {
-                if let Some(link) = &stamp.extra().link {
-                    let tmp = link.stage(&dst, stamp.modified)?;
-                    permissions::link(&src, &tmp.path, self.metadata)?;
-                    saved.file.modified = tmp.modified;
-                    validate(
-                        source.0,
-                        source.1,
-                        Some(stamp),
-                        p,
-                        false,
-                        self.policy.buffer,
-                    )?;
-                    tmp.check(link)?;
-                    tmp.publish(&dst, None, p)?;
-                } else {
-                    let mut tmp = transfer::stage(&dst)?;
-                    let options = transfer::Options {
-                        verify: true,
-                        flush: true,
-                        metadata: self.metadata,
-                    };
-                    transfer::copy(&src, &mut tmp, stamp, self.policy, options, p)?;
-                    validate(
-                        source.0,
-                        source.1,
-                        Some(stamp),
-                        p,
-                        false,
-                        self.policy.buffer,
-                    )?;
-                    let tmp = apply::Staged::capture_copy(tmp, stamp.modified)?;
-                    saved.file.modified = tmp.time;
-                    tmp.publish(&dst, false)?;
+        let archive_result: Result<Removal> = (|| {
+            // Renaming a hard link leaves the archive writable through its peers.
+            // Use the verified copy path and keep the live name until commit.
+            if stamp.link_target().is_some() || moves::single_local_link(&src)? {
+                match links::publish_entry(&src, &dst, None, p) {
+                    Ok(()) => return Ok(Removal::Moved(dst.clone())),
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::CrossesDevices) => {}
+                    Err(e) => {
+                        return Err(e)
+                            .with_context(|| format!("无法保留历史版本：{}", dst.display()));
+                    }
                 }
-                // Keep the live entry intact until an atomic replacement
-                // succeeds. A cross-device rename cannot restore it on error.
-                Ok(Removal::Copied(dst.clone()))
             }
-            Err(e) => Err(e).with_context(|| format!("无法保留历史版本：{}", dst.display())),
+            if let Some(link) = &stamp.extra().link {
+                let tmp = link.stage(&dst, stamp.modified)?;
+                permissions::link(&src, &tmp.path, self.metadata)?;
+                saved.file.modified = tmp.modified;
+                validate(
+                    source.0,
+                    source.1,
+                    Some(stamp),
+                    p,
+                    false,
+                    self.policy.buffer,
+                )?;
+                tmp.check(link)?;
+                tmp.publish(&dst, None, p)?;
+            } else {
+                let mut tmp = transfer::stage(&dst)?;
+                let options = transfer::Options {
+                    verify: true,
+                    flush: true,
+                    metadata: self.metadata,
+                };
+                transfer::copy(&src, &mut tmp, stamp, self.policy, options, p)?;
+                validate(
+                    source.0,
+                    source.1,
+                    Some(stamp),
+                    p,
+                    false,
+                    self.policy.buffer,
+                )?;
+                let tmp = apply::Staged::capture_copy(tmp, stamp.modified)?;
+                saved.file.modified = tmp.time;
+                tmp.publish(&dst, false)?;
+            }
+            // Keep the live entry intact until an atomic replacement
+            // succeeds. A cross-device rename cannot restore it on error.
+            Ok(Removal::Copied(dst.clone()))
         })();
         let removal = match archive_result {
             Ok(r) => r,
@@ -1746,6 +1827,7 @@ fn replace_cleanup_waits_for_a_successful_commit_and_protects_other_writers() {
             rel,
             file: Stamp::read(&latest.metadata().unwrap()).unwrap(),
             time: Local::now(),
+            scoped: false,
             pid: 1,
             style: Style::Replace,
             metadata: Default::default(),

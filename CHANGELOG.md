@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Archiving a local file with multiple hard links now saves an independent copy. Editing a remaining link no longer changes the archived version.
+- Replace archives keep earlier versions accessible when a file becomes a directory or a directory becomes a file.
+- If a timestamp would make a file name longer than 255 bytes, versioning uses a timestamped folder and keeps the original name.
+
 ## [0.1.13] - 2026-12-20
 
 ### Fixed

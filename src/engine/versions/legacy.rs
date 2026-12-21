@@ -235,6 +235,7 @@ pub(super) fn entry(path: &Path, file: Stamp, replace: bool) -> Option<Saved> {
         file,
         time,
         style,
+        scoped: false,
         pid: 0,
     })
 }
@@ -253,7 +254,7 @@ pub(super) fn native(path: &Path, file: Stamp) -> Option<Saved> {
     let first = path.components().next()?.as_os_str().to_str()?;
     let tail: PathBuf = path.components().skip(1).collect();
     let (rel, style, time, pid) = match first {
-        "latest" => (
+        name if name == "latest" || name == format!("latest-{}", tail.components().count()) => (
             tail,
             Style::Replace,
             DateTime::<Local>::from(file.modified),
@@ -283,6 +284,7 @@ pub(super) fn native(path: &Path, file: Stamp) -> Option<Saved> {
         file,
         time,
         style,
+        scoped: style == Style::Replace && first != "latest",
         pid,
     };
     (saved.archived().ok()? == path).then_some(saved)

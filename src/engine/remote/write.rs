@@ -542,8 +542,11 @@ impl Remote {
         let (backup, chosen_at) = loop {
             let at = at + chrono::Duration::seconds(offset);
             let stamp = at.format("%Y-%m-%d %H%M%S").to_string();
+            if rule.style == Style::Replace {
+                break (self.replace_archive(rel)?, at);
+            }
             let backup = versions::remote_archive(rel, rule.style, &stamp)?;
-            if rule.style == Style::Replace || self.stat(&backup)?.is_none() {
+            if self.stat(&backup)?.is_none() {
                 break (backup, at);
             }
             offset += 1;

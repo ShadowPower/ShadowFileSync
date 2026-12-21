@@ -914,16 +914,22 @@ pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 pub(super) fn single_link(state: &PairState, side: usize, rel: &Path) -> Result<bool> {
+    Ok(state.server(side).is_some() || single_local_link(&state.roots[side].join(rel))?)
+}
+
+pub(super) fn single_local_link(path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
-    if state.server(side).is_none() {
+    {
         use std::os::unix::fs::MetadataExt;
-        return Ok(fs::symlink_metadata(state.roots[side].join(rel))?.nlink() == 1);
+        Ok(fs::symlink_metadata(path)?.nlink() == 1)
     }
     #[cfg(windows)]
-    if state.server(side).is_none() {
-        return Ok(file_id::single(&state.roots[side].join(rel))?);
+    {
+        file_id::single(path)
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (state, side, rel);
-    Ok(true)
+    {
+        let _ = path;
+        Ok(false)
+    }
 }

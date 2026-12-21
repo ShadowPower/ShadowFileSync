@@ -331,6 +331,7 @@ pub(super) struct Bridge {
     prefix: PathBuf,
     index: PathBuf,
     initial: Vec<Saved>,
+    layout: ReplaceLayout,
     portable: bool,
     added: Mutex<Vec<Saved>>,
     retired: Mutex<Vec<PathBuf>>,
@@ -400,7 +401,9 @@ impl Bridge {
         } else {
             vec![]
         };
+        let mut layout = ReplaceLayout::default();
         for item in &initial {
+            layout.register(item);
             item.archived()?;
             ensure!(
                 !item.rel.ancestors().any(filter::internal) && item.file.verified_receipt(),
@@ -413,6 +416,7 @@ impl Bridge {
             prefix,
             index,
             initial,
+            layout,
             portable: job.portable_history && job.changes_for(pair).is_some(),
             added: Mutex::default(),
             retired: Mutex::default(),
@@ -494,8 +498,10 @@ impl Bridge {
             file: stamp.clone(),
             time: self.time,
             style: self.rule.style,
+            scoped: false,
             pid: std::process::id(),
         };
+        saved.choose_layout(&self.layout)?;
         let path = self.prefix.join(saved.archived()?);
         let mut replaced_rel = None;
         let old = if saved.style == Style::Replace {
@@ -521,7 +527,8 @@ impl Bridge {
                 .copy_from(&self.target, &saved, &path, old.map(|e| &e.file), guard, p)?;
         saved.file = copied;
         let old_path = if let Some(old_rel) = &replaced_rel {
-            self.prefix.join("latest").join(old_rel)
+            self.prefix
+                .join(replace_path(old_rel, self.layout.scoped(old_rel)))
         } else {
             path.clone()
         };
@@ -600,9 +607,11 @@ impl Bridge {
                 )?;
             }
             self.displaced.lock_ok().remove(rel);
-            self.retired
-                .lock_ok()
-                .retain(|old_rel| self.prefix.join("latest").join(old_rel) != old_path);
+            self.retired.lock_ok().retain(|old_rel| {
+                self.prefix
+                    .join(replace_path(old_rel, self.layout.scoped(old_rel)))
+                    != old_path
+            });
         }
         Ok(())
     }
@@ -924,6 +933,7 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
         file,
         time,
         style: Style::Folder,
+        scoped: false,
         pid: 1,
         metadata: Default::default(),
         linked_parent: None,
@@ -964,6 +974,7 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
         prefix: Default::default(),
         index: Default::default(),
         initial: vec![],
+        layout: Default::default(),
         portable: true,
         added: Mutex::default(),
         retired: Mutex::default(),
@@ -1069,6 +1080,7 @@ fn rollback_fixture() -> (tempfile::TempDir, Bridge, PathBuf, PathBuf) {
         file,
         time: now,
         style: Style::Replace,
+        scoped: false,
         pid: 1,
         metadata: Default::default(),
         linked_parent: None,

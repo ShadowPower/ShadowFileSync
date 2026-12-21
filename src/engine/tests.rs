@@ -7627,3 +7627,73 @@ fn progress_uses_absolute_endpoints_in_both_directions() {
     plan.apply(&p).unwrap();
     assert_eq!(p.current_file(), None);
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn archived_hard_links_are_independent_for_removal_and_replacement() {
+    for replace in [false, true] {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.filters.exclude = "keep".into();
+        put(s.r.join("entry"), "old", 1);
+        fs::hard_link(s.r.join("entry"), s.r.join("keep")).unwrap();
+        if replace {
+            put(s.l.join("entry"), "replacement", 2);
+        }
+        s.sync();
+        assert_eq!(s.r.join("entry").exists(), replace);
+        put(s.r.join("keep"), "changed", 3);
+        let versions = versions::list(&s.job, 0, &s.data).unwrap();
+        assert_eq!(versions.len(), 1);
+        let restored = versions[0].restore(&s.data, &Progress::default()).unwrap();
+        assert_eq!(read(restored), "old");
+        assert_eq!(read(s.r.join("keep")), "changed");
+    }
+}
+
+#[test]
+fn replace_archives_survive_both_file_directory_transitions() {
+    for (old, current) in [("a", "a/b"), ("a/b", "a")] {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.protection.style = crate::model::Style::Replace;
+        put(s.r.join(old), "original", 1);
+        s.sync();
+        for i in 2..=4 {
+            put(s.l.join(current), &format!("version {i}"), i);
+            s.sync();
+        }
+        let before = versions::list(&s.job, 0, &s.data).unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().any(|v| v.name() == Path::new(old)));
+        let item = before
+            .iter()
+            .find(|v| v.name() == Path::new(current))
+            .unwrap();
+        let restored = item.restore(&s.data, &Progress::default()).unwrap();
+        assert_eq!(read(restored), "version 3");
+        let fresh = s._temp.path().join("other-data");
+        let discovered = versions::list(&s.job, 0, &fresh).unwrap();
+        assert!(discovered.iter().any(|v| v.name() == Path::new(current)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn long_timestamped_names_restore_and_obey_retention() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.protection.style = crate::model::Style::File;
+    s.job.protection.max_count = 1;
+    let name = format!("{}.txt", "x".repeat(225));
+    for i in 1..=3 {
+        put(s.l.join(&name), &format!("v{i}"), i);
+        s.sync();
+    }
+    let list = versions::list(&s.job, 0, &s.data).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name(), Path::new(&name));
+    fs::remove_file(s.r.join(&name)).unwrap();
+    let restored = list[0].restore(&s.data, &Progress::default()).unwrap();
+    assert_eq!(read(restored), "v2");
+}

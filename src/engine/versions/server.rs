@@ -19,8 +19,12 @@ pub(in crate::engine) fn remote_archive(rel: &Path, style: Style, stamp: &str) -
                 .and_then(|n| n.to_str())
                 .context("文件名无效")?;
             let ext = name.rfind('.').map_or("", |i| &name[i..]);
-            base.join(FILES)
-                .join(rel.with_file_name(format!("{name} {stamp}{ext}")))
+            let stamped = format!("{name} {stamp}{ext}");
+            if stamped.len() > 255 {
+                base.join(stamp).join(rel)
+            } else {
+                base.join(FILES).join(rel.with_file_name(stamped))
+            }
         }
         Style::Replace => base.join("latest").join(rel),
     })
@@ -30,7 +34,18 @@ pub(super) fn decode_with_label(path: &Path, stamp: &Stamp) -> Option<(Saved, St
     let path = path.strip_prefix(BASE).ok()?;
     let first = path.components().next()?.as_os_str().to_str()?;
     let tail: PathBuf = path.components().skip(1).collect();
-    let (rel, time, style, label) = if !tail.as_os_str().is_empty() && first == "latest" {
+    let scoped = path.strip_prefix(".shadowfilesync").ok().and_then(|inner| {
+        let rel: PathBuf = inner.components().skip(1).collect();
+        (inner == replace_path(&rel, true)).then_some(rel)
+    });
+    let (rel, time, style, label) = if let Some(rel) = scoped {
+        (
+            rel,
+            DateTime::<Local>::from(stamp.modified),
+            Style::Replace,
+            String::new(),
+        )
+    } else if !tail.as_os_str().is_empty() && first == "latest" {
         (
             tail,
             DateTime::<Local>::from(stamp.modified),
@@ -82,6 +97,7 @@ pub(super) fn decode_with_label(path: &Path, stamp: &Stamp) -> Option<(Saved, St
             time,
             style,
             file: stamp.clone(),
+            scoped: false,
             pid: 0,
         },
         label,
@@ -142,6 +158,15 @@ fn server_archive_names() {
     ] {
         assert_eq!(parse(path), Some("docs/a.txt".into()));
     }
+    let scoped = Path::new(BASE).join(".shadowfilesync/latest-2/docs/a.txt");
+    let entry = decode(&scoped, &stamp).unwrap();
+    assert_eq!(entry.style, Style::Replace);
+    assert_eq!(entry.rel, Path::new("docs/a.txt"));
+    let long = format!("{}.txt", "文".repeat(80));
+    let dest = remote_archive(Path::new(&long), Style::File, "2025-02-28 020304").unwrap();
+    let entry = decode(&dest, &stamp).unwrap();
+    assert_eq!(entry.style, Style::Folder);
+    assert_eq!(entry.rel, Path::new(&long));
     for rel in [
         "latest/a.txt",
         "2024-02-29 101102/.env",
@@ -199,6 +224,22 @@ impl ReceiptListing {
 }
 
 impl remote::Remote {
+    // Server-only archives have no local index. Inspect the original layout
+    // one component at a time, stopping at the first file/directory mismatch.
+    pub(in crate::engine) fn replace_archive(&self, rel: &Path) -> Result<PathBuf> {
+        let base = Path::new(BASE);
+        let plain = base.join(replace_path(rel, false));
+        let mut path = base.join("latest");
+        for part in rel.components() {
+            path.push(part);
+            let Some(meta) = self.stat(&path)? else { break };
+            if meta.dir == (path == plain) {
+                return Ok(base.join(".shadowfilesync").join(replace_path(rel, true)));
+            }
+        }
+        Ok(plain)
+    }
+
     pub(in crate::engine) fn archive_parents(&self, path: &Path) -> Result<bool> {
         let mut dir = PathBuf::new();
         for component in path.parent().context("无效的远程存档路径")?.components() {

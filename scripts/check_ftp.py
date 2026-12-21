@@ -1266,6 +1266,26 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         assert (folder_dst / "blocked/sub/item").read_text() == "dependent"
         assert not (folder_dst / "old").exists()
         print("Passed: FTP directory skip, subtree protection and MKD retry")
+        for bridge in (False, True):
+            label = "replace-bridge" if bridge else "replace-remote"
+            source, target = home / (label + "-src"), remote.parent / label
+            source.mkdir()
+            target.mkdir()
+            opts = ["--apply", "--mode", "mirror", "--version-style", "replace"]
+            if bridge:
+                opts += ["--versions-dir", str(home / "replace-vault")]
+            paths = [source, f"ftp://{account}/{label}"]
+            (target / "a").write_text("original")
+            sync(*opts, paths=paths)
+            for value in ("first", "second"):
+                (target / "a").mkdir()
+                (target / "a/b").write_text(value)
+                sync(*opts, paths=paths)
+                assert not (target / "a").exists()
+            store = home / "replace-vault" if bridge else target
+            assert [p.read_text() for p in store.rglob("latest/a")] == ["original"]
+            assert [p.read_text() for p in store.rglob("latest-2/a/b")] == ["second"]
+        print("Passed: FTP replacement archives retain a former file and its new descendants")
         vault = remote.parent / "custom"
         vault.mkdir()
         src, dest = home / "source", home / "dest"
