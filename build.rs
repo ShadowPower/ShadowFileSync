@@ -1,10 +1,63 @@
-//! Embed the application icon and VERSIONINFO resource into Windows binaries
-//! when a resource compiler (`rc.exe` or `windres`) is available.
-use std::{env, fs, path::PathBuf, process::Command};
+//! Stamp the desktop build and embed the application icon and VERSIONINFO on Windows.
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8(output.stdout).ok()?.trim_end().to_owned())
+}
+
+fn git_version() -> Option<String> {
+    // A source archive may be unpacked inside an unrelated repository.
+    if !Path::new(".git").exists() {
+        return None;
+    }
+    // Linked worktrees have their own HEAD but share branch and tag refs.
+    // Watch the directories too so adding or removing a tag invalidates the build.
+    let dirs = git(&["rev-parse", "--git-dir", "--git-common-dir"])?;
+    let mut dirs = dirs.lines();
+    let worktree = dirs.next()?;
+    let common = dirs.next()?;
+    println!("cargo::rerun-if-changed={worktree}/HEAD");
+    for name in ["refs/heads", "refs/tags", "packed-refs", "reftable"] {
+        let path = Path::new(common).join(name);
+        if path.exists() {
+            println!("cargo::rerun-if-changed={}", path.display());
+        }
+    }
+
+    if let Some(tags) = git(&[
+        "tag",
+        "--points-at",
+        "HEAD",
+        "--sort=-version:refname",
+        "--no-column",
+        "--color=never",
+    ]) {
+        let release = concat!("v", env!("CARGO_PKG_VERSION"));
+        if let Some(tag) = tags
+            .lines()
+            .find(|&t| t == release)
+            .or_else(|| tags.lines().next())
+        {
+            return Some(tag.to_owned());
+        }
+    }
+    git(&["rev-parse", "--short=8", "HEAD"])
+}
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=assets/shadowfilesync.png");
+    let version = git_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    println!("cargo::rustc-env=SFS_BUILD_VERSION={version}");
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

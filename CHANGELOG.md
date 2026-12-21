@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.1] - 2026-12-21
 
+### Added
+- The main window title, Help and About show the Git tag for the current commit or its short hash for untagged builds. You can select and copy the version in Help and About.
+
 ### Changed
 - The sidebar now starts with Sync Tasks, leaving more room for the task list.
 - Desktop labels, tooltips and window titles use spacing and punctuation in place of middle dot separators across all four interface languages.

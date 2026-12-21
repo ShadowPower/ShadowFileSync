@@ -237,6 +237,8 @@ fn background_disconnect_reports_once_and_keeps_pending_tasks() {
     assert!(tasks.is_empty());
 }
 
+const APP_TITLE: &str = concat!("ShadowFileSync ", env!("SFS_BUILD_VERSION"));
+
 type CsvWriter = Box<dyn FnOnce(PathBuf) -> Result<()> + Send>;
 fn window_options(title: &str, icon: &cpui::Bitmap) -> Options {
     Options::new(title)
@@ -1812,7 +1814,7 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         app.incoming.jobs.extend(tasks);
         app.incoming.show = true;
     }
-    let opts = window_options("ShadowFileSync", &app.window_icon)
+    let opts = window_options(APP_TITLE, &app.window_icon)
         .keymap(shortcuts::keymap(&app.settings.shortcuts))
         .fonts(fonts::interface())
         .size(width as f32, height as f32)

@@ -260,9 +260,11 @@ impl Guide {
         ui.dialog("about")
             .title(tr("关于 ShadowFileSync"))
             .children(|ui| {
-                ui.text(concat!("ShadowFileSync  ", env!("CARGO_PKG_VERSION")))
+                ui.text(APP_TITLE)
+                    .w_fill()
                     .font_semibold()
-                    .text_size(20);
+                    .text_size(20)
+                    .selectable();
                 ui.text(format!(
                     "{}  {}",
                     std::env::consts::OS,
@@ -339,10 +341,12 @@ impl Guide {
             });
             line(ui);
             ui.row().w_fill().children(|ui| {
-                ui.text(concat!("ShadowFileSync  ", env!("CARGO_PKG_VERSION")))
+                ui.text(APP_TITLE)
+                    .w_fill()
+                    .truncate()
                     .muted()
-                    .text_size(12);
-                ui.spacer();
+                    .text_size(12)
+                    .selectable();
                 if ui.button(tr("完成")).primary().clicked() {
                     ui.close_dialog("guide");
                 }
