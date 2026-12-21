@@ -9,6 +9,7 @@ pub struct CopyTo {
     pub destination: String,
     pub side: usize,
     pub mixed: std::sync::Arc<HashMap<usize, usize>>,
+    pub allowed: std::sync::Arc<HashMap<usize, [bool; 2]>>,
     pub relative: bool,
     pub overwrite: bool,
 }
@@ -19,6 +20,7 @@ impl Default for CopyTo {
             destination: String::new(),
             side: 0,
             mixed: Default::default(),
+            allowed: Default::default(),
             relative: true,
             overwrite: false,
         }
@@ -30,10 +32,12 @@ impl CopyTo {
 
     pub const BOTH: usize = 3;
     fn sources(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
+        let allowed = self.allowed.get(&id).copied().unwrap_or([true, true]);
         (0..2).filter(move |&side| {
-            self.side == Self::BOTH
-                || self.side == side
-                || self.side == Self::MIXED && self.mixed.get(&id) == Some(&side)
+            allowed[side]
+                && (self.side == Self::BOTH
+                    || self.side == side
+                    || self.side == Self::MIXED && self.mixed.get(&id) == Some(&side))
         })
     }
 }
@@ -88,13 +92,16 @@ impl Plan {
     }
 
     pub fn copy_selection(&self, ids: &HashSet<usize>) -> Vec<usize> {
-        let dirs: HashSet<_> = ids
-            .iter()
-            .filter_map(|&id| {
-                let row = self.rows.get(id)?;
-                row.is_dir().then_some((row.pair, row.rel.as_path()))
-            })
-            .collect();
+        let mut dirs = HashSet::new();
+        for &id in ids {
+            if let Some(row) = self.rows.get(id) {
+                for side in 0..2 {
+                    if row.sides[side].as_ref().is_some_and(|s| s.dir) {
+                        dirs.insert((row.pair, side, row.path(side)));
+                    }
+                }
+            }
+        }
         self.rows
             .iter()
             .enumerate()
@@ -102,13 +109,55 @@ impl Plan {
                 let hit = ids.contains(&id)
                     || (!dirs.is_empty()
                         && (0..2).any(|side| {
-                            row.path(side)
-                                .ancestors()
-                                .any(|a| dirs.contains(&(row.pair, a)))
+                            row.sides[side].is_some()
+                                && row
+                                    .path(side)
+                                    .ancestors()
+                                    .skip(1)
+                                    .any(|a| dirs.contains(&(row.pair, side, a)))
                         }));
                 (hit && !row.omitted && row.diff != Diff::Ambiguous).then_some(id)
             })
             .collect()
+    }
+
+    /// Per-side eligibility for rows included via directory descent so a moved
+    /// file whose other side lies outside the selected folder is not copied
+    /// from the unselected side when switching source modes.
+    pub fn selected_sides(
+        &self,
+        ids: &[usize],
+        marked: &HashSet<usize>,
+    ) -> HashMap<usize, [bool; 2]> {
+        let mut dirs = HashSet::new();
+        for &id in marked {
+            if let Some(row) = self.rows.get(id) {
+                for side in 0..2 {
+                    if row.sides[side].as_ref().is_some_and(|s| s.dir) {
+                        dirs.insert((row.pair, side, row.path(side)));
+                    }
+                }
+            }
+        }
+        if dirs.is_empty() {
+            return HashMap::new();
+        }
+        let mut allowed = HashMap::new();
+        for &id in ids.iter().filter(|id| !marked.contains(id)) {
+            let row = &self.rows[id];
+            let mask = std::array::from_fn(|side| {
+                row.sides[side].is_some()
+                    && row
+                        .path(side)
+                        .ancestors()
+                        .skip(1)
+                        .any(|a| dirs.contains(&(row.pair, side, a)))
+            });
+            if mask != [true, true] {
+                allowed.insert(id, mask);
+            }
+        }
+        allowed
     }
 
     pub fn copy_totals(&self, ids: &[usize], request: &CopyTo) -> Totals {

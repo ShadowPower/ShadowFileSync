@@ -669,3 +669,20 @@ fn npm_deeply_nested_extglob_is_polynomial_and_depth_bounded() {
     let too_deep = "!(a|!(a|!(a|!(a|!(a|!(a|!(a|!(a|!(a|!(a))))))))))";
     assert!(super::javascript::Extglob::compile(too_deep).is_err());
 }
+
+#[test]
+fn npm_basename_negation_descends_into_excluded_directories() {
+    check(
+        ".npmignore",
+        "*\n!*.md\n!keep.txt\n",
+        &["sub/other.js", "a/b/ignore.log"],
+        &["sub/README.md", "a/b/keep.txt"],
+    );
+    // A later directory exclusion must still block earlier basename negations.
+    check(
+        ".npmignore",
+        "*\n!*.md\nsecret/\n",
+        &["secret/README.md", "sub/other.js"],
+        &["sub/README.md"],
+    );
+}

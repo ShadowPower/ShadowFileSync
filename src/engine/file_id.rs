@@ -131,6 +131,37 @@ pub(super) fn exact_at(path: &Path) -> FileId {
 }
 
 #[cfg(windows)]
+pub(super) fn dir_at(path: &Path) -> FileId {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let dir = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The borrowed handle and the output structure live through the call.
+    let ok = unsafe { GetFileInformationByHandle(dir.as_raw_handle(), &mut info) };
+    if ok == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return None;
+    }
+    if let Some((_, id)) = wide(&dir) {
+        return windows_print(id);
+    }
+    if on_refs(&dir) {
+        return None;
+    }
+    let raw = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    windows_print(u128::from(raw).to_le_bytes())
+}
+
+#[cfg(windows)]
 pub(super) fn at(path: &Path) -> FileId {
     handle(&open_entry(path).ok()?)
 }

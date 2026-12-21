@@ -360,7 +360,7 @@ fn by_identity<'a>(
                     needed.insert(String::new());
                 }
                 let mut found = HashSet::new();
-                for e in excluded.iter() {
+                for e in excluded.iter().filter(|e| !e.descended) {
                     let k = names::key(&e.path);
                     if needed.contains(&k) {
                         found.insert(k);
@@ -371,7 +371,11 @@ fn by_identity<'a>(
                 }
                 found
             } else {
-                excluded.iter().map(|e| names::key(&e.path)).collect()
+                excluded
+                    .iter()
+                    .filter(|e| !e.descended)
+                    .map(|e| names::key(&e.path))
+                    .collect()
             };
             drop(excluded);
             for (path, (new, old)) in dual {
@@ -627,6 +631,7 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
                             pair: scanner.pair,
                             path: rows[index].rel.clone(),
                             scan_error: false,
+                            descended: false,
                             can_include: false,
                             reason: "同大小、同时间的移动候选读取失败，已保留原记录".into(),
                         });
@@ -808,6 +813,7 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
                     pair: scanner.pair,
                     path: path.to_owned(),
                     scan_error: false,
+                    descended: false,
                     can_include: false,
                     reason: format!(
                         "移动配对核对失败，已保留原记录：{}",

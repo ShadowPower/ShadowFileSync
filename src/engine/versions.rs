@@ -799,12 +799,18 @@ impl Store {
         Ok(removal)
     }
 
-    fn finish(self, success: bool, cleanup: &Retention, writers: &dir_lock::Writers) -> Result<()> {
+    fn finish(
+        self,
+        committed: bool,
+        full_run: bool,
+        cleanup: &Retention,
+        writers: &dir_lock::Writers,
+    ) -> Result<()> {
         let p = cleanup.p;
         let new = self.added.into_inner().unwrap();
-        let trim = success && cleanup.plan.trim_versions(cleanup.pair);
+        let trim = full_run && cleanup.plan.trim_versions(cleanup.pair);
         let pending = shared::Pending::new(&self.loc.index);
-        if new.is_empty() && !trim && !(success && self.portable && pending.exists()?) {
+        if new.is_empty() && !trim && !(full_run && self.portable && pending.exists()?) {
             return Ok(());
         }
         let mut all = self.loc.load()?;
@@ -824,7 +830,7 @@ impl Store {
         // Keep prior backups until both publication and index persistence
         // succeed. A replacement at the temporary name belongs to its writer.
         for (_, (temp, _, stamp)) in self.displaced.into_inner().unwrap() {
-            if success {
+            if committed {
                 let remove = || -> Result<()> {
                     verify_parked(&self.loc.base, &temp, &stamp, self.policy.buffer, p)?;
                     writers.verify()?;
@@ -840,7 +846,7 @@ impl Store {
         }
         // Share new timestamped receipts before limits are configured.
         // Another installation may enable retention on a later clean run.
-        if !success || (!trim && !self.portable) {
+        if !full_run || (!trim && !self.portable) {
             return Ok(());
         }
         let local_len = all.len();
@@ -999,7 +1005,7 @@ impl Archives {
                         if let std::collections::hash_map::Entry::Vacant(entry) =
                             guards.entry(b.root().to_owned())
                         {
-                            entry.insert(b.lock(p)?);
+                            entry.insert(b.lock(plan.job.lock_directories, p)?);
                         }
                         bridges.insert((i, side), b);
                     } else {
@@ -1077,9 +1083,11 @@ impl Archives {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn finish(
         self,
-        success: bool,
+        committed: bool,
+        full_run: bool,
         p: &Progress,
         plan: &Plan,
         workers: &mut Workers,
@@ -1169,15 +1177,15 @@ impl Archives {
                             Some(bridge::Guard::Local(local)) => local,
                             _ => writers,
                         };
-                        store.finish(success, &Retention { plan, pair, p }, guard)
+                        store.finish(committed, full_run, &Retention { plan, pair, p }, guard)
                     }
                     Catalog::Remote(pair, side) => plan.pairs[pair]
                         .server(side)
                         .unwrap()
-                        .finish_versions(&Retention { plan, pair, p }, success),
+                        .finish_versions(&Retention { plan, pair, p }, full_run),
                     Catalog::Cross(pair, b) => {
                         let guard = &self.guards[b.root()];
-                        b.finish(guard, success, &Retention { plan, pair, p })
+                        b.finish(guard, committed, full_run, &Retention { plan, pair, p })
                     }
                 };
                 if let Err(error) = result {
@@ -1204,7 +1212,7 @@ impl Archives {
                 .into_iter()
                 .map(|(pair, error)| error.context(format!("第 {} 组版本目录", pair + 1))),
         )?;
-        if success && p.decisions.failed.load(Relaxed) {
+        if full_run && p.decisions.failed.load(Relaxed) {
             let errors = p.file_errors.lock_ok();
             let detail = errors
                 .values()
@@ -1231,8 +1239,13 @@ impl Archives {
                 let removal =
                     store.archive(row.path(side), source, row.link_ancestor(side), stamp, p)?;
                 #[cfg(all(unix, not(target_os = "linux")))]
-                if let Removal::Moved(archived) = &removal {
-                    crate::safety::sync_parent_dir_checked(archived)?;
+                if let Removal::Moved(archived) = &removal
+                    && let Err(err) = crate::safety::sync_parent_dir_checked(archived)
+                {
+                    if let Err(rollback) = self.rollback(plan, row, archived, &path) {
+                        return Err(err).context(format!("无法回滚本地存档：{rollback:#}"));
+                    }
+                    return Err(err);
                 }
                 if let Removal::Copied(archived) = &removal {
                     let check = (|| -> Result<()> {
@@ -1295,7 +1308,7 @@ impl Archives {
             true,
             store.policy.buffer,
         )?;
-        let (root, path) = row.location(&state.roots[side], side, false);
+        let (root, path) = row.location(&state.roots[side], side, row.action.deletes());
         ensure!(
             check_parents(root, path, false)? && root.join(path) == dst,
             "回滚位置已改变"
@@ -1849,6 +1862,7 @@ fn replace_cleanup_waits_for_a_successful_commit_and_protects_other_writers() {
                 .unwrap();
         }
         let result = store.finish(
+            case != "failed",
             case != "failed",
             &Retention {
                 plan: &plan,

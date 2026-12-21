@@ -134,6 +134,16 @@ impl ParsedPattern {
                 mode,
                 partial: false,
             });
+            if include {
+                // A single-segment negation (matchBase) can re-include a child
+                // inside any excluded directory.
+                regexes.push(r"(?is)\A.*\z".to_owned());
+                meta.push(FastEntry {
+                    line,
+                    mode: MatchMode::DirOnly,
+                    partial: true,
+                });
+            }
             return;
         }
         let trailing_star = self.parts.len() > 1 && self.parts.last().is_some_and(Option::is_none);
@@ -406,9 +416,8 @@ impl Rules {
                 }
                 if need_partial {
                     for pattern in &fb.patterns {
-                        if !pattern.basename
-                            && pattern.parts.len() > 1
-                            && pattern.matches(parts, true, true)?
+                        if pattern.basename
+                            || (pattern.parts.len() > 1 && pattern.matches(parts, true, true)?)
                         {
                             best_partial = Some(fb.line);
                             break;

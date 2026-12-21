@@ -3893,6 +3893,7 @@ fn mixed_copy_respects_clicked_sides_descendants_and_new_target_with_global_coll
         relative: false,
         destination: dest.display().to_string(),
         overwrite: true,
+        ..Default::default()
     };
     assert!(plan.copy_to(&ids, &query, &Progress::default()).is_err());
     assert!(!dest.exists());
@@ -4667,7 +4668,7 @@ fn recovery_group_scopes_archive_run_and_protects_nested_paths() {
 #[test]
 fn mac_xattrs_and_read_only_folders_survive_copy_and_restore() {
     use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     let mut s = Sandbox::new();
     s.job.metadata.xattrs = true;
     s.job.metadata.permissions = true;
@@ -6582,6 +6583,7 @@ fn parallel_preflight_gates_writes_and_all_version_indexes_are_attempted() {
     let error = archives
         .finish(
             true,
+            true,
             &p,
             &plan,
             &mut Workers::new(false),
@@ -7100,6 +7102,7 @@ fn local_replace_version_rollback_preserves_previous_backup() {
     archives
         .finish(
             false,
+            false,
             &p,
             &plan,
             &mut Workers::new(false),
@@ -7279,6 +7282,7 @@ fn admitting_a_filtered_file_preserves_scan_error_protection() {
     let mut plan = s.plan();
     plan.excluded.push(Excluded {
         scan_error: true,
+        descended: false,
         pair: 0,
         path: "unreadable".into(),
         reason: "read error".into(),
@@ -7845,4 +7849,239 @@ fn selection_omissions_cover_moved_endpoints_and_renamed_parents() {
         Selection::Exclude,
     );
     assert!(plan.rows[sub_id].omitted);
+}
+
+#[test]
+fn dockerignore_descended_dir_retires_deleted_file_from_history() {
+    let mut s = Sandbox::new();
+    s.job.filters.ignores.fill(true);
+    put(s.l.join(".dockerignore"), "*\n!sub/keep.txt\n", 1);
+    put(s.l.join("sub/keep.txt"), "v1", 1);
+    s.sync();
+    assert_eq!(read(s.r.join("sub/keep.txt")), "v1");
+
+    // Delete on both sides and sync so history retires the deleted re-included file.
+    fs::remove_file(s.l.join("sub/keep.txt")).unwrap();
+    fs::remove_file(s.r.join("sub/keep.txt")).unwrap();
+    s.sync();
+
+    // Recreate on Left: must NOT be deleted by a zombie baseline from descended `sub`.
+    put(s.l.join("sub/keep.txt"), "v2", 10);
+    let plan = s.plan();
+    let row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("sub/keep.txt"))
+        .expect("expected sub/keep.txt");
+    assert_eq!(row.action, Action::ToRight);
+    plan.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.l.join("sub/keep.txt")), "v2");
+    assert_eq!(read(s.r.join("sub/keep.txt")), "v2");
+}
+
+#[test]
+fn shift_minutes_and_tolerance_match_history_for_two_way_edit_and_delete() {
+    let mut s = Sandbox::new();
+    s.job.compare = Compare::Time;
+    s.job.tolerance = 2;
+    s.job.shift_minutes = 60;
+    put(s.l.join("edit.txt"), "base", 100);
+    put(s.l.join("gone.txt"), "base", 100);
+    s.sync();
+
+    // Simulate DST +1h shift on Left (same content & size) while Right edits/deletes.
+    put(s.l.join("edit.txt"), "base", 100 + 3600);
+    put(s.l.join("gone.txt"), "base", 100 + 3600);
+    put(s.r.join("edit.txt"), "updated-right", 200);
+    fs::remove_file(s.r.join("gone.txt")).unwrap();
+
+    let plan = s.plan();
+    let edit_row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("edit.txt"))
+        .unwrap();
+    let gone_row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("gone.txt"))
+        .unwrap();
+    assert_eq!(edit_row.action, Action::ToLeft);
+    assert_eq!(gone_row.action, Action::DeleteLeft);
+    plan.apply(&Progress::default()).unwrap();
+    assert_eq!(read(s.l.join("edit.txt")), "updated-right");
+    assert!(!s.l.join("gone.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_selection_handles_case_variant_right_child_and_excludes_out_of_selection_moved_side() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::TwoWay;
+    s.job.detect_moves = true;
+    put(s.l.join("Dir/moved.txt"), "moved-data", 1);
+    put(s.l.join("Sub/base.txt"), "base", 1);
+    s.sync();
+    // Move Dir/moved.txt -> outside/moved.txt on Right, and case-rename Sub -> sub on Right
+    // with a right-only child under `sub/`.
+    fs::create_dir(s.r.join("outside")).unwrap();
+    fs::rename(s.r.join("Dir/moved.txt"), s.r.join("outside/moved.txt")).unwrap();
+    fs::rename(s.r.join("Sub"), s.r.join("sub")).unwrap();
+    put(s.r.join("sub/only_right.txt"), "right-only", 2);
+
+    let plan = s.plan();
+    let dir_id = plan
+        .rows
+        .iter()
+        .position(|r| r.is_dir() && r.path(0) == Path::new("Dir"))
+        .expect("expected Dir row");
+    let sub_id = plan
+        .rows
+        .iter()
+        .position(|r| r.is_dir() && r.path(0) == Path::new("Sub"))
+        .expect("expected Sub row");
+    let right_child_id = plan
+        .rows
+        .iter()
+        .position(|r| r.path(1) == Path::new("sub/only_right.txt"))
+        .expect("expected sub/only_right.txt");
+    let moved_id = plan
+        .rows
+        .iter()
+        .position(|r| r.diff == Diff::Moved)
+        .expect("expected Diff::Moved row");
+
+    let marked = std::collections::HashSet::from([dir_id, sub_id]);
+    let ids = plan.copy_selection(&marked);
+    assert!(ids.contains(&right_child_id));
+    assert!(ids.contains(&moved_id));
+    let allowed = plan.selected_sides(&ids, &marked);
+    assert_eq!(allowed.get(&moved_id), Some(&[true, false]));
+
+    let dst = s._temp.path().join("export-both");
+    let request = CopyTo {
+        destination: dst.display().to_string(),
+        side: CopyTo::BOTH,
+        allowed: allowed.into(),
+        relative: true,
+        overwrite: true,
+        ..Default::default()
+    };
+    plan.copy_to(&ids, &request, &Progress::default()).unwrap();
+    assert_eq!(read(dst.join("Left/Dir/moved.txt")), "moved-data");
+    assert_eq!(read(dst.join("Right/sub/only_right.txt")), "right-only");
+    assert!(
+        !dst.join("Right/outside/moved.txt").exists(),
+        "out-of-selection moved side must not be copied"
+    );
+}
+
+#[test]
+fn partial_sync_with_style_replace_cleans_displaced_backup_without_warning() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.protection.deletion = crate::model::Deletion::Versions;
+    s.job.protection.style = crate::model::Style::Replace;
+    put(s.l.join("a.txt"), "v1", 1);
+    put(s.l.join("b.txt"), "b1", 1);
+    s.sync();
+
+    // First replacement creates the initial archived version of a.txt.
+    put(s.l.join("a.txt"), "v2", 10);
+    put(s.l.join("b.txt"), "b2", 10);
+    s.sync();
+
+    // Second replacement under partial sync ("Sync Selected"): only sync a.txt.
+    put(s.l.join("a.txt"), "v3", 20);
+    put(s.l.join("b.txt"), "b3", 20);
+    let mut plan = s.plan();
+    let a_idx = plan
+        .rows
+        .iter()
+        .position(|r| r.rel == Path::new("a.txt"))
+        .unwrap();
+    let _prev = plan.restrict_visible(&[a_idx]);
+    let p = Progress::default();
+    plan.apply(&p).unwrap();
+    assert!(
+        p.cleanup_warnings.lock().unwrap().is_empty(),
+        "unexpected warnings: {:?}",
+        p.cleanup_warnings.lock().unwrap()
+    );
+    let latest_dir = s.r.join(".shadowfilesync/versions/latest");
+    for entry in fs::read_dir(&latest_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".shadow-old-"),
+            "displaced backup leaked: {name}"
+        );
+    }
+    assert_eq!(read(s.r.join("a.txt")), "v3");
+    assert_eq!(read(s.r.join("b.txt")), "b2");
+}
+
+#[cfg(unix)]
+#[test]
+fn min_kb_does_not_exclude_direct_symlinks() {
+    use std::os::unix::fs::symlink;
+    let mut s = Sandbox::new();
+    s.job.links = LinkMode::Direct;
+    s.job.filters.min_kb = 10;
+    symlink("short", s.l.join("direct-link")).unwrap();
+    put(s.l.join("small.txt"), "tiny", 1);
+    let plan = s.plan();
+    assert!(
+        plan.rows.iter().any(|r| r.rel == Path::new("direct-link")),
+        "direct symlink should not be excluded by min_kb"
+    );
+    assert!(
+        !plan.rows.iter().any(|r| r.rel == Path::new("small.txt")),
+        "small regular file should still be excluded by min_kb"
+    );
+}
+
+#[test]
+fn lock_directories_false_skips_lock_on_newly_created_custom_vault() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.lock_directories = false;
+    let vault = s._temp.path().join("custom-vault");
+    s.job.protection.deletion = crate::model::Deletion::Versions;
+    s.job.protection.folder = vault.display().to_string();
+    put(s.l.join("doc.txt"), "v2", 10);
+    put(s.r.join("doc.txt"), "v1", 1);
+    s.sync();
+    assert!(vault.is_dir());
+    assert!(!vault.join("sync.ffs_lock").exists());
+    let versions = versions::list(&s.job, 0, &s.data).unwrap();
+    assert_eq!(versions.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn many_new_readonly_dirs_under_case_renamed_ancestor_seal_cleanly() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.metadata.permissions = true;
+    fs::create_dir(s.l.join("Dir")).unwrap();
+    fs::create_dir(s.r.join("dir")).unwrap();
+    for i in 0..36 {
+        let sub = s.l.join(format!("Dir/d{i:02}"));
+        fs::create_dir(&sub).unwrap();
+        put(sub.join("f.txt"), "data", 1);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    s.sync();
+    assert!(s.r.join("Dir").is_dir());
+    for i in 0..36 {
+        let dst = s.r.join(format!("Dir/d{i:02}"));
+        assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o777, 0o555);
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            s.l.join(format!("Dir/d{i:02}")),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
 }

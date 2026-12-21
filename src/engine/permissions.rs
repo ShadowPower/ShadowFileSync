@@ -175,37 +175,70 @@ pub(super) struct Directories {
 }
 
 impl Directories {
-    pub(super) fn seal(&mut self) -> Result<()> {
-        let mut result = Ok(());
-        let entries = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
-        while let Some(entry) = entries.pop() {
-            let step = match entry {
-                DeferredDir::Handle(handle, mode) => {
-                    handle.set_permissions(mode).map_err(anyhow::Error::from)
+    fn seal_entry(entry: DeferredDir) -> Result<()> {
+        match entry {
+            DeferredDir::Handle(handle, mode) => {
+                handle.set_permissions(mode).map_err(anyhow::Error::from)
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            DeferredDir::Path {
+                path,
+                dev,
+                ino,
+                mode,
+            } => (|| -> Result<()> {
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                let handle = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(&path)?;
+                let meta = handle.metadata()?;
+                ensure!(
+                    (meta.dev(), meta.ino()) == (dev, ino),
+                    "新建目录在恢复权限前已被替换：{}",
+                    path.display()
+                );
+                handle.set_permissions(mode)?;
+                Ok(())
+            })(),
+        }
+    }
+
+    pub(super) fn seal_under(&self, prefixes: &[PathBuf]) -> Result<()> {
+        if prefixes.is_empty() {
+            return Ok(());
+        }
+        let mut selected = Vec::new();
+        {
+            let mut deferred = self.deferred.lock_ok();
+            let mut i = 0;
+            while i < deferred.len() {
+                let matched = match &deferred[i] {
+                    DeferredDir::Handle(..) => false,
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    DeferredDir::Path { path, .. } => prefixes.iter().any(|p| path.starts_with(p)),
+                };
+                if matched {
+                    selected.push(deferred.remove(i));
+                } else {
+                    i += 1;
                 }
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                DeferredDir::Path {
-                    path,
-                    dev,
-                    ino,
-                    mode,
-                } => (|| -> Result<()> {
-                    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-                    let handle = File::options()
-                        .read(true)
-                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                        .open(&path)?;
-                    let meta = handle.metadata()?;
-                    ensure!(
-                        (meta.dev(), meta.ino()) == (dev, ino),
-                        "新建目录在恢复权限前已被替换：{}",
-                        path.display()
-                    );
-                    handle.set_permissions(mode)?;
-                    Ok(())
-                })(),
-            };
-            if let Err(error) = step {
+            }
+        }
+        let mut result = Ok(());
+        while let Some(entry) = selected.pop() {
+            if let Err(error) = Self::seal_entry(entry) {
+                result = Err(error).context("无法恢复新建目录的只读权限");
+            }
+        }
+        result
+    }
+
+    pub(super) fn seal(&self) -> Result<()> {
+        let mut result = Ok(());
+        let mut entries = std::mem::take(&mut *self.deferred.lock_ok());
+        while let Some(entry) = entries.pop() {
+            if let Err(error) = Self::seal_entry(entry) {
                 result = Err(error).context("无法恢复新建目录的只读权限");
             }
         }

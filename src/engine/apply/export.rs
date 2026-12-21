@@ -216,6 +216,7 @@ mod tests {
         archives
             .finish(
                 false,
+                false,
                 &p,
                 &plan,
                 &mut Workers::new(false),

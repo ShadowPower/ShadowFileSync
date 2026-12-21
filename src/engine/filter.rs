@@ -67,6 +67,7 @@ impl Scanner<'_> {
                     let label = if side == 0 { "左" } else { "右" };
                     self.excluded.lock_ok().push(Excluded {
                         scan_error: false,
+                        descended: false,
                         pair: self.pair,
                         path: rel[0].to_owned(),
                         reason: format!("{label}侧 CACHEDIR.TAG 缓存目录").into(),
@@ -363,8 +364,9 @@ impl Rules {
         }
         for m in sides.iter().flatten().filter(|m| !m.dir) {
             let f = &self.filters;
-            if m.size < f.min_kb.saturating_mul(1024)
-                || (f.max_kb != 0 && m.size > f.max_kb.saturating_mul(1024))
+            if m.extra().link.is_none()
+                && (m.size < f.min_kb.saturating_mul(1024)
+                    || (f.max_kb != 0 && m.size > f.max_kb.saturating_mul(1024)))
             {
                 return Some("超出文件大小范围".into());
             }

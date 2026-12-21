@@ -460,11 +460,18 @@ impl<'a> Pending<'a> {
                 staged.verify_name()?;
                 let staged = apply::Staged::capture(staged)?;
                 staged.publish(&file.path, file.revision.is_some())?;
-                Ok(Published::Local {
+                let published = Published::Local {
                     path: &file.path,
                     digest,
                     backup,
-                })
+                };
+                if let Err(err) = crate::safety::sync_parent_dir_checked(&file.path) {
+                    if let Err(rollback) = published.rollback() {
+                        return Err(err).context(format!("无法回滚本地配对历史：{rollback:#}"));
+                    }
+                    return Err(err);
+                }
+                Ok(published)
             }
             Self::Remote(mut stage) => {
                 let server = stage.server;

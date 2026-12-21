@@ -1349,15 +1349,10 @@ impl Plan {
         locked.retain(|&(pair, _)| {
             !skipped.contains(&pair) && self.job.protection_for(pair).folder.is_empty()
         });
+        let committed = outcome.is_ok() && history.is_ok();
+        let full_run = !self.limited && committed;
         let versions = archives
-            .finish(
-                !self.limited && outcome.is_ok() && history.is_ok(),
-                p,
-                self,
-                &mut workers,
-                &writers,
-                locked,
-            )
+            .finish(committed, full_run, p, self, &mut workers, &writers, locked)
             .context("历史版本索引或清理未完成，请检查存档目录");
         let finalizers = finish_errors([history.err(), versions.err()].into_iter().flatten());
         finalize(outcome, finalizers)
@@ -1408,8 +1403,14 @@ impl Plan {
             }
             let excluded = &self.excluded[self.excluded.partition_point(|e| e.pair < i)
                 ..self.excluded.partition_point(|e| e.pair <= i)];
+            let exact_hidden: std::collections::HashSet<String> = excluded
+                .iter()
+                .filter(|e| e.descended)
+                .map(|e| names::key(&e.path))
+                .collect();
             let hidden: std::collections::HashSet<String> = excluded
                 .iter()
+                .filter(|e| !e.descended)
                 .map(|e| names::key(&e.path))
                 .chain(
                     rows.iter()
@@ -1430,7 +1431,7 @@ impl Plan {
             if !unchanged[i] {
                 next[i].synced.reserve(state.history.len().max(rows.len()));
             }
-            if !hidden.is_empty() || !hidden_parents.is_empty() {
+            if !hidden.is_empty() || !exact_hidden.is_empty() || !hidden_parents.is_empty() {
                 let next = &mut next[i];
                 for (source, dest) in [
                     (&state.history, &mut next.synced),
@@ -1438,9 +1439,10 @@ impl Plan {
                 ] {
                     for (name, old) in source {
                         let key = names::key(name);
-                        if Path::new(&key)
-                            .ancestors()
-                            .any(|path| hidden.contains(path.to_str().unwrap()))
+                        if exact_hidden.contains(&key)
+                            || Path::new(&key)
+                                .ancestors()
+                                .any(|path| hidden.contains(path.to_str().unwrap()))
                             || (old[0].dir && old[1].dir && hidden_parents.contains(&key))
                         {
                             dest.insert(name.clone(), old.clone());
@@ -1879,6 +1881,24 @@ impl Plan {
                 }
             }
         }
+        // Seal path-based deferred read-only directories under folders about
+        // to be case-renamed, while keeping root directories writable until
+        // lock files and portable databases are closed.
+        if !renames.is_empty() {
+            let renamed_dirs: Vec<PathBuf> = renames
+                .iter()
+                .filter_map(|row| {
+                    let t = row.action.target().unwrap();
+                    let state = &self.pairs[row.pair];
+                    if state.server(t).is_some() {
+                        return None;
+                    }
+                    let (base, rel) = row.location(&state.roots[t], t, true);
+                    Some(base.join(rel))
+                })
+                .collect();
+            commit.pending.seal_under(&renamed_dirs)?;
+        }
         // Descendants keep their original parents through every write and
         // removal. Rename directories last, from deepest to shallowest.
         let mut protected = std::collections::HashSet::new();
@@ -2153,7 +2173,7 @@ impl Plan {
             && state.server(target).is_none()
             && (self.job.retry_count > 0 || p.can_prompt())
         {
-            file_id::exact_at(&state.roots[target].join(row.path(target)))
+            file_id::dir_at(&state.roots[target].join(row.path(target)))
         } else {
             None
         };
@@ -2198,8 +2218,7 @@ impl Plan {
             #[cfg(windows)]
             if let Some(original) = directory {
                 ensure!(
-                    file_id::exact_at(&state.roots[target].join(row.path(target)))
-                        == Some(original),
+                    file_id::dir_at(&state.roots[target].join(row.path(target))) == Some(original),
                     "目录已被替换，请重新比较"
                 );
             }

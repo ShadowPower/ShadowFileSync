@@ -383,6 +383,7 @@ impl Scanner<'_> {
                 path: path.to_owned(),
                 can_include: false,
                 scan_error: true,
+                descended: false,
                 reason: crate::i18n::tf(
                     "{0}失败：{1}",
                     &[&crate::i18n::tr(action), &format_args!("{error:#}")],
@@ -464,6 +465,7 @@ mod tests {
             mixed: std::sync::Arc::new(HashMap::from([(dir_id, 0), (right_file_id, 1)])),
             relative: true,
             overwrite: true,
+            ..Default::default()
         };
         let (mut export, _) = plan
             .prepare_copy(&[dir_id, right_file_id], &mixed, &p)

@@ -147,7 +147,29 @@ impl Progress {
         self.set_phase(Phase::Scanning);
     }
 
-    fn set_phase(&self, phase: Phase) {
+    /// Reset scan counters for a follow-up recheck pass while preserving
+    /// completed item counts and omitted ADS warnings from the preceding edit/copy.
+    pub fn start_recheck(&self) {
+        self.reset_decisions();
+        self.cleanup_warnings.lock_ok().clear();
+        self.file_errors.lock_ok().clear();
+        self.lock_lost.store(false, Relaxed);
+        for counter in [
+            &self.read,
+            &self.scanned,
+            &self.verified,
+            &self.retries,
+            &self.skipped_conflicts,
+            &self.difference_count,
+            &self.bytes,
+            &self.native_bytes,
+        ] {
+            counter.store(0, Relaxed);
+        }
+        self.set_phase(Phase::Rechecking);
+    }
+
+    pub(crate) fn set_phase(&self, phase: Phase) {
         self.phase.store(phase as u8, Relaxed);
     }
     pub fn phase(&self) -> Phase {
@@ -347,6 +369,13 @@ impl Stamp {
         }
     }
     fn matches_history(&self, old: &Self) -> bool {
+        self.matches_history_with(old, Self::same_time)
+    }
+    fn matches_history_with(
+        &self,
+        old: &Self,
+        same_time: impl FnOnce(&Self, &Self) -> bool,
+    ) -> bool {
         if old.foreign_link
             && let Some(hash) = old.hash
         {
@@ -366,12 +395,22 @@ impl Stamp {
             if old.document.is_none() && old.seconds_only && old.hash.is_none() {
                 let mut typed = old.clone();
                 typed.document = self.document;
-                return self.same(&typed);
+                return self.same_with(&typed, same_time);
             }
         }
-        self.same(old)
+        self.same_with(old, same_time)
+    }
+    fn same_time(&self, other: &Self) -> bool {
+        if self.seconds_only || other.seconds_only {
+            timestamp::seconds(self.modified) == timestamp::seconds(other.modified)
+        } else {
+            self.modified == other.modified
+        }
     }
     fn same(&self, other: &Self) -> bool {
+        self.same_with(other, Self::same_time)
+    }
+    fn same_with(&self, other: &Self, same_time: impl FnOnce(&Self, &Self) -> bool) -> bool {
         if self.document != other.document {
             return false;
         }
@@ -387,13 +426,8 @@ impl Stamp {
         if self.dir || other.dir {
             return self.dir == other.dir;
         }
-        let same_time = if self.seconds_only || other.seconds_only {
-            timestamp::seconds(self.modified) == timestamp::seconds(other.modified)
-        } else {
-            self.modified == other.modified
-        };
         self.size == other.size
-            && same_time
+            && same_time(self, other)
             && (self.hash.is_none() || other.hash.is_none() || self.hash == other.hash)
     }
 }
@@ -727,10 +761,19 @@ impl Row {
                         (None, Some(_)) => Some(rules[i][2]),
                         (Some(_), None) => Some(rules[i][0]),
                         (Some(now), Some(old))
-                            if !now.matches_history(&old[i])
-                                || (now.extra().link.is_some()
-                                    && self.link_time(job)
-                                    && !self.close_time(job, now, &old[i]))
+                            if !now.matches_history_with(&old[i], |a, b| {
+                                if a.document.is_some()
+                                    || b.document.is_some()
+                                    || (job.compare_for(self.pair) == Compare::Content
+                                        && (a.hash.is_none() || b.hash.is_none()))
+                                {
+                                    a.same_time(b)
+                                } else {
+                                    self.close_time(job, a, b)
+                                }
+                            }) || (now.extra().link.is_some()
+                                && self.link_time(job)
+                                && !self.close_time(job, now, &old[i]))
                                 || !names::same_leaf(self.path(i), self.old_name()) =>
                         {
                             Some(rules[i][1])
@@ -792,6 +835,7 @@ impl PairState {
 }
 pub struct Excluded {
     scan_error: bool,
+    descended: bool,
     pub pair: usize,
     pub path: PathBuf,
     pub reason: std::sync::Arc<str>,
@@ -1449,6 +1493,7 @@ impl Scanner<'_> {
             if item.special.contains(&true) {
                 skipped.push(Excluded {
                     scan_error: false,
+                    descended: false,
                     pair: self.pair,
                     path: sub,
                     reason: share_reason("链接、特殊文件或应用数据"),
@@ -1526,6 +1571,7 @@ impl Scanner<'_> {
                                 Some(None) => {
                                     skipped.push(Excluded {
                                         scan_error: false,
+                                        descended: false,
                                         pair: self.pair,
                                         path: sub,
                                         reason: share_reason("未启用或不支持的 Drive 快捷方式目标"),
@@ -1543,7 +1589,9 @@ impl Scanner<'_> {
             if let Some(block) = excluded {
                 // Docker can re-include a child of a directory that is itself
                 // excluded. Never create, rename or delete that directory row.
-                if block.descend && !item.ambiguous && sides.iter().flatten().all(|m| m.dir) {
+                let descended =
+                    block.descend && !item.ambiguous && sides.iter().flatten().all(|m| m.dir);
+                if descended {
                     if self.job.allow_external_links && mode == LinkMode::Follow {
                         route.collect_external(
                             &self.cache,
@@ -1562,6 +1610,7 @@ impl Scanner<'_> {
                 let reason = block.reason;
                 skipped.push(Excluded {
                     scan_error: false,
+                    descended,
                     pair: self.pair,
                     path: sub,
                     reason: share_reason(&reason),
@@ -1578,6 +1627,7 @@ impl Scanner<'_> {
             {
                 skipped.push(Excluded {
                     scan_error: false,
+                    descended: false,
                     pair: self.pair,
                     path: sub,
                     reason: share_reason(&reason),

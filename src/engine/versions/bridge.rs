@@ -43,14 +43,20 @@ impl Endpoint {
     fn verify(&self) -> Result<()> {
         self.anchor.verify_local()
     }
-    fn hold(&self, p: &Progress) -> Result<Guard> {
+    fn hold(&self, lock_directories: bool, p: &Progress) -> Result<Guard> {
         self.verify()?;
         self.anchor.verify_drive(p)?;
         if let Some(server) = &self.server {
-            server.wait_root(p)?;
-            Ok(Guard::Server(remote::Lease::hold(server.clone(), p)?))
-        } else {
+            if lock_directories {
+                server.wait_root(p)?;
+                Ok(Guard::Server(remote::Lease::hold(server.clone(), p)?))
+            } else {
+                Ok(Guard::Server(remote::Lease::unlocked(server.clone(), p)))
+            }
+        } else if lock_directories {
             Ok(Guard::Local(dir_lock::Writers::hold([&self.root], p)?))
+        } else {
+            Ok(Guard::Local(dir_lock::Writers::default()))
         }
     }
     fn stat(&self, path: &Path) -> Result<Option<Stamp>> {
@@ -437,8 +443,8 @@ impl Bridge {
     pub(super) fn local_base(&self) -> Option<&Path> {
         self.vault.server.is_none().then_some(self.root())
     }
-    pub(super) fn lock(&self, p: &Progress) -> Result<Guard> {
-        self.vault.hold(p)
+    pub(super) fn lock(&self, lock_directories: bool, p: &Progress) -> Result<Guard> {
+        self.vault.hold(lock_directories, p)
     }
     fn case_alias_old(
         &self,
@@ -615,7 +621,13 @@ impl Bridge {
         }
         Ok(())
     }
-    pub(super) fn finish(self, guard: &Guard, success: bool, cleanup: &Retention) -> Result<()> {
+    pub(super) fn finish(
+        self,
+        guard: &Guard,
+        committed: bool,
+        full_run: bool,
+        cleanup: &Retention,
+    ) -> Result<()> {
         let p = cleanup.p;
         let links = self.supports_links();
         let documents = self.vault.accepts_documents_from(&self.target);
@@ -644,7 +656,7 @@ impl Bridge {
         }
         // Do not retire the previous version before the new index is durable.
         for (_, (parked, _, old_stamp)) in self.displaced.into_inner().unwrap() {
-            if success {
+            if committed {
                 self.vault.cleanup_displaced(&parked, &old_stamp, guard, p);
             } else {
                 p.cleanup_warnings.lock_ok().push(format!(
@@ -654,7 +666,7 @@ impl Bridge {
             }
         }
         let trim = cleanup.plan.trim_versions(cleanup.pair);
-        if !success || (!trim && !(portable && pending.exists()?)) {
+        if !full_run || (!trim && !(portable && pending.exists()?)) {
             return Ok(());
         }
         let local_len = all.len();
@@ -830,7 +842,7 @@ impl Bridge {
         Ok(())
     }
     pub(super) fn restore_lock(&self, p: &Progress) -> Result<Guard> {
-        self.target.hold(p)
+        self.target.hold(true, p)
     }
     pub(super) fn restore(
         &self,

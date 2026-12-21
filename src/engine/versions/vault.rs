@@ -44,8 +44,11 @@ impl Vault {
             .keys()
             .filter(|path| !path.as_os_str().is_empty())
         {
+            let alias = !remote::is_path(path)
+                && roots::Anchor::local(path.clone())
+                    .is_ok_and(|a| a.alias_overlap(path, &self.anchor, root));
             ensure!(
-                !roots::overlap(path, root),
+                !roots::overlap(path, root) && !alias,
                 "版本目录与同步目录或链接目标重叠：{}",
                 root.display()
             );
@@ -106,8 +109,12 @@ impl Vault {
                 apply::metadata(root)?.is_some_and(|m| m.is_dir()) && root.canonicalize()? == root,
                 "新建版本目录已改变"
             );
-            let path = root.to_owned();
-            let guard = dir_lock::Writers::hold([&path], p)?;
+            let guard = if plan.job.lock_directories {
+                let path = root.to_owned();
+                dir_lock::Writers::hold([&path], p)?
+            } else {
+                dir_lock::Writers::default()
+            };
             Ok(bridge::Guard::Local(guard))
         })
     }
@@ -159,7 +166,8 @@ impl Vaults {
                 !pairs
                     .iter()
                     .flat_map(|pair| pair.anchors.iter().zip(&pair.roots))
-                    .any(|(a, path)| a.alias_overlap(path, &anchor, &root)),
+                    .any(|(a, path)| !path.as_os_str().is_empty()
+                        && a.alias_overlap(path, &anchor, &root)),
                 "版本目录与同步目录重叠"
             );
             ensure!(
