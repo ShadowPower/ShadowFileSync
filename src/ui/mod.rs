@@ -15,7 +15,9 @@ mod monitor;
 mod notifications;
 mod overview;
 mod path_display;
+mod peer;
 mod remote;
+mod remote_browser;
 mod results;
 mod rules;
 mod screens;
@@ -261,6 +263,9 @@ struct Desktop {
     editor_close_notice: bool,
     pending_plan_reset: bool,
     connection: remote::Editor,
+    peer: crate::peer::PeerManager,
+    peer_ui: peer::PeerUi,
+    peer_browser: remote_browser::RemoteBrowser,
     monitor_apply: bool,
     monitor_minimize: bool,
     monitor_dir_pick: Option<(u64, usize)>,
@@ -1451,6 +1456,7 @@ impl App for Desktop {
         self.track_window(ui);
         let had_plan = self.plan.is_some();
         self.poll(ui);
+        self.poll_peer(ui);
         if let Some(plan) = &self.plan {
             self.results.ensure_filtered(plan);
         }
@@ -1492,6 +1498,8 @@ impl App for Desktop {
             "copy-to",
             "external",
             "remote",
+            "peer",
+            "peer-browser",
             "append-rules",
             "export-ffs",
             "excluded",
@@ -1654,6 +1662,8 @@ impl App for Desktop {
         self.version_sheet(ui);
         if !settings_open {
             self.remote_dialog(ui);
+            self.peer_sheet(ui);
+            self.peer_browser_sheet(ui);
         }
         self.guide.show(ui);
         self.monitor_dialog(ui);
@@ -1700,6 +1710,7 @@ impl App for Desktop {
             self.pending_exit_notice = true;
             return false;
         }
+        self.peer.disconnect_all();
         #[cfg(windows)]
         taskbar::release_cached();
         true
@@ -1734,6 +1745,9 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         editor_close_notice: false,
         pending_plan_reset: false,
         connection: Default::default(),
+        peer: crate::peer::PeerManager::new(data.clone()),
+        peer_ui: Default::default(),
+        peer_browser: Default::default(),
         monitor_apply: false,
         monitor_minimize: false,
         monitor_dir_pick: None,

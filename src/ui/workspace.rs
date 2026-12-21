@@ -109,6 +109,63 @@ impl Desktop {
                     });
                     ui.row().h(1).w_fill().my(5).bg(t.border);
                     ui.column().w_fill().disabled(disabled).children(|ui| {
+                        let active_peers = crate::peer::list_active_sessions();
+                        let serving_peer = self.peer.serving_status();
+                        let peer_live = !active_peers.is_empty() || serving_peer.is_some();
+                        let (peer_label, peer_tip) = if let Some(sess) = active_peers.first() {
+                            if active_peers.len() > 1 {
+                                let lbl = tf(
+                                    "联机 · {0} (+{1})",
+                                    &[&sess.device_name, &(active_peers.len() - 1)],
+                                );
+                                (lbl.clone(), lbl)
+                            } else {
+                                let lbl = tf("联机 · {0}", &[&sess.device_name]);
+                                let tip = tf("已联机：{0}", &[&sess.device_name]);
+                                (lbl, tip)
+                            }
+                        } else if let Some(st) = serving_peer {
+                            (
+                                tr("联机 · 被控中").into(),
+                                tf("被控中：{0}", &[&st.controller_name]),
+                            )
+                        } else {
+                            (tr("设备联机").into(), tr("设备联机").into())
+                        };
+                        let peer_active = ui.is_dialog_open("peer") || peer_live;
+                        let peer_clicked = if peer_live {
+                            let tint = green(t);
+                            let (_, r) = ui
+                                .row()
+                                .h(31)
+                                .w_fill()
+                                .px(9)
+                                .rounded(4)
+                                .gap(8)
+                                .items_center()
+                                .bg(tint.alpha(0.13))
+                                .hover(|s| s.bg(tint.alpha(0.19)))
+                                .children_with_response(|ui| {
+                                    ui.icon(I::ArrowLeftRight).size(16).text_color(tint);
+                                    ui.text(&peer_label)
+                                        .text_size(13)
+                                        .font_medium()
+                                        .text_color(tint)
+                                        .w_fill()
+                                        .truncate();
+                                    ui.row().size(7, 7).rounded(4).bg(tint);
+                                });
+                            ui.tooltip(&r, &peer_tip);
+                            if r.hovered() {
+                                ui.set_cursor(cpui::CursorIcon::Pointer);
+                            }
+                            r.clicked()
+                        } else {
+                            nav(ui, I::ArrowLeftRight, &peer_label, peer_active)
+                        };
+                        if peer_clicked {
+                            self.open_peer_sheet(ui);
+                        }
                         if nav(ui, I::FileOpen, tr("导入任务"), false) {
                             Self::choose_tasks(ui)
                         }
@@ -657,6 +714,7 @@ impl Desktop {
                         );
                         let pair = &mut self.settings.jobs[task_idx].job.pairs[i];
                         let folders = &self.settings.folders.0;
+                        let mut open_peer_for: Option<(bool, Option<(String, String)>)> = None;
                         let (left, picked_left) = path_box(
                             ui,
                             true,
@@ -665,6 +723,8 @@ impl Desktop {
                             &folders[0],
                             resolved.and_then(|r| r[0]),
                             &mut self.connection,
+                            &self.peer,
+                            &mut open_peer_for,
                             &mut self.pending_dir_pick,
                             (task_idx, i),
                         );
@@ -692,6 +752,8 @@ impl Desktop {
                             &folders[1],
                             resolved.and_then(|r| r[1]),
                             &mut self.connection,
+                            &self.peer,
+                            &mut open_peer_for,
                             &mut self.pending_dir_pick,
                             (task_idx, i),
                         );
@@ -708,6 +770,21 @@ impl Desktop {
                             } else if !pair.right.trim().is_empty() {
                                 compare = true;
                                 ui.clear_focus();
+                            }
+                        }
+                        if let Some((side_left, parsed_peer)) = open_peer_for {
+                            if let Some((dev_id, init_path)) = parsed_peer {
+                                if let Some(sess) = crate::peer::get_active_session(&dev_id) {
+                                    self.open_peer_browser(ui, sess, side_left, Some(init_path));
+                                } else {
+                                    ui.toast(tr("该设备尚未联机，请先在「设备联机」中连接"))
+                                        .warning();
+                                    self.open_peer_sheet(ui);
+                                }
+                            } else if let Some(sess) = self.peer.active_controller_session() {
+                                self.open_peer_browser(ui, sess, side_left, None);
+                            } else {
+                                self.open_peer_sheet(ui);
                             }
                         }
                     });
@@ -1093,6 +1170,67 @@ impl Desktop {
                     .w_fill()
                     .truncate()
                     .tooltip(status_label.as_ref());
+                let footer_peers = crate::peer::list_active_sessions();
+                if let Some(sess) = footer_peers.first() {
+                    let label = if footer_peers.len() > 1 {
+                        tf(
+                            "已联机：{0} (+{1})",
+                            &[&sess.device_name, &(footer_peers.len() - 1)],
+                        )
+                    } else {
+                        tf("已联机：{0}", &[&sess.device_name])
+                    };
+                    let (_, r) = ui
+                        .row()
+                        .h(22)
+                        .px(7)
+                        .rounded(4)
+                        .gap(5)
+                        .items_center()
+                        .bg(green(t).alpha(0.11))
+                        .hover(|s| s.bg(green(t).alpha(0.18)))
+                        .disabled(self.work.is_some())
+                        .children_with_response(|ui| {
+                            ui.icon(I::Success).size(14).text_color(green(t));
+                            ui.text(&label)
+                                .text_size(12)
+                                .font_medium()
+                                .text_color(green(t));
+                        });
+                    if r.hovered() && self.work.is_none() {
+                        ui.set_cursor(cpui::CursorIcon::Pointer);
+                    }
+                    if r.clicked() && self.work.is_none() {
+                        self.open_peer_sheet(ui);
+                    }
+                    separator(ui);
+                } else if let Some(st) = self.peer.serving_status() {
+                    let label = tf("被控中：{0}", &[&st.controller_name]);
+                    let (_, r) = ui
+                        .row()
+                        .h(22)
+                        .px(7)
+                        .rounded(4)
+                        .gap(5)
+                        .items_center()
+                        .bg(green(t).alpha(0.11))
+                        .hover(|s| s.bg(green(t).alpha(0.18)))
+                        .disabled(self.work.is_some())
+                        .children_with_response(|ui| {
+                            ui.icon(I::ShieldCheck).size(14).text_color(green(t));
+                            ui.text(&label)
+                                .text_size(12)
+                                .font_medium()
+                                .text_color(green(t));
+                        });
+                    if r.hovered() && self.work.is_none() {
+                        ui.set_cursor(cpui::CursorIcon::Pointer);
+                    }
+                    if r.clicked() && self.work.is_none() {
+                        self.open_peer_sheet(ui);
+                    }
+                    separator(ui);
+                }
                 if let Some(plan) = &self.plan {
                     if !plan.excluded.is_empty() && self.work.is_none() {
                         if ui
@@ -1178,6 +1316,8 @@ fn path_box(
     history: &[String],
     resolved: Option<&Path>,
     connection: &mut remote::Editor,
+    peer_mgr: &crate::peer::PeerManager,
+    open_peer_for: &mut Option<(bool, Option<(String, String)>)>,
     pending_dir_pick: &mut std::collections::HashMap<&'static str, (usize, usize)>,
     target: (usize, usize),
 ) -> (Response, bool) {
@@ -1190,60 +1330,138 @@ fn path_box(
     } else {
         tr("右侧文件夹")
     };
+    let parsed_peer = crate::peer::parse_peer_uri(value);
     let input = ui.column().w_fill().gap(3).children(|ui| {
-        ui.row().w_fill().gap(6).h(24).children(|ui| {
-            ui.icon(I::Folder).size(16).text_color(color);
-            if hover {
-                ui.text(tr("松开以填入路径"))
-                    .font_semibold()
-                    .text_color(color)
-                    .text_size(14);
-            } else {
-                ui.text(label).font_medium().text_size(13);
-            }
-            if crate::paths::dynamic(value)
-                && let Some(path) = resolved
-            {
-                ui.text(path_text(path))
-                    .text_size(12)
-                    .w_fill()
-                    .muted()
-                    .truncate()
-                    .tooltip(path_text(path));
-            } else {
-                ui.spacer();
-            }
-            if ui
-                .button(tr("远程"))
-                .small()
-                .ghost()
-                .tooltip(tr("连接 FTP、SFTP、Google Drive 或 MTP 设备"))
-                .clicked()
-            {
-                connection.open(ui, left, value);
-            }
-            changed |= recent_folders(ui, value, history);
-            if !value.is_empty()
-                && !engine::remote::is_remote(value)
-                && icon_btn(ui, I::ExternalLink, "在文件管理器中打开").clicked()
-            {
-                let raw = value.clone();
-                let resolved_owned = resolved.map(Path::to_owned);
-                std::thread::Builder::new()
-                    .name("open-folder".into())
-                    .spawn(move || {
-                        let path = resolved_owned
-                            .map(Ok)
-                            .unwrap_or_else(|| crate::paths::resolve(&raw, chrono::Local::now()));
-                        if let Ok(path) = path
-                            && path.is_dir()
-                        {
-                            let _ = crate::safety::open_detached_clean(path);
+        ui.row()
+            .w_fill()
+            .items_center()
+            .gap(6)
+            .h(24)
+            .children(|ui| {
+                ui.icon(I::Folder).size(16).text_color(color);
+                if hover {
+                    ui.text(tr("松开以填入路径"))
+                        .font_semibold()
+                        .text_color(color)
+                        .text_size(14);
+                } else {
+                    ui.text(label).font_medium().text_size(13);
+                }
+                if let Some((dev_id, init_path)) = &parsed_peer {
+                    let online = crate::peer::get_active_session(dev_id).is_some();
+                    let name = crate::peer::get_active_session(dev_id)
+                        .map(|s| s.device_name.clone())
+                        .unwrap_or_else(|| peer_mgr.store_snapshot().display_name(dev_id));
+                    if online {
+                        let (_, pill_r) = ui
+                            .row()
+                            .h(20)
+                            .px(7)
+                            .rounded(4)
+                            .gap(5)
+                            .items_center()
+                            .bg(green(t).alpha(0.14))
+                            .hover(|s| s.bg(green(t).alpha(0.22)))
+                            .children_with_response(|ui| {
+                                ui.row().size(6, 6).rounded(3).bg(green(t));
+                                ui.text(&name)
+                                    .text_size(11)
+                                    .font_medium()
+                                    .text_color(green(t))
+                                    .truncate();
+                            });
+                        ui.tooltip(&pill_r, tr("点击直接浏览该设备当前目录"));
+                        if pill_r.hovered() {
+                            ui.set_cursor(cpui::CursorIcon::Pointer);
                         }
+                        if pill_r.clicked() {
+                            *open_peer_for =
+                                Some((left, Some((dev_id.clone(), init_path.clone()))));
+                        }
+                    } else {
+                        let badge = format!("{name} · 未联机");
+                        ui.row()
+                            .h(20)
+                            .px(7)
+                            .rounded(4)
+                            .items_center()
+                            .bg(orange(t).alpha(0.14))
+                            .children(|ui| {
+                                ui.text(&badge)
+                                    .text_size(11)
+                                    .font_medium()
+                                    .text_color(orange(t))
+                                    .truncate();
+                            });
+                    }
+                    ui.spacer();
+                } else if crate::paths::dynamic(value)
+                    && let Some(path) = resolved
+                {
+                    ui.text(path_text(path))
+                        .text_size(12)
+                        .w_fill()
+                        .muted()
+                        .truncate()
+                        .tooltip(path_text(path));
+                } else {
+                    ui.spacer();
+                }
+                let has_peer = peer_mgr.active_controller_session().is_some();
+                if ui
+                    .button(if has_peer {
+                        tr("联机目录")
+                    } else {
+                        tr("联机")
                     })
-                    .ok();
-            }
-        });
+                    .icon(I::ArrowLeftRight)
+                    .small()
+                    .ghost()
+                    .tooltip(if has_peer {
+                        tr("直接浏览已联机设备的远程目录")
+                    } else {
+                        tr("与局域网内另一台设备配对联机")
+                    })
+                    .clicked()
+                {
+                    // If `parsed_peer` points to an online device, open it at its path; otherwise
+                    // let `"联机目录"` open the currently connected peer instead of failing on an old offline URI.
+                    let target = parsed_peer.as_ref().and_then(|(id, p)| {
+                        crate::peer::get_active_session(id).map(|_| (id.clone(), p.clone()))
+                    });
+                    *open_peer_for = Some((left, target));
+                }
+                if ui
+                    .button(tr("远程"))
+                    .small()
+                    .ghost()
+                    .tooltip(tr("连接 FTP、SFTP、Google Drive 或 MTP 设备"))
+                    .clicked()
+                {
+                    connection.open(ui, left, value);
+                }
+                changed |= recent_folders(ui, value, history);
+                if !value.is_empty()
+                    && !engine::remote::is_remote(value)
+                    && icon_btn(ui, I::ExternalLink, "在文件管理器中打开").clicked()
+                {
+                    let raw = value.clone();
+                    let resolved_owned = resolved.map(Path::to_owned);
+                    std::thread::Builder::new()
+                        .name("open-folder".into())
+                        .spawn(move || {
+                            let path = resolved_owned.map(Ok).unwrap_or_else(|| {
+                                crate::paths::resolve(&raw, chrono::Local::now())
+                            });
+                            if let Ok(path) = path
+                                && path.is_dir()
+                            {
+                                let _ = crate::safety::open_detached_clean(path);
+                            }
+                        })
+                        .ok();
+                }
+            });
         ui.row().w_fill().gap(8).children(|ui| {
             let prompt = if hover {
                 tr("松开以填入路径")
@@ -1265,6 +1483,10 @@ fn path_box(
                 .outline()
                 .clicked()
             {
+                if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
+                    *open_peer_for = Some((left, Some((dev_id, remote_path))));
+                    return input;
+                }
                 if engine::remote::is_remote(value) {
                     connection.open(ui, left, value);
                     return input;

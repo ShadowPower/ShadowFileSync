@@ -1998,6 +1998,8 @@ impl Desktop {
         let hovering = ui.files_hovering();
         let right = self.drop_right(ui);
         let mut pick = None;
+        let mut pick_peer: Option<bool> = None;
+        let peer_sess = self.peer.active_controller_session();
         ui.row().fill().children(|ui| {
             for (side, ready) in filled.into_iter().enumerate() {
                 let left = side == 0;
@@ -2022,8 +2024,20 @@ impl Desktop {
                             .text_color(color);
                         if target {
                             ui.text(tr("松开以填入路径")).text_color(color);
-                        } else if !ready && ui.button(label).outline().clicked() {
-                            pick = Some((left, label));
+                        } else if !ready {
+                            if ui.button(label).outline().clicked() {
+                                pick = Some((left, label));
+                            }
+                            if peer_sess.is_some()
+                                && ui
+                                    .button(tr("选择联机设备目录"))
+                                    .icon(I::ArrowLeftRight)
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                            {
+                                pick_peer = Some(left);
+                            }
                         }
                     });
             }
@@ -2036,6 +2050,10 @@ impl Desktop {
                 (task_idx, pair_idx),
                 FileDialog::open_folder().title(label),
             );
+        } else if let Some(left) = pick_peer
+            && let Some(sess) = peer_sess
+        {
+            self.open_peer_browser(ui, sess, left, None);
         }
     }
 }

@@ -78,25 +78,44 @@ impl Desktop {
             percent,
         }
     }
+    fn peer_tray_state(&self, st: &crate::peer::server::ServerLiveStatus) -> State {
+        State {
+            tip: format!(
+                "ShadowFileSync · {}\n{}",
+                tf("被控中：{0}", &[&st.controller_name]),
+                st.current_activity
+            ),
+            paused: false,
+            percent: None,
+        }
+    }
     pub(super) fn update_tray(&mut self, app: &mut AppControl<'_>) {
         let request = std::mem::take(&mut self.tray.request);
-        if request
-            && self.tray.active.is_none()
-            && let Some(w) = &self.work
-        {
-            match Active::new(self.tray_state(w)) {
-                Ok(active) => {
-                    self.tray.active = Some(active);
-                    app.hide_window(Window::MAIN);
-                    // On Wayland `hide_window` is ignored once shown; `minimize_window`
-                    // skips already-hidden windows, so it cleanly falls back to minimize
-                    // on Wayland without affecting platforms where `hide_window` works.
-                    app.minimize_window(Window::MAIN);
-                    app.waker().wake();
+        if request && self.tray.active.is_none() {
+            let initial = if let Some(w) = &self.work {
+                Some(self.tray_state(w))
+            } else {
+                self.peer
+                    .serving_status()
+                    .map(|st| self.peer_tray_state(&st))
+            };
+            if let Some(state) = initial {
+                match Active::new(state) {
+                    Ok(active) => {
+                        self.tray.active = Some(active);
+                        app.hide_window(Window::MAIN);
+                        // On Wayland `hide_window` is ignored once shown; `minimize_window`
+                        // skips already-hidden windows, so it cleanly falls back to minimize
+                        // on Wayland without affecting platforms where `hide_window` works.
+                        app.minimize_window(Window::MAIN);
+                        app.waker().wake();
+                    }
+                    Err(e) => {
+                        self.tray.error = Some(tf("无法使用系统托盘，任务继续运行。{0}", &[&e]))
+                    }
                 }
-                Err(e) => self.tray.error = Some(tf("无法使用系统托盘，任务继续运行。{0}", &[&e])),
+                return;
             }
-            return;
         }
         let Some(active) = self.tray.active.as_mut() else {
             return;
@@ -116,7 +135,28 @@ impl Desktop {
     }
     fn tray_tick(&mut self, app: &mut AppControl<'_>) -> BgAction {
         let Some(w) = &self.work else {
-            return BgAction::Focus;
+            // Support minimizing Controlled Peer ("被控中") to tray while no local sync is running.
+            let _ = self.peer.poll();
+            let Some(st) = self.peer.serving_status() else {
+                return BgAction::Focus;
+            };
+            let state = self.peer_tray_state(&st);
+            let active = self.tray.active.as_mut().unwrap();
+            match active.icon.command() {
+                Some(Command::Open) => return BgAction::Focus,
+                Some(Command::Cancel) => {
+                    self.peer.disconnect_serving();
+                    return BgAction::Focus;
+                }
+                _ => {}
+            }
+            if state != active.last {
+                if !active.icon.set(&state) {
+                    return BgAction::Focus;
+                }
+                active.last = state;
+            }
+            return BgAction::Stay;
         };
         let state = self.tray_state(w);
         let active = self.tray.active.as_mut().unwrap();

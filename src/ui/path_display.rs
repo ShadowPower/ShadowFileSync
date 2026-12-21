@@ -34,6 +34,12 @@ fn windows_label(value: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn path_label(value: &str) -> Cow<'_, str> {
+    if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
+        let name = crate::peer::get_active_session(&dev_id)
+            .map(|s| s.device_name.clone())
+            .unwrap_or_else(|| crate::peer::identity::short_id(&dev_id));
+        return Cow::Owned(format!("[{name}] {remote_path}"));
+    }
     if cfg!(windows) {
         windows_label(value)
     } else {
@@ -86,10 +92,39 @@ pub(super) fn path_input(ui: &mut Ui<'_>, value: &mut String, prompt: &str) -> R
             .placeholder(prompt)
             .response()
     };
+    if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
+        return edit_peer_path(value, &dev_id, remote_path, draw, Response::changed);
+    }
     if !cfg!(windows) || !value.starts_with(PREFIX) {
         return draw(value);
     }
     edit_windows_path(value, draw, Response::changed)
+}
+
+fn edit_peer_path<R>(
+    value: &mut String,
+    dev_id: &str,
+    remote_path: String,
+    edit: impl FnOnce(&mut String) -> R,
+    changed: impl FnOnce(&R) -> bool,
+) -> R {
+    // Show just the clean remote path inside the input box (the device name pill sits right above);
+    // preserve `peer://<device_id>` when editing the remote path, or switch cleanly if cleared/replaced.
+    let mut shown = remote_path;
+    let response = edit(&mut shown);
+    if changed(&response) {
+        let trimmed = shown.trim();
+        if trimmed.is_empty() {
+            value.clear();
+        } else if crate::engine::remote::is_remote(trimmed) {
+            *value = trimmed.to_owned();
+        } else if trimmed.starts_with('/') {
+            *value = crate::peer::format_peer_uri(dev_id, trimmed);
+        } else {
+            *value = shown;
+        }
+    }
+    response
 }
 
 fn edit_windows_path<R>(
@@ -164,5 +199,39 @@ mod tests {
             windows_message(r"无法复制 \\?\C:\源 → \\?\UNC\nas\共享\目标 (\\?\Volume{abc}\)"),
             r"无法复制 C:\源 → \\nas\共享\目标 (\\?\Volume{abc}\)"
         );
+    }
+
+    #[test]
+    fn peer_path_input_preserves_device_id_and_clears_cleanly() {
+        let dev = "41d43b64753c2075aa0680adb2c90961";
+        let orig = crate::peer::format_peer_uri(dev, "/StudioDrive/Assets");
+        let mut value = orig.clone();
+        edit_peer_path(
+            &mut value,
+            dev,
+            "/StudioDrive/Assets".into(),
+            |shown| assert_eq!(shown, "/StudioDrive/Assets"),
+            |_| false,
+        );
+        assert_eq!(value, orig);
+        edit_peer_path(
+            &mut value,
+            dev,
+            "/StudioDrive/Assets".into(),
+            |shown| *shown = "/StudioDrive/Photos".into(),
+            |_| true,
+        );
+        assert_eq!(
+            value,
+            crate::peer::format_peer_uri(dev, "/StudioDrive/Photos")
+        );
+        edit_peer_path(
+            &mut value,
+            dev,
+            "/StudioDrive/Photos".into(),
+            |shown| shown.clear(),
+            |_| true,
+        );
+        assert!(value.is_empty());
     }
 }

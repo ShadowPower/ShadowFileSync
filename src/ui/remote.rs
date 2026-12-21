@@ -77,9 +77,13 @@ impl Editor {
         None
     }
     pub fn open(&mut self, ui: &mut Ui<'_>, left: bool, raw: &str) {
+        let parsed = Address::parse(raw)
+            .ok()
+            .filter(|a| a.protocol != Protocol::Peer)
+            .unwrap_or_default();
         *self = Self {
             left,
-            address: Address::parse(raw).unwrap_or_default(),
+            address: parsed,
             ..Default::default()
         };
         ui.open_dialog("remote");
@@ -696,7 +700,10 @@ impl Desktop {
                                 {
                                     let secret = std::mem::take(&mut editor.password);
                                     if editor.persist_secret
-                                        && !matches!(addr.protocol, Protocol::Drive | Protocol::Mtp)
+                                        && !matches!(
+                                            addr.protocol,
+                                            Protocol::Drive | Protocol::Mtp | Protocol::Peer
+                                        )
                                         && (!secret.is_empty() || addr.auth != Auth::Password)
                                     {
                                         let save_addr = addr.clone();
