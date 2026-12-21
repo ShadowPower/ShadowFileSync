@@ -21,6 +21,10 @@ impl Autosave {
         self.due = Some(Instant::now());
     }
 
+    pub fn save_soon(&mut self) {
+        self.due = Some(Instant::now());
+    }
+
     fn start(&mut self, settings: &Settings, path: PathBuf) -> Result<()> {
         let snapshot = settings.clone();
         self.pending = Some(

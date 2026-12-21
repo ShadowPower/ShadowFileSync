@@ -56,7 +56,7 @@ impl Dialog {
             .nth(index.saturating_sub(2))
             .filter(|_| index >= 2)
             .cloned()
-            .unwrap_or_else(|| (String::new(), "%item_paths%".into()));
+            .unwrap_or_else(|| (String::new(), "%local_paths%".into()));
     }
 }
 
@@ -244,7 +244,7 @@ impl Desktop {
         let saved = (2..apps.len() + 2).contains(&index);
         if index != 0 {
             if let Some(path) = ui.file_dialog_result("application").and_then(|p| p.first()) {
-                dialog.draft.1 = format!("\"{}\" %item_paths%", path.display());
+                dialog.draft.1 = format!("\"{}\" %local_paths%", path.display());
                 dialog.confirmed = false;
             }
             if dialog.draft.1.chars().count() > 48 {
@@ -270,7 +270,7 @@ impl Desktop {
                 }
             });
             ui.text(tr(
-                "变量：%item_path% / %item_path2%（两侧路径），%item_paths%（全部所选）",
+                "变量：%local_path% / %local_path2% / %local_paths%（推荐，远程自动下载副本），%item_path% / %item_path2%（原始路径）",
             ))
             .w_fill()
             .muted()
@@ -301,6 +301,12 @@ impl Desktop {
                     if saved {
                         apps[index - 2] = dialog.draft.clone();
                     } else {
+                        if index >= apps.len() + 2 {
+                            let imported_idx = index - (apps.len() + 2);
+                            if imported_idx < dialog.imported.len() {
+                                dialog.imported.remove(imported_idx);
+                            }
+                        }
                         apps.push(dialog.draft.clone());
                         dialog.selected = apps.len() + 1;
                     }
@@ -323,8 +329,11 @@ impl Desktop {
             {
                 dialog.confirmed = false;
             }
+            let uses_local = dialog.draft.1.contains("%local_path");
             ui.text(if dialog.write_back {
                 tr("请使用支持等待退出的编辑器（如 code --wait %local_paths%），关闭编辑器后自动回写。")
+            } else if custom && !uses_local {
+                tr("当前命令未使用 %local_path% / %local_paths%，将直接传入原始远程地址而非临时文件。")
             } else {
                 tr("远程文件将下载至临时副本打开，默认仅查看，退出时自动清理。")
             })

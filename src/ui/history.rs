@@ -121,6 +121,8 @@ impl Desktop {
             }
         });
         let old = (b.side, b.replace);
+        let pair = &self.settings.jobs[self.settings.selected].job.pairs[self.pair];
+        let target_empty = [&pair.left, &pair.right][b.side].trim().is_empty();
         let mut read = false;
         ui.row().w_fill().gap(8).children(|ui| {
             ui.select(
@@ -134,7 +136,7 @@ impl Desktop {
                 .button(tr("读取"))
                 .outline()
                 .icon(I::Search)
-                .disabled(b.folder.trim().is_empty())
+                .disabled(b.folder.trim().is_empty() || target_empty)
                 .clicked();
         });
         if old != (b.side, b.replace) {
@@ -164,10 +166,29 @@ impl Desktop {
         let mut restore = None;
         sheet(ui, "versions", "历史版本", 570, |ui| {
             let t = ui.theme();
-            ui.text(tf("{0}   第 {1} 组", &[&self.job().name, &(self.pair + 1)]))
-                .font_semibold()
-                .w_fill()
-                .truncate();
+            let pair_count = self.job().pairs.len();
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.text(&self.job().name)
+                    .font_semibold()
+                    .w_fill()
+                    .truncate();
+                if pair_count > 1 {
+                    let labels: Vec<(usize, String)> = (0..pair_count)
+                        .map(|idx| (idx, tf("第 {0} 组", &[&(idx + 1)])))
+                        .collect();
+                    let options: Vec<(usize, &str)> =
+                        labels.iter().map(|(i, s)| (*i, s.as_str())).collect();
+                    let prev = self.pair;
+                    ui.select(&mut self.pair, &options).w(120);
+                    if self.pair != prev {
+                        self.history.reset();
+                    }
+                } else {
+                    ui.text(tf("第 {0} 组", &[&(self.pair + 1)]))
+                        .muted()
+                        .text_size(13);
+                }
+            });
             self.version_source(ui);
             let b = &mut self.history;
             if let Some(rx) = &b.pending {

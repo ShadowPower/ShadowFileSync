@@ -360,12 +360,13 @@ impl Desktop {
                 let _ = tx.send(Err(anyhow::anyhow!(tr("操作已取消"))));
                 return;
             }
+            p.start_recheck();
             let result = match engine::compare(plan.job.clone(), plan.data_dir(), &p) {
                 Ok(mut current) => {
                     for row in &mut current.rows {
                         row.selected = false;
                     }
-                    Ok(Outcome::Edited(current, label, outcome))
+                    Ok(Outcome::Edited(current, label, done, outcome))
                 }
                 Err(error) => {
                     let detail = outcome

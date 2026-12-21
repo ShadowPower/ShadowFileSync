@@ -164,7 +164,7 @@ impl Desktop {
                 changed = true;
             }
             ui.row().w_fill().gap(6).children(|ui| {
-                ui.text(tr(label)).text_size(13);
+                ui.text(label).text_size(13);
                 let before = path.clone();
                 path_input(ui, path, tr("静音"));
                 changed |= before != *path;

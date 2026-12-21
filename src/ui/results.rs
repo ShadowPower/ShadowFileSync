@@ -397,7 +397,7 @@ impl View {
                     {
                         self.external_apps(ui, plan);
                     }
-                    if let Some(mode) = edit_menu(ui) {
+                    if let Some(mode) = edit_menu(ui, self.marked.len()) {
                         self.edit_files(ui, plan, mode, confirm_delete);
                     }
                 });
@@ -480,6 +480,7 @@ impl View {
         }
         if let Some(dir) = change {
             let mut deletes = 0;
+            let mut blocked_deletes = 0;
             for &id in &self.marked {
                 let r = &mut plan.rows[id];
                 if r.omitted
@@ -490,9 +491,21 @@ impl View {
                 }
                 let action = dir.map_or(r.suggested, |dir| r.directional(dir));
                 r.choose(action);
-                deletes += usize::from(action.deletes() && r.can_delete);
+                if action.deletes() {
+                    if r.can_delete {
+                        deletes += 1;
+                    } else {
+                        blocked_deletes += 1;
+                    }
+                }
             }
-            if deletes > 0 {
+            if blocked_deletes > 0 {
+                ui.toast(tf(
+                    "已跳过 {0} 项删除（本轮存在读取错误，已暂停删除）",
+                    &[&blocked_deletes],
+                ))
+                .warning();
+            } else if deletes > 0 {
                 ui.toast(tf("已设为删除 {0} 项，同步前请留意", &[&deletes]));
             }
             self.clear_marked();
@@ -1051,7 +1064,6 @@ impl Desktop {
                         &self.status,
                         w.syncing,
                         &mut self.sync_post_action,
-                        &mut self.sync_auto_close,
                     );
                     return;
                 }
@@ -1385,7 +1397,12 @@ impl Desktop {
                             }
                             if v.scope.is_some() {
                                 if let Some(plan) = &self.plan
-                                    && ui.button(tr("修改范围")).small().ghost().clicked()
+                                    && ui
+                                        .button(tr("修改范围"))
+                                        .small()
+                                        .ghost()
+                                        .disabled(self.work.is_some())
+                                        .clicked()
                                 {
                                     v.open_overview(ui, plan);
                                 }
@@ -1625,6 +1642,11 @@ impl Desktop {
                                             let r = &mut plan.rows[index];
                                             let old_selected = r.selected;
                                             let old_action = r.action;
+                                            let marked_count = if v.marked.contains(&index) {
+                                                v.marked.len()
+                                            } else {
+                                                1
+                                            };
                                             let hit = show_row(
                                                 ui,
                                                 r,
@@ -1637,6 +1659,7 @@ impl Desktop {
                                                         .copied()
                                                         .unwrap_or(v.side)
                                                 }),
+                                                marked_count,
                                                 apps_snapshot,
                                             );
                                             if hit.changed {
@@ -1661,8 +1684,12 @@ impl Desktop {
                                                 v.mark(i, ui.input().shift, ui.input().command);
                                             }
                                             if r.is_dir() && old_selected != r.selected {
-                                                folder_selection =
-                                                    Some((r.pair, r.rel.clone(), r.selected));
+                                                folder_selection = Some((
+                                                    r.pair,
+                                                    r.path(0).to_owned(),
+                                                    r.path(1).to_owned(),
+                                                    r.selected,
+                                                ));
                                             }
                                         });
                                 if let Some(i) = jump {
@@ -1670,23 +1697,17 @@ impl Desktop {
                                 }
                             });
                         let had_folder = folder_selection.is_some();
-                        if let Some((pair, path, selected)) = folder_selection {
-                            let start = plan.rows.partition_point(|r| r.pair < pair);
-                            let end =
-                                start + plan.rows[start..].partition_point(|r| r.pair == pair);
-                            for r in &mut plan.rows[start..end] {
-                                if !r.omitted
+                        if let Some((pair, path0, path1, selected)) = folder_selection {
+                            for &idx in &v.indices {
+                                let r = &mut plan.rows[idx];
+                                if r.pair == pair
+                                    && !r.omitted
                                     && r.selected != selected
                                     && r.action.target().is_some()
+                                    && (r.path(0).starts_with(&path0)
+                                        || r.path(1).starts_with(&path1))
                                 {
-                                    let p0 = r.path(0);
-                                    let p1 = r.path(1);
-                                    if p0.starts_with(&path)
-                                        || (!std::ptr::eq(p0.as_os_str(), p1.as_os_str())
-                                            && p1.starts_with(&path))
-                                    {
-                                        r.selected = selected;
-                                    }
+                                    r.selected = selected;
                                 }
                             }
                         }
@@ -1912,7 +1933,7 @@ impl Desktop {
                                         .rounded(4)
                                         .bg(t.muted)
                                         .children(|ui| {
-                                            ui.text(tr(title)).font_semibold().text_size(13);
+                                            ui.text(title).font_semibold().text_size(13);
                                             if let Some(m) = &r.sides[side] {
                                                 let full = roots[side].join(r.path(side));
                                                 let full_str = path_text(&full);
@@ -2081,16 +2102,25 @@ enum RowCommand {
     Copy,
 }
 
-fn edit_menu(ui: &mut Ui<'_>) -> Option<EditMode> {
+fn batch_label(ui: &Ui<'_>, cmd: Cmd, label: &'static str, count: usize) -> String {
+    let base = cmd.hint(ui, label);
+    if count > 1 {
+        tf("{0}（{1} 项）", &[&base, &count])
+    } else {
+        base
+    }
+}
+
+fn edit_menu(ui: &mut Ui<'_>, count: usize) -> Option<EditMode> {
     if ui
-        .menu_item(Cmd::Rename.hint(ui, "重命名"))
+        .menu_item(batch_label(ui, Cmd::Rename, "重命名", count))
         .icon(I::Edit)
         .clicked()
     {
         return Some(EditMode::Rename);
     }
     if ui
-        .menu_item(Cmd::Recycle.hint(ui, "删除"))
+        .menu_item(batch_label(ui, Cmd::Recycle, "删除", count))
         .icon(I::Trash)
         .danger()
         .clicked()
@@ -2115,6 +2145,7 @@ struct TableLayout {
     columns: [FileColumns; 2],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_row(
     ui: &mut Ui<'_>,
     r: &mut Row,
@@ -2122,6 +2153,7 @@ fn show_row(
     layout: &TableLayout,
     i: usize,
     chosen: Option<usize>,
+    marked_count: usize,
     external_apps: &[(String, String)],
 ) -> RowHit {
     let marked = chosen.is_some();
@@ -2243,9 +2275,9 @@ fn show_row(
         }
         if ui
             .menu_item(if r.omitted {
-                Cmd::Exclude.hint(ui, "恢复临时排除项")
+                batch_label(ui, Cmd::Exclude, "恢复临时排除项", marked_count)
             } else {
-                Cmd::Exclude.hint(ui, "临时排除")
+                batch_label(ui, Cmd::Exclude, "临时排除", marked_count)
             })
             .icon(I::Filter)
             .clicked()
@@ -2274,13 +2306,13 @@ fn show_row(
         ui.menu_separator();
         if !r.omitted && r.diff != Diff::Ambiguous {
             if ui
-                .menu_item(Cmd::CopyTo.hint(ui, "复制到"))
+                .menu_item(batch_label(ui, Cmd::CopyTo, "复制到", marked_count))
                 .icon(I::Copy)
                 .clicked()
             {
                 filter = Some(RowCommand::Copy);
             }
-            if let Some(mode) = edit_menu(ui) {
+            if let Some(mode) = edit_menu(ui, marked_count) {
                 filter = Some(RowCommand::Edit(mode));
             }
             ui.menu_separator();
@@ -2313,7 +2345,7 @@ fn show_row(
             }
         }
         if ui
-            .menu_item(Cmd::OpenWith.hint(ui, "打开方式"))
+            .menu_item(batch_label(ui, Cmd::OpenWith, "打开方式", marked_count))
             .icon(I::ExternalLink)
             .clicked()
         {
@@ -2347,7 +2379,13 @@ fn show_row(
             .icon(I::Copy)
             .clicked()
         {
-            ui.copy_text(r.rel.display())
+            let p0 = r.path(0);
+            let p1 = r.path(1);
+            if p0 != p1 {
+                ui.copy_text(format!("{} -> {}", p0.display(), p1.display()));
+            } else {
+                ui.copy_text(r.rel.display());
+            }
         }
         for (side, (label, root)) in [
             (tr("复制左侧完整路径"), &roots[0]),

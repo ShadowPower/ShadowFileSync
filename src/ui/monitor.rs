@@ -279,14 +279,24 @@ impl Desktop {
                 {
                     ui.close_dialog("monitor");
                     self.save_monitor();
-                    self.monitor();
-                    if self.monitor_minimize {
-                        self.tray.request = true;
-                        ui.waker().wake();
-                    }
+                    self.start_monitor(ui);
                 }
             });
         });
+    }
+
+    pub(super) fn start_monitor(&mut self, ui: &mut Ui<'_>) {
+        if let Some((index, editor)) = remote::Editor::prompt_monitor(self.job()) {
+            self.pair = index;
+            self.connection = editor;
+            ui.request_repaint();
+            return;
+        }
+        self.monitor();
+        if self.monitor_minimize {
+            self.tray.request = true;
+            ui.waker().wake();
+        }
     }
 
     fn save_monitor(&mut self) {
@@ -300,7 +310,7 @@ impl Desktop {
         self.changed();
     }
 
-    fn monitor(&mut self) {
+    pub(super) fn monitor(&mut self) {
         if self.work.is_some() {
             return;
         }
@@ -333,7 +343,11 @@ impl Desktop {
                     let mut wrote = false;
                     let mut pending_after = Totals::calculate(&plan.rows);
                     let mut difference = apply && plan.stop_for_difference();
-                    if apply && !difference && (job.skip_conflicts || pending_after.conflicts == 0)
+                    let has_work = pending_after.count > 0 || plan.new_roots().next().is_some();
+                    if apply
+                        && !difference
+                        && (job.skip_conflicts || pending_after.conflicts == 0)
+                        && has_work
                     {
                         tasks::apply(&plan, &p, true, &tx, &post)?;
                         if p.done.load(Relaxed) > 0 {
@@ -348,7 +362,9 @@ impl Desktop {
                     }
                     let stop =
                         apply && (difference || !job.skip_conflicts && pending_after.conflicts > 0);
-                    if wrote
+                    if apply
+                        && !stop
+                        && (wrote || !has_work)
                         && pending_after.count == 0
                         && pending_after.conflicts == 0
                         && plan.scan_errors() == 0

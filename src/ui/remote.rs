@@ -7,12 +7,19 @@ pub(super) enum Archive {
     Group,
     Legacy,
 }
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Resume {
+    #[default]
+    None,
+    Compare,
+    Monitor,
+}
 #[derive(Default)]
 pub(super) struct Editor {
     left: bool,
     archive: Option<Archive>,
     copy_to: bool,
-    resume: bool,
+    resume: Resume,
     show: bool,
     address: Address,
     password: String,
@@ -29,6 +36,12 @@ pub(super) struct Editor {
 }
 impl Editor {
     pub fn prompt(job: &Job) -> Option<(usize, Self)> {
+        Self::prompt_with(job, Resume::Compare)
+    }
+    pub fn prompt_monitor(job: &Job) -> Option<(usize, Self)> {
+        Self::prompt_with(job, Resume::Monitor)
+    }
+    fn prompt_with(job: &Job, resume: Resume) -> Option<(usize, Self)> {
         for (i, pair) in job.pairs.iter().enumerate() {
             let rule = job.protection_for(i);
             for (left, archive, raw) in [
@@ -54,7 +67,7 @@ impl Editor {
                             }),
                             address,
                             show: true,
-                            resume: true,
+                            resume,
                             ..Default::default()
                         },
                     ));
@@ -359,7 +372,7 @@ impl Desktop {
                         if editor.archive.is_none() && !editor.copy_to {
                             ui.switch(&mut a.shortcuts, tr("跟随快捷方式（仅作只读来源）"));
                         }
-                        if editor.archive.is_none() {
+                        if !matches!(editor.archive, Some(Archive::Legacy)) {
                             ui.switch(
                                 &mut a.documents,
                                 tr("包含 Google 在线文档（需同账号双侧启用）"),
@@ -417,11 +430,20 @@ impl Desktop {
                                         tr("密码")
                                     })
                                     .font_medium();
+                                    let placeholder = if a.has_cached_credential() {
+                                        tr("已保存凭据，留空沿用")
+                                    } else if drive {
+                                        tr("留空请点击下方浏览器授权")
+                                    } else if editor.persist_secret {
+                                        tr("将保存到系统凭据库")
+                                    } else {
+                                        tr("仅本次使用")
+                                    };
                                     let input = ui
                                         .text_input(&mut editor.password)
                                         .password()
                                         .w_fill()
-                                        .placeholder(tr("仅本次使用"))
+                                        .placeholder(placeholder)
                                         .response();
                                     if focus {
                                         ui.focus(&input);
@@ -650,10 +672,10 @@ impl Desktop {
                         ui.close_dialog("remote");
                     }
                     if ui
-                        .button(tr(if editor.resume {
-                            "继续比较"
-                        } else {
-                            "使用此目录"
+                        .button(tr(match editor.resume {
+                            Resume::Compare => "继续比较",
+                            Resume::Monitor => "继续监视",
+                            Resume::None => "使用此目录",
                         }))
                         .primary()
                         .disabled(editor.login.is_some())
@@ -661,7 +683,7 @@ impl Desktop {
                     {
                         match editor.normalized() {
                             Ok(addr)
-                                if editor.resume
+                                if editor.resume != Resume::None
                                     && editor.password.is_empty()
                                     && addr.auth == Auth::Password
                                     && addr.needs_password() =>
@@ -716,7 +738,7 @@ impl Desktop {
         if forgotten
             && !copy_to
             && !matches!(archive, Some(Archive::Legacy))
-            && (archive.is_none() || resume)
+            && (archive.is_none() || resume != Resume::None)
         {
             self.reset();
         }
@@ -731,7 +753,11 @@ impl Desktop {
                     self.history.set_archive(phrase);
                     return;
                 }
-                let job = if resume { self.edit() } else { &mut self.draft };
+                let job = if resume != Resume::None {
+                    self.edit()
+                } else {
+                    &mut self.draft
+                };
                 match archive {
                     Archive::Task => job.protection.folder = phrase,
                     Archive::Group => {
@@ -743,7 +769,7 @@ impl Desktop {
                     }
                     Archive::Legacy => unreachable!(),
                 }
-                if !resume {
+                if resume == Resume::None {
                     return;
                 }
             } else {
@@ -756,9 +782,16 @@ impl Desktop {
             }
             self.reset();
             self.changed();
-            if resume {
-                self.start(false);
-                ui.request_repaint();
+            match resume {
+                Resume::None => (),
+                Resume::Compare => {
+                    self.start(false);
+                    ui.request_repaint();
+                }
+                Resume::Monitor => {
+                    self.start_monitor(ui);
+                    ui.request_repaint();
+                }
             }
         }
     }

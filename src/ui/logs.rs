@@ -198,6 +198,19 @@ impl Desktop {
                         crate::paths::resolve(dir, chrono::Local::now())
                     }
                 };
+                let folder_label = folder
+                    .as_ref()
+                    .ok()
+                    .map(|p| path_text(p))
+                    .unwrap_or_default();
+                if !folder_label.is_empty() {
+                    ui.text(tf("目录：{0}", &[&folder_label]))
+                        .text_size(12)
+                        .muted()
+                        .truncate()
+                        .w_fill()
+                        .tooltip(&folder_label);
+                }
                 let key = self.log_filter.query.trim().to_lowercase();
                 let filtered_files: Vec<_> = match folder {
                     Ok(path) => self
@@ -280,7 +293,7 @@ impl Desktop {
                 ] {
                     let active = self.log_filter.outcome == val && !self.log_filter.errors;
                     if ui
-                        .button(tr(label))
+                        .button(label)
                         .small()
                         .when(active, |b| b.primary())
                         .when(!active, |b| b.ghost())
@@ -398,15 +411,20 @@ impl Desktop {
                     ui.close_dialog("logs");
                 }
             });
-            if let Some(file) = ui.file_dialog_result("save-logs").and_then(|v| v.first()) {
-                match crate::run_log::export_records(file, &records) {
-                    Ok(()) => {
-                        ui.toast(tr("已导出筛选结果")).success();
-                    }
-                    Err(e) => {
-                        ui.toast(error_text("保存失败：{0}", &e)).danger();
-                    }
-                }
+            let export_file = ui
+                .file_dialog_result("save-logs")
+                .and_then(|v| v.first())
+                .cloned();
+            let to_export: Option<Vec<_>> = export_file
+                .as_ref()
+                .map(|_| records.iter().map(|&r| r.clone()).collect());
+            drop(records);
+            if let (Some(file), Some(to_export)) = (export_file, to_export) {
+                self.spawn_bg(move || {
+                    let refs: Vec<&_> = to_export.iter().collect();
+                    crate::run_log::export_records(&file, &refs)?;
+                    Ok(tr("已导出筛选结果").into())
+                });
             }
             if clear_all {
                 self.settings.records.clear();

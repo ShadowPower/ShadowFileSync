@@ -90,6 +90,27 @@ impl Desktop {
                     }
                 });
             });
+        if ui.is_dialog_open("confirm-exit") && self.work.is_none() {
+            ui.close_dialog("confirm-exit");
+        }
+        ui.dialog("confirm-exit")
+            .title(tr("任务正在运行"))
+            .children(|ui| {
+                ui.text(tr("当前有任务正在执行，确定要取消并退出应用吗？"))
+                    .w_fill();
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui.button(tr("继续运行")).outline().clicked() {
+                        ui.close_dialog("confirm-exit");
+                    }
+                    if ui.button(tr("取消并退出")).danger().clicked() {
+                        if let Some(w) = &self.work {
+                            self.quit_after_cancel = true;
+                            w.progress.cancel.store(true, Relaxed);
+                        }
+                        ui.close_dialog("confirm-exit");
+                    }
+                });
+            });
         if ui.is_dialog_open("pending-exit") && self.bg_tasks.is_empty() {
             ui.close_dialog("pending-exit");
             if !ui.is_dialog_open("error") {
@@ -355,25 +376,23 @@ impl Desktop {
                             }
                         });
                 }
+                let can_save_baseline = self.job().tracks_history()
+                    && self.plan.as_ref().is_some_and(|p| {
+                        *self.results.all_equal.get_or_init(|| {
+                            p.scan_errors() == 0
+                                && p.rows.iter().all(|r| r.diff == engine::Diff::Equal)
+                        })
+                    });
                 if s.count == 0 && !creating {
-                    ui.text(
-                        if self.job().tracks_history()
-                            && self.plan.as_ref().is_some_and(|p| {
-                                *self.results.all_equal.get_or_init(|| {
-                                    p.scan_errors() == 0
-                                        && p.rows.iter().all(|r| r.diff == engine::Diff::Equal)
-                                })
-                            })
-                        {
-                            tr("两侧文件已一致，可保存当前状态作为后续比较基准")
-                        } else {
-                            tr("当前没有勾选需要执行的操作")
-                        },
-                    )
+                    ui.text(if can_save_baseline {
+                        tr("两侧文件已一致，可保存当前状态作为后续比较基准")
+                    } else {
+                        tr("当前没有勾选需要执行的操作")
+                    })
                     .muted()
                     .w_fill();
                 }
-                let disabled = !creating && s.count == 0 && !self.job().tracks_history();
+                let disabled = !creating && s.count == 0 && !can_save_baseline;
                 if !self.job().pairs.is_empty() {
                     let pairs = &self.job().pairs;
                     ui.column()
@@ -410,12 +429,11 @@ impl Desktop {
                         (crate::model::PostSyncPower::Shutdown, tr("关机")),
                         (crate::model::PostSyncPower::Exit, tr("退出")),
                     ] {
-                        ui.radio(&mut self.sync_post_action, act, tr(label));
+                        ui.radio(&mut self.sync_post_action, act, label);
                     }
                 });
                 ui.row().w_fill().gap(16).children(|ui| {
                     ui.checkbox(&mut self.sync_minimize, tr("启动后最小化到托盘"));
-                    ui.checkbox(&mut self.sync_auto_close, tr("完成后自动关闭"));
                 });
                 let mut skip_confirm = !self.settings.confirm.sync;
                 if ui

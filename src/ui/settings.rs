@@ -54,6 +54,19 @@ pub(super) enum Page {
     Data,
     Shortcuts,
 }
+impl Page {
+    fn is_prefs(self) -> bool {
+        matches!(
+            self,
+            Self::Appearance
+                | Self::Sounds
+                | Self::Mail
+                | Self::ExternalApps
+                | Self::Data
+                | Self::Shortcuts
+        )
+    }
+}
 pub(super) const SHORTCUTS: [(Cmd, Page); 4] = [
     (Cmd::Comparison, Page::Comparison),
     (Cmd::Filters, Page::Filters),
@@ -280,20 +293,51 @@ impl Desktop {
         });
         if !prefs {
             self.remote_dialog(ui);
+            if std::mem::take(&mut self.pending_discard_settings) {
+                ui.open_dialog("discard-settings");
+            }
+            ui.dialog("discard-settings")
+                .title(tr("放弃未保存的修改"))
+                .children(|ui| {
+                    ui.text(tr("当前任务设置已修改但尚未应用，确定放弃更改并关闭吗？"))
+                        .w_fill();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button(tr("继续编辑")).outline().clicked() {
+                            ui.close_dialog("discard-settings");
+                        }
+                        if ui.button(tr("放弃修改")).danger().clicked() {
+                            ui.close_dialog("discard-settings");
+                            if self.has_job() {
+                                self.draft = self.job().clone();
+                                self.task_draft.post = self.post();
+                            }
+                            self.clear_settings_transient();
+                            ui.close_window();
+                        }
+                    });
+                });
         }
         if self.tab == Page::Shortcuts {
             self.shortcut_dialogs(ui);
         }
         if ui.key_pressed(Key::Escape)
-            && !["record-key", "reset-keys"]
+            && !["record-key", "reset-keys", "remote", "discard-settings"]
                 .iter()
                 .any(|id| ui.is_dialog_open(*id) || ui.dialog_dismissed(*id))
-            && !ui.is_dialog_open("remote")
-            && !ui.dialog_dismissed("remote")
         {
-            self.clear_settings_transient();
-            ui.close_window();
+            if !prefs && self.has_unsaved_task_settings() {
+                ui.open_dialog("discard-settings");
+            } else {
+                self.clear_settings_transient();
+                ui.close_window();
+            }
         }
+    }
+
+    pub(super) fn has_unsaved_task_settings(&self) -> bool {
+        !self.tab.is_prefs()
+            && self.has_job()
+            && (self.draft != *self.job() || self.task_draft.post != self.post())
     }
     fn settings_page(&mut self, ui: &mut Ui<'_>) {
         match self.tab {
@@ -422,6 +466,7 @@ impl Desktop {
                 ui,
                 &mut self.draft.pairs[self.pair].local,
                 self.pair,
+                self.draft.compare,
                 self.draft.shift_minutes,
                 &mut self.connection,
                 &mut self.pending_group_archive_pair,
@@ -455,7 +500,9 @@ impl Desktop {
                     self.task_draft.post = PostSync::default();
                 }
                 Page::Execution => {
-                    copy_execution(&mut self.draft, &Job::default());
+                    let defaults = Job::default();
+                    copy_execution(&mut self.draft, &defaults);
+                    self.draft.metadata = defaults.metadata;
                 }
                 Page::Filters => {
                     self.draft.inherited_filter = None;
@@ -476,6 +523,10 @@ impl Desktop {
         }
         ui.spacer();
         if ui.button(tr("取消")).outline().clicked() {
+            if self.has_job() {
+                self.draft = self.job().clone();
+                self.task_draft.post = self.post();
+            }
             self.clear_settings_transient();
             ui.close_window();
         }
@@ -500,11 +551,11 @@ impl Desktop {
                 }
                 if self.draft != *self.job() {
                     let mut current = self.job().clone();
-                    copy_execution(&mut current, &self.draft);
+                    copy_non_plan_fields(&mut current, &self.draft);
                     if current != self.draft {
                         self.reset();
                     } else if let Some(plan) = &mut self.plan {
-                        copy_execution(&mut plan.job, &self.draft);
+                        copy_non_plan_fields(&mut plan.job, &self.draft);
                     }
                     *self.edit() = self.draft.clone();
                     self.changed();
@@ -859,6 +910,11 @@ fn copy_execution(to: &mut Job, from: &Job) {
     to.retry_count = from.retry_count;
     to.retry_delay = from.retry_delay;
     to.batch = from.batch.clone();
+}
+
+fn copy_non_plan_fields(to: &mut Job, from: &Job) {
+    copy_execution(to, from);
+    to.log = from.log.clone();
 }
 
 fn execution(ui: &mut Ui<'_>, job: &mut Job) {
@@ -1358,6 +1414,7 @@ fn local_options(
     ui: &mut Ui<'_>,
     opts: &mut Overrides,
     index: usize,
+    task_compare: Compare,
     task_shift: u32,
     editor: &mut remote::Editor,
     pending_group_pair: &mut Option<usize>,
@@ -1377,12 +1434,12 @@ fn local_options(
         )
         .w_fill()
         .changed()
-        && opts.compare.is_none()
+        && opts.compare.unwrap_or(task_compare) != Compare::Time
     {
         opts.shift_minutes = None;
         opts.additional_shifts.clear();
     }
-    if opts.compare.is_some() {
+    if opts.compare.unwrap_or(task_compare) == Compare::Time {
         shifts(ui, &mut opts.additional_shifts);
         ui.row().w_fill().children(|ui| {
             ui.text(tr("忽略固定时差（分钟）"));
@@ -1500,7 +1557,10 @@ fn local_options(
         line(ui);
     }
     if let Some(masks) = &mut opts.masks {
-        imported_masks(ui, masks)
+        imported_masks(ui, masks);
+        if ui.button(tr("移除本组过滤规则")).ghost().clicked() {
+            opts.masks = None;
+        }
     } else if ui
         .button(tr("添加本组过滤规则"))
         .icon(I::Plus)
@@ -1853,12 +1913,22 @@ impl Desktop {
                 (tr("VS Code 打开"), "code --wait %local_paths%"),
             ] {
                 if ui.button(format!("+ {name}")).small().outline().clicked() {
-                    self.settings.external_apps.push((name.into(), cmd.into()));
-                    if self.settings.default_diff_app.is_none() && cmd.contains("%local_path2%") {
-                        self.settings.default_diff_app =
-                            Some(self.settings.external_apps.len() - 1);
+                    if self
+                        .settings
+                        .external_apps
+                        .iter()
+                        .any(|(_, existing)| existing == cmd)
+                    {
+                        ui.toast(tr("该外部应用已存在"));
+                    } else {
+                        self.settings.external_apps.push((name.into(), cmd.into()));
+                        if self.settings.default_diff_app.is_none() && cmd.contains("%local_path2%")
+                        {
+                            self.settings.default_diff_app =
+                                Some(self.settings.external_apps.len() - 1);
+                        }
+                        self.changed();
                     }
-                    self.changed();
                 }
             }
         });

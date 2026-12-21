@@ -69,7 +69,8 @@ impl Desktop {
                     }
                 });
                 tree.controls(ui, &mut v.prefs.tree, true);
-                apply |= tree.list(ui, plan, v.prefs.tree, true);
+                let (picked, _) = tree.list(ui, plan, v.prefs.tree, true);
+                apply |= picked;
             });
         if apply {
             v.scope = tree.tree.scope();
@@ -105,7 +106,15 @@ impl Desktop {
             }
             tree.summary(ui, plan);
             tree.controls(ui, &mut v.prefs.tree, false);
-            tree.list(ui, plan, v.prefs.tree, false);
+            let (_, solo) = tree.list(ui, plan, v.prefs.tree, false);
+            if solo {
+                v.scope = tree.tree.scope();
+                if let Some(pair) = v.scope.as_ref().and_then(Scope::pair) {
+                    self.pair = pair;
+                }
+                applied = true;
+                ui.close_dialog("overview");
+            }
             line(ui);
             ui.row().w_fill().gap(8).children(|ui| {
                 if tree.tree.count == 0 {
@@ -131,6 +140,7 @@ impl Desktop {
                     .outline()
                     .clicked()
                 {
+                    v.scope = tree.tree.scope();
                     v.prefs.tree.docked = !v.prefs.tree.docked;
                     if v.prefs.tree.docked && ui.window_size().0 < 1330. {
                         self.sidebar = false;
@@ -451,7 +461,7 @@ impl Overview {
         Some(next)
     }
 
-    fn list(&mut self, ui: &mut Ui<'_>, plan: &Plan, prefs: TreePrefs, dock: bool) -> bool {
+    fn list(&mut self, ui: &mut Ui<'_>, plan: &Plan, prefs: TreePrefs, dock: bool) -> (bool, bool) {
         let mut picked = false;
         if self.tree.visible.is_empty() {
             let muted = ui.theme().muted_foreground;
@@ -459,7 +469,7 @@ impl Overview {
                 ui.icon(I::Inbox).size(30).text_color(muted);
                 ui.text(tr("当前筛选下没有项目")).muted();
             });
-            return false;
+            return (false, false);
         }
         let jump = if dock { None } else { self.navigate(ui) };
         let tree = &mut self.tree;
@@ -495,6 +505,7 @@ impl Overview {
                     tree.toggle(id);
                 }
             });
+        let solo = focus_only.is_some();
         if let Some(id) = focus_only {
             for node in &mut tree.nodes {
                 node.checked = false;
@@ -510,7 +521,7 @@ impl Overview {
             tree.nodes[id].expanded = !tree.nodes[id].expanded;
             tree.flatten();
         }
-        picked
+        (picked, solo)
     }
 }
 
@@ -668,7 +679,7 @@ fn tree_row(
                     } else {
                         root.join(rel)
                     };
-                    if ui.menu_item(tr(label)).icon(I::FolderOpen).clicked() {
+                    if ui.menu_item(label).icon(I::FolderOpen).clicked() {
                         if !target.is_dir() {
                             ui.toast(tr("该侧目录不存在")).warning();
                         } else if let Err(e) = crate::safety::open_detached_clean(&target) {

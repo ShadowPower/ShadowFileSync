@@ -153,7 +153,6 @@ impl Meter {
         status: &str,
         syncing: bool,
         post_action: &mut crate::model::PostSyncPower,
-        auto_close: &mut bool,
     ) {
         let t = ui.theme();
         let phase = p.phase();
@@ -175,7 +174,7 @@ impl Meter {
         if let Some(issue) = issue
             && !p.cancel.load(Relaxed)
         {
-            file_question(ui, &issue, done);
+            file_question(ui, &issue, done, syncing);
             return;
         }
         let elapsed = (self.pause.unwrap_or(now) - start).saturating_sub(self.idle);
@@ -276,7 +275,12 @@ impl Meter {
                     }
                     ui.spacer();
                     if transfer {
-                        ui.text(format!("{:.0}%", pct * 100.))
+                        let shown_pct = if total.count > 0 && done < total.count as u64 {
+                            ((pct * 100.).floor() as u64).min(99)
+                        } else {
+                            (pct * 100.).round() as u64
+                        };
+                        ui.text(format!("{shown_pct}%"))
                             .font_semibold()
                             .text_color(t.accent);
                     }
@@ -338,10 +342,8 @@ impl Meter {
                                 (crate::model::PostSyncPower::Shutdown, tr("关机")),
                                 (crate::model::PostSyncPower::Exit, tr("退出")),
                             ] {
-                                ui.radio(post_action, act, tr(label));
+                                ui.radio(post_action, act, label);
                             }
-                            ui.spacer();
-                            ui.checkbox(auto_close, tr("自动关闭"));
                         });
                 }
                 if errors + warnings > 0 {
@@ -462,7 +464,7 @@ impl Meter {
     }
 }
 
-fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64) {
+fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64, syncing: bool) {
     use engine::Decision;
     let t = ui.theme();
     let path = path_text(&issue.path);
@@ -480,8 +482,10 @@ fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64) {
                     });
                 ui.text(if issue.scanning {
                     tr("比较遇到问题")
-                } else {
+                } else if syncing {
                     tr("同步遇到问题")
+                } else {
+                    tr("操作遇到问题")
                 })
                 .font_semibold()
                 .text_size(17);
@@ -536,8 +540,10 @@ fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64) {
                 if ui
                     .button(if issue.scanning {
                         tr("取消比较")
-                    } else {
+                    } else if syncing {
                         tr("取消同步")
+                    } else {
+                        tr("取消操作")
                     })
                     .ghost()
                     .clicked()

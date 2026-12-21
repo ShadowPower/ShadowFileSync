@@ -177,7 +177,7 @@ enum Outcome {
     RunFinished(RunInfo, Option<PathBuf>),
     Copied(Plan, Result<Totals>, bool),
     Included(Plan, Result<Vec<usize>>),
-    Edited(Plan, &'static str, Result<()>),
+    Edited(Plan, &'static str, u64, Result<()>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum BgAction {
@@ -267,7 +267,6 @@ struct Desktop {
     monitor_pick_gen: u64,
     sync_post_action: crate::model::PostSyncPower,
     sync_minimize: bool,
-    sync_auto_close: bool,
     power_countdown: Option<(crate::model::PostSyncPower, Instant)>,
     open_power_countdown: bool,
     pending_toasts: Vec<(String, bool)>,
@@ -290,6 +289,8 @@ struct Desktop {
     exit_message: String,
     error_queue: std::collections::VecDeque<String>,
     quit_after_cancel: bool,
+    pending_exit_confirm: bool,
+    pending_discard_settings: bool,
     pending_exit_notice: bool,
     exit_error: Option<String>,
     bg_tasks: Vec<mpsc::Receiver<Result<String>>>,
@@ -324,6 +325,7 @@ impl Desktop {
         self.connection = Default::default();
         self.smtp_password.clear();
         self.pending_group_archive_pair = None;
+        self.pending_discard_settings = false;
     }
 
     pub(super) fn execute_power_action(&mut self, action: crate::model::PostSyncPower) {
@@ -356,7 +358,6 @@ impl Desktop {
     pub(super) fn clear_sync_options(&mut self) {
         self.sync_post_action = crate::model::PostSyncPower::None;
         self.sync_minimize = false;
-        self.sync_auto_close = false;
     }
 
     pub(super) fn request_sync(&mut self, ui: &mut Ui<'_>) {
@@ -859,15 +860,17 @@ impl Desktop {
                     }
                     self.plan = Some(plan);
                 }
-                Ok(Outcome::Edited(plan, label, result)) => {
+                Ok(Outcome::Edited(plan, label, done, result)) => {
                     self.results.editor = Default::default();
                     self.results.scope = None;
                     self.results.refresh(&plan);
                     self.plan = Some(plan);
-                    let done = w.progress.done.load(Relaxed);
                     match result {
                         Ok(()) => {
-                            let message = tf("{0}完成，共 {1} 项（已重新比较）", &[&label, &done]);
+                            let message = tf(
+                                "{0}完成，共 {1} 项（已重新比较，已取消全部勾选）",
+                                &[&label, &done],
+                            );
                             let streams = w.progress.omitted_streams.lock_ok();
                             if streams.is_empty() {
                                 ui.toast(&message).success();
@@ -919,7 +922,7 @@ impl Desktop {
                                 ],
                             );
                             if refreshed {
-                                message.push_str(tr("（已重新比较）"));
+                                message.push_str(tr("（已重新比较，已取消全部勾选）"));
                             }
                             let streams = w.progress.omitted_streams.lock_ok();
                             if streams.is_empty() {
@@ -975,7 +978,6 @@ impl Desktop {
                         ui.request_repaint_after(Duration::from_millis(180));
                     } else if was_sync {
                         let post_action = std::mem::take(&mut self.sync_post_action);
-                        let auto_close = std::mem::take(&mut self.sync_auto_close);
                         self.sync_minimize = false;
                         if !w.progress.cancel.load(Relaxed)
                             && !had_errors
@@ -990,9 +992,6 @@ impl Desktop {
                                     ui.open_dialog("power-countdown");
                                 }
                                 crate::model::PostSyncPower::Exit => {
-                                    ui.request_close();
-                                }
-                                crate::model::PostSyncPower::None if auto_close => {
                                     ui.request_close();
                                 }
                                 crate::model::PostSyncPower::None => (),
@@ -1156,7 +1155,6 @@ impl Desktop {
                     let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if was_sync {
                         let post_action = std::mem::take(&mut self.sync_post_action);
-                        let auto_close = std::mem::take(&mut self.sync_auto_close);
                         self.sync_minimize = false;
                         if !w.progress.cancel.load(Relaxed)
                             && !had_errors
@@ -1172,12 +1170,6 @@ impl Desktop {
                                     action = BgAction::Focus;
                                 }
                                 crate::model::PostSyncPower::Exit => {
-                                    match self.try_close_from_background(app) {
-                                        BgAction::Closing => return BgAction::Closing,
-                                        other => action = other,
-                                    }
-                                }
-                                crate::model::PostSyncPower::None if auto_close => {
                                     match self.try_close_from_background(app) {
                                         BgAction::Closing => return BgAction::Closing,
                                         other => action = other,
@@ -1272,7 +1264,7 @@ impl Desktop {
         }
 
         if processed {
-            self.autosave.save_now();
+            self.autosave.save_soon();
         }
         if self.exit_error.is_none()
             && let Err(e) = self.autosave.poll(&self.settings, &self.data)
@@ -1420,7 +1412,19 @@ impl App for Desktop {
             self.error = next;
             ui.open_dialog("error");
         }
-        if self.quit_after_cancel && self.work.is_none() {
+        if std::mem::take(&mut self.pending_exit_confirm) {
+            if self.work.is_some() {
+                ui.open_dialog("confirm-exit");
+            } else if !ui.is_dialog_open("error") && self.error_queue.is_empty() {
+                ui.request_close();
+                return;
+            }
+        }
+        if self.quit_after_cancel
+            && self.work.is_none()
+            && !ui.is_dialog_open("error")
+            && self.error_queue.is_empty()
+        {
             self.quit_after_cancel = false;
             ui.request_close();
             return;
@@ -1507,6 +1511,7 @@ impl App for Desktop {
             "error",
             "exit-unsaved",
             "pending-exit",
+            "confirm-exit",
         ];
         let modal = settings_open || MODALS.iter().any(|k| ui.is_dialog_open(*k));
         ui.set_toast_position(if modal {
@@ -1590,10 +1595,13 @@ impl App for Desktop {
             .disabled(settings_open)
             .bg(bg(t))
             .children(|ui| {
-                if self.sidebar {
-                    self.sidebar(ui);
+                let searching_tasks = if self.sidebar {
+                    let searching = self.sidebar(ui);
                     ui.column().w(1).h_fill().bg(t.border);
-                }
+                    searching
+                } else {
+                    false
+                };
                 ui.column().fill().children(|ui| {
                     self.header(ui);
                     if !self.has_job() {
@@ -1617,7 +1625,7 @@ impl App for Desktop {
                             .w_fill()
                             .disabled(self.work.is_some())
                             .children(|ui| self.paths(ui, !busy && !modal));
-                        let keys = !busy && !modal && !editing_path;
+                        let keys = !busy && !modal && !editing_path && !searching_tasks;
                         let room = ui.window_size().0 - self.sidebar_width();
                         if self.results.prefs.tree.docked
                             && self.plan.is_some()
@@ -1667,6 +1675,10 @@ impl App for Desktop {
     }
     fn close_requested(&mut self, window: cpui::Window) -> bool {
         if window == settings::window() {
+            if self.has_unsaved_task_settings() {
+                self.pending_discard_settings = true;
+                return false;
+            }
             self.clear_settings_transient();
             return true;
         }
@@ -1674,9 +1686,10 @@ impl App for Desktop {
             self.editor_close_notice = true;
             return false;
         }
-        if let Some(w) = &self.work {
-            self.quit_after_cancel = true;
-            w.progress.cancel.store(true, Relaxed);
+        if self.work.is_some() {
+            if !self.quit_after_cancel {
+                self.pending_exit_confirm = true;
+            }
             return false;
         }
         if let Err(e) = self.flush_settings() {
@@ -1727,7 +1740,6 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         monitor_pick_gen: 0,
         sync_post_action: crate::model::PostSyncPower::None,
         sync_minimize: false,
-        sync_auto_close: false,
         power_countdown: None,
         open_power_countdown: false,
         pending_toasts: Vec::new(),
@@ -1750,6 +1762,8 @@ pub fn run(data: PathBuf, mut tasks: Vec<Job>, history: Option<PathBuf>) -> Resu
         exit_message: String::new(),
         error_queue: Default::default(),
         quit_after_cancel: false,
+        pending_exit_confirm: false,
+        pending_discard_settings: false,
         pending_exit_notice: false,
         exit_error: None,
         bg_tasks: Vec::new(),

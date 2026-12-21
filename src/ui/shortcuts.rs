@@ -100,8 +100,10 @@ fn allowed(key: Shortcut) -> bool {
             | Key::Home
             | Key::End
             | Key::PageUp
-            | Key::PageDown,
+            | Key::PageDown
+            | Key::Backspace,
         ) => modified,
+        KeyCode::Char(c) if c != ' ' => modified,
         _ => key.to_text().is_some(),
     }
 }

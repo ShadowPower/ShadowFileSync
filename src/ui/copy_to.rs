@@ -54,6 +54,7 @@ impl Dialog {
     ) {
         self.request.side = preferred;
         self.ids = plan.copy_selection(marked);
+        self.request.allowed = plan.selected_sides(&self.ids, marked).into();
         self.request.mixed = plan
             .selected_sources(&self.ids, marked, choices, preferred)
             .into();
@@ -126,10 +127,11 @@ impl Desktop {
                         }
                         ui.text(bytes(totals.bytes)).font_semibold();
                     });
-                ui.text(if dialog.request.side == engine::CopyTo::BOTH {
-                    tr("分别存入目标文件夹的 Left 与 Right 子目录")
-                } else {
-                    tr("按你点选的左右侧复制；仅单侧存在时自动选取")
+                ui.text(match dialog.request.side {
+                    engine::CopyTo::BOTH => tr("分别存入目标文件夹的 Left 与 Right 子目录"),
+                    0 => tr("仅复制所选项中左侧存在的文件和目录"),
+                    1 => tr("仅复制所选项中右侧存在的文件和目录"),
+                    _ => tr("按你点选的左右侧复制；仅单侧存在时自动选取"),
                 })
                 .muted()
                 .w_fill()
@@ -252,6 +254,7 @@ impl Desktop {
                     "复制已取消，请重新比较以查看当前文件状态"
                 ))));
             } else if refresh {
+                p.start_recheck();
                 let scanned = match engine::compare(plan.job.clone(), plan.data_dir(), &p) {
                     Ok(mut fresh) => {
                         for row in &mut fresh.rows {

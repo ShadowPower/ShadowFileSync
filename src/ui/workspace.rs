@@ -43,8 +43,9 @@ impl Desktop {
         if self.sidebar { 184. } else { 0. }
     }
 
-    pub(super) fn sidebar(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn sidebar(&mut self, ui: &mut Ui<'_>) -> bool {
         let disabled = self.work.is_some();
+        let mut searching = false;
         let t = ui.theme();
         let dim = t.muted_foreground;
         ui.column()
@@ -92,11 +93,14 @@ impl Desktop {
                     ui.column().fill().disabled(disabled).gap(6).children(|ui| {
                         if self.settings.jobs.len() > 3 || !self.task_list.query.is_empty() {
                             ui.row().w_fill().px(2).children(|ui| {
-                                ui.text_input(&mut self.task_list.query)
+                                let input = ui
+                                    .text_input(&mut self.task_list.query)
                                     .icon(I::Search)
                                     .placeholder(tr("筛选任务或路径"))
                                     .clearable()
-                                    .w_fill();
+                                    .w_fill()
+                                    .response();
+                                searching = input.focused();
                             });
                         }
                         if let Some(command) = self.task_list.show(ui, &self.settings) {
@@ -189,6 +193,7 @@ impl Desktop {
                     });
                 });
             });
+        searching
     }
 
     pub(super) fn empty_workspace(&mut self, ui: &mut Ui<'_>) {
@@ -646,6 +651,10 @@ impl Desktop {
                                     })
                                 });
                         let task_idx = self.settings.selected;
+                        let directional = matches!(
+                            self.settings.jobs[task_idx].job.mode_for(i),
+                            Mode::Mirror | Mode::Reverse | Mode::Update
+                        );
                         let pair = &mut self.settings.jobs[task_idx].job.pairs[i];
                         let folders = &self.settings.folders.0;
                         let (left, picked_left) = path_box(
@@ -670,6 +679,9 @@ impl Desktop {
                             {
                                 pair.swap_paths();
                                 changed = true;
+                                if directional {
+                                    ui.toast(tr("已交换左右路径，请注意同步方向变化"));
+                                }
                             }
                         });
                         let (right, picked_right) = path_box(
@@ -856,13 +868,12 @@ impl Desktop {
                                 ui.menu_separator();
                                 for (idx, pair) in self.job().pairs.iter().enumerate() {
                                     let name = |p: &str| {
-                                        Path::new(p)
+                                        let text = Path::new(p)
                                             .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                            .chars()
-                                            .take(22)
-                                            .collect::<String>()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .filter(|n| !n.is_empty())
+                                            .unwrap_or_else(|| path_label(p).into_owned());
+                                        text.chars().take(22).collect::<String>()
                                     };
                                     if ui
                                         .menu_item(format!(
@@ -996,8 +1007,15 @@ impl Desktop {
                 });
             line(ui);
             if let Some(idx) = swap_idx {
+                let directional = matches!(
+                    self.job().mode_for(idx),
+                    Mode::Mirror | Mode::Reverse | Mode::Update
+                );
                 self.edit().pairs[idx].swap_paths();
                 changed = true;
+                if directional {
+                    ui.toast(tr("已交换左右路径，请注意同步方向变化"));
+                }
             }
             if let Some(idx) = remove_idx {
                 self.edit().pairs.remove(idx);
@@ -1022,7 +1040,7 @@ impl Desktop {
             if let Some((index, _)) = self.missing_path() {
                 self.pair = index;
                 ui.toast(tf("请补全第 {0} 组文件夹", &[&(index + 1)]));
-            } else if self.plan.is_none() {
+            } else if self.work.is_none() {
                 self.start(false);
             }
         }
@@ -1069,11 +1087,12 @@ impl Desktop {
                         .font_medium()
                         .tooltip(tr("系统监听不可用，已切换为定时检查文件变化"));
                 }
-                ui.text(tr_str(if paused { "暂停中" } else { &status }))
+                let status_label = tr_str(if paused { "暂停中" } else { &status });
+                ui.text(status_label.as_ref())
                     .muted()
                     .w_fill()
                     .truncate()
-                    .tooltip(status);
+                    .tooltip(status_label.as_ref());
                 if let Some(plan) = &self.plan {
                     if !plan.excluded.is_empty() && self.work.is_none() {
                         if ui

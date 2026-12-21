@@ -171,11 +171,11 @@ impl Desktop {
                 }
             });
             ui.row().w_fill().gap(6).children(|ui| {
-                if ui.button(tr("设为本任务默认")).outline().clicked() {
+                if ui.button(tr("保存为任务默认")).outline().clicked() {
                     save = true;
                 }
                 ui.spacer();
-                if ui.button(tr("完成")).primary().clicked() || save {
+                if ui.button(tr("仅本次生效")).primary().clicked() || save {
                     ui.close_dialog("view-options");
                 }
             });
