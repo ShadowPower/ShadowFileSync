@@ -157,6 +157,9 @@ pub(super) fn write(
     for warning in list(&r["cleanupWarnings"]) {
         page.line("strong", label(warning))?;
     }
+    for warning in list(&r["identityWarnings"]) {
+        page.line("strong", label(warning))?;
+    }
     for stream in list(&r["omittedStreams"]) {
         page.line(
             "strong",

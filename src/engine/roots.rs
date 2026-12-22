@@ -77,6 +77,15 @@ pub(super) enum RemoteIdentity {
     Peer((String, Option<(u64, u64)>)),
 }
 
+impl RemoteIdentity {
+    pub(super) fn is_stable(&self) -> bool {
+        match self {
+            Self::Drive(_) => true,
+            Self::Peer((_, id)) => id.is_some(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Anchor {
     existing: PathBuf,
@@ -378,7 +387,7 @@ impl Anchor {
         let identity = self.identity.as_ref()?;
         let meta = identity.as_file().metadata().ok()?;
         use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino(), meta.created().ok()))
+        (meta.ino() != 0).then(|| (meta.dev(), meta.ino(), meta.created().ok()))
     }
     #[cfg(windows)]
     pub(super) fn watch_identity(&self) -> Option<watch::Identity> {
@@ -386,7 +395,9 @@ impl Anchor {
             return Some(wide);
         }
         let identity = self.identity.as_ref()?;
-        watch::windows_handle_identity(identity.as_file()).ok()
+        watch::windows_handle_identity(identity.as_file())
+            .ok()
+            .flatten()
     }
     pub(super) fn remote_identity(&self) -> Option<RemoteIdentity> {
         if let Some(drive) = &self.drive {

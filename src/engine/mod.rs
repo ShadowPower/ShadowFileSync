@@ -93,6 +93,7 @@ pub struct Progress {
     pub skipped_conflicts: AtomicU64,
     pub difference_count: AtomicU64,
     pub cleanup_warnings: std::sync::Mutex<Vec<String>>,
+    pub identity_warnings: std::sync::Mutex<Vec<String>>,
     pub omitted_streams: std::sync::Mutex<Vec<String>>,
     pub file_errors: std::sync::Mutex<std::collections::BTreeMap<(usize, PathBuf), String>>,
     _pad_read: CachePad,
@@ -134,6 +135,7 @@ impl Progress {
             + self.difference_count.load(Relaxed)
             + self.omitted_streams.lock_ok().len() as u64
             + self.cleanup_warnings.lock_ok().len() as u64
+            + self.identity_warnings.lock_ok().len() as u64
     }
     pub fn has_warnings(&self, browse_only: bool) -> bool {
         self.warning_count() > 0 || browse_only
@@ -141,6 +143,7 @@ impl Progress {
     pub fn start_pass(&self) {
         self.reset_decisions();
         *self.cleanup_warnings.lock_ok() = Vec::new();
+        *self.identity_warnings.lock_ok() = Vec::new();
         *self.omitted_streams.lock_ok() = Vec::new();
         self.file_errors.lock_ok().clear();
         self.lock_lost.store(false, Relaxed);

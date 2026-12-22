@@ -46,6 +46,7 @@ fn cancelled_snapshot(p: &Progress) -> Progress {
     snap.native_bytes
         .store(p.native_bytes.load(Relaxed), Relaxed);
     *snap.cleanup_warnings.lock_ok() = p.cleanup_warnings.lock_ok().clone();
+    *snap.identity_warnings.lock_ok() = p.identity_warnings.lock_ok().clone();
     *snap.omitted_streams.lock_ok() = p.omitted_streams.lock_ok().clone();
     *snap.file_errors.lock_ok() = p.file_errors.lock_ok().clone();
     snap

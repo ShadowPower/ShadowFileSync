@@ -753,6 +753,7 @@ impl Desktop {
         }
         let streams = w.progress.omitted_streams.lock_ok();
         let cleanup = w.progress.cleanup_warnings.lock_ok();
+        let identity = w.progress.identity_warnings.lock_ok();
         let scan_errors = plan.scan_errors();
         let status = if let Some(warning) = cleanup.first() {
             warning.clone()
@@ -774,6 +775,10 @@ impl Desktop {
             tr("检测到文件冲突，自动同步已暂停").into()
         } else if unresolved > 0 {
             tf("已跳过 {0} 项冲突，继续监视", &[&unresolved])
+        } else if w.live
+            && let Some(warning) = identity.first()
+        {
+            warning.clone()
         } else if w.live {
             tf(
                 "{0}   最近检查 {1}   {2} 项",
@@ -809,7 +814,7 @@ impl Desktop {
             || scan_errors > 0
         {
             RunResult::Error
-        } else if unresolved > 0 {
+        } else if unresolved > 0 || (w.live && !identity.is_empty()) {
             RunResult::Warning
         } else {
             RunResult::Success

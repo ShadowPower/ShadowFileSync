@@ -82,32 +82,46 @@ pub(super) type Identity = (u64, [u8; 16]);
 
 // Query identity without retaining a directory handle across an offline
 // interval. Prefer a 128-bit ReFS identifier over the legacy file index.
+// Returns `Ok(None)` when the filesystem itself does not provide a stable
+// directory identifier (e.g., some WebDAV/virtual/shared mounts).
 #[cfg(windows)]
-pub(super) fn windows_handle_identity(dir: &File) -> std::io::Result<Identity> {
+pub(super) fn windows_handle_identity(dir: &File) -> std::io::Result<Option<Identity>> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED},
+        Storage::FileSystem::*,
+    };
     if let Some(id) = file_id::wide(dir) {
-        return Ok(id);
+        return Ok(Some(id));
     }
     // SAFETY: the directory and record live through the synchronous query.
     unsafe {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         if GetFileInformationByHandle(dir.as_raw_handle(), &mut info) == 0 {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Unsupported
+                || matches!(
+                    err.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+                )
+            {
+                return Ok(None);
+            }
+            return Err(err);
         }
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         if index == 0 || index == u64::MAX {
-            return Err(std::io::Error::other("监视目录缺少稳定文件标识"));
+            return Ok(None);
         }
-        Ok((
+        Ok(Some((
             info.dwVolumeSerialNumber.into(),
             u128::from(index).to_le_bytes(),
-        ))
+        )))
     }
 }
 
 #[cfg(windows)]
-fn windows_identity(path: &Path) -> std::io::Result<Identity> {
+fn windows_identity(path: &Path) -> std::io::Result<Option<Identity>> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::*;
     let dir = File::options()
@@ -124,7 +138,7 @@ fn windows_identity(path: &Path) -> std::io::Result<Identity> {
 struct Binding {
     raw: PathBuf,
     resolved: PathBuf,
-    identity: Identity,
+    identity: Option<Identity>,
 }
 
 impl Binding {
@@ -139,7 +153,7 @@ impl Binding {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino(), meta.created().ok())
+            (meta.ino() != 0).then(|| (meta.dev(), meta.ino(), meta.created().ok()))
         };
         #[cfg(windows)]
         let identity = windows_identity(&resolved)?;
@@ -314,6 +328,7 @@ pub struct Monitor {
     watch_external: bool,
     targets: Arc<follow::Targets>,
     linked: std::collections::BTreeMap<PathBuf, Binding>,
+    warned_unstable: std::collections::HashSet<String>,
 }
 
 enum Missing {
@@ -360,6 +375,42 @@ impl Plan {
     }
 }
 
+fn unstable_identity_warning(path: &str, remote: bool) -> String {
+    if remote {
+        format!(
+            "远程目录 {path} 所用协议或远端系统未提供稳定的目录唯一标识（例如 SFTP/FTP/MTP 或部分 Windows 对端目录），已降级为仅检查路径存在性。受协议技术限制，轮询或监视期间若远端发生「原目录被同路径空目录替换」「目录删除后原地重建」或「远端挂载断开后暴露同名空目录」，程序无法可靠识别，在镜像、双向等会执行删除的模式下不保证另一侧数据安全。建议启用 --stop-on-difference true（差异过大时暂停）并配合回收站或历史版本保护使用。"
+        )
+    } else {
+        format!(
+            "目录 {path} 所在文件系统未提供稳定的目录唯一标识（例如部分 WebDAV/网盘挂载、虚拟文件系统或共享文件夹），已降级为仅检查路径与目录类型。受底层文件系统技术限制，轮询或监视期间若发生「原目录被同路径空目录替换」「目录删除后原地重建」或「挂载意外断开后暴露同名空目录」，程序无法可靠识别，在镜像、双向等会执行删除的模式下不保证另一侧数据安全。建议启用 --stop-on-difference true（差异过大时暂停）并配合回收站或历史版本保护使用。"
+        )
+    }
+}
+
+fn warn_unstable_identity(
+    warned: &mut std::collections::HashSet<String>,
+    p: &Progress,
+    label: &str,
+    remote: bool,
+) {
+    let message = unstable_identity_warning(label, remote);
+    {
+        let mut warnings = p.identity_warnings.lock_ok();
+        if !warnings.iter().any(|w| w == &message) {
+            warnings.push(message.clone());
+        }
+    }
+    if warned.insert(label.to_owned()) {
+        eprintln!("警告：{message}");
+    }
+}
+
+fn volume_remounted(old: &Binding, current: &Binding) -> bool {
+    old.raw != current.raw
+        || (old.resolved == current.resolved
+            && matches!((old.identity, current.identity), (Some(a), Some(b)) if a.0 != b.0))
+}
+
 fn phrase_rolled_over(
     phrase: &str,
     original: Option<&Binding>,
@@ -401,6 +452,7 @@ pub struct Guard {
     directories: std::collections::BTreeMap<String, GuardedDir>,
     remote_roots: std::collections::BTreeMap<String, roots::RemoteIdentity>,
     jobs: Vec<JobTargets>,
+    warned_unstable: std::collections::HashSet<String>,
 }
 
 pub enum Session<'a> {
@@ -451,6 +503,7 @@ impl Guard {
             directories,
             remote_roots: Default::default(),
             jobs: (0..jobs.len()).map(|_| JobTargets::default()).collect(),
+            warned_unstable: Default::default(),
         };
         guard.bind_existing(p)?;
         Ok(guard)
@@ -473,9 +526,12 @@ impl Guard {
                 .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
         }
         drop(reply);
-        for dir in self.directories.values_mut() {
+        for (phrase, dir) in &mut self.directories {
             let (_, outcome) = next_probe(&rx, p)?;
             if let Ok(ProbeOutcome::Present(binding)) = outcome {
+                if binding.identity.is_none() {
+                    warn_unstable_identity(&mut self.warned_unstable, p, phrase, false);
+                }
                 dir.original = Some(binding);
             }
         }
@@ -578,47 +634,60 @@ impl Guard {
         let mut failure: Option<anyhow::Error> = None;
         for phrase in phrases {
             let (_, outcome) = next_probe(&rx, p)?;
-            let slot = self.directories.entry(phrase.clone()).or_default();
-            match outcome {
-                Ok(ProbeOutcome::Present(current)) => {
-                    if let Some(old) = &slot.original {
-                        if old.identity == current.identity && old.resolved == current.resolved {
-                            slot.volume_offline = false;
-                        } else if (slot.volume_offline && phrase.starts_with('['))
-                            || (phrase.contains('%') && old.raw != current.raw)
-                        {
+            let mut warn_local = false;
+            {
+                let slot = self.directories.entry(phrase.clone()).or_default();
+                match outcome {
+                    Ok(ProbeOutcome::Present(current)) => {
+                        if let Some(old) = &slot.original {
+                            if old.identity == current.identity && old.resolved == current.resolved
+                            {
+                                slot.volume_offline = false;
+                                warn_local = current.identity.is_none();
+                            } else if (phrase.starts_with('[')
+                                && (slot.volume_offline || volume_remounted(old, &current)))
+                                || (phrase.contains('%') && old.raw != current.raw)
+                            {
+                                warn_local = current.identity.is_none();
+                                slot.original = Some(current);
+                                slot.volume_offline = false;
+                            } else {
+                                failure.get_or_insert_with(|| {
+                                    anyhow::anyhow!(
+                                        "原目录已被替换或路径已改变，已停止同步：{phrase}"
+                                    )
+                                });
+                            }
+                        } else {
+                            warn_local = current.identity.is_none();
                             slot.original = Some(current);
                             slot.volume_offline = false;
-                        } else {
+                        }
+                    }
+                    Ok(ProbeOutcome::VolumeOffline) => {
+                        if slot.original.is_some() {
+                            slot.volume_offline = true;
                             failure.get_or_insert_with(|| {
-                                anyhow::anyhow!("原目录已被替换或路径已改变，已停止同步：{phrase}")
+                                anyhow::anyhow!("原目录已离线或不可访问，已停止同步：{phrase}")
                             });
                         }
-                    } else {
-                        slot.original = Some(current);
-                        slot.volume_offline = false;
+                    }
+                    Ok(ProbeOutcome::Missing) => {
+                        if slot.original.is_some() {
+                            failure.get_or_insert_with(|| {
+                                anyhow::anyhow!("原目录已离线或不可访问，已停止同步：{phrase}")
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if slot.original.is_some() {
+                            failure.get_or_insert(e);
+                        }
                     }
                 }
-                Ok(ProbeOutcome::VolumeOffline) => {
-                    if slot.original.is_some() {
-                        slot.volume_offline = true;
-                        failure.get_or_insert_with(|| {
-                            anyhow::anyhow!("原目录已离线或不可访问，已停止同步：{phrase}")
-                        });
-                    }
-                }
-                Ok(ProbeOutcome::Missing) => {
-                    if slot.original.is_some() {
-                        failure.get_or_insert_with(|| {
-                            anyhow::anyhow!("原目录已离线或不可访问，已停止同步：{phrase}")
-                        });
-                    }
-                }
-                Err(e) => {
-                    if slot.original.is_some() {
-                        failure.get_or_insert(e);
-                    }
-                }
+            }
+            if warn_local {
+                warn_unstable_identity(&mut self.warned_unstable, p, &phrase, false);
             }
         }
 
@@ -674,6 +743,9 @@ impl Guard {
                 if remote::is_remote(phrase) {
                     if state.exists(side) {
                         if let Some(now_id) = state.anchors[side].remote_identity() {
+                            if !now_id.is_stable() {
+                                warn_unstable_identity(&mut self.warned_unstable, p, phrase, true);
+                            }
                             if let Some(old_id) = self.remote_roots.get(phrase) {
                                 ensure!(
                                     old_id == &now_id,
@@ -682,6 +754,8 @@ impl Guard {
                             } else {
                                 self.remote_roots.insert(phrase.clone(), now_id);
                             }
+                        } else {
+                            warn_unstable_identity(&mut self.warned_unstable, p, phrase, true);
                         }
                     } else {
                         ensure!(
@@ -765,9 +839,10 @@ impl Guard {
                     _ => bail!("原目录在比较期间离线或被替换，已停止同步：{phrase}"),
                 };
                 ensure!(
-                    current.resolved == state.roots[side] && plan_id == Some(current.identity),
+                    current.resolved == state.roots[side] && plan_id == current.identity,
                     "原目录在比较期间改变，已停止同步：{phrase}"
                 );
+                let unstable = current.identity.is_none();
                 if let Some(old) = &slot.original {
                     ensure!(
                         old.resolved == current.resolved && old.identity == current.identity,
@@ -782,9 +857,13 @@ impl Guard {
                     });
                     slot.volume_offline = false;
                 }
+                if unstable {
+                    warn_unstable_identity(&mut self.warned_unstable, p, phrase, false);
+                }
             }
         }
 
+        let mut drop_links = Vec::new();
         for (root, outcome) in linked_outcomes {
             let Some(old) = self.jobs[job_index].linked.get(&root) else {
                 continue;
@@ -802,6 +881,15 @@ impl Guard {
                         root.display()
                     );
                 }
+                drop_links.push(root);
+            }
+        }
+        if !drop_links.is_empty() {
+            let jt = &mut self.jobs[job_index];
+            for root in drop_links {
+                jt.linked.remove(&root);
+                Arc::make_mut(&mut jt.targets)
+                    .retain(|path, target| target.watch_root(path) != root);
             }
         }
 
@@ -823,6 +911,10 @@ impl Guard {
                             "外部链接目标目录已被替换，已停止同步：{}",
                             root.display()
                         );
+                    }
+                    if binding.identity.is_none() {
+                        let label = root.display().to_string();
+                        warn_unstable_identity(&mut self.warned_unstable, p, &label, false);
                     }
                     linked.insert(root.to_owned(), binding);
                 }
@@ -897,6 +989,9 @@ impl Guard {
                 continue;
             };
             if binding.resolved == expected_root {
+                if binding.identity.is_none() {
+                    warn_unstable_identity(&mut self.warned_unstable, p, &phrase, false);
+                }
                 let slot = self.directories.entry(phrase).or_default();
                 if slot.original.is_none() {
                     slot.original = Some(binding);
@@ -947,6 +1042,7 @@ impl Monitor {
             watch_external: job.monitor.directories.is_empty(),
             targets: Default::default(),
             linked: Default::default(),
+            warned_unstable: Default::default(),
         };
         monitor.ready(p)?;
         Ok(monitor)
@@ -1152,13 +1248,20 @@ impl Monitor {
             let slot = &mut dir.original;
             let (phrase, current) = next_probe(&rx, p)?;
             if let ProbeOutcome::Present(current) = current? {
+                let unstable = current.identity.is_none();
                 if slot.is_none() {
                     *slot = Some(current);
+                    if unstable {
+                        warn_unstable_identity(&mut self.warned_unstable, p, phrase_key, false);
+                    }
                     continue;
                 }
                 if slot.as_ref().is_some_and(|old| {
                     old.identity == current.identity && old.resolved == current.resolved
                 }) {
+                    if unstable {
+                        warn_unstable_identity(&mut self.warned_unstable, p, phrase_key, false);
+                    }
                     continue;
                 }
                 // Removable volumes addressed by [VolumeName] can receive a new
@@ -1171,6 +1274,9 @@ impl Monitor {
                             && slot.as_ref().is_some_and(|old| old.raw != current.raw)))
                 {
                     *slot = Some(current);
+                    if unstable {
+                        warn_unstable_identity(&mut self.warned_unstable, p, phrase_key, false);
+                    }
                     continue;
                 }
             }
@@ -1250,6 +1356,13 @@ impl Monitor {
         for (pair, state) in plan.job.pairs.iter().zip(&plan.pairs) {
             for (side, phrase) in [&pair.left, &pair.right].into_iter().enumerate() {
                 if remote::is_remote(phrase) {
+                    if state.exists(side)
+                        && !state.anchors[side]
+                            .remote_identity()
+                            .is_some_and(|id| id.is_stable())
+                    {
+                        warn_unstable_identity(&mut self.warned_unstable, p, phrase, true);
+                    }
                     continue;
                 }
                 let original = self
@@ -1260,9 +1373,12 @@ impl Monitor {
                 ensure!(
                     state.exists(side)
                         && state.roots[side] == original.resolved
-                        && state.anchors[side].watch_identity() == Some(original.identity),
+                        && state.anchors[side].watch_identity() == original.identity,
                     "监视目录在比较期间改变，已停止：{phrase}"
                 );
+                if original.identity.is_none() {
+                    warn_unstable_identity(&mut self.warned_unstable, p, phrase, false);
+                }
             }
         }
         // A custom trigger limits subscriptions, but the same identity
@@ -1279,6 +1395,10 @@ impl Monitor {
                         "监视目标已改变：{}",
                         root.display()
                     );
+                    if binding.identity.is_none() {
+                        let label = root.display().to_string();
+                        warn_unstable_identity(&mut self.warned_unstable, p, &label, false);
+                    }
                     linked.insert(root.to_owned(), binding);
                 }
             }
@@ -1745,6 +1865,7 @@ mod tests {
             watch_external: true,
             targets: Default::default(),
             linked: Default::default(),
+            warned_unstable: Default::default(),
         };
         assert!(monitor.ready(&p).unwrap());
         assert_eq!(
@@ -2014,6 +2135,7 @@ mod tests {
             ]),
             remote_roots: Default::default(),
             jobs: vec![JobTargets::default()],
+            warned_unstable: Default::default(),
         };
         guard.bind_existing(&p).unwrap();
         assert_eq!(
@@ -2038,5 +2160,165 @@ mod tests {
         fs::rename(&day2_dir, &saved).unwrap();
         fs::create_dir(&day2_dir).unwrap();
         assert!(guard.before_compare(0, &job, &p).is_err());
+    }
+
+    #[test]
+    fn volume_remounted_allows_remount_but_rejects_in_place_or_symlink_swap() {
+        #[cfg(unix)]
+        let id = |dev: u64, ino: u64| Some((dev, ino, None));
+        #[cfg(windows)]
+        let id = |vol: u64, idx: u64| Some((vol, u128::from(idx).to_le_bytes()));
+
+        let old = Binding {
+            raw: PathBuf::from("/mnt/backup/data"),
+            resolved: PathBuf::from("/mnt/backup/data"),
+            identity: id(10, 100),
+        };
+        // Remounted at a new mount point / drive letter.
+        let moved_mount = Binding {
+            raw: PathBuf::from("/mnt/backup1/data"),
+            resolved: PathBuf::from("/mnt/backup1/data"),
+            identity: id(10, 200),
+        };
+        assert!(volume_remounted(&old, &moved_mount));
+
+        // Remounted at the same mount point with a new device/volume ID.
+        let new_dev = Binding {
+            raw: PathBuf::from("/mnt/backup/data"),
+            resolved: PathBuf::from("/mnt/backup/data"),
+            identity: id(11, 200),
+        };
+        assert!(volume_remounted(&old, &new_dev));
+
+        // Replaced in-place on the same mounted volume.
+        let in_place = Binding {
+            raw: PathBuf::from("/mnt/backup/data"),
+            resolved: PathBuf::from("/mnt/backup/data"),
+            identity: id(10, 200),
+        };
+        assert!(!volume_remounted(&old, &in_place));
+
+        // Replaced with a symlink pointing onto a different filesystem.
+        let symlink_swap = Binding {
+            raw: PathBuf::from("/mnt/backup/data"),
+            resolved: PathBuf::from("/tmp/empty"),
+            identity: id(99, 200),
+        };
+        assert!(!volume_remounted(&old, &symlink_swap));
+
+        // Unstable identities at the same mount point are never treated as remounts.
+        let unstable_old = Binding {
+            raw: PathBuf::from("/mnt/backup/data"),
+            resolved: PathBuf::from("/mnt/backup/data"),
+            identity: None,
+        };
+        let unstable_cur = Binding {
+            raw: PathBuf::from("/mnt/backup/data"),
+            resolved: PathBuf::from("/mnt/backup/data"),
+            identity: None,
+        };
+        assert!(!volume_remounted(&unstable_old, &unstable_cur));
+    }
+
+    #[test]
+    fn unstable_identity_emits_warning_and_rejects_identity_state_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let left = base.join("left");
+        let right = base.join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let left_phrase = left.display().to_string();
+        let right_phrase = right.display().to_string();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = left_phrase.clone();
+        job.pairs[0].right = right_phrase.clone();
+
+        let p = Progress::default();
+        let mut warned = std::collections::HashSet::new();
+        warn_unstable_identity(&mut warned, &p, &left_phrase, false);
+        warn_unstable_identity(&mut warned, &p, &left_phrase, false);
+        warn_unstable_identity(&mut warned, &p, "sftp://host/data", true);
+        let warnings = p.identity_warnings.lock_ok().clone();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("未提供稳定的目录唯一标识"));
+        assert!(warnings[0].contains("同路径空目录替换"));
+        assert!(warnings[0].contains("不保证另一侧数据安全"));
+        assert!(warnings[0].contains("--stop-on-difference true"));
+        assert!(warnings[1].contains("远程目录"));
+        assert!(warnings[1].contains("不保证另一侧数据安全"));
+        assert_eq!(p.warning_count(), 2);
+
+        // If a directory was previously bound without a stable identity (None) and
+        // is later replaced by a filesystem WITH a stable identity (Some), Guard
+        // still rejects the mismatch.
+        let mut guard = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+        guard
+            .directories
+            .get_mut(&left_phrase)
+            .unwrap()
+            .original
+            .as_mut()
+            .unwrap()
+            .identity = None;
+        assert!(guard.before_compare(0, &job, &p).is_err());
+
+        // Same when a directory previously had a stable identity and becomes absent or
+        // replaced by a file.
+        let mut guard2 = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+        fs::remove_dir(&left).unwrap();
+        fs::write(&left, "not a dir").unwrap();
+        assert!(guard2.before_compare(0, &job, &p).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_guard_verify_rebinds_external_target_when_link_was_rewritten() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let data = base.join("app");
+        let left = base.join("left");
+        let right = base.join("right");
+        let external = base.join("external");
+        let old_ext = base.join("old-external");
+        for path in [&left, &right, &external] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(external.join("a.txt"), "v1").unwrap();
+        symlink(&external, left.join("album")).unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            links: LinkMode::Follow,
+            allow_external_links: true,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let p = Progress::default();
+        let mut guard = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+
+        guard.before_compare(0, &job, &p).unwrap();
+        let first = compare(job.clone(), &data, &p).unwrap();
+        guard.verify(0, &first, &p).unwrap();
+
+        // Replace target AND rewrite the symlink text (simulating change during scan).
+        fs::rename(&external, &old_ext).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("b.txt"), "v2").unwrap();
+        fs::remove_file(left.join("album")).unwrap();
+        symlink("../external", left.join("album")).unwrap();
+
+        // Directly calling verify (without an intervening before_compare) must drop
+        // the old link binding and accept the rewritten link cleanly.
+        let second = compare(job, &data, &p).unwrap();
+        guard.verify(0, &second, &p).unwrap();
+        assert_eq!(
+            guard.jobs[0].linked[&external].identity,
+            Binding::read(external.clone()).unwrap().identity
+        );
     }
 }

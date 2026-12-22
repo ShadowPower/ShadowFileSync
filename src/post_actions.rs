@@ -188,6 +188,7 @@ impl MailConfig {
         let differences = p.difference_count.load(Relaxed);
         let streams = p.omitted_streams.lock_ok().len();
         let cleanup_list = p.cleanup_warnings.lock_ok().clone();
+        let identity_list = p.identity_warnings.lock_ok().clone();
         let file_errors = p.file_errors.lock_ok().clone();
         let cleanup = cleanup_list.len();
         let result = if !ok {
@@ -219,6 +220,15 @@ impl MailConfig {
             }
             if cleanup_list.len() > 20 {
                 body.push_str(&format!("… 另有 {} 项警告\n", cleanup_list.len() - 20));
+            }
+        }
+        if !identity_list.is_empty() {
+            body.push_str("\n目录身份保护提示：\n");
+            for warn in identity_list.iter().take(20) {
+                body.push_str(&format!("- {warn}\n"));
+            }
+            if identity_list.len() > 20 {
+                body.push_str(&format!("… 另有 {} 项提示\n", identity_list.len() - 20));
             }
         }
         Ok(Message::builder()

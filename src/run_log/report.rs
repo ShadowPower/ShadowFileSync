@@ -191,6 +191,7 @@ impl Report {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let streams = p.omitted_streams.lock_ok();
         let cleanup = p.cleanup_warnings.lock_ok();
+        let identity = p.identity_warnings.lock_ok();
         let plan_warnings = report["differenceWarnings"].as_array().map_or(0, Vec::len)
             + report["recycleWarnings"].as_array().map_or(0, Vec::len);
         let status = if result.is_err() && p.cancel.load(Relaxed) {
@@ -201,6 +202,7 @@ impl Report {
             || total.conflicts > 0
             || job.browse_only()
             || !cleanup.is_empty()
+            || !identity.is_empty()
             || !streams.is_empty()
         {
             "warning"
@@ -219,7 +221,7 @@ impl Report {
             "copyPermissions":job.metadata.permissions, "copyAudit":job.metadata.audit, "copyXattrs":job.metadata.xattrs,
             "stopOnDifference":job.stop_on_difference,"continueOnError":job.continue_on_error,"skipConflicts":job.skip_conflicts,"preview":!self.apply, "syncResult":status,
             "startTime":started.to_rfc3339(), "totalTimeSec":start.elapsed().as_secs_f64(),
-            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "warnings":plan_warnings + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len(), "cleanupWarnings":*cleanup, "omittedStreams":*streams,
+            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "warnings":plan_warnings + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len() + identity.len(), "cleanupWarnings":*cleanup, "identityWarnings":*identity, "omittedStreams":*streams,
             "totalItems":total.count, "totalBytes":total.bytes,
             "processedItems":p.done.load(Relaxed), "processedBytes":p.bytes.load(Relaxed),
             "verifiedBytes":p.verified.load(Relaxed),"hashBytes":p.read.load(Relaxed),
