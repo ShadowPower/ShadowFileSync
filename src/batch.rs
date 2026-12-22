@@ -205,7 +205,7 @@ impl Options {
 
             if self.json || report.file.is_some() {
                 report.values["compareTimeSec"] = json!(elapsed.as_secs_f64());
-                report.compared(&plan, self.show_excluded, &differences);
+                report.compared(&plan, &differences);
             }
             let mut completed = std::collections::HashSet::new();
             let start = Instant::now();
@@ -220,13 +220,11 @@ impl Options {
             if self.details {
                 report.items(&plan, &completed);
             }
-            if !self.apply {
-                ensure!(
-                    plan.scan_errors() == 0,
-                    "比较不完整，{} 项读取失败",
-                    plan.scan_errors()
-                );
+            let errors = if self.apply { 0 } else { plan.scan_errors() };
+            if self.show_excluded && (self.json || report.file.is_some()) {
+                report.excluded = Some(plan.excluded);
             }
+            ensure!(errors == 0, "比较不完整，{errors} 项读取失败");
             if self.apply {
                 ensure!(!blocked, "存在冲突，批处理已停止，请在界面中决定处理方式");
                 if difference {

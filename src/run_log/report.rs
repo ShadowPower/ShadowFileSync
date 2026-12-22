@@ -26,15 +26,31 @@ pub(super) struct Detail {
     pub status: &'static str,
 }
 
+// Serialize the scan's existing entries directly. A Value object per file
+// would duplicate every path and every shared reason until publication.
+impl Serialize for engine::Excluded {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut item = serializer.serialize_struct("Excluded", 3)?;
+        item.serialize_field("pair", &(self.pair + 1))?;
+        item.serialize_field("path", &self.display_path().to_string_lossy())?;
+        item.serialize_field("reason", &*self.reason)?;
+        item.end()
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Document<'a> {
     #[serde(flatten)]
     pub values: &'a Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<&'a [Detail]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<&'a [engine::Excluded]>,
 }
 
 pub struct Report {
+    pub excluded: Option<Vec<engine::Excluded>>,
     items: Option<Vec<Detail>>,
     started: paths::Instant,
     start: Instant,
@@ -51,6 +67,7 @@ impl Report {
             start: Instant::now(),
             values: json!({}),
             items: None,
+            excluded: None,
             total: Totals::default(),
             file: None,
             apply,
@@ -64,7 +81,7 @@ impl Report {
         Ok(())
     }
 
-    pub fn compared(&mut self, plan: &Plan, show_excluded: bool, differences: &[String]) {
+    pub fn compared(&mut self, plan: &Plan, differences: &[String]) {
         let report = &mut self.values;
         let job = &plan.job;
         report["browseOnly"] = json!(job.browse_only());
@@ -101,16 +118,6 @@ impl Report {
                         }))
                         .collect::<Vec<_>>()
                 );
-        if show_excluded {
-            report["excluded"] = Value::Array(
-                        plan.excluded
-                            .iter()
-                            .map(|entry| json!({
-                                "pair":entry.pair+1,"path":entry.display_path().to_string_lossy(),"reason":entry.reason.as_ref()
-                            }))
-                            .collect::<Vec<_>>()
-                    );
-        }
     }
 
     pub fn items(&mut self, plan: &Plan, completed: &HashSet<(usize, &Path)>) {
@@ -166,6 +173,7 @@ impl Report {
             &Document {
                 values: &self.values,
                 items: self.items.as_deref(),
+                excluded: self.excluded.as_deref(),
             },
         )?;
         writeln!(writer)?;
@@ -209,7 +217,7 @@ impl Report {
             "copyPermissions":job.metadata.permissions, "copyAudit":job.metadata.audit, "copyXattrs":job.metadata.xattrs,
             "stopOnDifference":job.stop_on_difference,"continueOnError":job.continue_on_error,"skipConflicts":job.skip_conflicts,"preview":!self.apply, "syncResult":status,
             "startTime":started.to_rfc3339(), "totalTimeSec":start.elapsed().as_secs_f64(),
-            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "fileErrors":file_errors, "warnings":differences + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len(), "cleanupWarnings":*cleanup, "omittedStreams":*streams,
+            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "warnings":differences + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len(), "cleanupWarnings":*cleanup, "omittedStreams":*streams,
             "totalItems":total.count, "totalBytes":total.bytes,
             "processedItems":p.done.load(Relaxed), "processedBytes":p.bytes.load(Relaxed),
             "verifiedBytes":p.verified.load(Relaxed),"hashBytes":p.read.load(Relaxed),
@@ -217,6 +225,7 @@ impl Report {
             "conflicts":total.conflicts,"plannedDeletes":total.remove,"plannedReplacements":total.replace,
             "plannedMoves":total.moved,"logFile":self.file.as_ref().map(|out|out.path.to_string_lossy()),
         });
+        fields["fileErrors"] = Value::Array(file_errors);
         report
             .as_object_mut()
             .unwrap()
@@ -224,7 +233,7 @@ impl Report {
 
         drop(failures);
         if let Some(out) = self.file.take()
-            && let Err(e) = out.save(report, self.items.as_deref())
+            && let Err(e) = out.save(report, self.items.as_deref(), self.excluded.as_deref())
         {
             report["syncResult"] = json!("error");
             report["errors"] = json!(report["errors"].as_u64().unwrap_or_default() + 1);
@@ -270,7 +279,7 @@ pub fn apply_desktop(
     let mut report = Report::new(true);
     report.prepare(&plan.job, plan.data_dir(), plan.at)?;
     report.total = total;
-    report.compared(plan, false, &differences);
+    report.compared(plan, &differences);
     let mut done = HashSet::new();
     let result = plan.apply_recorded(p, Some(&mut done)).map(|_| ());
     let result = finish(result);

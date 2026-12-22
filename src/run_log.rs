@@ -147,6 +147,7 @@ impl Output {
         mut self,
         report: &mut serde_json::Value,
         items: Option<&[report::Detail]>,
+        excluded: Option<&[crate::engine::Excluded]>,
     ) -> Result<()> {
         let retention = self.retention.take();
         let written = Self::publish(
@@ -154,6 +155,7 @@ impl Output {
             report::Document {
                 values: report,
                 items,
+                excluded,
             },
             self.format,
         )

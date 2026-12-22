@@ -197,16 +197,16 @@ pub(super) fn write(
             )?;
         }
     }
-    if !list(&r["excluded"]).is_empty() {
+    if let Some(excluded) = doc.excluded.filter(|entries| !entries.is_empty()) {
         page.line("h2", "已排除")?;
-        for entry in list(&r["excluded"]) {
+        for entry in excluded {
             page.line(
                 "p",
                 &format!(
                     "[{}]  {}　{}",
-                    num(&entry["pair"]),
-                    label(&entry["path"]),
-                    label(&entry["reason"])
+                    entry.pair + 1,
+                    entry.display_path().display(),
+                    entry.reason
                 ),
             )?;
         }
