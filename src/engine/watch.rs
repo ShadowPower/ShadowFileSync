@@ -7,7 +7,10 @@ use notify::{
     Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     event::{AccessKind, AccessMode},
 };
-use std::{sync::mpsc, time::Instant};
+use std::{
+    sync::{Arc, mpsc},
+    time::Instant,
+};
 
 fn relevant(event: &Event, data: &Path) -> bool {
     if event.need_rescan() {
@@ -170,23 +173,29 @@ struct Directory {
 // As in RealTimeSync/monitor.cpp, even a single metadata operation on a
 // disconnected share may block. The monitor must remain cancellable. Never
 // hand the worker a writable object or let it start a sync.
-type Response = (String, Result<Option<Binding>>);
-fn next_probe(rx: &mpsc::Receiver<Response>, p: &Progress) -> Result<(String, Option<Binding>)> {
+fn next_probe<T>(rx: &mpsc::Receiver<T>, p: &Progress) -> Result<T> {
     loop {
         p.check()?;
         match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok((phrase, result)) => return Ok((phrase, result?)),
+            Ok(result) => return Ok(result),
             Err(mpsc::RecvTimeoutError::Timeout) => (),
             Err(_) => bail!("目录检查服务已停止"),
         }
     }
 }
 
-struct Probe {
-    phrase: String,
-    raw: Option<PathBuf>,
-    at: crate::paths::Instant,
-    reply: mpsc::Sender<Response>,
+enum Probe {
+    Directory {
+        phrase: String,
+        raw: Option<PathBuf>,
+        at: crate::paths::Instant,
+        reply: mpsc::Sender<(String, Result<Option<Binding>>)>,
+    },
+    Links {
+        root: PathBuf,
+        targets: Arc<follow::Targets>,
+        reply: mpsc::Sender<Result<bool>>,
+    },
 }
 
 fn probe(phrase: &str, raw: Option<PathBuf>, at: crate::paths::Instant) -> Result<Option<Binding>> {
@@ -208,23 +217,72 @@ fn probe(phrase: &str, raw: Option<PathBuf>, at: crate::paths::Instant) -> Resul
     }
 }
 
+fn still_linked(root: &Path, targets: &follow::Targets) -> Result<bool> {
+    let sources = targets
+        .iter()
+        .filter(|(path, target)| target.watch_root(path) == root)
+        .flat_map(|(_, target)| &target.sources);
+    for (path, expected) in sources {
+        match fs::read_link(path) {
+            Ok(text) if text == *expected => return Ok(true),
+            Ok(_) => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                ) => {}
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
+        }
+    }
+    Ok(false)
+}
+
 fn probe_worker() -> Result<mpsc::Sender<Probe>> {
     let (tx, rx) = mpsc::channel::<Probe>();
     std::thread::Builder::new()
         .name("directory-probe".into())
         .spawn(move || {
-            for Probe {
-                phrase,
-                raw,
-                at,
-                reply,
-            } in rx
-            {
-                let result = probe(&phrase, raw, at);
-                let _ = reply.send((phrase, result));
+            for request in rx {
+                match request {
+                    Probe::Directory {
+                        phrase,
+                        raw,
+                        at,
+                        reply,
+                    } => {
+                        let result = probe(&phrase, raw, at);
+                        let _ = reply.send((phrase, result));
+                    }
+                    Probe::Links {
+                        root,
+                        targets,
+                        reply,
+                    } => {
+                        let _ = reply.send(still_linked(&root, &targets));
+                    }
+                }
             }
         })?;
     Ok(tx)
+}
+
+type Change = (PathBuf, &'static str);
+
+#[derive(Default)]
+struct Changes {
+    latest: Option<Change>,
+    trigger: Option<Change>,
+}
+
+impl Changes {
+    // A command can touch its own trigger after a different event. Suppress
+    // the echo at arrival so it cannot overwrite that event's path or action.
+    fn record(&mut self, change: Change, wake: &mpsc::SyncSender<()>) {
+        if self.trigger.as_ref() != Some(&change) {
+            self.latest = Some(change);
+            let _ = wake.try_send(());
+        }
+    }
 }
 
 pub struct Monitor {
@@ -235,16 +293,15 @@ pub struct Monitor {
     subscription: Option<Subscription>,
     quiet: Duration,
     refresh: bool,
-    last_change: std::sync::Arc<std::sync::Mutex<Option<(PathBuf, &'static str)>>>,
-    command_trigger: std::sync::Arc<std::sync::Mutex<Option<(PathBuf, &'static str)>>>,
-    other_change: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    targets: follow::Targets,
+    changes: std::sync::Arc<std::sync::Mutex<Changes>>,
+    watch_external: bool,
+    targets: Arc<follow::Targets>,
     linked: std::collections::BTreeMap<PathBuf, Binding>,
 }
 
 enum Missing {
     Primary(String),
-    Linked,
+    Linked(PathBuf),
 }
 
 impl Plan {
@@ -322,9 +379,8 @@ impl Monitor {
             directories,
             quiet,
             refresh: false,
-            last_change: Default::default(),
-            command_trigger: Default::default(),
-            other_change: Default::default(),
+            changes: Default::default(),
+            watch_external: job.monitor.directories.is_empty(),
             targets: Default::default(),
             linked: Default::default(),
         };
@@ -413,11 +469,13 @@ impl Monitor {
             .map(|d| d.original.as_ref().unwrap().resolved.clone())
             .collect();
         let mut files = std::collections::HashSet::new();
-        for (path, &dir) in &self.targets {
-            if dir {
-                roots.insert(path.clone());
-            } else {
-                files.insert(path.clone());
+        if self.watch_external {
+            for (path, target) in self.targets.iter() {
+                if target.directory {
+                    roots.insert(path.clone());
+                } else {
+                    files.insert(path.clone());
+                }
             }
         }
         let all = roots;
@@ -432,9 +490,7 @@ impl Monitor {
 
     fn native(&self) -> Result<Subscription> {
         let data = self.data.clone();
-        let last = self.last_change.clone();
-        let trigger = self.command_trigger.clone();
-        let other = self.other_change.clone();
+        let changes = self.changes.clone();
         let (tx, events) = mpsc::sync_channel(1);
         let (err, errors) = mpsc::sync_channel(1);
         let Paths { roots, files } = self.paths();
@@ -468,15 +524,8 @@ impl Monitor {
                         EventKind::Remove(_) => "Delete",
                         _ => "Update",
                     };
-                    let ev_path = event.paths.last().cloned().unwrap_or_default();
-                    if let Some((trig_path, trig_action)) = trigger.lock_ok().as_ref()
-                        && (ev_path != *trig_path || action != *trig_action)
-                    {
-                        other.store(true, Relaxed);
-                    }
-                    let mut latest = last.lock_ok();
-                    *latest = Some((ev_path, action));
-                    let _ = tx.try_send(());
+                    let path = event.paths.into_iter().next_back().unwrap_or_default();
+                    changes.lock_ok().record((path, action), &tx);
                 }
                 Err(e) => {
                     let _ = err.try_send(e);
@@ -543,7 +592,7 @@ impl Monitor {
         {
             p.check()?;
             self.probe
-                .send(Probe {
+                .send(Probe::Directory {
                     phrase,
                     raw,
                     at: self.at,
@@ -558,7 +607,7 @@ impl Monitor {
         for (phrase_key, dir) in &mut self.directories {
             let slot = &mut dir.original;
             let (phrase, current) = next_probe(&rx, p)?;
-            if let Some(current) = current {
+            if let Some(current) = current? {
                 if slot.is_none() {
                     *slot = Some(current);
                     continue;
@@ -585,8 +634,8 @@ impl Monitor {
         }
         for old in self.linked.values() {
             let (_, current) = next_probe(&rx, p)?;
-            if !current.is_some_and(|b| b.identity == old.identity && b.resolved == old.resolved) {
-                missing.get_or_insert(Missing::Linked);
+            if !current?.is_some_and(|b| b.identity == old.identity && b.resolved == old.resolved) {
+                missing.get_or_insert_with(|| Missing::Linked(old.raw.clone()));
             }
         }
         Ok(missing)
@@ -595,41 +644,49 @@ impl Monitor {
     // Returns true if subscriptions were rebuilt. A reconnect always
     // schedules a fresh comparison, even when the OS emitted no event.
     fn ready(&mut self, p: &Progress) -> Result<bool> {
-        let mut linked_changed = false;
         while let Some(state) = self.missing(p)? {
-            match state {
-                Missing::Linked => {
-                    // A followed external symlink target disappeared while all
-                    // primary roots remain available. Drop the stale linked set
-                    // and trigger a fresh comparison so verify() can re-discover
-                    // live links or report a broken link cleanly.
-                    self.linked.clear();
-                    self.targets.clear();
-                    self.subscription = None;
-                    linked_changed = true;
-                    break;
-                }
-                Missing::Primary(phrase) => {
-                    self.subscription = None;
-                    self.at = chrono::Local::now();
-                    *self.last_change.lock_ok() =
-                        Some((phrase.clone().into(), "Base Folder Unavailable"));
-                    {
-                        let mut offline = p.offline.lock_ok();
-                        if offline.as_ref() != Some(&phrase) {
-                            eprintln!("等待原目录重新可用：{phrase}");
-                            *offline = Some(phrase);
-                        }
+            self.subscription = None;
+            let phrase = match state {
+                Missing::Primary(phrase) => phrase,
+                Missing::Linked(root) => {
+                    // A replacement directory can be empty. Never let a mirror
+                    // interpret the replacement as a deletion of every child.
+                    let (reply, rx) = mpsc::channel();
+                    self.probe
+                        .send(Probe::Links {
+                            root: root.clone(),
+                            targets: Arc::clone(&self.targets),
+                            reply,
+                        })
+                        .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+                    if !next_probe(&rx, p)?? {
+                        // Every link to this root was removed or redirected.
+                        // Other offline roots must keep their original bindings.
+                        self.linked.remove(&root);
+                        Arc::make_mut(&mut self.targets)
+                            .retain(|path, target| target.watch_root(path) != root);
+                        continue;
                     }
-                    for _ in 0..10 {
-                        p.check()?;
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                    root.display().to_string()
                 }
+            };
+            self.at = chrono::Local::now();
+            self.changes.lock_ok().latest =
+                Some((phrase.clone().into(), "Base Folder Unavailable"));
+            {
+                let mut offline = p.offline.lock_ok();
+                if offline.as_ref() != Some(&phrase) {
+                    eprintln!("等待原目录重新可用：{phrase}");
+                    *offline = Some(phrase);
+                }
+            }
+            for _ in 0..10 {
+                p.check()?;
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         if self.subscription.is_some() {
-            return Ok(linked_changed);
+            return Ok(false);
         }
         self.subscription = Some(self.subscribe(p)?);
         if p.offline.lock_ok().take().is_some() {
@@ -661,15 +718,13 @@ impl Monitor {
                 );
             }
         }
-        if plan.job.monitor.directories.is_empty() && self.targets != plan.external_targets {
+        // A custom trigger limits subscriptions, but the same identity
+        // checks still apply to external directories used by the sync.
+        if self.targets != plan.external_targets {
             let mut linked = std::collections::BTreeMap::new();
-            for (path, &dir) in &plan.external_targets {
+            for (path, target) in plan.external_targets.iter() {
                 p.check()?;
-                let root = if dir {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap()
-                };
+                let root = target.watch_root(path);
                 if !linked.contains_key(root) {
                     let binding = Binding::read(root.to_owned())?;
                     ensure!(
@@ -682,11 +737,14 @@ impl Monitor {
             }
             self.linked = linked;
             self.targets.clone_from(&plan.external_targets);
-            // Start the replacement before releasing the previous watcher.
-            // Queue one rescan to cover changes during discovery.
-            self.subscription = Some(self.subscribe(p)?);
-            self.refresh = true;
-        } else if self.subscription.is_none() {
+            if self.watch_external {
+                // Start the replacement before releasing the previous watcher.
+                // Queue one rescan to cover changes during discovery.
+                self.subscription = Some(self.subscribe(p)?);
+                self.refresh = true;
+            }
+        }
+        if self.subscription.is_none() {
             self.subscription = Some(self.subscribe(p)?);
         }
         Ok(())
@@ -720,15 +778,21 @@ impl Monitor {
             if monitor.macro_rolled_over(now) {
                 monitor.pass_time_at(now);
                 monitor.ready(p)?;
-                monitor.last_change.lock_ok().take();
+                monitor.changes.lock_ok().latest.take();
             }
             monitor.wait_inner(p, true)?;
             p.check()?;
-            let (path, action) = monitor.last_change.lock_ok().take().unwrap_or_default();
-            monitor.other_change.store(false, Relaxed);
-            *monitor.command_trigger.lock_ok() = Some((path.clone(), action));
+            let (path, action) = {
+                let mut changes = monitor.changes.lock_ok();
+                // Consume a late wakeup together with the path it describes.
+                if let Some(Subscription::Native(native)) = &monitor.subscription {
+                    let _ = native.events.try_recv();
+                }
+                let change = changes.latest.take().unwrap_or_default();
+                changes.trigger = Some(change.clone());
+                change
+            };
             let result = command::execute(line, &path, action, p);
-            monitor.command_trigger.lock_ok().take();
             monitor.finish_command(&path, action, p)?;
             // Keep changes arriving during error recovery for the next interval.
             if let Err(e) = result {
@@ -747,28 +811,14 @@ impl Monitor {
     // repeat of that event during execution, but keep a deletion, a new
     // path, or another kind of change for the next quiet interval.
     fn finish_command(&mut self, path: &Path, action: &str, p: &Progress) -> Result<()> {
+        self.changes.lock_ok().trigger = None;
         p.check()?;
-        let repeats = |(next, kind): &(PathBuf, &'static str)| next == path && *kind == action;
-        let saw_other = self.other_change.swap(false, Relaxed);
-        match &mut self.subscription {
-            Some(Subscription::Native(native)) => {
-                let mut last = self.last_change.lock_ok();
-                if !saw_other
-                    && last.as_ref().is_some_and(repeats)
-                    && native.events.try_recv().is_ok()
-                {
-                    last.take();
-                }
-            }
-            Some(Subscription::Poll(poll)) => {
-                if let Some(event) =
-                    poll.changed_ignoring(&self.data, p, Duration::ZERO, Some((path, action)))?
-                {
-                    *self.last_change.lock_ok() = Some(event);
-                    self.refresh = true;
-                }
-            }
-            None => (),
+        if let Some(Subscription::Poll(poll)) = &mut self.subscription
+            && let Some(event) =
+                poll.changed_ignoring(&self.data, p, Duration::ZERO, Some((path, action)))?
+        {
+            self.changes.lock_ok().latest = Some(event);
+            self.refresh = true;
         }
         Ok(())
     }
@@ -777,7 +827,7 @@ impl Monitor {
     /// any concurrent user edits coalesced with the sync's own writes.
     pub fn settle(&mut self, p: &Progress) -> Result<()> {
         p.check()?;
-        self.last_change.lock_ok().take();
+        self.changes.lock_ok().latest.take();
         match &mut self.subscription {
             Some(Subscription::Native(native)) => {
                 // The bounded queue holds at most one coalesced notification.
@@ -814,7 +864,7 @@ impl Monitor {
             let result = match sub {
                 Subscription::Poll(poll) => match poll.changed(&self.data, p, timeout) {
                     Ok(Some(ev)) => {
-                        *self.last_change.lock_ok() = Some(ev);
+                        self.changes.lock_ok().latest = Some(ev);
                         Ok(true)
                     }
                     Ok(None) => Ok(false),
@@ -867,7 +917,7 @@ impl Monitor {
                         self.pass_time_at(now);
                         self.ready(p)?;
                         if rebind_in_place {
-                            self.last_change.lock_ok().take();
+                            self.changes.lock_ok().latest.take();
                             check = Instant::now();
                             continue;
                         }
@@ -890,9 +940,33 @@ mod tests {
     use super::*;
     use notify::event::ModifyKind;
     #[test]
+    fn command_echo_does_not_replace_a_concurrent_change() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let trigger = (PathBuf::from("a"), "Update");
+        let mut changes = Changes {
+            trigger: Some(trigger.clone()),
+            ..Default::default()
+        };
+        changes.record(trigger.clone(), &tx);
+        assert!(rx.try_recv().is_err());
+        for other in [
+            (PathBuf::from("b"), "Update"),
+            (PathBuf::from("a"), "Delete"),
+        ] {
+            changes.record(other.clone(), &tx);
+            changes.record(trigger.clone(), &tx);
+            assert!(rx.try_recv().is_ok());
+            assert_eq!(changes.latest.take(), Some(other));
+        }
+        changes.trigger = None;
+        changes.record(trigger.clone(), &tx);
+        assert_eq!(changes.latest, Some(trigger));
+    }
+
+    #[test]
     fn blocked_directory_probe_can_be_cancelled() {
         let p = Progress::default();
-        let (_tx, rx) = mpsc::channel();
+        let (_tx, rx) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
             let p_ref = &p;
             let pending = scope.spawn(move || {
@@ -959,7 +1033,10 @@ mod tests {
         fs::remove_file(&file).unwrap();
         monitor.finish_command(&file, "Update", &p).unwrap();
         assert!(monitor.refresh);
-        assert_eq!(monitor.last_change.lock_ok().take(), Some((file, "Delete")));
+        assert_eq!(
+            monitor.changes.lock_ok().latest.take(),
+            Some((file, "Delete"))
+        );
     }
 
     #[test]
@@ -985,6 +1062,54 @@ mod tests {
         fs::remove_dir(&left).unwrap();
         fs::rename(&saved, &left).unwrap();
         monitor.verify(&plan, &p).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_external_root_stays_bound_until_every_link_changes() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let data = base.join("app");
+        let left = base.join("left");
+        let right = base.join("right");
+        let external = base.join("external");
+        for path in [&left, &right, &external] {
+            fs::create_dir(path).unwrap();
+        }
+        symlink(&external, left.join("a")).unwrap();
+        symlink("../external", left.join("b")).unwrap();
+        let mut job = Job {
+            links: LinkMode::Follow,
+            allow_external_links: true,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let p = Progress::default();
+        p.polling.store(true, Relaxed);
+        let mut monitor = Monitor::start(&job, &data, Duration::ZERO, &p).unwrap();
+        let plan = compare(job.clone(), &data, &p).unwrap();
+        monitor.verify(&plan, &p).unwrap();
+        job.monitor.directories.push(job.pairs[0].right.clone());
+        let mut custom = Monitor::start(&job, &data, Duration::ZERO, &p).unwrap();
+        let triggered = compare(job, &data, &p).unwrap();
+        custom.verify(&triggered, &p).unwrap();
+        assert!(!custom.paths().roots.contains(&external));
+        assert!(!custom.refresh);
+        let sources = &plan.external_targets[&external].sources;
+        assert_eq!(sources.len(), 2);
+        fs::rename(&external, base.join("offline")).unwrap();
+        fs::create_dir(&external).unwrap();
+        assert!(monitor.verify(&plan, &p).is_err());
+        assert!(custom.verify(&triggered, &p).is_err());
+        fs::remove_file(left.join("a")).unwrap();
+        assert!(still_linked(&external, &plan.external_targets).unwrap());
+        fs::remove_file(left.join("b")).unwrap();
+        symlink("../another", left.join("b")).unwrap();
+        assert!(!still_linked(&external, &plan.external_targets).unwrap());
+        assert!(monitor.ready(&p).unwrap());
+        assert!(monitor.linked.is_empty() && monitor.targets.is_empty());
     }
 
     #[test]
@@ -1069,9 +1194,8 @@ mod tests {
             subscription: None,
             quiet: Duration::ZERO,
             refresh: false,
-            last_change: Default::default(),
-            command_trigger: Default::default(),
-            other_change: Default::default(),
+            changes: Default::default(),
+            watch_external: true,
             targets: Default::default(),
             linked: Default::default(),
         };

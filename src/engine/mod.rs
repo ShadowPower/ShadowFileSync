@@ -877,7 +877,7 @@ struct SkippedDir {
 
 pub struct Plan {
     vaults: versions::Vaults,
-    external_targets: follow::Targets,
+    external_targets: std::sync::Arc<follow::Targets>,
     // The user-selected target can be below the directory we lock.
     copy_destination: Option<Box<roots::Anchor>>,
     limited: bool,
@@ -1665,6 +1665,7 @@ impl Scanner<'_> {
                     if self.job.allow_external_links && mode == LinkMode::Follow {
                         route.collect_external(
                             &self.cache,
+                            self.state,
                             [&sub, right.as_deref().unwrap_or(&sub)],
                         );
                     }
@@ -1689,7 +1690,11 @@ impl Scanner<'_> {
                 continue;
             }
             if self.job.allow_external_links && mode == LinkMode::Follow {
-                route.collect_external(&self.cache, [&sub, right.as_deref().unwrap_or(&sub)]);
+                route.collect_external(
+                    &self.cache,
+                    self.state,
+                    [&sub, right.as_deref().unwrap_or(&sub)],
+                );
             }
             let file = !item.ambiguous && !sides.iter().flatten().any(|m| m.dir);
             if let Some(reason) = self.rules.limit_reason(&sides)
@@ -2431,7 +2436,7 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
             (rows + found.len(), excluded + omitted.len())
         });
     for results in scans {
-        for (mut found, mut omitted, dirs, mut targets) in results {
+        for (mut found, mut omitted, dirs, targets) in results {
             skipped_dirs.extend(dirs);
             // Reuse a single pair's allocations, including large flat listings.
             if rows.is_empty() {
@@ -2450,26 +2455,46 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
             } else {
                 excluded.append(&mut omitted);
             }
-            external_targets.append(&mut targets);
+            if external_targets.is_empty() {
+                external_targets = targets;
+                continue;
+            }
+            for (path, target) in targets {
+                if let Some(old) = external_targets.get_mut(&path) {
+                    ensure!(
+                        old.directory == target.directory,
+                        "链接目标已改变：{}",
+                        path.display()
+                    );
+                    old.sources.extend(target.sources);
+                } else {
+                    external_targets.insert(path, target);
+                }
+            }
         }
     }
     progress.check()?;
     // Do the initial sort off the UI thread. Filtering preserves this order.
     rows.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.rel.cmp(&b.rel)));
     excluded.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.path.cmp(&b.path)));
+    for target in external_targets.values_mut() {
+        // Scans finish in parallel. Stable ordering avoids needless resubscriptions.
+        target.sources.sort_unstable();
+        target.sources.dedup();
+    }
     if !external_targets.is_empty() && job.log.enabled {
         let dir = crate::run_log::directory(&job, std::slice::from_ref(&job), &data, at)?;
         ensure!(
             !external_targets
                 .iter()
-                .any(|(path, &directory)| directory && dir.starts_with(path)),
+                .any(|(path, target)| target.directory && dir.starts_with(path)),
             "日志目录不能位于跟随链接的目标目录中：{}",
             dir.display()
         );
     }
     let mut plan = Plan {
         vaults: versions::Vaults::inspect(&job, &pairs, at, progress)?,
-        external_targets,
+        external_targets: external_targets.into(),
         copy_destination: None,
         limited: false,
         at,

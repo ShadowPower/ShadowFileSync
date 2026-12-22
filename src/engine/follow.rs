@@ -6,7 +6,25 @@ use std::sync::{Arc, Mutex};
 
 // An externally linked file needs a watch on its parent for atomic
 // replacement, but unrelated siblings must not trigger a full comparison.
-pub(super) type Targets = std::collections::BTreeMap<PathBuf, bool>;
+pub(super) type Targets = std::collections::BTreeMap<PathBuf, Target>;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Target {
+    pub directory: bool,
+    // Keep the original link text so an offline target can be distinguished
+    // from a link the user actually removed or redirected.
+    pub sources: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Target {
+    pub fn watch_root<'a>(&self, path: &'a Path) -> &'a Path {
+        if self.directory {
+            path
+        } else {
+            path.parent().unwrap()
+        }
+    }
+}
 
 #[cfg(unix)]
 type Volumes = [Option<u64>; 2];
@@ -128,17 +146,24 @@ impl Route {
         base.join(suffix)
     }
 
-    pub(super) fn collect_external(&self, cache: &ScanCache, paths: [&Path; 2]) {
+    pub(super) fn collect_external(&self, cache: &ScanCache, state: &PairState, paths: [&Path; 2]) {
         for (i, path) in paths.into_iter().enumerate() {
             if let Some(h) = self.hop(i)
                 && h.external
                 && h.prefix == path
             {
+                let link = state.roots[i].join(path);
+                let text = PathBuf::from(h.link.link_target().unwrap());
                 cache
                     .targets
-                    .lock()
-                    .unwrap()
-                    .insert(h.target.clone(), h.directory);
+                    .lock_ok()
+                    .entry(h.target.clone())
+                    .or_insert_with(|| Target {
+                        directory: h.directory,
+                        sources: Vec::with_capacity(1),
+                    })
+                    .sources
+                    .push((link, text));
             }
         }
     }

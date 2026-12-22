@@ -227,7 +227,15 @@ impl Plan {
                     .lock()
                     .unwrap()
                     .iter()
-                    .all(|(path, kind)| self.external_targets.get(path) == Some(kind)),
+                    .all(
+                        |(path, target)| self.external_targets.get(path).is_some_and(|old| {
+                            old.directory == target.directory
+                                && target
+                                    .sources
+                                    .iter()
+                                    .all(|source| old.sources.binary_search(source).is_ok())
+                        })
+                    ),
                 "链接目标已改变，请重新比较"
             );
             // Revealing a row must never schedule a new write or deletion.

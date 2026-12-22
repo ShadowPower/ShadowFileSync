@@ -225,9 +225,19 @@ with TemporaryDirectory(prefix="sfs-watch-command-") as directory:
     watched.mkdir()
     task = base / "command.ffs_real"
     out = base / "events"
+    first, second = watched / "a", watched / "b"
+    for path in (first, second):
+        path.write_text("initial")
     env = {**os.environ, "HOME": directory, "SFS_DATA_DIR": str(base / "state"), "OUT": str(out)}
+    env.update(FIRST=str(first), SECOND=str(second))
     task.write_text("""<FreeFileSync XmlType="REAL"><Directories><Item>input</Item></Directories>
-<Delay>1</Delay><Commandline>printf '%s|%s\\n' "$change_action" "$change_path" &gt;&gt; "$OUT"</Commandline></FreeFileSync>""")
+<Delay>1</Delay><Commandline>printf '%s|%s\\n' "$change_action" "$change_path" &gt;&gt; "$OUT"
+if [ "$change_path" = "$FIRST" ]; then
+  echo changed &gt;&gt; "$SECOND"
+  sleep .1
+  echo echo &gt;&gt; "$FIRST"
+  sleep .2
+fi</Commandline></FreeFileSync>""")
     for flags in ([task, "--json"], ["--edit", "--run-realtime-command", task]):
         assert subprocess.run([args.bin.absolute(), *flags], env=env, timeout=5, capture_output=True).returncode
         assert not out.exists()
@@ -248,12 +258,16 @@ with TemporaryDirectory(prefix="sfs-watch-command-") as directory:
             assert wait_events(2)[1].endswith("|" + str(item))
             item.unlink()
             assert wait_events(3)[2] == "Delete|" + str(item)
+            # An echo of the trigger must not overwrite the other change.
+            first.write_text("trigger")
+            events = wait_events(5)
+            assert [line.split("|", 1)[1] for line in events[3:]] == [str(first), str(second)], events
             child.send_signal(signal.SIGINT)
             assert child.wait(timeout=5) == 1
         finally:
             if child.poll() is None:
                 child.kill()
-    print("Passed: explicit RealTimeSync command, import isolation, debounce, path and deletion")
+    print("Passed: explicit RealTimeSync command, debounce, deletion and concurrent paths")
 
 with TemporaryDirectory(prefix="sfs-watch-command-recovery-") as directory:
     base = Path(directory)
