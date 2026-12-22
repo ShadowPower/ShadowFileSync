@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-22
+
+### Changed
+- Device Link still uses protocol v1. **Update both computers to v0.2.4 together.** The new file stream requires support on both devices.
+- Device Link sends small files individually. The sender can read and send more files while the receiver writes, verifies and publishes earlier files. Each file receives its own confirmation.
+- Each device controls its own data buffer in **Preferences → Peer transfers**. The size defaults to 256 MiB and can range from 4 to 1024 MiB. The previous in-flight limit does not carry over.
+- The desktop uses recent byte and item counts to smooth transfer rates and remaining time estimates. It hides stale estimates when progress stops.
+- Manual sync still refreshes comparison results by default. Turn off **Compare again after sync** in the confirmation dialog or under **Preferences → Data & History** to clear the list and compare manually before the next sync. New conflicts will only appear at the next comparison.
+
+### Fixed
+- A reconnect can recover missing small-file confirmations without overwriting or archiving the same file twice. A replacement connection takes over from a stalled upload.
+- On Unix, Device Link checks directory identities before deletion and rejects a directory that replaced the one in the preview.
+
 ## [0.2.3] - 2026-12-22
 
 ### Changed
