@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-22
+
+### Fixed
+- Content comparison now records digests for files present on only one side and for pairs with different sizes. This prevents a stale mirror preview from deleting or overwriting edits that preserved both size and modification time. These comparisons can read more data, especially on remote storage.
+- Sync and manual edits check local directory and hard link identities when the filesystem provides them. Replacing an affected parent directory after comparison invalidates the preview even when the directory itself had no planned action.
+
 ## [0.2.5] - 2026-12-22
 
 ### Fixed
