@@ -569,12 +569,16 @@ fn validate_with_parents(
         (Some(m), Some(stamp)) => {
             let mut now = Stamp::read_entry(&path, &m)?;
             if matches!(validation, Validation::Preview(_))
-                && let Some(expected_id) = stamp.file_id
+                && let Some(expected_id) = stamp.file_id.or(stamp.extra().preview_id)
             {
                 // Move detection excludes hard links. For a preview we must
                 // still compare the actual ID even if the link count changed.
                 #[cfg(windows)]
-                let current = file_id::exact_at(&path);
+                let current = if stamp.dir {
+                    file_id::dir_at(&path)
+                } else {
+                    file_id::exact_at(&path)
+                };
                 #[cfg(unix)]
                 let current = {
                     use std::os::unix::fs::MetadataExt;
@@ -1061,6 +1065,54 @@ impl Plan {
         Ok(waited)
     }
 
+    // Equal directories have no operation of their own. Recheck each
+    // affected local ancestor once, including the side whose missing child
+    // authorizes a deletion. Unrelated selections must remain independent.
+    pub(super) fn verify_preview_parents<'a>(
+        &self,
+        paths: impl Iterator<Item = (&'a Row, usize)>,
+        p: &Progress,
+    ) -> Result<()> {
+        let mut parents = std::collections::HashSet::new();
+        for (row, side) in paths {
+            p.check()?;
+            if self.pairs[row.pair].server(side).is_some() {
+                continue;
+            }
+            let mut record = |path: &'a Path| {
+                for dir in path.ancestors().skip(1) {
+                    if dir.as_os_str().is_empty() || !parents.insert((row.pair, side, dir)) {
+                        break;
+                    }
+                }
+            };
+            record(row.path(side));
+            if row.diff == Diff::Moved {
+                record(row.path(1 - side));
+            }
+        }
+        if parents.is_empty() {
+            return Ok(());
+        }
+        for row in &self.rows {
+            p.check()?;
+            if !row.is_dir() {
+                continue;
+            }
+            let state = &self.pairs[row.pair];
+            for side in 0..2 {
+                if row.sides[side]
+                    .as_ref()
+                    .is_some_and(|s| s.extra().preview_id.is_some())
+                    && parents.contains(&(row.pair, side, row.path(side)))
+                {
+                    row.validate_side(state, side, p, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_locked<'a>(
         &'a self,
         p: &Progress,
@@ -1342,6 +1394,7 @@ impl Plan {
                 fresh.check_visible(action)?;
             }
         }
+        self.verify_preview_parents(visible.iter().flat_map(|&row| [(row, 0), (row, 1)]), p)?;
         let archives = Archives::prepare(self, visible, &skipped, &mut parents, p)?;
         // Vault creation can skip replacements after the first preflight.
         // Keep their operations for history but reserve space only for work
@@ -1457,8 +1510,10 @@ impl Plan {
                         && !r.omitted
                         && r.diff == Diff::Equal
                         && state.history.get(&r.rel).is_some_and(|old| {
-                            r.sides[0].as_ref() == Some(&old[0])
-                                && r.sides[1].as_ref() == Some(&old[1])
+                            r.sides.iter().zip(old).all(|(side, saved)| {
+                                side.as_ref()
+                                    .is_some_and(|now| history::same_stored_stamp(now, saved))
+                            })
                         })
                 })
             {

@@ -19,12 +19,17 @@ struct Item {
     dir: bool,
     size: u64,
     modified: SystemTime,
-    id: FileId,
+    inode: NonZeroU64,
+    single_file: bool,
 }
 
 impl Item {
     fn stamp(self) -> Stamp {
-        Stamp::local(self.dir, self.size, self.modified, self.id)
+        if self.single_file {
+            Stamp::local(false, self.size, self.modified, Some(self.inode))
+        } else {
+            Stamp::local(self.dir, self.size, self.modified, None).with_preview_id(Some(self.inode))
+        }
     }
 }
 
@@ -161,7 +166,8 @@ fn add_page(entries: &mut HashMap<OsString, Item>, mut page: &[u8], count: usize
                     dir: false,
                     size,
                     modified,
-                    id: (links == 1).then_some(inode),
+                    inode,
+                    single_file: links == 1,
                 }
             }
             // VDIR: mounted roots and automount triggers need a fresh lookup.
@@ -169,7 +175,8 @@ fn add_page(entries: &mut HashMap<OsString, Item>, mut page: &[u8], count: usize
                 dir: true,
                 size: 0,
                 modified,
-                id: None,
+                inode,
+                single_file: false,
             },
             _ => return None,
         };
@@ -235,7 +242,7 @@ mod tests {
         );
         assert_eq!(
             entries[OsStr::new("目录")].stamp(),
-            Stamp::local(true, 0, modified, None)
+            Stamp::local(true, 0, modified, None).with_preview_id(NonZeroU64::new(123))
         );
         let mut linked = record(false);
         put(&mut linked, 64, 2);

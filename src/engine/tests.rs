@@ -7431,6 +7431,9 @@ fn invalid_edit_selection_aborts_before_mutating_any_file() {
 #[test]
 fn unchanged_local_history_skips_write_and_equal_edits_update_baseline() {
     let s = Sandbox::new();
+    for root in [&s.l, &s.r] {
+        fs::create_dir(root.join("unchanged")).unwrap();
+    }
     put(s.l.join("item"), "old", 1);
     s.sync();
     let plan = s.plan();
@@ -8120,4 +8123,85 @@ fn network_mixed_copies_preserve_small_files_and_assets() {
         assert_eq!(read(s.r.join(format!("src/{i}"))), "new");
     }
     assert_eq!(Totals::calculate(&s.plan().rows).count, 0);
+}
+
+#[test]
+fn stale_preview_content_mirror_preserves_late_edits() {
+    for overwrite in [false, true] {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.compare = Compare::Content;
+        s.job.protection.deletion = crate::model::Deletion::Permanent;
+        if overwrite {
+            put(s.l.join("report"), "incoming", 50);
+        }
+        let path = s.r.join("report");
+        put(path.clone(), "old", 1);
+        let plan = s.plan();
+        put(path.clone(), "new", 1);
+        assert!(plan.apply(&Progress::default()).is_err());
+        assert_eq!(read(path), "new");
+    }
+}
+
+#[test]
+fn stale_preview_preserves_replaced_hard_link() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.protection.deletion = crate::model::Deletion::Permanent;
+    let path = s.r.join("report");
+    put(path.clone(), "old", 1);
+    fs::hard_link(&path, s._temp.path().join("alias")).unwrap();
+    let plan = s.plan();
+    let edits = plan
+        .preview_edits(
+            &[0],
+            &EditRequest {
+                mode: EditMode::Remove,
+                sides: [false, true],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    put(path.clone(), "new", 1);
+    assert!(plan.apply_edits(&edits, &Progress::default()).is_err());
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert_eq!(read(path), "new");
+}
+
+#[test]
+fn stale_preview_preserves_replaced_directory() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    let path = s.r.join("folder");
+    fs::create_dir(&path).unwrap();
+    let plan = s.plan();
+    fs::rename(&path, s._temp.path().join("saved")).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert!(path.is_dir());
+}
+
+#[test]
+fn stale_preview_checks_unchanged_parent_before_mirror_writes() {
+    for replaced in [0, 1] {
+        let mut s = Sandbox::new();
+        s.job.mode = Mode::Mirror;
+        s.job.protection.deletion = crate::model::Deletion::Permanent;
+        fs::create_dir(s.l.join("folder")).unwrap();
+        put(s.r.join("folder/report"), "keep", 1);
+        put(s.l.join("incoming"), "pending", 2);
+        let plan = s.plan();
+        let path = [&s.l, &s.r][replaced].join("folder");
+        let saved = s._temp.path().join("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        if replaced == 1 {
+            fs::rename(saved.join("report"), path.join("report")).unwrap();
+        }
+        assert!(plan.apply(&Progress::default()).is_err());
+        assert_eq!(read(s.r.join("folder/report")), "keep");
+        assert!(!s.r.join("incoming").exists());
+    }
 }

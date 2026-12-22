@@ -103,6 +103,12 @@ impl Snapshot {
     }
 }
 
+pub(super) fn same_stored_stamp(a: &Stamp, b: &Stamp) -> bool {
+    a.file_id == b.file_id
+        && a.extra().archived_utc == b.extra().archived_utc
+        && eq_ignoring_file_id(a, b)
+}
+
 fn eq_ignoring_file_id(a: &Stamp, b: &Stamp) -> bool {
     let Stamp {
         document,

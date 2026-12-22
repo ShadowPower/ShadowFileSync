@@ -259,6 +259,9 @@ pub struct Stamp {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StampExtra {
+    // Directories and multiply linked files still have an identity for this
+    // preview. Never use it to infer a move or persist it in history.
+    preview_id: FileId,
     drive_revision: Option<DriveRevision>,
     link: Option<links::Link>,
     archived_utc: Option<i64>,
@@ -301,6 +304,7 @@ impl From<StoredStamp> for Stamp {
         let extra = (s.drive_revision.is_some() || s.link.is_some() || s.archived_utc.is_some())
             .then(|| {
                 Box::new(StampExtra {
+                    preview_id: None,
                     drive_revision: s.drive_revision,
                     link: s.link,
                     archived_utc: s.archived_utc,
@@ -343,6 +347,7 @@ impl From<Stamp> for StoredStamp {
 impl Stamp {
     fn extra(&self) -> &StampExtra {
         self.extra.as_deref().unwrap_or(&StampExtra {
+            preview_id: None,
             drive_revision: None,
             link: None,
             archived_utc: None,
@@ -365,12 +370,19 @@ impl Stamp {
             .map(|t| t.with_timezone(&chrono::Local))
     }
     fn read(m: &Metadata) -> Result<Self> {
-        Ok(Self::local(
-            m.is_dir(),
-            m.len(),
-            m.modified()?,
-            file_id::metadata(m),
-        ))
+        let stamp = Self::local(m.is_dir(), m.len(), m.modified()?, file_id::metadata(m));
+        #[cfg(unix)]
+        if stamp.file_id.is_none() && (m.is_file() || m.is_dir()) {
+            use std::os::unix::fs::MetadataExt;
+            return Ok(stamp.with_preview_id(std::num::NonZeroU64::new(m.ino())));
+        }
+        Ok(stamp)
+    }
+    fn with_preview_id(mut self, id: FileId) -> Self {
+        if id.is_some() {
+            self.extra_mut().preview_id = id;
+        }
+        self
     }
     fn local(dir: bool, size: u64, modified: SystemTime, file_id: FileId) -> Self {
         Self {
@@ -1477,13 +1489,19 @@ impl Scanner<'_> {
                         Ok(stamp) => {
                             #[cfg(windows)]
                             let stamp = stamp.map(|mut s| {
-                                if !s.dir && s.extra().link.is_none() {
+                                if s.dir {
+                                    let id = listing
+                                        .as_ref()
+                                        .and_then(|v| v.entries.get(&name)?.id)
+                                        .or_else(|| file_id::dir_at(&path.join(&name)));
+                                    s = s.with_preview_id(id);
+                                } else if s.extra().link.is_none() {
                                     // A share may support ID queries on handles but
                                     // return no ID for some or all directory entries.
                                     s.file_id = listing
                                         .as_ref()
                                         .and_then(|v| v.entries.get(&name)?.id)
-                                        .or_else(|| file_id::at(&path.join(&name)));
+                                        .or_else(|| file_id::exact_at(&path.join(&name)));
                                 }
                                 s
                             });
@@ -1926,7 +1944,6 @@ impl Scanner<'_> {
             if compare_content
                 && !row.is_dir()
                 && !row.sides.iter().flatten().any(|v| v.extra().link.is_some())
-                && (comparable || self.state.tracked)
             {
                 let policy = row.policy(self.state);
                 let compute = |side| row.content_hash(self.state, side, self.progress);
@@ -2000,7 +2017,9 @@ impl Scanner<'_> {
                 && timestamp::seconds(l.modified) == timestamp::seconds(r.modified)
                 && !row.close_time(self.job, l, r));
         }
-        self.state.tracked || matches!(&row.sides, [Some(l), Some(r)] if l.size == r.size)
+        // A single-sided or differently sized file can still be removed
+        // or overwritten. Its digest protects the preview at apply time.
+        true
     }
 
     fn peer_content_mode(&self) -> bool {

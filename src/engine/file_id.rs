@@ -207,12 +207,13 @@ pub(super) struct DirectoryEntry {
 #[cfg(windows)]
 impl DirectoryEntry {
     pub fn stamp(self, parent: &Path, name: &std::ffi::OsStr) -> Stamp {
-        let id = if self.dir {
-            None
+        if self.dir {
+            let id = self.id.or_else(|| dir_at(&parent.join(name)));
+            Stamp::local(true, 0, self.modified, None).with_preview_id(id)
         } else {
-            self.id.or_else(|| at(&parent.join(name)))
-        };
-        Stamp::local(self.dir, self.size, self.modified, id)
+            let id = self.id.or_else(|| exact_at(&parent.join(name)));
+            Stamp::local(false, self.size, self.modified, id)
+        }
     }
 }
 
@@ -481,7 +482,9 @@ fn batch_matches_read_dir_across_pages_and_file_types() {
         .map(|entry| {
             let entry = entry.unwrap();
             let mut stamp = Stamp::read(&entry.metadata().unwrap()).unwrap();
-            if !stamp.dir {
+            if stamp.dir {
+                stamp = stamp.with_preview_id(dir_at(&entry.path()));
+            } else {
                 stamp.file_id = exact_at(&entry.path());
             }
             (entry.file_name(), stamp)

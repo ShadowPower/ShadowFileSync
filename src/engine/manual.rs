@@ -379,6 +379,13 @@ impl Plan {
         } else {
             dir_lock::Writers::default()
         };
+        self.verify_preview_parents(
+            edits
+                .items
+                .iter()
+                .map(|item| (&self.rows[item.id], item.side)),
+            p,
+        )?;
         let fresh = self.recheck_ignores(p)?;
         let mut parents = HashMap::new();
         let mut renaming = HashSet::new();
