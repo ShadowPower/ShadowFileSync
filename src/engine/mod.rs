@@ -138,8 +138,8 @@ impl Progress {
     }
     pub fn start_pass(&self) {
         self.reset_decisions();
-        self.cleanup_warnings.lock_ok().clear();
-        self.omitted_streams.lock_ok().clear();
+        *self.cleanup_warnings.lock_ok() = Vec::new();
+        *self.omitted_streams.lock_ok() = Vec::new();
         self.file_errors.lock_ok().clear();
         self.lock_lost.store(false, Relaxed);
         for counter in [
@@ -159,10 +159,9 @@ impl Progress {
     }
 
     /// Reset scan counters for a follow-up recheck pass while preserving
-    /// completed item counts and omitted ADS warnings from the preceding edit/copy.
+    /// completed item counts and publication warnings from the preceding edit/copy.
     pub fn start_recheck(&self) {
         self.reset_decisions();
-        self.cleanup_warnings.lock_ok().clear();
         self.file_errors.lock_ok().clear();
         self.lock_lost.store(false, Relaxed);
         for counter in [
@@ -1001,6 +1000,17 @@ impl Plan {
 
     pub fn stop_for_difference(&self) -> bool {
         self.job.stop_on_difference && !self.difference_warnings().is_empty()
+    }
+
+    /// Discard the old rows, histories and connections before allocating
+    /// their replacements. A manual operation invalidates the whole preview.
+    pub(crate) fn recompare(self, progress: &Progress) -> Result<Self> {
+        fn inputs(plan: Plan) -> (Job, PathBuf) {
+            (plan.job, plan.data)
+        }
+        let (job, data) = inputs(self);
+        progress.start_recheck();
+        compare(job, &data, progress)
     }
 
     pub fn data_dir(&self) -> &Path {

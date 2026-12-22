@@ -83,32 +83,32 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
         assert not state["jobs"][0].get("inherited_filter")
 
     with launched() as (process, window):
-        click(150, 65)  # New
+        click(150, 18)  # New
         event("type", "New")
         event("key", "Return")
         state = expect(["Source", "New"], 1)
         assert state["jobs"][1]["inherited_filter"] == state["default_filter"]
-        click(162, 132)
+        click(162, 85)
         click(715, 462)  # Cancel
         expect(["Source", "New"], 1)
-        click(162, 132)
+        click(162, 85)
         click(805, 462)
         expect(["Source"])
         click(766, 43)  # Undo
         expect(["Source", "New"])
         event("key", "F5")
         sleep(.8)
-        click(65, 132, 3)  # Remove the inactive task via context menu.
-        click(120, 215)
+        click(65, 85, 3)  # Remove the inactive task via context menu.
+        click(120, 168)
         click(805, 462)
         state = expect(["Source"])
         assert "比较完成" in state["records"][0]["message"]
         event("key", "F9")
         event("key", "Escape")
-        click(162, 100)
+        click(162, 53)
         event("key", "Escape")
         expect(["Source"])
-        click(162, 100)
+        click(162, 53)
         click(808, 491)  # This task has a folder pair shown in the confirmation.
         assert expect([])["records"] == state["records"]
         assert original.read_text() == "preserve" and not any(right.iterdir())
@@ -152,6 +152,7 @@ with TemporaryDirectory(prefix="sfs-tasks-") as folder:
         popup = focus_settings()
         event("mousemove", "--window", popup, 545, 105, "click", 1)
         event("key", "Escape")
+        event("mousemove", "--window", popup, 644, 393, "click", 1)  # Discard the changed draft.
         event("windowfocus", window)
         event("key", "ctrl+comma")
         popup = focus_settings()

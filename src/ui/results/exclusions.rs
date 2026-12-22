@@ -45,6 +45,10 @@ impl Exclusions {
 }
 impl Desktop {
     pub(in crate::ui) fn excluded_sheet(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("excluded") {
+            self.exclusions = Default::default();
+            return;
+        }
         let mut configure = false;
         let mut include = None;
         sheet(ui, "excluded", "已排除的项目", 519, |ui| {

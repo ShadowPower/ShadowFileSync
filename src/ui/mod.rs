@@ -793,6 +793,28 @@ impl Desktop {
         self.status = status;
         conflicts || difference || recheck_conflicts
     }
+    fn report_manual_result(&mut self, ui: &mut Ui<'_>, p: &Progress, mut message: String) {
+        let streams = p.omitted_streams.lock_ok();
+        let cleanup = p.cleanup_warnings.lock_ok();
+        if streams.is_empty() && cleanup.is_empty() {
+            ui.toast(&message).success();
+            self.log(message, RunResult::Success);
+            return;
+        }
+        if !streams.is_empty() {
+            message = tf(
+                "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
+                &[&message, &streams.len(), &streams[0]],
+            );
+        }
+        if let Some(warning) = cleanup.first() {
+            message.push('\n');
+            message.push_str(warning);
+        }
+        ui.toast(message_text(&message));
+        self.log(message, RunResult::Error);
+    }
+
     fn poll(&mut self, ui: &mut Ui<'_>) {
         if let Some(w) = &self.work {
             if let Some(issue) = w.progress.file_issue()
@@ -878,18 +900,7 @@ impl Desktop {
                                 "{0}完成，共 {1} 项（已重新比较，已取消全部勾选）",
                                 &[&label, &done],
                             );
-                            let streams = w.progress.omitted_streams.lock_ok();
-                            if streams.is_empty() {
-                                ui.toast(&message).success();
-                                self.log(message, RunResult::Success);
-                            } else {
-                                let warning = tf(
-                                    "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
-                                    &[&message, &streams.len(), &streams[0]],
-                                );
-                                ui.toast(message_text(&warning));
-                                self.log(warning, RunResult::Error);
-                            }
+                            self.report_manual_result(ui, &w.progress, message);
                         }
                         Err(e) => self.fail(
                             ui,
@@ -931,18 +942,7 @@ impl Desktop {
                             if refreshed {
                                 message.push_str(tr("（已重新比较，已取消全部勾选）"));
                             }
-                            let streams = w.progress.omitted_streams.lock_ok();
-                            if streams.is_empty() {
-                                ui.toast(&message).success();
-                                self.log(message, RunResult::Success);
-                            } else {
-                                let warning = tf(
-                                    "{0}，ReFS 未保留 {1} 个备用数据流，包括 {2}",
-                                    &[&message, &streams.len(), &streams[0]],
-                                );
-                                ui.toast(message_text(&warning));
-                                self.log(warning, RunResult::Error);
-                            }
+                            self.report_manual_result(ui, &w.progress, message);
                         }
                         Err(_) if w.progress.cancel.load(Relaxed) => {
                             self.log(

@@ -735,6 +735,8 @@ impl View {
         self.overview = Default::default();
         self.scoped = None;
         self.builder = Default::default();
+        self.editor = Default::default();
+        self.external = Default::default();
         self.properties_row = None;
         self.pending_refilter = false;
     }

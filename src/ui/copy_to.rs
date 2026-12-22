@@ -72,6 +72,18 @@ impl Dialog {
 
 impl Desktop {
     pub(super) fn copy_to_dialog(&mut self, ui: &mut Ui<'_>) {
+        if !ui.is_dialog_open("copy-to") {
+            let dialog = &mut self.results.copy_to;
+            if !dialog.ids.is_empty()
+                || !dialog.request.allowed.is_empty()
+                || !dialog.request.mixed.is_empty()
+            {
+                dialog.ids = Vec::new();
+                dialog.request.allowed = Default::default();
+                dialog.request.mixed = Default::default();
+            }
+            return;
+        }
         let mut copy = None;
         ui.dialog("copy-to")
             .title(tr("复制到其他文件夹"))
@@ -254,8 +266,8 @@ impl Desktop {
                     "复制已取消，请重新比较以查看当前文件状态"
                 ))));
             } else if refresh {
-                p.start_recheck();
-                let scanned = match engine::compare(plan.job.clone(), plan.data_dir(), &p) {
+                drop((ids, request));
+                let scanned = match plan.recompare(&p) {
                     Ok(mut fresh) => {
                         for row in &mut fresh.rows {
                             row.selected = false;

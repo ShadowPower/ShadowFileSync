@@ -123,6 +123,12 @@ impl Desktop {
     pub(super) fn manual_dialog(&mut self, ui: &mut Ui<'_>) {
         let mut submit = self.results.editor.auto_submit.take();
         let editor = &mut self.results.editor;
+        if submit.is_none() && !ui.is_dialog_open("manual") {
+            if !editor.ids.is_empty() {
+                *editor = Default::default();
+            }
+            return;
+        }
         let rename = editor.request.mode == EditMode::Rename;
         sheet(
             ui,
@@ -360,8 +366,8 @@ impl Desktop {
                 let _ = tx.send(Err(anyhow::anyhow!(tr("操作已取消"))));
                 return;
             }
-            p.start_recheck();
-            let result = match engine::compare(plan.job.clone(), plan.data_dir(), &p) {
+            drop(edits);
+            let result = match plan.recompare(&p) {
                 Ok(mut current) => {
                     for row in &mut current.rows {
                         row.selected = false;
