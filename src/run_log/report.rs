@@ -81,13 +81,14 @@ impl Report {
         Ok(())
     }
 
-    pub fn compared(&mut self, plan: &Plan, differences: &[String]) {
+    pub fn compared(&mut self, plan: &Plan, warnings: &engine::PlanWarnings) {
         let report = &mut self.values;
         let job = &plan.job;
         report["browseOnly"] = json!(job.browse_only());
         report["comparedItems"] = json!(plan.rows.len());
         report["excludedItems"] = json!(plan.excluded.len());
-        report["differenceWarnings"] = json!(differences);
+        report["differenceWarnings"] = json!(warnings.differences);
+        report["recycleWarnings"] = json!(warnings.recycle);
         report["externalWriteDirectories"] = json!(
             plan.external_writes()
                 .into_iter()
@@ -190,12 +191,13 @@ impl Report {
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         let streams = p.omitted_streams.lock_ok();
         let cleanup = p.cleanup_warnings.lock_ok();
-        let differences = report["differenceWarnings"].as_array().map_or(0, Vec::len);
+        let plan_warnings = report["differenceWarnings"].as_array().map_or(0, Vec::len)
+            + report["recycleWarnings"].as_array().map_or(0, Vec::len);
         let status = if result.is_err() && p.cancel.load(Relaxed) {
             "cancelled"
         } else if result.is_err() {
             "error"
-        } else if differences > 0
+        } else if plan_warnings > 0
             || total.conflicts > 0
             || job.browse_only()
             || !cleanup.is_empty()
@@ -217,7 +219,7 @@ impl Report {
             "copyPermissions":job.metadata.permissions, "copyAudit":job.metadata.audit, "copyXattrs":job.metadata.xattrs,
             "stopOnDifference":job.stop_on_difference,"continueOnError":job.continue_on_error,"skipConflicts":job.skip_conflicts,"preview":!self.apply, "syncResult":status,
             "startTime":started.to_rfc3339(), "totalTimeSec":start.elapsed().as_secs_f64(),
-            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "warnings":differences + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len(), "cleanupWarnings":*cleanup, "omittedStreams":*streams,
+            "errors":failures.len().max(usize::from(error.is_some())), "error":error, "warnings":plan_warnings + total.conflicts + usize::from(job.browse_only()) + streams.len() + cleanup.len(), "cleanupWarnings":*cleanup, "omittedStreams":*streams,
             "totalItems":total.count, "totalBytes":total.bytes,
             "processedItems":p.done.load(Relaxed), "processedBytes":p.bytes.load(Relaxed),
             "verifiedBytes":p.verified.load(Relaxed),"hashBytes":p.read.load(Relaxed),
@@ -263,8 +265,8 @@ pub fn apply_desktop(
             post.finish(&plan.job.name, p, result)
         }
     };
-    let differences = plan.difference_warnings();
-    p.difference_count.store(differences.len() as u64, Relaxed);
+    let warnings = plan.warnings();
+    p.difference_count.store(warnings.count() as u64, Relaxed);
     *published = None;
     let total = Totals::calculate(&plan.rows);
     let noop_automatic = automatic
@@ -272,14 +274,14 @@ pub fn apply_desktop(
         && total.conflicts == 0
         && plan.new_roots().next().is_none()
         && plan.scan_errors() == 0
-        && differences.is_empty();
+        && warnings.count() == 0;
     if !plan.job.log.enabled || noop_automatic {
         return finish(plan.apply(p).map(|_| ()));
     }
     let mut report = Report::new(true);
     report.prepare(&plan.job, plan.data_dir(), plan.at)?;
     report.total = total;
-    report.compared(plan, &differences);
+    report.compared(plan, &warnings);
     let mut done = HashSet::new();
     let result = plan.apply_recorded(p, Some(&mut done)).map(|_| ());
     let result = finish(result);

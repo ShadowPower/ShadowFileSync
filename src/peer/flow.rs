@@ -19,6 +19,8 @@ const REQUEST_RECEIPT: u16 = 0x0020;
 struct State {
     limit: usize,
     reserved: usize,
+    active: usize,
+    releases: u64,
 }
 
 pub struct Budget {
@@ -32,6 +34,8 @@ impl Budget {
             state: Mutex::new(State {
                 limit: mib.clamp(MIN_MIB, MAX_MIB) as usize * MIB,
                 reserved: 0,
+                active: 0,
+                releases: 0,
             }),
             available: Condvar::new(),
         }
@@ -54,8 +58,10 @@ impl Budget {
             if free >= MIN_WINDOW {
                 let bytes = (state.limit / lanes.max(1)).max(MIN_WINDOW).min(free);
                 state.reserved += bytes;
+                state.active += 1;
                 return Ok(Reservation {
                     budget: self,
+                    releases: state.releases,
                     bytes,
                 });
             }
@@ -71,10 +77,37 @@ impl Budget {
 pub struct Reservation<'a> {
     budget: &'a Budget,
     pub bytes: usize,
+    releases: u64,
+}
+impl Reservation<'_> {
+    /// Reuse credits returned by faster siblings without waiting for them.
+    /// Leave room for another worker to pick up the next file. An active
+    /// stream never shrinks below bytes it has already sent.
+    pub fn grow(&mut self) -> Option<usize> {
+        let mut state = self.budget.state.lock_ok();
+        if self.releases == state.releases {
+            return None;
+        }
+        self.releases = state.releases;
+        let share = state.limit.saturating_sub(MIN_WINDOW) / state.active;
+        let extra = share
+            .saturating_sub(self.bytes)
+            .min(state.limit.saturating_sub(state.reserved));
+        if extra == 0 {
+            return None;
+        }
+        state.reserved += extra;
+        self.bytes += extra;
+        Some(self.bytes)
+    }
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.budget.state.lock_ok().reserved -= self.bytes;
+        let mut state = self.budget.state.lock_ok();
+        state.reserved -= self.bytes;
+        state.active -= 1;
+        state.releases = state.releases.wrapping_add(1);
+        drop(state);
         self.budget.available.notify_all();
     }
 }
@@ -84,6 +117,7 @@ impl Drop for Reservation<'_> {
 /// A transport receipt never counts as a commit or advances file progress.
 pub struct SendWindow {
     limit: usize,
+    controller_owned: bool,
     outstanding: usize,
     unreported: usize,
     needed: u64,
@@ -101,11 +135,28 @@ impl SendWindow {
         Ok(Self {
             limit,
             sid,
+            controller_owned: true,
             outstanding: 0,
             unreported: 0,
             needed: upper_bound.saturating_sub(u64::from(bytes)),
             receipts: VecDeque::new(),
         })
+    }
+
+    pub fn download(sid: u32, bytes: u32, upper_bound: u64) -> Result<Self> {
+        let mut window = Self::new(sid, bytes, upper_bound)?;
+        window.controller_owned = false;
+        Ok(window)
+    }
+
+    pub fn grow(&mut self, bytes: usize) -> Result<()> {
+        ensure!(
+            (self.limit..=MAX_MIB as usize * MIB).contains(&bytes),
+            "联机传输窗口大小无效"
+        );
+        self.needed = self.needed.saturating_sub((bytes - self.limit) as u64);
+        self.limit = bytes;
+        Ok(())
     }
 
     pub fn send(
@@ -146,9 +197,12 @@ impl SendWindow {
             ack.msg_type == MsgType::DataAck
                 && ack.stream_id == self.sid
                 && ack.flags == 0
-                && ack.payload.is_empty(),
+                && (ack.payload.is_empty() || !self.controller_owned && ack.payload.len() == 4),
             "联机数据确认不匹配"
         );
+        if !ack.payload.is_empty() {
+            self.grow(u32::from_le_bytes(ack.payload.try_into().unwrap()) as usize)?;
+        }
         self.outstanding -= self.receipts.pop_front().unwrap();
         Ok(())
     }
@@ -163,7 +217,11 @@ impl SendWindow {
     }
 }
 
-pub fn acknowledge(stream: &mut impl Write, frame: &Frame) -> Result<()> {
+pub fn acknowledge(
+    stream: &mut impl Write,
+    frame: &Frame,
+    reservation: Option<&mut Reservation<'_>>,
+) -> Result<()> {
     if frame.flags & REQUEST_RECEIPT != 0 {
         write_frame(
             stream,
@@ -171,7 +229,11 @@ pub fn acknowledge(stream: &mut impl Write, frame: &Frame) -> Result<()> {
                 msg_type: MsgType::DataAck,
                 stream_id: frame.stream_id,
                 flags: 0,
-                payload: Vec::new(),
+                // Piggyback extra receive credits on an existing receipt.
+                payload: reservation
+                    .and_then(Reservation::grow)
+                    .map(|n| (n as u32).to_le_bytes().to_vec())
+                    .unwrap_or_default(),
             },
             false,
         )?;
@@ -206,6 +268,35 @@ mod tests {
         assert_eq!(budget.state.lock_ok().reserved, 0);
         budget.resize(u32::MAX);
         assert_eq!(budget.reserve(1, &p).unwrap().bytes, MAX_MIB as usize * MIB);
+    }
+
+    #[test]
+    fn tail_of_mixed_workload_reclaims_idle_lanes_without_an_extra_round_trip() {
+        let p = Progress::default();
+        let budget = Budget::new(32);
+        let mut first = budget.reserve(2, &p).unwrap();
+        let second = budget.reserve(2, &p).unwrap();
+        assert_eq!(first.grow(), None);
+        drop(second);
+        let mut reply = Vec::new();
+        let request = Frame {
+            msg_type: MsgType::FileDataChunk,
+            stream_id: 1,
+            flags: REQUEST_RECEIPT,
+            payload: Vec::new(),
+        };
+        acknowledge(&mut reply, &request, Some(&mut first)).unwrap();
+        assert_eq!(first.bytes, 28 * MIB);
+        let mut window = SendWindow::download(1, 16 * MIB as u32, 64 * MIB as u64).unwrap();
+        window.receipts.push_back(0);
+        window.receive(&mut reply.as_slice()).unwrap();
+        assert_eq!(window.limit, first.bytes);
+        let next = budget.reserve(1, &p).unwrap();
+        assert_eq!(first.bytes + next.bytes, 32 * MIB);
+        budget.resize(4);
+        drop(next);
+        assert_eq!(first.grow(), None);
+        assert!(window.grow(MAX_MIB as usize * MIB + 1).is_err());
     }
 
     #[test]

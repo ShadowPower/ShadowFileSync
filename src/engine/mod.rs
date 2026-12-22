@@ -18,6 +18,7 @@ pub(crate) fn source_file_id(path: &Path, file: Option<&File>) -> Option<std::nu
     }
 }
 mod filter;
+pub(crate) use filter::PeerFilter;
 mod follow;
 mod history;
 mod links;
@@ -37,6 +38,7 @@ mod permissions;
 mod preflight;
 pub(crate) use preflight::check_ffs_lock;
 mod progress;
+pub(crate) mod recycle;
 pub(crate) use progress::FileTask;
 mod retry;
 pub(crate) mod roots;
@@ -937,17 +939,60 @@ impl Totals {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct PlanWarnings {
+    pub differences: Vec<String>,
+    pub recycle: Vec<String>,
+}
+impl PlanWarnings {
+    pub fn count(&self) -> usize {
+        self.differences.len() + self.recycle.len()
+    }
+}
+
 impl Plan {
+    // Use only capabilities known at preview time. Never interpret a permission,
+    // transport or runtime trash failure as authorization to unlink the file.
+    pub(crate) fn target_protection(&self, pair: usize, side: usize) -> &crate::model::Protection {
+        use crate::model::{Deletion, Protection};
+        static PERMANENT: std::sync::LazyLock<Protection> =
+            std::sync::LazyLock::new(|| Protection {
+                deletion: Deletion::Permanent,
+                ..Default::default()
+            });
+        let rule = self.job.protection_for(pair);
+        if rule.deletion != Deletion::Recycle {
+            return rule;
+        }
+        let state = &self.pairs[pair];
+        let supported = match state.server(side) {
+            Some(server) => server.can_recycle(),
+            None => !(cfg!(windows) && state.policy.network_volume[side]),
+        };
+        if supported { rule } else { &PERMANENT }
+    }
+
+    pub(crate) fn protection_summary(&self, pair: usize) -> String {
+        use crate::i18n::tr;
+        let [left, right] =
+            [0, 1].map(|side| tr(self.target_protection(pair, side).deletion.label()));
+        if left == right {
+            return left.into();
+        }
+        format!("{} · {left} / {} · {right}", tr("左"), tr("右"))
+    }
+
     // FreeFileSync base/synchronization.cpp::significantDifferenceDetected.
     // Work with logical operations per pair, including inactive comparison
     // rows in the denominator. A detected move folds two rows into one here.
-    pub fn difference_warnings(&self) -> Vec<String> {
+    pub(crate) fn warnings(&self) -> PlanWarnings {
         #[derive(Default)]
         struct Counts {
             rows: usize,
             created: [usize; 2],
             deleted: usize,
             updated_or_conflicted: bool,
+            discarded: [usize; 2],
         }
         let mut counts: Vec<_> = self.pairs.iter().map(|_| Counts::default()).collect();
         for row in &self.rows {
@@ -963,6 +1008,9 @@ impl Plan {
                 continue;
             }
             let side = row.action.target().unwrap();
+            if row.sides[side].is_some() && !row.moves_only() && !row.is_dir() {
+                c.discarded[side] += 1;
+            }
             if row.action.deletes() {
                 c.deleted += 1;
             } else if row.moves_only() || row.sides[side].is_some() {
@@ -971,8 +1019,22 @@ impl Plan {
                 c.created[side] += 1;
             }
         }
-        let mut warnings = Vec::new();
+        let mut warnings = PlanWarnings::default();
         for (i, c) in counts.into_iter().enumerate() {
+            if self.job.protection_for(i).deletion == crate::model::Deletion::Recycle {
+                for (side, count) in c.discarded.into_iter().enumerate() {
+                    if count != 0
+                        && self.target_protection(i, side).deletion
+                            == crate::model::Deletion::Permanent
+                    {
+                        let direction = crate::i18n::tr(["左", "右"][side]);
+                        warnings.recycle.push(crate::i18n::tf(
+                            "第 {0} 组{1}侧不支持回收站，将永久删除 {2} 个被覆盖或删除的文件。",
+                            &[&(i + 1), &direction, &count],
+                        ));
+                    }
+                }
+            }
             let created = c.created.iter().sum::<usize>();
             let changed = created + c.deleted;
             let initial = c.created.contains(&0) && c.deleted == 0 && !c.updated_or_conflicted;
@@ -980,7 +1042,7 @@ impl Plan {
                 continue;
             }
             let [left, right] = &self.pairs[i].roots;
-            warnings.push(crate::i18n::tf(
+            warnings.differences.push(crate::i18n::tf(
                 "第 {0} 组差异过大，共 {1} 项，新增 {2} 项，删除 {3} 项。请核对目录  {4} ↔ {5}",
                 &[
                     &(i + 1),
@@ -996,7 +1058,7 @@ impl Plan {
     }
 
     pub fn stop_for_difference(&self) -> bool {
-        self.job.stop_on_difference && !self.difference_warnings().is_empty()
+        self.job.stop_on_difference && !self.warnings().differences.is_empty()
     }
 
     /// Discard the old rows, histories and connections before allocating
@@ -1050,14 +1112,16 @@ fn special(meta: &Metadata) -> bool {
 // Let small directories use folder-level parallelism. For a wide directory
 // keep readdir sequential and share only independent, no-follow stat calls
 // across the existing bounded pool. Commit results in enumeration order.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn batch_metadata(
     mut entries: fs::ReadDir,
     progress: &Progress,
+    network: bool,
     mut visit: impl FnMut(std::ffi::OsString, std::io::Result<Metadata>) -> Result<()>,
 ) -> Result<()> {
-    // Avoid allocating buffers or scheduling jobs for small directories.
-    for entry in entries.by_ref().take(512) {
+    // A single stat on an SMB mount can take a full RTT. Dispatch the
+    // first page immediately there, including ordinary source folders.
+    for entry in entries.by_ref().take(if network { 0 } else { 512 }) {
         progress.check()?;
         let entry = entry?;
         visit(entry.file_name(), entry.metadata())?;
@@ -1067,7 +1131,7 @@ fn batch_metadata(
     let mut results = Vec::new();
     loop {
         progress.check()?;
-        for entry in entries.by_ref().take(BATCH) {
+        for entry in entries.by_ref().take(if network { 256 } else { BATCH }) {
             progress.check()?;
             batch.push(entry?);
         }
@@ -1076,7 +1140,7 @@ fn batch_metadata(
         }
         batch
             .par_iter()
-            .with_min_len(128)
+            .with_min_len(if network { 1 } else { 128 })
             .map(|entry| progress.check().map(|()| entry.metadata()))
             .collect_into_vec(&mut results);
         for (entry, metadata) in batch.drain(..).zip(results.drain(..)) {
@@ -1125,6 +1189,9 @@ impl FolderScan {
         }
     }
 }
+
+type SideHashEntry = Result<(Digest, Option<[u8; 32]>)>;
+type SideHashMap = HashMap<usize, SideHashEntry>;
 
 impl Scanner<'_> {
     // Bound stack use independently of the folder depth while letting workers
@@ -1421,21 +1488,19 @@ impl Scanner<'_> {
                 };
             let entries =
                 fs::read_dir(path).with_context(|| format!("无法读取 {}", path.display()))?;
-            #[cfg(target_os = "linux")]
-            let parallel = {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if !tag_only && self.state.policy.workers > 1 {
                 use crate::storage::Medium;
                 let policy = self.state.policy;
-                !tag_only
-                    && policy.workers > 1
-                    && !policy.network_volume[i]
+                let network = policy.network_volume[i];
+                let fast_local = cfg!(target_os = "linux")
                     && matches!(
                         [policy.left, policy.right][i],
                         Medium::Ssd | Medium::Nvme | Medium::Ram
-                    )
-            };
-            #[cfg(target_os = "linux")]
-            if parallel {
-                return batch_metadata(entries, self.progress, visit);
+                    );
+                if network || fast_local {
+                    return batch_metadata(entries, self.progress, network, visit);
+                }
             }
             for entry in entries {
                 self.progress.check()?;
@@ -1449,7 +1514,8 @@ impl Scanner<'_> {
         };
         let parallel_sides = exists == [true, true]
             && (self.state.policy.parallel_reads(1024 * 1024)
-                || (self.state.remote() && self.state.policy.workers > 1));
+                || (self.state.policy.workers > 1
+                    && (self.state.remote() || self.state.policy.network_volume.contains(&true))));
         let Some((mut entries, unreadable)) = self.read_step(rel[0], "读取目录", || {
             let mut unreadable = Vec::new();
             let mut entries = names::Entries::default();
@@ -1949,11 +2015,12 @@ impl Scanner<'_> {
 
     /// Compute content hashes in parallel: remote Peer computes xxHash3_128 (+ optional SHA-256)
     /// locally via `BatchHash` RPC (16 bytes/file on the wire) while local side hashes with rayon.
-    fn batch_hash_peer_content(&self, rows: &mut [Row], candidates: &[usize]) -> Result<()> {
-        type SideHashEntry = Result<(Digest, Option<[u8; 32]>)>;
-        type SideHashMap = HashMap<usize, SideHashEntry>;
-
-        let dual = self.job.exact_content || self.job.compare_for(self.pair) == Compare::Time;
+    fn hash_sides(
+        &self,
+        rows: &[Row],
+        candidates: &[usize],
+        dual: bool,
+    ) -> Result<[SideHashMap; 2]> {
         let compute_side = |side: usize| -> Result<SideHashMap> {
             let mut out = HashMap::new();
             if let Some(peer) = self.state.server(side).and_then(|s| s.peer.as_ref()) {
@@ -1965,6 +2032,7 @@ impl Scanner<'_> {
                         req_items.push(crate::peer::protocol::HashItemReq {
                             item_id: u32::try_from(idx)?,
                             rel_path: remote::peer::rel_to_wire(rows[idx].path(side))?,
+                            expected_file_id: st.file_id.map_or(0, |id| id.get()),
                             expected_size: st.size,
                             expected_mtime_sec: sec,
                             expected_mtime_nsec: nsec,
@@ -2046,9 +2114,12 @@ impl Scanner<'_> {
         };
 
         let (left_res, right_res) = rayon::join(|| compute_side(0), || compute_side(1));
-        let mut left_map = left_res?;
-        let mut right_map = right_res?;
+        Ok([left_res?, right_res?])
+    }
 
+    fn batch_hash_peer_content(&self, rows: &mut [Row], candidates: &[usize]) -> Result<()> {
+        let dual = self.job.exact_content || self.job.compare_for(self.pair) == Compare::Time;
+        let [mut left_map, mut right_map] = self.hash_sides(rows, candidates, dual)?;
         for &idx in candidates {
             let row = &mut rows[idx];
             let l = left_map.remove(&idx);

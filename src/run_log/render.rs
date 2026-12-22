@@ -148,7 +148,10 @@ pub(super) fn write(
     if let Some(err) = r["error"].as_str() {
         page.line("strong", err)?;
     }
-    for warning in list(&r["differenceWarnings"]) {
+    for warning in list(&r["differenceWarnings"])
+        .iter()
+        .chain(list(&r["recycleWarnings"]))
+    {
         page.line("strong", label(warning))?;
     }
     for warning in list(&r["cleanupWarnings"]) {

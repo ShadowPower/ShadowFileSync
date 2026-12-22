@@ -909,9 +909,7 @@ pub fn scan_tree_streaming(
         .canonicalize()
         .unwrap_or_else(|_| policy.data_dir.clone());
 
-    // Build simple fast dir-name pruning set ONLY for unambiguous static exclude group directories
-    // when no include mask / ignore exception could re-expose a descendant.
-    let prune_dirs = build_safe_dir_prune_set(&req.filters);
+    let filter = crate::engine::PeerFilter::new(&req.filters)?;
 
     let start_rel = req.sub_path.trim_matches('/').to_owned();
     let start_abs = if start_rel.is_empty() {
@@ -950,7 +948,9 @@ pub fn scan_tree_streaming(
                         need_file_id,
                         req.non_recursive,
                         &data_canon,
-                        &prune_dirs,
+                        filter,
+                        policy,
+                        &root,
                         cancel,
                         &tx_walk,
                     );
@@ -1014,32 +1014,6 @@ pub fn scan_tree_streaming(
     Ok(())
 }
 
-/// Only prune directory names from built-in exclude groups when the user did not supply
-/// custom include overrides or ignore files that might require traversing inside.
-fn build_safe_dir_prune_set(filters: &crate::model::Filters) -> std::collections::HashSet<String> {
-    let mut set = std::collections::HashSet::new();
-    if !filters.include.trim().is_empty() || filters.ignores.iter().any(|&v| v) || filters.cache_tag
-    {
-        return set;
-    }
-    for (idx, enabled) in filters.groups.iter().enumerate() {
-        if !enabled {
-            continue;
-        }
-        if let Some((_, _, rules)) = crate::model::GROUPS.get(idx) {
-            for line in rules.lines() {
-                let line = line.trim();
-                if let Some(dir) = line.strip_suffix('/')
-                    && !dir.contains(['*', '?', '[', '\\', '/'])
-                {
-                    set.insert(dir.to_owned());
-                }
-            }
-        }
-    }
-    set
-}
-
 #[allow(clippy::too_many_arguments)]
 fn walk_dir_task<'scope>(
     scope: &rayon::Scope<'scope>,
@@ -1052,7 +1026,9 @@ fn walk_dir_task<'scope>(
     need_file_id: bool,
     non_recursive: bool,
     data_canon: &'scope Path,
-    prune_dirs: &'scope std::collections::HashSet<String>,
+    mut filter: crate::engine::PeerFilter,
+    policy: &'scope SecurityPolicy,
+    root: &'scope Path,
     cancel: &'scope AtomicBool,
     tx: &'scope crossbeam_channel::Sender<Result<ScanDirBatch>>,
 ) {
@@ -1071,6 +1047,7 @@ fn walk_dir_task<'scope>(
                 dir_id,
                 parent_dir_id,
                 rel_path,
+                rules: Vec::new(),
                 entries: vec![ScanEntry {
                     name: String::new(),
                     flags: SCAN_FLAG_SCAN_ERROR,
@@ -1087,6 +1064,7 @@ fn walk_dir_task<'scope>(
     };
 
     let mut entries = Vec::new();
+    let mut rules = Vec::new();
     let mut subdirs: Vec<(u32, PathBuf, String)> = Vec::new();
 
     // Keep wide directories bounded. Never drop a failed readdir or an
@@ -1213,10 +1191,7 @@ fn walk_dir_task<'scope>(
                         });
                         // Skip descending into pruned system/build directories (the dir entry itself is
                         // still reported so Scanner::walk() records the exact Excluded reason locally!).
-                        if !non_recursive
-                            && !prune_dirs.contains(name)
-                            && !name.eq_ignore_ascii_case(".shadowfilesync")
-                        {
+                        if !non_recursive && !name.eq_ignore_ascii_case(".shadowfilesync") {
                             let child_rel = if rel_path.is_empty() {
                                 name.to_owned()
                             } else {
@@ -1225,6 +1200,36 @@ fn walk_dir_task<'scope>(
                             subdirs.push((child_id, full, child_rel));
                         }
                     } else if ft.is_file() {
+                        if !non_recursive && let Some(limit) = filter.read_limit(name, meta.len()) {
+                            // Only read regular files through the same authorized path as a
+                            // normal download. An unreadable file is handled by the scanner
+                            // if the directory is actually visited on the controller.
+                            let read = || -> Result<Vec<u8>> {
+                                let rel = if rel_path.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("{rel_path}/{name}")
+                                };
+                                let path = policy.resolve_rel_nonempty(root, &rel, false)?;
+                                let mut f = open_read_nofollow(&path)?;
+                                let expected = FileExpectation {
+                                    size: meta.len(),
+                                    mtime_sec,
+                                    mtime_nsec,
+                                    file_id: meta_file_id(&meta),
+                                    hash: None,
+                                };
+                                expected.check_metadata(&f.metadata()?)?;
+                                let mut bytes = vec![0; limit];
+                                f.read_exact(&mut bytes)?;
+                                expected.check_metadata(&fs::symlink_metadata(path)?)?;
+                                Ok(bytes)
+                            };
+                            if let Ok(bytes) = read() {
+                                filter.add(Path::new(&rel_path), name, &bytes);
+                                rules.push((name.to_owned(), Sha256::digest(&bytes).into()));
+                            }
+                        }
                         entries.push(ScanEntry {
                             name: name.to_owned(),
                             flags: 0,
@@ -1258,6 +1263,7 @@ fn walk_dir_task<'scope>(
                         dir_id,
                         parent_dir_id,
                         rel_path: rel_path.clone(),
+                        rules: Vec::new(),
                         entries: std::mem::take(&mut entries),
                     }))
                     .is_err()
@@ -1272,6 +1278,7 @@ fn walk_dir_task<'scope>(
             parent_dir_id,
             rel_path,
             entries,
+            rules,
         }))
         .is_err()
     {
@@ -1279,6 +1286,10 @@ fn walk_dir_task<'scope>(
     }
 
     for (child_id, child_abs, child_rel) in subdirs {
+        if filter.prune(Path::new(&child_rel)) {
+            continue;
+        }
+        let filter = filter.clone();
         if cancel.load(Relaxed) {
             return;
         }
@@ -1294,7 +1305,9 @@ fn walk_dir_task<'scope>(
                 need_file_id,
                 non_recursive,
                 data_canon,
-                prune_dirs,
+                filter,
+                policy,
+                root,
                 cancel,
                 tx,
             );
@@ -1378,13 +1391,14 @@ fn hash_one_file(
         let full = policy.resolve_rel_nonempty(root, &item.rel_path, false)?;
         let mut f = open_read_nofollow(&full)?;
         let meta = f.metadata()?;
-        ensure!(meta.is_file(), "目标不是普通文件");
-        ensure!(meta.len() == item.expected_size, "文件大小已变化");
-        let expected = (item.expected_mtime_sec, item.expected_mtime_nsec);
-        ensure!(
-            system_time_to_sec_nsec(meta.modified()?) == expected,
-            "文件修改时间已变化"
-        );
+        let expected = FileExpectation {
+            file_id: item.expected_file_id,
+            size: item.expected_size,
+            mtime_sec: item.expected_mtime_sec,
+            mtime_nsec: item.expected_mtime_nsec,
+            hash: None,
+        };
+        expected.check_metadata(&meta)?;
         let mut xxh = XxHash3_128::new();
         let mut sha = dual_hash.then(Sha256::new);
         let mut buf = vec![0u8; item.expected_size.clamp(1, 256 * 1024) as usize];
@@ -1401,11 +1415,9 @@ fn hash_one_file(
             }
             read_total += n as u64;
         }
-        ensure!(
-            read_total == item.expected_size
-                && system_time_to_sec_nsec(f.metadata()?.modified()?) == expected,
-            "哈希读取期间文件已改变"
-        );
+        ensure!(read_total == item.expected_size, "哈希读取期间文件已改变");
+        expected.check_metadata(&f.metadata()?)?;
+        expected.check_metadata(&fs::symlink_metadata(&full)?)?;
         let xxh_out = xxh.finish_128().to_le_bytes();
         let sha_out = sha.map(|s| {
             let d = s.finalize();
@@ -1433,6 +1445,77 @@ fn hash_one_file(
     }
 }
 
+/// Resolve both database spellings together, refusing ambiguous or unsafe
+/// entries. A digest-only check never sends the history database back.
+pub fn read_record(
+    policy: &SecurityPolicy,
+    req: &ReadRecordReq,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let root = policy.authorize_root(&req.root_path, false)?;
+    let mut chosen = None;
+    for (index, rel) in req.paths().iter().enumerate() {
+        let path = policy.resolve_rel_nonempty(&root, rel, false)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if req.catalog {
+                    let parent = path.parent().context("保留记录缺少父目录")?;
+                    if parent.try_exists()? {
+                        for entry in fs::read_dir(parent)? {
+                            ensure!(
+                                !entry?.file_name().eq_ignore_ascii_case("retention-v1.json"),
+                                "无法读取远程保留记录"
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            chosen.is_none() && meta.is_file() && meta.len() <= req.limit(),
+            "远程历史重复、类型错误或过大"
+        );
+        chosen = Some((index, path, meta));
+    }
+    let Some((index, path, meta)) = chosen else {
+        return Ok(Vec::new());
+    };
+    let (mtime_sec, mtime_nsec) = system_time_to_sec_nsec(meta.modified()?);
+    let expected = FileExpectation {
+        size: meta.len(),
+        mtime_sec,
+        mtime_nsec,
+        file_id: meta_file_id(&meta),
+        hash: None,
+    };
+    let mut f = open_read_nofollow(&path)?;
+    expected.check_metadata(&f.metadata()?)?;
+    let mut result = BinWriter::with_capacity(64);
+    result.put_u8(index as u8);
+    result.put_varu64(meta.len());
+    let mut hash = XxHash3_128::new();
+    let mut buf = vec![0; meta.len().clamp(1, 256 * 1024) as usize];
+    let mut remaining = meta.len();
+    let inline = req.capture && remaining <= INLINE_RECORD;
+    while remaining > 0 {
+        ensure!(!cancel.load(Relaxed), "会话已取消");
+        let n = buf.len().min(remaining as usize);
+        f.read_exact(&mut buf[..n])?;
+        hash.write(&buf[..n]);
+        if inline {
+            result.put_bytes(&buf[..n]);
+        }
+        remaining -= n as u64;
+    }
+    expected.check_metadata(&f.metadata()?)?;
+    expected.check_metadata(&fs::symlink_metadata(path)?)?;
+    result.put_fixed(&hash.finish_128().to_le_bytes());
+    Ok(result.into_inner())
+}
+
 // --- Batch Preflight Validation, Mkdir, Move, Delete, Flush ---
 
 impl FileExpectation {
@@ -1456,8 +1539,14 @@ impl FileExpectation {
     }
 
     pub fn check_path(&self, path: &Path) -> Result<()> {
+        self.check_for_archive(path, false).map(|_| ())
+    }
+
+    // Reuse the precondition read for retention. Never register the preview's
+    // hash as a receipt without checking the file that is about to move.
+    fn check_for_archive(&self, path: &Path, retain: bool) -> Result<Option<[u8; 16]>> {
         self.check_metadata(&fs::symlink_metadata(path)?)?;
-        if self.hash.is_some() {
+        if retain || self.hash.is_some() {
             let mut f = open_read_nofollow(path)?;
             self.check_metadata(&f.metadata()?)?;
             let mut hash = XxHash3_128::new();
@@ -1469,10 +1558,12 @@ impl FileExpectation {
                 hash.write(&buf[..n]);
                 remaining -= n as u64;
             }
-            self.check_digest(hash.finish_128().to_le_bytes())?;
+            let digest = hash.finish_128().to_le_bytes();
+            self.check_digest(digest)?;
             self.check_metadata(&fs::symlink_metadata(path)?)?;
+            return Ok(retain.then_some(digest));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1701,6 +1792,7 @@ pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<B
         stopped |= res.is_err();
         out.push(match res {
             Ok(()) => BatchOpOutcome {
+                archive: None,
                 op_id: *op_id,
                 ok: true,
                 skipped: false,
@@ -1710,6 +1802,7 @@ pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<B
                 published_file_id: 0,
             },
             Err(e) => BatchOpOutcome {
+                archive: None,
                 op_id: *op_id,
                 ok: false,
                 skipped: false,
@@ -1787,6 +1880,7 @@ pub fn batch_move(policy: &SecurityPolicy, req: &BatchMoveReq) -> Result<Vec<Bat
         })();
         out.push(match res {
             Ok((sec, nsec, fid)) => BatchOpOutcome {
+                archive: None,
                 op_id: item.op_id,
                 ok: true,
                 skipped: false,
@@ -1796,6 +1890,7 @@ pub fn batch_move(policy: &SecurityPolicy, req: &BatchMoveReq) -> Result<Vec<Bat
                 published_file_id: fid,
             },
             Err(e) => BatchOpOutcome {
+                archive: None,
                 op_id: item.op_id,
                 ok: false,
                 skipped: false,
@@ -1859,7 +1954,7 @@ pub fn archive_or_trash_file(
                     Err(e) => Err(e.into()),
                 }
             } else {
-                trash::delete(target)
+                crate::engine::recycle::file(target)
                     .with_context(|| format!("移至远程回收站失败：{}", target.display()))?;
                 Ok(true)
             }
@@ -1941,6 +2036,124 @@ pub fn archive_or_trash_file(
     }
 }
 
+// Called on the destination machine. A single data-lane receipt covers both
+// the old version and publication. Keep rollback local even after disconnect.
+#[derive(Default)]
+pub struct ArchiveOutcome {
+    pub receipt: Option<ArchiveReceipt>,
+    pub warning: String,
+}
+
+// The backup must remain accessible if another writer wins the destination
+// between the move and the publication. Never delete it during unwinding.
+fn move_and_commit(
+    target: &Path,
+    backup: &Path,
+    commit: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    crate::engine::rename_noreplace(target, backup)?;
+    if let Err(error) = commit(target) {
+        crate::engine::rename_noreplace(backup, target)
+            .with_context(|| format!("提交失败，原件保存在 {}：{error:#}", backup.display()))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn archive_and_commit(
+    policy: &SecurityPolicy,
+    root: &Path,
+    rel: &str,
+    expected: &FileExpectation,
+    style: Style,
+    tag: &str,
+    retain: bool,
+    cancel: &AtomicBool,
+    commit: impl FnOnce(&Path) -> Result<()>,
+) -> Result<ArchiveOutcome> {
+    use crate::engine::{rename_noreplace, versions};
+    let target = policy.resolve_rel_nonempty(root, rel, false)?;
+    let path = Path::new(rel);
+    let date =
+        chrono::NaiveDateTime::parse_from_str(validate_timestamp_tag(tag)?, "%Y-%m-%d %H%M%S")?;
+    let mut offset = 0u16;
+    let backup = loop {
+        let time = date
+            .checked_add_signed(chrono::Duration::seconds(offset.into()))
+            .context("版本时间无效")?
+            .format("%Y-%m-%d %H%M%S")
+            .to_string();
+        let mut candidate = versions::remote_archive(path, style, &time)?;
+        if style == Style::Replace {
+            // A file in the old layout may have become a directory or vice versa.
+            let mut prefix = PathBuf::new();
+            for part in candidate.components() {
+                prefix.push(part);
+                let wire = prefix.to_string_lossy().replace('\\', "/");
+                let part = policy.resolve_rel_nonempty(root, &wire, false)?;
+                match fs::symlink_metadata(part) {
+                    Ok(meta) if meta.is_dir() == (prefix == candidate) => {
+                        candidate = Path::new(".shadowfilesync/versions/.shadowfilesync")
+                            .join(versions::replace_path(path, true));
+                        break;
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        let dest = policy.resolve_rel_nonempty(
+            root,
+            &candidate.to_string_lossy().replace('\\', "/"),
+            false,
+        )?;
+        if style == Style::Replace || !dest.try_exists()? {
+            break dest;
+        }
+        offset += 1;
+        ensure!(offset < 3600, "找不到可用的远程版本名称");
+    };
+    let parent = backup.parent().context("无效的存档路径")?;
+    fs::create_dir_all(parent)?;
+    let digest = expected.check_for_archive(&target, retain && style != Style::Replace)?;
+    ensure!(!cancel.load(Relaxed), "操作已取消");
+    // Park a previous latest version without ever overwriting another file.
+    // Keep the directory on rollback failure so the original stays accessible.
+    let previous = if style == Style::Replace && backup.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&backup)?.is_file(),
+            "版本位置不是普通文件"
+        );
+        let dir = tempfile::Builder::new()
+            .prefix(".shadow-")
+            .suffix(".sfs_tmp")
+            .tempdir_in(parent)?;
+        let old = dir.path().join("previous");
+        rename_noreplace(&backup, &old)?;
+        Some((dir.keep(), old))
+    } else {
+        None
+    };
+    let result = move_and_commit(&target, &backup, commit);
+    let mut outcome = ArchiveOutcome {
+        receipt: digest.map(|hash| ArchiveReceipt { offset, hash }),
+        ..Default::default()
+    };
+    if let Some((dir, old)) = previous {
+        if result.is_err() {
+            rename_noreplace(&old, &backup)
+                .with_context(|| format!("回滚失败，旧版本保存在 {}", old.display()))?;
+        } else if let Err(e) = fs::remove_file(&old) {
+            outcome.warning = format!("清理旧版本失败 {}：{e}", old.display());
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    result?;
+    Ok(outcome)
+}
+
 pub fn batch_delete(
     policy: &SecurityPolicy,
     req: &BatchDeleteReq,
@@ -1951,6 +2164,7 @@ pub fn batch_delete(
     let mut out = Vec::with_capacity(req.items.len());
     let mut stopped = false;
     for item in &req.items {
+        let mut archive = ArchiveOutcome::default();
         let res = (|| -> Result<bool> {
             ensure!(!stopped, "前一项删除失败，已停止本批操作");
             ensure!(!cancel.load(Relaxed), "会话已取消");
@@ -1960,16 +2174,36 @@ pub fn batch_delete(
                     fs::symlink_metadata(&target)?.is_dir(),
                     "待删除目录类型已改变"
                 );
+                return match fs::remove_dir(target) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+                    Err(e) => Err(e.into()),
+                };
             } else {
-                FileExpectation {
+                let expected = FileExpectation {
                     size: item.expected_size,
                     mtime_sec: item.expected_mtime_sec,
                     mtime_nsec: item.expected_mtime_nsec,
                     file_id: item.expected_file_id,
                     hash: item.expected_hash,
+                };
+                if req.deletion == Deletion::Versions && req.version_folder.is_empty() {
+                    archive = archive_and_commit(
+                        policy,
+                        &root,
+                        &item.rel_path,
+                        &expected,
+                        req.version_style,
+                        &req.timestamp_tag,
+                        req.retain,
+                        cancel,
+                        |_| Ok(()),
+                    )?;
+                    return Ok(true);
                 }
-                .check_path(&target)
-                .with_context(|| format!("待删除远程文件已发生变化：{}", item.rel_path))?;
+                expected
+                    .check_path(&target)
+                    .with_context(|| format!("待删除远程文件已发生变化：{}", item.rel_path))?;
             }
             ensure!(!cancel.load(Relaxed), "会话已取消");
             archive_or_trash_file(
@@ -1986,15 +2220,17 @@ pub fn batch_delete(
         stopped |= res.is_err();
         out.push(match res {
             Ok(deleted) => BatchOpOutcome {
+                archive: archive.receipt,
                 op_id: item.op_id,
                 ok: true,
                 skipped: !deleted,
-                error: String::new(),
+                error: archive.warning,
                 published_mtime_sec: 0,
                 published_mtime_nsec: 0,
                 published_file_id: 0,
             },
             Err(e) => BatchOpOutcome {
+                archive: None,
                 op_id: item.op_id,
                 ok: false,
                 skipped: false,
@@ -2149,13 +2385,15 @@ pub fn apply_pack<T: Send, R: Send>(
         .collect()
 }
 
+pub type Publication = (i64, u32, u64, ArchiveOutcome);
+
 pub fn write_packed_files(
     policy: &SecurityPolicy,
     root: &Path,
     files: &[PackedFile],
     init: &StreamPutInitReq,
     cancel: &AtomicBool,
-) -> Vec<Result<(i64, u32, u64)>> {
+) -> Vec<Result<Publication>> {
     apply_pack(
         files,
         init.verify,
@@ -2183,12 +2421,13 @@ pub fn write_packed_files(
                 root,
                 &rel,
                 tmp,
-                init.replace_existing,
+                init.expected.contains_key(&file.op_id),
                 init.expected.get(&file.op_id),
                 init.deletion,
                 &init.version_folder,
                 init.version_style,
                 &init.timestamp_tag,
+                init.retain,
                 cancel,
             )
         },
@@ -2209,13 +2448,40 @@ pub fn publish_stage(
     version_folder: &str,
     version_style: Style,
     timestamp_tag: &str,
+    retain: bool,
     cancel: &AtomicBool,
-) -> Result<(i64, u32, u64)> {
+) -> Result<Publication> {
     policy.require_writable()?;
     ensure!(
         replace == expected.is_some(),
         "缺少覆盖目标的预览信息或上传方式不一致"
     );
+    // Capture metadata on the staged handle. After successful publication
+    // a failed cleanup must never trigger a second transfer.
+    let meta = tmp.as_file().metadata()?;
+    let (sec, nsec) = system_time_to_sec_nsec(meta.modified()?);
+    let file_id = meta_file_id(&meta);
+    if let Some(expected) = expected
+        && deletion == Deletion::Versions
+        && version_folder.is_empty()
+    {
+        let outcome = archive_and_commit(
+            policy,
+            root,
+            rel,
+            expected,
+            version_style,
+            timestamp_tag,
+            retain,
+            cancel,
+            |dst| {
+                tmp.persist_noclobber(dst)
+                    .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
+                Ok(())
+            },
+        )?;
+        return Ok((sec, nsec, file_id, outcome));
+    }
     let target = policy.resolve_rel_nonempty(root, rel, false)?;
     if let Some(expected) = expected {
         expected
@@ -2223,42 +2489,63 @@ pub fn publish_stage(
             .with_context(|| format!("覆盖目标已改变：{rel}"))?;
     }
     ensure!(!cancel.load(Relaxed), "会话已取消");
-    let overwrite = if replace {
-        match fs::symlink_metadata(&target) {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "不能覆盖非普通文件：{rel}");
-                if deletion == Deletion::Permanent {
-                    clear_readonly_windows(&target);
-                    true
-                } else {
-                    archive_or_trash_file(
-                        policy,
-                        root,
-                        &target,
-                        rel,
-                        deletion,
-                        version_folder,
-                        version_style,
-                        timestamp_tag,
-                    )?;
-                    false
-                }
+    let mut outcome = ArchiveOutcome::default();
+    if replace && deletion == Deletion::Recycle {
+        // Record the real source path in the trash and keep the same
+        // no-clobber rollback guarantee as the staged publication below.
+        #[cfg(target_os = "linux")]
+        if let Some(old) = crate::engine::recycle::home::put(&target)? {
+            if let Err(error) = tmp.persist_noclobber(&target) {
+                old.rollback(&target)
+                    .with_context(|| format!("提交失败，回滚原件失败：{}", error.error))?;
+                bail!("提交文件失败 {rel}：{}", error.error);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected.is_none() => false,
-            Err(e) => return Err(e.into()),
+            return Ok((sec, nsec, file_id, outcome));
         }
-    } else {
-        false
-    };
-    let persisted = if overwrite {
+        let dir = tempfile::Builder::new()
+            .prefix(".shadow-")
+            .suffix(".sfs_tmp")
+            .tempdir_in(target.parent().context("目标缺少父目录")?)?;
+        let backup = dir
+            .path()
+            .join(target.file_name().context("目标缺少文件名")?);
+        let dir = dir.keep();
+        let result = move_and_commit(&target, &backup, |dst| {
+            tmp.persist_noclobber(dst)
+                .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Err(error) = crate::engine::recycle::file(&backup)
+        {
+            outcome.warning = format!("移至远程回收站失败 {}：{error}", backup.display());
+        }
+        let _ = fs::remove_dir(dir);
+        result?;
+        return Ok((sec, nsec, file_id, outcome));
+    }
+    let overwrite = replace && deletion == Deletion::Permanent;
+    if overwrite {
+        clear_readonly_windows(&target);
+    } else if replace {
+        archive_or_trash_file(
+            policy,
+            root,
+            &target,
+            rel,
+            deletion,
+            version_folder,
+            version_style,
+            timestamp_tag,
+        )?;
+    }
+    if overwrite {
         tmp.persist(&target)
     } else {
         tmp.persist_noclobber(&target)
     }
     .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
-    let meta = persisted.metadata()?;
-    let (sec, nsec) = system_time_to_sec_nsec(meta.modified()?);
-    Ok((sec, nsec, meta_file_id(&meta)))
+    Ok((sec, nsec, file_id, outcome))
 }
 
 pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVolumesResp {
@@ -2511,6 +2798,54 @@ pub fn meta_file_id(meta: &Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_publication_restores_both_destination_and_previous_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let policy = SecurityPolicy {
+            data_dir: root.join("data"),
+            access_scope: AccessScope::FullAccess,
+            read_only: false,
+        };
+        let tag = "2026-10-11 090000";
+        let backup = root.join(
+            crate::engine::versions::remote_archive(Path::new("item"), Style::Replace, tag)
+                .unwrap(),
+        );
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, b"previous").unwrap();
+        let target = root.join("item");
+        fs::write(&target, b"old").unwrap();
+        let meta = fs::metadata(&target).unwrap();
+        let (mtime_sec, mtime_nsec) = system_time_to_sec_nsec(meta.modified().unwrap());
+        let expected = FileExpectation {
+            size: 3,
+            mtime_sec,
+            mtime_nsec,
+            file_id: meta_file_id(&meta),
+            hash: Some(XxHash3_128::oneshot(b"old").to_le_bytes()),
+        };
+        let result = archive_and_commit(
+            &policy,
+            root,
+            "item",
+            &expected,
+            Style::Replace,
+            tag,
+            false,
+            &AtomicBool::new(false),
+            |dst| {
+                assert!(!dst.exists());
+                assert_eq!(fs::read(&backup).unwrap(), b"old");
+                bail!("simulated commit failure")
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&backup).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(backup.parent().unwrap()).unwrap().count(), 1);
+    }
 
     #[test]
     fn security_policy_blocks_data_dir_traversal_and_restricted_escape() {

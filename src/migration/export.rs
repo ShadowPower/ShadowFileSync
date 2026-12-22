@@ -633,13 +633,13 @@ mod tests {
             additional_shifts: vec![60, 105],
             shift_minutes: 30,
             protection: Protection {
+                deletion: Deletion::Versions,
                 style: Style::File,
                 folder: tmp.path().display().to_string(),
                 workers: 5,
                 days: 30,
                 min_count: 2,
                 max_count: 5,
-                ..Default::default()
             },
             migration: Some(Migration {
                 notes: "Hi & <ok>".into(),
@@ -857,6 +857,7 @@ mod tests {
         let mut job = Job::default();
         job.pairs[0].left = "A".into();
         job.pairs[0].right = "B".into();
+        job.protection.deletion = Deletion::Versions;
         assert!(document(&job, true).is_err());
         job.protection.deletion = Deletion::Recycle;
         assert!(document(&job, false).is_ok());

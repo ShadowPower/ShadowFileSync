@@ -165,6 +165,25 @@ async def test(binary, home, restore):
         for branch in branches:
             branch.rmdir()
         print("Passed SFTP traversal channel reuse and per-connection limit")
+        mixed = root / "mixed"
+        mixed.mkdir()
+        source = home / "assets"
+        source.mkdir()
+        for i in range(16):
+            (mixed / f"part-{i}").write_bytes(os.urandom(8192))
+            (source / f"part-{i}").write_bytes(os.urandom(8192))
+        (source / "asset").write_bytes(os.urandom((5 << 20) + 17))
+        preview = await sync("--mode", "mirror", "--compare", "content", folder="/mixed", source=source)
+        assert len(preview["recycleWarnings"]) == 1 and "16" in preview["recycleWarnings"][0], preview
+        uploaded = await sync("--mode", "mirror", "--compare", "content", "--apply",
+                              "--verify", "--deletion", "versions", folder="/mixed", source=source)
+        assert not uploaded["recycleWarnings"]
+        assert len(list((mixed / ".shadowfilesync/versions").rglob("part-*"))) == 16
+        assert all((mixed / f.name).read_bytes() == f.read_bytes() for f in source.iterdir())
+        (source / "asset").unlink()
+        await sync("--mode", "reverse", "--verify", "--apply", folder="/mixed", source=source)
+        assert (source / "asset").read_bytes() == (mixed / "asset").read_bytes()
+        print("Passed SFTP mixed content comparison, versioned uploads and verified download")
         stage_dir = root / "stage-collision"
         stage_dir.mkdir()
         (local / "incoming").write_bytes(b"new file")
@@ -311,7 +330,7 @@ async def test(binary, home, restore):
         (src / "item").symlink_to("/broken-one")
         dest = root / "unix-links"
         pair = dict(source=src, folder="/unix-links")
-        link_opts = ("--apply", "--links", "direct", *portable)
+        link_opts = ("--apply", "--links", "direct", "--deletion", "versions", *portable)
         await sync(*link_opts, **pair)
         assert os.readlink(dest / "item") == str(root / "broken-one")
         old_second = int((dest / "item").lstat().st_mtime)
@@ -619,7 +638,7 @@ async def test(binary, home, restore):
         aliases = root / "links"
         aliases.mkdir()
         (aliases / "item").symlink_to(root / "missing")
-        opts = ("--apply", "--mode", "mirror", "--links", "direct")
+        opts = ("--apply", "--mode", "mirror", "--links", "direct", "--deletion", "versions")
         pair = dict(source=account + "/links", folder="/copy")
         await sync(*opts, **pair)
         assert os.readlink(root / "copy/item") == str(root / "missing")

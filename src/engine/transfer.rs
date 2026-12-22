@@ -202,9 +202,13 @@ pub(super) fn exact_row(
             f(&mut open_input(&rows[side].physical(state, side, false))?)
         }
     };
-    read(0, &mut |a| {
-        read(1, &mut |b| exact_streams(a, b, size, policy, p))
-    })
+    let mut compare =
+        |a: &mut (dyn Read + Send)| read(1, &mut |b| exact_streams(a, b, size, policy, p));
+    if let (Some(source), Some(target)) = (state.server(0), state.server(1)) {
+        source.read_for_transfer(target, rows[0].path(0), size, p, compare)
+    } else {
+        read(0, &mut compare)
+    }
     .with_context(|| format!("逐字节比较失败：{}", rows[0].path(0).display()))
 }
 

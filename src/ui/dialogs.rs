@@ -218,10 +218,21 @@ impl Desktop {
                     .w_fill();
                 }
                 if let Some(plan) = &self.plan {
-                    let warnings = self
-                        .results
-                        .differences
-                        .get_or_init(|| plan.difference_warnings());
+                    let issues = self.results.plan_warnings.get_or_init(|| plan.warnings());
+                    if !issues.recycle.is_empty() {
+                        ui.list(issues.recycle.len())
+                            .row_height(24)
+                            .h((issues.recycle.len().min(3) * 24) as f32)
+                            .show(|ui, i| {
+                                ui.text(&issues.recycle[i])
+                                    .font_semibold()
+                                    .text_color(t.danger)
+                                    .w_fill()
+                                    .truncate()
+                                    .tooltip(&issues.recycle[i]);
+                            });
+                    }
+                    let warnings = &issues.differences;
                     if !warnings.is_empty() {
                         ui.text(tr("两侧目录差异较大，请先核对路径和方向"))
                             .w_fill()
@@ -336,7 +347,13 @@ impl Desktop {
                         .map(|i| {
                             tf(
                                 "第 {0} 组   {1}",
-                                &[&(i + 1), &tr(job.protection_for(i).deletion.label())],
+                                &[
+                                    &(i + 1),
+                                    &self.plan.as_ref().map_or_else(
+                                        || tr(job.protection_for(i).deletion.label()).to_owned(),
+                                        |plan| plan.protection_summary(i),
+                                    ),
+                                ],
                             )
                         })
                         .collect::<Vec<_>>()

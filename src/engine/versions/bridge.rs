@@ -213,7 +213,7 @@ impl Endpoint {
                     (saved.hash, saved)
                 } else {
                     let digest = if let Some(src) = &source.server {
-                        src.read_stream_with_progress(from, p, send)?
+                        src.read_for_transfer(server, from, stamp.size, p, send)?
                     } else {
                         send(&mut read_nofollow(&source.root.join(from))?)?
                     };
@@ -358,6 +358,7 @@ impl Bridge {
         let rule = match legacy {
             None => job.protection_for(pair).clone(),
             Some(folder) => Protection {
+                deletion: Deletion::Versions,
                 folder: folder.to_owned(),
                 ..Default::default()
             },
@@ -1067,6 +1068,7 @@ fn rollback_fixture() -> (tempfile::TempDir, Bridge, PathBuf, PathBuf) {
     fs::create_dir(&vault).unwrap();
     let mut job = Job::default();
     job.pairs[0].right = live.display().to_string();
+    job.protection.deletion = Deletion::Versions;
     job.protection.folder = vault.display().to_string();
     job.protection.style = Style::Replace;
     let now = Local::now();

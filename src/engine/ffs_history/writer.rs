@@ -531,6 +531,16 @@ impl Source {
             drop(old);
             server.check_writer()?;
             let staged = PathBuf::from(remote::temporary_name()?);
+            if let Some(peer) = &server.peer {
+                let saved = peer.write_record(&staged, &bytes, None, p)?;
+                return Ok(Pending::Remote(RemoteStage {
+                    server,
+                    file,
+                    staged,
+                    saved,
+                    uploaded: true,
+                }));
+            }
             ensure!(server.stat(&staged)?.is_none(), "远程临时路径已占用");
             let digest = transfer::digest(&bytes);
             let mut stage = RemoteStage {

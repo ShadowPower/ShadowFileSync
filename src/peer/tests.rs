@@ -1,6 +1,6 @@
 //! End-to-end integration, security, and performance stress tests for ShadowFileSync Peer sync.
 #![allow(deprecated, clippy::field_reassign_with_default)]
-use super::client::PeerSession;
+use super::client::{BatchLanes, PeerSession};
 use super::fs_ops::SecurityPolicy;
 use super::identity::{AccessScope, LocalIdentity, PeerStore};
 use super::server::{IncomingPairPrompt, PeerServerHandle, UserPairReply};
@@ -28,6 +28,13 @@ impl DelayedLink {
         let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let active = running.clone();
         let delay = Duration::from_micros(rtt_ms * 500);
+        // Serialize TLS bytes from all sockets onto one optional full-duplex
+        // link. A per-socket limit would reward opening extra connections.
+        let mbps = std::env::var("SFS_BENCH_MBPS")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let clocks = [(); 2].map(|_| Arc::new(Mutex::new(Instant::now())));
         let thread = std::thread::spawn(move || {
             let mut workers = Vec::new();
             while let Ok((a, _)) = listener.accept() {
@@ -37,18 +44,29 @@ impl DelayedLink {
                 let b = TcpStream::connect(server).unwrap();
                 a.set_nodelay(true).unwrap();
                 b.set_nodelay(true).unwrap();
-                for (mut src, mut dst) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)]
+                for ((mut src, mut dst), clock) in
+                    [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)]
+                        .into_iter()
+                        .zip(clocks.clone())
                 {
                     use std::io::{Read, Write};
                     let (tx, rx) = crossbeam_channel::bounded::<(Instant, Vec<u8>)>(128);
                     workers.push(std::thread::spawn(move || {
                         let mut buf = vec![0; 64 * 1024];
                         while let Ok(n) = src.read(&mut buf) {
-                            if n == 0
-                                || tx
-                                    .send((Instant::now() + delay, buf[..n].to_vec()))
-                                    .is_err()
-                            {
+                            if n == 0 {
+                                break;
+                            }
+                            let mut at = Instant::now() + delay;
+                            if mbps > 0 {
+                                let mut next = clock.lock().unwrap();
+                                at = at.max(*next)
+                                    + Duration::from_secs_f64(
+                                        8.0 * n as f64 / (f64::from(mbps) * 1_000_000.0),
+                                    );
+                                *next = at;
+                            }
+                            if tx.send((at, buf[..n].to_vec())).is_err() {
                                 break;
                             }
                         }
@@ -936,6 +954,7 @@ fn non_empty_dir_delete_is_skipped_and_mtime_nsec_checked() {
     let del_resp = env
         .session
         .batch_delete(&BatchDeleteReq {
+            retain: false,
             root_path: root_wire.clone(),
             deletion: Deletion::Permanent,
             version_folder: String::new(),
@@ -1783,17 +1802,26 @@ fn peer_mirror_rejects_replaced_root_even_when_directory_locks_are_off() {
 }
 
 fn apply_like_desktop(plan: &engine::Plan) -> engine::Totals {
+    timed_desktop_apply(plan).0
+}
+
+fn timed_desktop_apply(plan: &engine::Plan) -> (engine::Totals, Duration) {
     let p = Progress::default();
     p.enable_questions();
     std::thread::scope(|scope| {
         let task = scope.spawn(|| plan.apply(&p));
+        let mut transfer = None;
+        let mut elapsed = Duration::ZERO;
         while !task.is_finished() {
+            if p.phase() == engine::Phase::Transferring {
+                elapsed = transfer.get_or_insert_with(Instant::now).elapsed();
+            }
             if let Some(issue) = p.file_issue() {
                 issue.answer(engine::Decision::Cancel);
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        task.join().unwrap().unwrap()
+        (task.join().unwrap().unwrap(), elapsed)
     })
 }
 
@@ -2106,7 +2134,8 @@ fn peer_pack_partial_failure_preserves_existing_target_and_counts_only_commits()
         "",
         crate::model::Style::Folder,
         "",
-        1,
+        false,
+        BatchLanes::only(1),
         &progress,
         &|acks| {
             outcomes
@@ -2185,7 +2214,8 @@ fn peer_long_link_replays_all_pending_receipts_in_order() {
             "",
             crate::model::Style::Folder,
             "",
-            1,
+            false,
+            BatchLanes::only(1),
             &progress,
             &|acks| {
                 results
@@ -2302,6 +2332,7 @@ fn peer_stops_delete_batch_after_a_changed_target() {
     let results = env
         .session
         .batch_delete(&BatchDeleteReq {
+            retain: false,
             root_path: SecurityPolicy::to_wire_path(&dir),
             deletion: Deletion::Permanent,
             version_folder: String::new(),
@@ -2337,10 +2368,551 @@ fn packed_download_refuses_same_metadata_replacement() {
         .stream_get_small_files(
             &SecurityPolicy::to_wire_path(&dir),
             &[(0, "item".into(), 3, id)],
-            1,
+            BatchLanes::only(1),
             &Progress::default(),
             &|_| panic!("replacement must not be published"),
         )
         .unwrap_err();
     assert!(err.to_string().contains("来源文件已被替换"), "{err:#}");
+}
+
+#[test]
+fn peer_desktop_versioned_overwrites() {
+    desktop_overwrites(Deletion::Versions);
+}
+
+// The private trash must live on the same volume as the temporary roots.
+// Run the case in a child so the test suite never changes its own environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn peer_desktop_recycled_overwrites() {
+    const CHILD: &str = "SFS_TEST_TRASH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "peer::tests::peer_desktop_recycled_overwrites",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", temp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    desktop_overwrites(Job::default().protection.deletion);
+}
+
+fn desktop_overwrites(deletion: Deletion) {
+    use super::protocol::{MsgType, traffic};
+    let rtt = std::env::var("SFS_BENCH_RTT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0u64)
+        .min(1000);
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, rtt);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.protection.deletion = deletion;
+    let count = std::env::var("SFS_BENCH_FILES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(60usize)
+        .clamp(1, 100000);
+    let full = std::env::var_os("SFS_BENCH_FULL").is_some();
+    let mixed = std::env::var_os("SFS_BENCH_MIXED").is_some();
+    let bytes = std::env::var("SFS_BENCH_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8192usize)
+        .clamp(1, 128 << 20);
+    let name = |i: usize| {
+        if mixed {
+            format!("workspace/{:03}/src/file{i:04}", i / 32)
+        } else {
+            format!("file{i:04}")
+        }
+    };
+    let size = |i: usize| {
+        if mixed && i % 128 == 0 {
+            8 << 20
+        } else if mixed && i % 16 == 0 {
+            256 << 10
+        } else {
+            bytes
+        }
+    };
+    let total = (0..count).map(|i| size(i) as u64).sum::<u64>();
+    assert!(total <= 1024 * 1024 * 1024);
+    if mixed {
+        for base in [&local, &remote] {
+            fs::create_dir_all(base.join("target/debug")).unwrap();
+            fs::write(base.join("target/debug/excluded"), b"skip").unwrap();
+            fs::write(base.join(".gitignore"), "target/\n").unwrap();
+            for i in (0..count).step_by(32) {
+                let dir = base.join(name(i)).parent().unwrap().to_owned();
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join(".gitignore"), format!("temp{i}*\n")).unwrap();
+            }
+        }
+        job.filters.ignores.fill(true);
+        job.filters.exclude = ".gitignore".into();
+    }
+    let two_way = std::env::var_os("SFS_BENCH_TWOWAY").is_some();
+    if two_way {
+        job.mode = Mode::TwoWay;
+        job.portable_history = true;
+    }
+    if full {
+        job.protection.max_count = 1;
+        job.compare = Compare::Content;
+        job.exact_content = true;
+        job.verify = true;
+        job.filters.ignores.fill(true);
+        job.filters.cache_tag = true;
+        job.portable_history = true;
+    }
+    for (round, label) in ["create", "overwrite", "download"].iter().enumerate() {
+        let (src, dst) = if round == 2 {
+            if !two_way {
+                job.mode = Mode::Reverse;
+            }
+            (&remote, &local)
+        } else {
+            (&local, &remote)
+        };
+        let mut data = Vec::new();
+        let mut previous = Vec::new();
+        for i in 0..count {
+            let name = name(i);
+            data.resize(size(i), 0);
+            if round > 0 {
+                previous.push(twox_hash::XxHash3_128::oneshot(
+                    &fs::read(dst.join(&name)).unwrap(),
+                ));
+            }
+            getrandom::fill(&mut data).unwrap();
+            fs::write(src.join(&name), &data).unwrap();
+            filetime::set_file_mtime(
+                src.join(name),
+                filetime::FileTime::from_unix_time(1700000000 + round as i64 * 60, 0),
+            )
+            .unwrap();
+        }
+        traffic::take();
+        let start = Instant::now();
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        eprintln!(
+            "Compare {label}: {:?}, {:?}",
+            start.elapsed(),
+            traffic::take()
+        );
+        if round == 1 && rtt == 0 {
+            *env.server.state.drop_frame.lock().unwrap() =
+                Some(if (0..count).all(|i| size(i) > 2 << 20) {
+                    MsgType::PutFileFinishResp
+                } else {
+                    MsgType::BatchAck
+                });
+        }
+        traffic::take();
+        let start = Instant::now();
+        let (totals, transfer) = timed_desktop_apply(&plan);
+        let elapsed = start.elapsed();
+        if !transfer.is_zero() {
+            eprintln!(
+                "Transfer {label}: {transfer:?}, {:.1} Mbit/s logical",
+                total as f64 * 8.0 / 1e6 / transfer.as_secs_f64()
+            );
+        }
+        eprintln!(
+            "{deletion:?} {label}: {count} files, {:.1} files/s, {:.1} MiB/s, {elapsed:?}, {:?}",
+            count as f64 / elapsed.as_secs_f64(),
+            total as f64 / 1048576.0 / elapsed.as_secs_f64(),
+            traffic::take()
+        );
+        assert_eq!(totals.count, count);
+        assert!(env.server.state.drop_frame.lock().unwrap().is_none());
+        let archive = if deletion == Deletion::Recycle {
+            assert!(!dst.join(".shadowfilesync/versions").exists());
+            if round > 0 {
+                let trash = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+                    .join("Trash");
+                assert_eq!(
+                    fs::read_dir(trash.join("info")).unwrap().count(),
+                    round * count
+                );
+                assert_eq!(
+                    fs::read_dir(trash.join("files")).unwrap().count(),
+                    round * count
+                );
+            }
+            None
+        } else if round > 0 {
+            let mut versions = fs::read_dir(dst.join(".shadowfilesync/versions"))
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().join(name(0)).is_file());
+            let dir = versions.next().unwrap().path();
+            assert!(versions.next().is_none());
+            Some(dir)
+        } else {
+            None
+        };
+        for i in 0..count {
+            let name = name(i);
+            assert_eq!(
+                fs::read(src.join(&name)).unwrap(),
+                fs::read(dst.join(&name)).unwrap()
+            );
+        }
+        if let Some(base) = &archive {
+            for (i, &expected) in previous.iter().enumerate() {
+                assert_eq!(
+                    twox_hash::XxHash3_128::oneshot(&fs::read(base.join(name(i))).unwrap()),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn peer_stale_download_preview_is_rejected_before_file_data() {
+    use super::protocol::{DownloadSource, FileExpectation};
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let root = env._tmp.path().join("remote");
+    fs::create_dir(&root).unwrap();
+    let path = root.join("asset");
+    fs::write(&path, vec![42; 3 << 20]).unwrap();
+    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1700000060, 0)).unwrap();
+    let source = DownloadSource::Preview(FileExpectation {
+        size: 3 << 20,
+        mtime_sec: 1700000000,
+        mtime_nsec: 0,
+        file_id: 0,
+        hash: None,
+    });
+    let before = env.session.bytes_recv.load(Relaxed);
+    let mut data = Vec::new();
+    let err = env
+        .session
+        .get_file_to_writer(
+            &SecurityPolicy::to_wire_path(&root),
+            "asset",
+            &mut data,
+            source,
+            1,
+            &Progress::default(),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("重新比较"), "{err:#}");
+    assert!(data.is_empty());
+    assert_eq!(env.session.bytes_recv.load(Relaxed), before);
+}
+
+#[test]
+fn peer_portable_history_checks_digest_and_rejects_ambiguous_records() {
+    use super::protocol::INLINE_RECORD;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let root = env._tmp.path().join("remote");
+    fs::create_dir(&root).unwrap();
+    let wire = SecurityPolicy::to_wire_path(&root);
+    let p = Progress::default();
+    let probe = || env.session.read_record(&wire, false, None, &p);
+    assert!(probe().unwrap().is_none());
+    for size in [0, 1234, INLINE_RECORD as usize, INLINE_RECORD as usize + 1] {
+        let data = vec![0x57; size];
+        fs::write(root.join("sync.ffs_db"), &data).unwrap();
+        let expected = Some((
+            "sync.ffs_db",
+            twox_hash::XxHash3_128::oneshot(&data).to_le_bytes(),
+        ));
+        let before = env.session.bytes_recv.load(Relaxed);
+        assert_eq!(probe().unwrap(), expected);
+        assert_eq!(env.session.bytes_recv.load(Relaxed), before);
+        let mut body = Vec::new();
+        assert_eq!(
+            env.session
+                .read_record(&wire, false, Some(&mut body), &p)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(body, data);
+        assert_eq!(env.session.bytes_recv.load(Relaxed) - before, size as u64);
+    }
+    fs::write(root.join(".sync.ffs_db"), b"conflict").unwrap();
+    assert!(probe().is_err());
+    assert!(
+        env.session
+            .read_record(&wire, true, None, &p)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn peer_two_way_versioning_rechecks_history_before_publishing() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    for root in [&local, &remote] {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+    }
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.protection.deletion = Deletion::Versions;
+    job.protection.max_count = 1;
+    job.compare = Compare::Content;
+    job.exact_content = true;
+    job.mode = Mode::TwoWay;
+    job.portable_history = true;
+    job.verify = true;
+    job.filters.ignores.fill(true);
+    let compare = || engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    for (i, src) in [&local, &local, &remote, &local].into_iter().enumerate() {
+        let data = format!("revision {i}");
+        let path = src.join("file");
+        fs::write(&path, &data).unwrap();
+        filetime::set_file_mtime(
+            &path,
+            filetime::FileTime::from_unix_time(1700000000 + i as i64 * 60, 0),
+        )
+        .unwrap();
+        assert_eq!(apply_like_desktop(&compare()).count, 1);
+        for root in [&local, &remote] {
+            assert_eq!(fs::read_to_string(root.join("file")).unwrap(), data);
+        }
+        assert_eq!(engine::Totals::calculate(&compare().rows).count, 0);
+    }
+    fs::write(local.join("file"), "unpublished").unwrap();
+    let plan = compare();
+    assert_eq!(engine::Totals::calculate(&plan.rows).count, 1);
+    let history = [".sync.ffs_db", "sync.ffs_db"]
+        .map(|name| remote.join(name))
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap();
+    let mut data = fs::read(&history).unwrap();
+    data[0] ^= 1;
+    fs::write(&history, &data).unwrap();
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert_eq!(fs::read(history).unwrap(), data);
+    assert_eq!(fs::read(remote.join("file")).unwrap(), b"revision 3");
+}
+
+#[test]
+fn peer_ignore_rules_prune_and_recheck_both_sides() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    for root in [&local, &remote] {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\nnode_modules/\n").unwrap();
+        fs::write(root.join("sub/.gitignore"), "!keep.log\n").unwrap();
+    }
+    fs::create_dir_all(remote.join("node_modules/pkg")).unwrap();
+    fs::write(remote.join("node_modules/pkg/file"), "protected").unwrap();
+    fs::write(local.join("sub/keep.log"), "new").unwrap();
+    fs::write(remote.join("sub/skip.log"), "old").unwrap();
+    fs::create_dir_all(remote.join("cache")).unwrap();
+    fs::write(
+        remote.join("cache/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(remote.join("cache/only-remote"), "protected").unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.filters.ignores.fill(true);
+    job.filters.cache_tag = true;
+    job.filters.exclude = ".gitignore\n.ignore".into();
+    let dirs = env
+        .session
+        .scan_tree(
+            &super::protocol::ScanTreeReq {
+                root_path: SecurityPolicy::to_wire_path(&remote),
+                filters: job.filters.clone(),
+                link_mode: crate::model::LinkMode::Exclude,
+                need_file_id: true,
+                sub_path: String::new(),
+                non_recursive: false,
+            },
+            &Progress::default(),
+            |dirs: &mut Vec<String>, batches| {
+                dirs.extend(batches.into_iter().map(|b| b.rel_path));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(dirs.iter().any(|d| d == "sub"));
+    assert!(!dirs.iter().any(|d| d.starts_with("node_modules")));
+    let before = env.session.bytes_recv.load(Relaxed);
+    let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(env.session.bytes_recv.load(Relaxed), before);
+    assert_eq!(engine::Totals::calculate(&plan.rows).count, 1);
+    // A new remote-only rule must still protect both sides at apply time.
+    fs::write(remote.join("sub/.ignore"), "keep.log\n").unwrap();
+    assert!(plan.apply(&Progress::default()).is_err());
+    assert!(!remote.join("sub/keep.log").exists());
+    fs::write(remote.join("sub/.ignore"), "safe.log\n").unwrap();
+    let fresh = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(apply_like_desktop(&fresh).count, 1);
+    for path in [
+        "sub/skip.log",
+        "sub/keep.log",
+        "cache/only-remote",
+        "node_modules/pkg/file",
+    ] {
+        assert!(remote.join(path).is_file());
+    }
+}
+
+#[test]
+fn versioned_mixed_packs_delete_and_retain_the_newest_verified_copy() {
+    use crate::model::Style;
+    for style in [Style::Folder, Style::File, Style::Replace] {
+        let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+        let local = env._tmp.path().join("local");
+        let remote = env._tmp.path().join("remote");
+        for base in [&local, &remote] {
+            fs::create_dir_all(base.join("repo")).unwrap();
+        }
+        let mut job = mirror_pair(&env, &local, &remote);
+        job.protection.deletion = Deletion::Versions;
+        job.protection.style = style;
+        if style != Style::Replace {
+            job.protection.max_count = 1;
+        }
+        job.compare = Compare::Content;
+        job.verify = true;
+        let rel = std::path::Path::new("repo/main.rs");
+        fs::write(remote.join(rel), b"v0").unwrap();
+        fs::write(local.join("repo/new.rs"), b"new").unwrap();
+        let at = chrono::Local::now();
+        let step = |text: Option<&str>, expected: &str| {
+            if let Some(text) = text {
+                fs::write(local.join(rel), text).unwrap();
+            } else {
+                fs::remove_file(local.join(rel)).unwrap();
+            }
+            let plan = engine::compare_at(job.clone(), &env.client_data, &Progress::default(), at)
+                .unwrap();
+            assert!(apply_like_desktop(&plan).count >= 1);
+            assert_eq!(fs::read_to_string(remote.join(rel)).ok().as_deref(), text);
+            assert_eq!(fs::read(remote.join("repo/new.rs")).unwrap(), b"new");
+            let mut stack = vec![remote.join(".shadowfilesync/versions")];
+            let mut copies = Vec::new();
+            while let Some(dir) = stack.pop() {
+                for item in fs::read_dir(&dir).unwrap() {
+                    let path = item.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path)
+                    } else {
+                        copies.push(fs::read_to_string(path).unwrap());
+                    }
+                }
+            }
+            assert_eq!(copies, [expected], "{style:?}");
+        };
+        step(Some("v1"), "v0");
+        step(Some("v2"), "v1");
+        step(None, "v2");
+    }
+}
+
+#[test]
+fn remote_rule_contents_are_batched_and_deduplicated_by_digest() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    let mut expected = 0;
+    for i in 0..80 {
+        let name = format!("module{i}");
+        for base in [&local, &remote] {
+            fs::create_dir_all(base.join(&name)).unwrap();
+        }
+        let rules = format!("*.tmp\n!keep-{}.tmp\n", i % 10);
+        if i < 10 {
+            expected += rules.len() as u64;
+        }
+        fs::write(remote.join(&name).join(".gitignore"), rules).unwrap();
+        if i % 2 == 0 {
+            for base in [&local, &remote] {
+                fs::write(base.join(&name).join(".ignore"), format!("unused-{i}")).unwrap();
+            }
+        }
+        fs::write(local.join(&name).join("skip.tmp"), "skip").unwrap();
+        fs::write(
+            local.join(&name).join(format!("keep-{}.tmp", i % 10)),
+            "keep",
+        )
+        .unwrap();
+    }
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.filters.ignores.fill(true);
+    job.filters.exclude = ".gitignore\n.ignore".into();
+    let before = env.session.bytes_recv.load(Relaxed);
+    let plan = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(env.session.bytes_recv.load(Relaxed) - before, expected);
+    assert_eq!(engine::Totals::calculate(&plan.rows).count, 80);
+}
+
+#[test]
+fn peer_move_detection_checks_contents_without_downloading_assets() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    for root in [&local, &remote] {
+        fs::create_dir(root).unwrap();
+    }
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.detect_moves = true;
+    job.verify = true;
+    for i in 0..32 {
+        for (root, prefix) in [(&local, "src"), (&remote, "dst")] {
+            let path = root.join(format!("{prefix}{i}"));
+            fs::write(&path, vec![i as u8; 16 * 1024 + i]).unwrap();
+            filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1700000000, 0))
+                .unwrap();
+        }
+    }
+    for mode in [Mode::Mirror, Mode::Reverse] {
+        if mode == Mode::Reverse {
+            for i in 0..32 {
+                fs::rename(
+                    remote.join(format!("src{i}")),
+                    remote.join(format!("dst{i}")),
+                )
+                .unwrap();
+            }
+        }
+        job.mode = mode;
+        let before = (
+            env.session.bytes_sent.load(Relaxed),
+            env.session.bytes_recv.load(Relaxed),
+        );
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        assert_eq!(plan.rows.iter().filter(|r| r.moves_only()).count(), 32);
+        assert_eq!(apply_like_desktop(&plan).count, 32);
+        assert_eq!(
+            (
+                env.session.bytes_sent.load(Relaxed),
+                env.session.bytes_recv.load(Relaxed)
+            ),
+            before
+        );
+        let prefix = if mode == Mode::Mirror { "src" } else { "dst" };
+        for i in 0..32 {
+            let path = format!("{prefix}{i}");
+            assert_eq!(
+                fs::read(local.join(&path)).unwrap(),
+                fs::read(remote.join(path)).unwrap()
+            );
+        }
+    }
 }

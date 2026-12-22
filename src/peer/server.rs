@@ -1134,6 +1134,21 @@ fn dispatch_control_rpc(
                 }
             }
         }
+        MsgType::ReadRecord => {
+            let req = frame.decode_json()?;
+            let reply = match fs_ops::read_record(&policy, &req, session_cancel) {
+                Ok(payload) => Frame {
+                    msg_type: MsgType::ReadRecordResp,
+                    stream_id: sid,
+                    flags: FLAG_EOS,
+                    payload,
+                },
+                Err(e) => {
+                    Frame::error(MsgType::ReadRecordResp, sid, "ERR_RECORD", format!("{e:#}"))
+                }
+            };
+            respond(stream, &reply, true)?;
+        }
         MsgType::BatchHash => {
             let req: BatchHashReq = frame.decode_json()?;
             state.set_activity(format!("正在计算 {} 个文件的内容摘要", req.items.len()));
@@ -1607,30 +1622,33 @@ fn handle_stream_put(
             // Bound the queued replies even if every file fails with a long
             // path. The controller reports the first error and checks every ID.
             let mut detail_budget = 16 * 1024usize;
+            let mut detail = |text: String, fallback: &str| {
+                if text.len() > detail_budget {
+                    return fallback.to_owned();
+                }
+                detail_budget -= text.len();
+                text
+            };
             let outcomes: Vec<BatchOpOutcome> = files
                 .iter()
                 .zip(writes)
                 .map(|(f, result)| match result {
-                    Ok((sec, nsec, fid)) => BatchOpOutcome {
+                    Ok((sec, nsec, fid, archive)) => BatchOpOutcome {
+                        archive: archive.receipt,
                         op_id: f.op_id,
                         ok: true,
                         skipped: false,
-                        error: String::new(),
+                        error: detail(archive.warning, "已写入，清理失败"),
                         published_mtime_sec: sec,
                         published_mtime_nsec: nsec,
                         published_file_id: fid,
                     },
                     Err(e) => BatchOpOutcome {
+                        archive: None,
                         op_id: f.op_id,
                         ok: false,
                         skipped: false,
-                        error: if detail_budget == 0 {
-                            "写入失败".into()
-                        } else {
-                            let text = format!("{e:#}");
-                            detail_budget = detail_budget.saturating_sub(text.len());
-                            text
-                        },
+                        error: detail(format!("{e:#}"), "写入失败"),
                         published_mtime_sec: 0,
                         published_mtime_nsec: 0,
                         published_file_id: 0,
@@ -1695,7 +1713,7 @@ fn handle_stream_get(
             .saturating_add(item.expected_size)
             .saturating_add(80 + item.name.len() as u64)
     });
-    let mut flow = SendWindow::new(sid, init.window_bytes, upper_bound)?;
+    let mut flow = SendWindow::download(sid, init.window_bytes, upper_bound)?;
     let root = policy.authorize_root(&init.root_path, true)?;
     state.set_activity(format!("正在打包发送 {} 个小文件", init.files.len()));
 
@@ -1878,16 +1896,28 @@ fn handle_put_file(
     state.set_activity(format!("正在接收大文件 {}", init.rel_path));
 
     // Check existing destination for delta sync eligibility
-    let existing_meta = fs::symlink_metadata(&target).ok().filter(|m| m.is_file());
-    let existing_size = existing_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let existing_size = if init.want_delta {
+        fs::symlink_metadata(&target)
+            .ok()
+            .filter(|m| m.is_file())
+            .map_or(0, |m| m.len())
+    } else {
+        0
+    };
     let can_delta = init.want_delta
         && init.replace_existing
         && existing_size >= DELTA_MIN_FILE_SIZE
         && init.size >= DELTA_MIN_FILE_SIZE;
+    ensure!(
+        !init.fresh || !init.want_delta || can_delta,
+        "差分来源已改变"
+    );
 
     // Keep the owned file handle across retries, never reopen a temporary
     // pathname. Dropping an expired or failed transfer cleans up its stage.
-    let resume = {
+    let resume = if init.fresh {
+        None
+    } else {
         let mut map = ctrl.resumable.lock_ok();
         map.retain(|_, v| v.created.elapsed() < Duration::from_secs(120));
         map.remove(&init.transfer_token).filter(|s| {
@@ -1920,21 +1950,22 @@ fn handle_put_file(
         )
     };
 
-    write_frame(
-        stream,
-        &Frame::json(
-            MsgType::PutFileInitResp,
-            sid,
-            &PutFileInitResp {
-                resume_offset,
-                resume_tail_hash,
-                can_delta,
-                existing_size,
-            },
-        )?,
-        false,
-    )?;
-
+    if !init.fresh {
+        write_frame(
+            stream,
+            &Frame::json(
+                MsgType::PutFileInitResp,
+                sid,
+                &PutFileInitResp {
+                    resume_offset,
+                    resume_tail_hash,
+                    can_delta,
+                    existing_size,
+                },
+            )?,
+            false,
+        )?;
+    }
     let dst_file = temp.as_file_mut();
     prepare_nocache_before_io(dst_file);
 
@@ -2012,7 +2043,7 @@ fn handle_put_file(
                 }
                 other => bail!("大文件接收阶段收到意外消息：{other:?}"),
             }
-            flow::acknowledge(stream, &frame)?;
+            flow::acknowledge(stream, &frame, None)?;
         }
     })();
 
@@ -2043,7 +2074,7 @@ fn handle_put_file(
     };
 
     drop(old_file_for_delta);
-    let publish_res: Result<(i64, u32, u64)> = (|| {
+    let publish_res: Result<fs_ops::Publication> = (|| {
         ensure!(
             written == finish.total_size && written == init.size,
             "大文件写入长度不匹配（预期 {}，实际 {}）",
@@ -2078,6 +2109,7 @@ fn handle_put_file(
             &init.version_folder,
             init.version_style,
             &init.timestamp_tag,
+            init.retain,
             &ctrl.cancel,
         )?;
         state.items_processed.fetch_add(1, Relaxed);
@@ -2085,16 +2117,18 @@ fn handle_put_file(
     })();
 
     let outcome = match publish_res {
-        Ok((sec, nsec, fid)) => BatchOpOutcome {
+        Ok((sec, nsec, fid, archive)) => BatchOpOutcome {
+            archive: archive.receipt,
             op_id: 0,
             ok: true,
             skipped: false,
-            error: String::new(),
+            error: archive.warning,
             published_mtime_sec: sec,
             published_mtime_nsec: nsec,
             published_file_id: fid,
         },
         Err(e) => BatchOpOutcome {
+            archive: None,
             op_id: 0,
             ok: false,
             skipped: false,
@@ -2172,7 +2206,21 @@ fn handle_get_file(
         return Ok(());
     }
     let size = meta.len();
-    if size != init.expected_size || init.offset > size {
+    if let DownloadSource::Preview(expected) = &init.source
+        && let Err(e) = expected.check_metadata(&meta)
+    {
+        return write_frame(
+            stream,
+            &Frame::error(
+                MsgType::GetFileInitResp,
+                sid,
+                "ERR_CHANGE",
+                format!("{e:#}"),
+            ),
+            false,
+        );
+    }
+    if size != init.source.size() || init.offset > size {
         return write_frame(
             stream,
             &Frame::error(
@@ -2217,7 +2265,7 @@ fn handle_get_file(
     let mut use_lz4 = init.allow_lz4 && !lz4::is_precompressed_name(&init.rel_path);
     let mut probed = false;
     let mut remaining = size.saturating_sub(init.offset);
-    let mut flow = SendWindow::new(sid, init.window_bytes, remaining)?;
+    let mut flow = SendWindow::download(sid, init.window_bytes, remaining)?;
     let mut buf = vec![0u8; size.clamp(1, 1024 * 1024) as usize];
 
     while remaining > 0 {

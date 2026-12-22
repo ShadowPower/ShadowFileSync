@@ -11,6 +11,83 @@ pub(in crate::engine) fn random_name() -> Result<String> {
     ))
 }
 
+// Concurrent FTP publications in one directory must each check MLST and
+// also rule out a visible but inaccessible target. Join a group *before*
+// starting MLST. Detach it before issuing MLSD so a subsequent operation
+// can never authorize a rename using an earlier directory listing.
+type Listing = std::sync::OnceLock<Result<HashSet<String>, String>>;
+#[derive(Default)]
+pub(super) struct FtpListings(Mutex<HashMap<PathBuf, Arc<Listing>>>);
+
+struct FtpCheck<'a> {
+    listings: &'a FtpListings,
+    parent: &'a Path,
+    batch: Arc<Listing>,
+}
+
+impl FtpListings {
+    fn register<'a>(&'a self, parent: &'a Path) -> FtpCheck<'a> {
+        let batch = self
+            .0
+            .lock_ok()
+            .entry(parent.to_owned())
+            .or_default()
+            .clone();
+        FtpCheck {
+            listings: self,
+            parent,
+            batch,
+        }
+    }
+}
+
+impl FtpCheck<'_> {
+    fn detach(&self) {
+        let mut groups = self.listings.0.lock_ok();
+        if groups
+            .get(self.parent)
+            .is_some_and(|g| Arc::ptr_eq(g, &self.batch))
+        {
+            groups.remove(self.parent);
+        }
+    }
+
+    fn absent(
+        &self,
+        path: &Path,
+        list: impl FnOnce() -> Result<Vec<(String, Option<Stamp>)>>,
+    ) -> Result<()> {
+        let key = names::key(Path::new(path.file_name().context("远程文件名无效")?));
+        let entries = self.batch.get_or_init(|| {
+            self.detach();
+            list()
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|(name, _)| names::key(Path::new(&name)))
+                        .collect()
+                })
+                .map_err(|e| format!("{e:#}"))
+        });
+        let entries = entries.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(
+            !entries.contains(&key),
+            "无法确认远程文件是否仍存在：{}",
+            path.display()
+        );
+        Ok(())
+    }
+}
+
+impl Drop for FtpCheck<'_> {
+    fn drop(&mut self) {
+        // A positive stat or an interrupted connection may skip MLSD.
+        if self.batch.get().is_none() {
+            self.detach();
+        }
+    }
+}
+
 impl Client {
     pub(super) fn mkdir(&mut self, path: impl AsRef<str>) -> Result<()> {
         let path = path.as_ref();
@@ -98,8 +175,15 @@ impl Remote {
 
     pub(super) fn invalidate_verified_dir(&self, rel: &Path) {
         let mut dirs = self.verified_dirs.write_ok();
-        if !dirs.is_empty() {
-            dirs.retain(|p| !p.starts_with(rel));
+        // Components sort together. Most invalidations name a file and
+        // should not walk the entire tree of verified ancestor directories.
+        while let Some(first) = dirs
+            .range::<Path, _>((std::ops::Bound::Included(rel), std::ops::Bound::Unbounded))
+            .next()
+            && first.starts_with(rel)
+        {
+            let path = first.clone();
+            dirs.remove(&path);
         }
     }
 
@@ -146,6 +230,39 @@ impl Remote {
         Ok(actual)
     }
 
+    fn checked_digest(
+        &self,
+        rel: &Path,
+        expected: &Stamp,
+        stage: bool,
+        p: &Progress,
+    ) -> Result<(Stamp, Digest)> {
+        let path = self.path(rel)?;
+        self.with(|client| match client {
+            Client::Drive(drive) => drive.digest_checked(&path, expected, stage, p),
+            Client::Sftp(channel) => {
+                let stamp = sftp::stat(channel, &path, false)?.context("SFTP 文件已不存在")?;
+                ensure!(
+                    !stamp.dir
+                        && stamp.size == expected.size
+                        && if stage {
+                            timestamp::seconds(stamp.modified)
+                                == timestamp::seconds(expected.modified)
+                        } else {
+                            self.matches_metadata(Some(&stamp), Some(expected))
+                        },
+                    "SFTP 文件大小或修改时间已改变，请重新比较"
+                );
+                let mut file = channel.open_read(Path::new(&path))?;
+                let (size, digest) =
+                    sftp::pump_stream(&mut file, &mut std::io::sink(), stamp.size, p, &p.read)?;
+                ensure!(size == stamp.size, "远程文件大小与预览不一致，请重新比较");
+                Ok((stamp, digest))
+            }
+            _ => unreachable!(),
+        })
+    }
+
     pub fn validate(
         &self,
         rel: &Path,
@@ -154,27 +271,138 @@ impl Remote {
         p: &Progress,
     ) -> Result<()> {
         p.check()?;
+        if hash
+            && matches!(self.address.protocol, Protocol::Drive | Protocol::Sftp)
+            && let Some(stamp) = expected
+            && stamp.link_target().is_none()
+            && let Some(digest) = stamp.hash
+        {
+            ensure!(self.sftp_parents(rel)?, "SFTP 父目录已消失");
+            let (_, actual) = self.checked_digest(rel, stamp, false, p)?;
+            ensure!(actual == digest, "远程文件内容已改变");
+            return Ok(());
+        }
         let actual = if self.sftp_parents(rel)? {
             self.stat_fresh(rel)?
         } else {
             None
         };
         ensure!(
-            match (&actual, expected) {
-                (Some(a), Some(b)) if self.address.protocol == Protocol::Drive =>
-                    a.matches_drive(b),
-                (Some(a), Some(b)) =>
-                    (self.peer.is_none() || b.file_id.is_none() || a.file_id == b.file_id)
-                        && a.same(b)
-                        && a.extra().drive_revision == b.extra().drive_revision,
-                (None, None) => true,
-                _ => false,
-            },
+            self.matches_metadata(actual.as_ref(), expected),
             "远程文件已改变，请重新比较：{}",
             rel.display()
         );
-        if hash
-            && let Some(stamp) = expected
+        if hash {
+            self.validate_contents(rel, expected, p)?;
+        }
+        Ok(())
+    }
+
+    fn matches_metadata(&self, actual: Option<&Stamp>, expected: Option<&Stamp>) -> bool {
+        match (actual, expected) {
+            (Some(a), Some(b)) if self.address.protocol == Protocol::Drive => a.matches_drive(b),
+            (Some(a), Some(b)) => {
+                (self.peer.is_none() || b.file_id.is_none() || a.file_id == b.file_id)
+                    && a.same(b)
+                    && a.extra().drive_revision == b.extra().drive_revision
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    // Use a new listing for sibling checks in the first read-only pass.
+    // Keep only matching row indices. Misses, listing errors and retries use
+    // the individual path check. A missing FTP name always needs MLST too.
+    pub(in crate::engine) fn preflight_files(
+        &self,
+        rows: &[&Row],
+        side: usize,
+        p: &Progress,
+    ) -> Result<Vec<usize>> {
+        let ftp = self.address.protocol == Protocol::Ftp;
+        let sftp = self.address.protocol == Protocol::Sftp;
+        if !ftp && !sftp && (self.address.protocol != Protocol::Drive || self.address.shortcuts) {
+            return Ok(Vec::new());
+        }
+        let mut groups = HashMap::<&Path, Vec<usize>>::new();
+        for (idx, row) in rows.iter().enumerate() {
+            if !row.is_dir()
+                && !row.follows_links()
+                && !row.moves_only()
+                && (!ftp && !sftp
+                    || row.sides[side]
+                        .as_ref()
+                        .is_some_and(|stamp| stamp.extra().link.is_none()))
+                && let Some(parent) = row.path(side).parent()
+            {
+                groups.entry(parent).or_default().push(idx);
+            }
+        }
+        groups
+            .into_par_iter()
+            .filter(|(_, ids)| ids.len() >= if ftp { 8 } else { 4 })
+            .map(|(parent, ids)| -> Result<Vec<usize>> {
+                p.check()?;
+                let listed = if ftp {
+                    self.list(parent, p)
+                } else if sftp {
+                    // Check every ancestor without following links before
+                    // using the attributes returned by SSH_FXP_READDIR.
+                    if !self.sftp_parents(rows[ids[0]].path(side)).unwrap_or(false) {
+                        return Ok(Vec::new());
+                    }
+                    self.list_for_scan(parent, p)
+                } else {
+                    let path = self.path(parent)?;
+                    self.with(|client| {
+                        let Client::Drive(drive) = client else {
+                            unreachable!()
+                        };
+                        drive.preflight_children(&path, p)
+                    })
+                };
+                let Ok(entries) = listed else {
+                    p.check()?;
+                    return Ok(Vec::new());
+                };
+                let mut by_name = HashMap::with_capacity(entries.len());
+                for (name, stamp) in entries {
+                    if by_name.insert(name, stamp).is_some() {
+                        return Ok(Vec::new());
+                    }
+                }
+                Ok(ids
+                    .into_iter()
+                    .filter(|&i| {
+                        let row = rows[i];
+                        let Some(name) = row.path(side).file_name().and_then(|s| s.to_str()) else {
+                            return false;
+                        };
+                        match by_name.get(name) {
+                            Some(Some(stamp)) => {
+                                self.matches_metadata(Some(stamp), row.sides[side].as_ref())
+                            }
+                            None => !ftp && !sftp && row.sides[side].is_none(),
+                            Some(None) => false,
+                        }
+                    })
+                    .collect())
+            })
+            .try_reduce(Vec::new, |mut a, mut b| {
+                a.append(&mut b);
+                Ok(a)
+            })
+    }
+
+    pub(in crate::engine) fn validate_contents(
+        &self,
+        rel: &Path,
+        expected: Option<&Stamp>,
+        p: &Progress,
+    ) -> Result<()> {
+        p.check()?;
+        if let Some(stamp) = expected
             && let Some(digest) = stamp.hash
         {
             let actual = match stamp.link_target() {
@@ -202,20 +430,43 @@ impl Remote {
             return Ok(());
         }
         let mut dir = PathBuf::new();
-        let mut newly_verified = Vec::new();
         for part in rel.components() {
             dir.push(part);
             if self.verified_dirs.read_ok().contains(&dir) {
                 continue;
             }
-            if let Some(meta) = self.stat(&dir)? {
-                ensure!(meta.dir, "远程父路径不是目录");
-                newly_verified.push(dir.clone());
-                continue;
+            // Only siblings that need the same missing component wait.
+            // A failed mkdir is never cached and has no effect on other paths.
+            let gate = self
+                .creating
+                .lock_ok()
+                .entry(dir.clone())
+                .or_default()
+                .clone();
+            let _guard = gate.lock_ok();
+            let result = self.ensure_component(&dir);
+            let mut pending = self.creating.lock_ok();
+            drop(_guard);
+            if Arc::strong_count(&gate) == 2 {
+                pending.remove(&dir);
             }
-            let path = self.path(&dir)?;
+            drop(gate);
+            drop(pending);
+            result?;
+        }
+        Ok(())
+    }
+
+    fn ensure_component(&self, dir: &Path) -> Result<()> {
+        if self.verified_dirs.read_ok().contains(dir) {
+            return Ok(());
+        }
+        if let Some(meta) = self.stat(dir)? {
+            ensure!(meta.dir, "远程父路径不是目录");
+        } else {
+            let path = self.path(dir)?;
             if let Err(e) = self.with(|ftp| ftp.mkdir(&path))
-                && !self.stat(&dir)?.is_some_and(|v| v.dir)
+                && !self.stat(dir)?.is_some_and(|v| v.dir)
             {
                 if let Some(parent) = dir.parent()
                     && !parent.as_os_str().is_empty()
@@ -224,11 +475,8 @@ impl Remote {
                 }
                 return Err(e);
             }
-            newly_verified.push(dir.clone());
         }
-        if !newly_verified.is_empty() {
-            self.verified_dirs.write_ok().extend(newly_verified);
-        }
+        self.verified_dirs.write_ok().insert(dir.to_owned());
         Ok(())
     }
 }
@@ -288,6 +536,14 @@ impl Remote {
         let dst = self.path(to)?;
         let spelling =
             from != to && from.parent() == to.parent() && names::key(from) == names::key(to);
+        let listing = if self.address.protocol == Protocol::Ftp && !spelling {
+            Some(
+                self.ftp_listings
+                    .register(to.parent().context("远程父目录无效")?),
+            )
+        } else {
+            None
+        };
         if let Some(existing) = self.stat_fresh(to)? {
             // On case-insensitive servers both lookups may resolve to
             // the same entry. Never replace a second directory entry.
@@ -303,8 +559,8 @@ impl Remote {
             // the visible target. For case-only moves expect just the source.
             if spelling {
                 self.check_exact_spelling(from, p)?;
-            } else {
-                self.check_listing_absent(to, p)?;
+            } else if let Some(check) = listing {
+                check.absent(to, || self.list(check.parent, p))?;
             }
         }
         // Some SFTP servers rewrite relative links on cross-folder
@@ -626,7 +882,8 @@ impl Remote {
         Ok(())
     }
     pub fn can_recycle(&self) -> bool {
-        matches!(self.address.protocol, Protocol::Drive | Protocol::Peer)
+        self.address.protocol == Protocol::Drive
+            || self.peer.as_ref().is_some_and(|peer| peer.can_recycle())
     }
     fn recycle(&self, rel: &Path, original: &Path, expected: Option<&Stamp>) -> Result<()> {
         if let Some(peer) = &self.peer {
@@ -842,6 +1099,14 @@ impl Remote {
         verify: bool,
         p: &Progress,
     ) -> Result<Stamp> {
+        if verify && matches!(self.address.protocol, Protocol::Drive | Protocol::Sftp) {
+            let _verify = p.verifying();
+            let (mut saved, stored) = self.checked_digest(staging, stamp, true, p)?;
+            ensure!(stored == hash, "远程写后校验失败");
+            p.verified.fetch_add(stamp.size, Relaxed);
+            saved.hash = Some(hash);
+            return Ok(saved);
+        }
         let mut saved = self.stat(staging)?.context("远程上传后找不到临时文件")?;
         let time_ok = self.address.protocol == Protocol::Mtp
             || timestamp::seconds(saved.modified) == timestamp::seconds(stamp.modified);
@@ -998,7 +1263,7 @@ impl Remote {
                 // validates the returned ID, MIME type, size and timestamp.
                 self.stage_drive_copy(self, source, &staging, stamp, stamp.document.is_none(), p)?
             } else {
-                let hash = self.read_stream_with_progress(source, p, |file| {
+                let hash = self.read_for_transfer(self, source, stamp.size, p, |file| {
                     self.send_stream(&staging, file, stamp, p, &p.bytes)
                 })?;
                 self.verify_stage(&staging, stamp, hash, true, p)?
@@ -1057,7 +1322,7 @@ impl Remote {
                     self.send_stream(&staging, file, stamp, p, &p.bytes)
                 };
                 let hash = if let Some(remote) = state.server(1 - t) {
-                    remote.read_stream_with_progress(row.path(1 - t), p, send)?
+                    remote.read_for_transfer(self, row.path(1 - t), stamp.size, p, send)?
                 } else if let Some(peer) = &self.peer
                     && !plan.job.copy_locked
                 {
@@ -1091,7 +1356,7 @@ impl Remote {
     ) -> Result<Option<Stamp>> {
         let t = row.action.target().unwrap();
         let rel = row.path(t);
-        let rule = plan.job.protection_for(row.pair);
+        let rule = plan.target_protection(row.pair, t);
         // Only replay staging. A lost response to RNTO or DELE cannot tell us
         // whether the server already committed the change.
         let staged = plan.file_step(row, p, |retrying| {
@@ -1301,4 +1566,43 @@ impl Snapshot {
         }
         result
     }
+}
+
+#[test]
+fn ftp_rename_candidates_share_only_a_listing_started_after_registration() {
+    let groups = FtpListings::default();
+    let root = Path::new("folder");
+    let a = groups.register(root);
+    let b = groups.register(root);
+    let next = std::cell::OnceCell::new();
+    a.absent(Path::new("folder/a"), || {
+        next.get_or_init(|| groups.register(root));
+        Ok(vec![("B".to_owned(), None)])
+    })
+    .unwrap();
+    assert!(
+        b.absent(Path::new("folder/b"), || panic!("duplicate MLSD"))
+            .is_err()
+    );
+    assert!(
+        next.get()
+            .unwrap()
+            .absent(Path::new("folder/a"), || { Ok(vec![("a".into(), None)]) })
+            .is_err()
+    );
+    drop(groups.register(root));
+    assert!(groups.0.lock_ok().is_empty());
+}
+
+#[test]
+fn directory_cache_invalidation_preserves_unrelated_prefixes() {
+    let server = Remote::new(Address::default());
+    server
+        .verified_dirs
+        .write_ok()
+        .extend(["a", "a/b", "a/b/c", "a/b2", "other"].map(PathBuf::from));
+    server.invalidate_verified_dir(Path::new("a/b"));
+    let dirs = server.verified_dirs.read_ok();
+    assert_eq!(dirs.len(), 3);
+    assert!(dirs.contains(Path::new("a/b2")) && dirs.contains(Path::new("other")));
 }

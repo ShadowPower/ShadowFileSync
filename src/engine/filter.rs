@@ -12,6 +12,7 @@ use crate::safety::MutexExt;
 use anyhow::{Context, Result, ensure};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore_file::{Block, File, Spec};
+use sha2::{Digest as _, Sha256};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -39,6 +40,13 @@ impl Scanner<'_> {
             let valid = self.read_step(rel[0], "读取 CACHEDIR.TAG", || {
                 let mut header = [0; CACHE_SIGNATURE.len()];
                 if let Some(remote) = self.state.server(side) {
+                    if let Some(digest) = remote
+                        .peer
+                        .as_ref()
+                        .and_then(|peer| peer.rule_hash(&rel[side].join(CACHE_TAG)))
+                    {
+                        return Ok(<[u8; 32]>::from(Sha256::digest(CACHE_SIGNATURE)) == digest);
+                    }
                     remote.read_marker_prefix(
                         rel[side],
                         CACHE_TAG,
@@ -100,6 +108,58 @@ struct IgnoreFiles {
     files: [Vec<std::sync::Arc<File>>; 2],
     has_files: [bool; 2],
     both_identical: bool,
+}
+
+/// Remote walks keep directory entries visible. Pruning only avoids a
+/// speculative listing of their children. The controller still applies both
+/// rule trees, including name collisions and exceptions from either side.
+#[derive(Clone)]
+pub(crate) struct PeerFilter {
+    rules: std::sync::Arc<Rules>,
+    layer: Layer,
+    cached: bool,
+}
+
+impl PeerFilter {
+    pub fn new(filters: &Filters) -> Result<Self> {
+        Ok(Self {
+            rules: std::sync::Arc::new(Rules::new(filters, SystemTime::now())?),
+            layer: Layer::default(),
+            cached: false,
+        })
+    }
+    pub fn read_limit(&self, name: &str, size: u64) -> Option<usize> {
+        if name == CACHE_TAG && self.rules.check_tags && size >= CACHE_SIGNATURE.len() as u64 {
+            Some(CACHE_SIGNATURE.len())
+        } else if size <= 2 * 1024 * 1024 && self.rules.names.iter().any(|s| s.name == name) {
+            Some(size as usize)
+        } else {
+            None
+        }
+    }
+    pub fn add(&mut self, base: &Path, name: &str, bytes: &[u8]) {
+        if name == CACHE_TAG {
+            self.cached = bytes == CACHE_SIGNATURE;
+        } else if let Some(spec) = self.rules.names.iter().find(|s| s.name == name)
+            && let Ok(file) = spec.compile(base, bytes)
+        {
+            self.layer = Layer(Some(std::sync::Arc::new(IgnoreFiles {
+                parent: self.layer.clone(),
+                files: [vec![std::sync::Arc::new(file)], Vec::new()],
+                has_files: [true, false],
+                both_identical: false,
+            })));
+        }
+    }
+    pub fn prune(&self, path: &Path) -> bool {
+        self.cached
+            || internal(path)
+            || self.rules.exclude.matched(path, true).is_ignore()
+            || self
+                .layer
+                .reason(path, true, 0)
+                .is_ok_and(|b| b.is_some_and(|b| !b.descend))
+    }
 }
 
 fn patterns(lines: &str, groups: &[bool]) -> Result<Gitignore> {
@@ -183,8 +243,9 @@ impl Rules {
         let same_paths = paths[0] == paths[1];
         for spec in &self.names {
             let name = spec.name;
-            let mut left_loaded: Option<(Vec<u8>, std::sync::Arc<File>)> = None;
-            for side in 0..2 {
+            let first = usize::from(state.server(0).is_some_and(|r| r.peer.is_some()));
+            let mut loaded: Option<(Vec<u8>, std::sync::Arc<File>)> = None;
+            for side in [first, 1 - first] {
                 // A followed Drive alias can itself supply the rules. Resolve
                 // it before filtering siblings and abort on a missing target.
                 let follow = state
@@ -196,7 +257,22 @@ impl Rules {
                     let rel = paths[side];
                     let file = rel.join(name);
                     let mut bytes = Vec::new();
-                    if let Some(remote) = state.server(side) {
+                    if let Some(peer) = state.server(side).and_then(|r| r.peer.as_ref())
+                        && let Some(hash) = peer.rule_hash(&file)
+                    {
+                        if let Some((data, compiled)) = &loaded
+                            && data.len() as u64 == listed.size
+                            && <[u8; 32]>::from(Sha256::digest(data)) == hash
+                        {
+                            files[side].push(compiled.clone());
+                            continue;
+                        }
+                        let local = state
+                            .server(1 - side)
+                            .is_none()
+                            .then_some(state.roots[1 - side].as_path());
+                        bytes = peer.rule_bytes(&file, listed, hash, local, progress)?;
+                    } else if let Some(remote) = state.server(side) {
                         let stamp = remote.stat(&file)?.context("远程忽略文件已改变")?;
                         if listed.extra().link.is_some() && stamp.dir {
                             continue;
@@ -225,12 +301,12 @@ impl Rules {
                             path.display()
                         );
                     }
-                    if side == 1
+                    if side != first
                         && same_paths
-                        && let Some((ref left_bytes, ref left_compiled)) = left_loaded
+                        && let Some((ref left_bytes, ref left_compiled)) = loaded
                         && *left_bytes == bytes
                     {
-                        files[1].push(std::sync::Arc::clone(left_compiled));
+                        files[side].push(std::sync::Arc::clone(left_compiled));
                         continue;
                     }
                     let compiled =
@@ -241,8 +317,8 @@ impl Rules {
                                 file.display()
                             )
                         })?);
-                    if side == 0 && same_paths {
-                        left_loaded = Some((bytes, std::sync::Arc::clone(&compiled)));
+                    if side == first && same_paths {
+                        loaded = Some((bytes, std::sync::Arc::clone(&compiled)));
                     }
                     files[side].push(compiled);
                 }

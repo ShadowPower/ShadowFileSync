@@ -23,7 +23,7 @@ impl Plan {
         let target = row.physical(state, t, row.action.deletes() || row.moves_only());
         if row.action.deletes() {
             return if !row.entry_stamp(t).dir
-                && self.job.protection_for(row.pair).deletion == crate::model::Deletion::Recycle
+                && self.target_protection(row.pair, t).deletion == crate::model::Deletion::Recycle
             {
                 FileTask::Recycle(target)
             } else {

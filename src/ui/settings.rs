@@ -1296,7 +1296,7 @@ fn protection(
         }
         Deletion::Recycle => help(
             ui,
-            tr("旧文件移入系统回收站；若目标盘不支持回收站，同步将暂停。"),
+            tr("目标不支持回收站时会在同步前提示，并永久删除被覆盖或删除的文件。"),
         ),
         Deletion::Versions => {
             ui.row().w_fill().gap(6).children(|ui| {

@@ -5,6 +5,10 @@ use crate::engine::{EditMode, Row, Selection};
 use cpui::{Align, Shortcut};
 pub(super) use exclusions::Exclusions;
 
+// Unlike the five mutually exclusive categories, this tab matches
+// scheduled operations in both the difference and action views.
+const PENDING: usize = 6;
+
 const SEARCH_DEBOUNCE_ROWS: usize = 4_096;
 const SEARCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
 
@@ -88,7 +92,7 @@ pub(super) struct View {
     resizing: Option<columns::Resizing>,
     column_edit: Option<columns::Edit>,
     pub(super) all_equal: std::cell::OnceCell<bool>,
-    pub(super) differences: std::cell::OnceCell<Vec<String>>,
+    pub(super) plan_warnings: std::cell::OnceCell<engine::PlanWarnings>,
     pub(super) external_dirs: std::cell::OnceCell<Vec<String>>,
     pub(super) marked: std::collections::HashSet<usize>,
     marked_sides: std::collections::HashMap<usize, usize>,
@@ -111,7 +115,7 @@ pub(super) struct View {
     properties_row: Option<usize>,
     pub actions: bool,
     indices: Vec<usize>,
-    counts: [usize; 6],
+    counts: [usize; 7],
     selected: usize,
     selectable: usize,
     has_alt_left: Option<bool>,
@@ -123,6 +127,13 @@ pub(super) struct View {
     pub(super) scoped: Option<ScopeConfirmation>,
 }
 impl View {
+    pub(super) fn for_scan(job: &Job) -> Self {
+        Self {
+            category: if job.browse_only() { 0 } else { PENDING },
+            ..Self::default()
+        }
+    }
+
     pub fn clear_marked(&mut self) {
         self.marked.clear();
         self.marked_sides.clear();
@@ -545,7 +556,7 @@ impl View {
                 .filter(|&&i| plan.rows[i].active())
                 .count();
             self.external_dirs.take();
-            self.differences.take();
+            self.plan_warnings.take();
             self.scoped = Some(ScopeConfirmation {
                 previous,
                 visible_only,
@@ -560,22 +571,24 @@ impl View {
         if let Some(scope) = self.scoped.take() {
             plan.restore_selection(scope.previous);
             self.external_dirs.take();
-            self.differences.take();
+            self.plan_warnings.take();
             self.totals = Totals::calculate(&plan.rows);
         }
     }
 
-    fn matches_category(&self, c: usize) -> bool {
+    fn matches_category(&self, c: usize, active: bool) -> bool {
         if self.category_mask != 0 {
-            c < 8 && (self.category_mask & (1u8 << c)) != 0
+            self.category_mask & (1 << c) != 0 || active && self.category_mask & (1 << PENDING) != 0
         } else {
-            self.category == 0 || self.category == c
+            self.category == 0 || self.category == c || self.category == PENDING && active
         }
     }
 
     pub fn toggle(&mut self) {
         self.actions = !self.actions;
-        self.category = 0;
+        if self.category != PENDING {
+            self.category = 0;
+        }
         self.category_mask = 0;
     }
     pub fn open_overview(&mut self, ui: &mut Ui<'_>, plan: &Plan) {
@@ -594,7 +607,7 @@ impl View {
             } else {
                 self.category_for(r, &query, query_ascii)
             }?;
-            self.matches_category(category).then_some(r)
+            self.matches_category(category, r.active()).then_some(r)
         });
         overview::Overview::new(rows, self.prefs.tree, self.scope.as_ref())
     }
@@ -707,7 +720,7 @@ impl View {
     /// invalidates an Action-column sort).
     pub fn recalculate(&mut self, plan: &Plan, actions_changed: bool) {
         self.external_dirs.take();
-        self.differences.take();
+        self.plan_warnings.take();
         self.totals = Totals::calculate(&plan.rows);
         self.all_equal.take();
         if actions_changed && self.prefs.sort == 3 {
@@ -721,7 +734,7 @@ impl View {
     /// `self.prefs` and `self.totals` (needed for transfer progress/taskbar).
     pub fn release_plan_memory(&mut self) {
         self.external_dirs.take();
-        self.differences.take();
+        self.plan_warnings.take();
         self.all_equal.take();
         self.has_alt_left = None;
         self.path_matches = None;
@@ -745,7 +758,7 @@ impl View {
     // Build the newest plan's display indexes when the main window paints.
     pub fn prepare_plan(&mut self, totals: Totals, row_count: usize) {
         self.external_dirs.take();
-        self.differences.take();
+        self.plan_warnings.take();
         self.totals = totals;
         self.all_equal.take();
         self.has_alt_left = None;
@@ -791,7 +804,7 @@ impl View {
             std::mem::swap(&mut self.indices, &mut self.full_order);
         }
         self.indices.clear();
-        self.counts = [0; 6];
+        self.counts = [0; 7];
         self.selected = 0;
         self.selectable = 0;
         let (query, query_ascii) = self.search_query();
@@ -834,18 +847,15 @@ impl View {
             };
             self.counts[0] += 1;
             self.counts[category] += 1;
-            let visible = if self.category_mask != 0 {
-                (self.category_mask & (1u8 << category)) != 0
-            } else {
-                self.category == 0 || self.category == category
-            };
-            if visible {
+            let active = r.active();
+            self.counts[PENDING] += usize::from(active);
+            if self.matches_category(category, active) {
                 if let Some(mask) = &mut visible_rows {
                     mask.insert(i);
                 } else {
                     self.indices.push(i);
                 }
-                self.selected += r.active() as usize;
+                self.selected += usize::from(active);
                 self.selectable += (!r.omitted && r.action.target().is_some()) as usize;
             }
         }
@@ -947,7 +957,7 @@ impl View {
             return;
         }
         self.external_dirs.take();
-        self.differences.take();
+        self.plan_warnings.take();
         self.clear_marked();
 
         let (query, query_ascii) = self.search_query();
@@ -987,7 +997,9 @@ impl View {
             self.refresh(plan);
             return;
         };
-        let stays_visible = new_cat.is_some_and(|nc| self.matches_category(nc));
+        let stays_visible = new_cat.is_some_and(|nc| self.matches_category(nc, new_active));
+        self.counts[PENDING] = self.counts[PENDING].saturating_sub(usize::from(old_active))
+            + usize::from(new_cat.is_some() && new_active);
         match new_cat {
             Some(nc) if nc != oc => {
                 self.counts[oc] = self.counts[oc].saturating_sub(1);
@@ -1049,7 +1061,7 @@ impl Desktop {
     pub(super) fn result_panel(&mut self, ui: &mut Ui<'_>, keys: bool, dock: f32) {
         let t = ui.theme();
         let available = ui.window_size().0 - dock - self.sidebar_width();
-        let compact = available < 935. || (available < 1080. && self.results.counts[0] >= 1000);
+        let compact = available < 1010. || (available < 1160. && self.results.counts[0] >= 1000);
         ui.column()
             .fill()
             .bg(t.background)
@@ -1194,7 +1206,11 @@ impl Desktop {
                                 tr("相同"),
                             ]
                         };
-                        for (i, label) in labels.iter().enumerate() {
+                        let pending = (!browse).then(|| (PENDING, tr("待同步")));
+                        for (i, label) in std::iter::once((0, labels[0]))
+                            .chain(pending)
+                            .chain(labels.into_iter().enumerate().skip(1))
+                        {
                             let selected = if i == 0 {
                                 v.category_mask == 0 && v.category == 0
                             } else if v.category_mask != 0 {
@@ -1216,6 +1232,7 @@ impl Desktop {
                                 orange(t),
                                 t.danger,
                                 t.muted_foreground,
+                                t.accent,
                             ][i];
                             let (_, r) = ui
                                 .row()
@@ -1556,6 +1573,12 @@ impl Desktop {
                             ui.icon(I::Inbox).size(34).text_color(t.muted_foreground);
                             ui.text(if plan.rows.is_empty() {
                                 tr("没有可比较的项目")
+                            } else if v.category == PENDING && v.totals.count == 0 {
+                                if v.totals.conflicts > 0 {
+                                    tr("暂无待同步项，请查看冲突")
+                                } else {
+                                    tr("没有待同步的项目")
+                                }
                             } else {
                                 tr("没有符合条件的文件")
                             })
@@ -2680,15 +2703,59 @@ mod tests {
         let mut job = Job::default();
         job.pairs[0].left = left.display().to_string();
         let plan = engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
-        let mut view = View::default();
+        let mut view = View::for_scan(&plan.job);
         view.prefs.hidden.fill(true);
         view.refresh(&plan);
-        assert_eq!(view.counts, [2, 1, 1, 0, 0, 0]);
+        assert_eq!(view.counts, [2, 1, 1, 0, 0, 0, 0]);
         view.category = 2;
         view.refresh(&plan);
         assert_eq!(view.indices.len(), 1);
         assert!(plan.rows[view.indices[0]].is_dir());
     }
+    #[test]
+    fn scans_open_on_pending_and_all_restores_equal_and_skipped_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        for path in [&left, &right] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("same"), "same").unwrap();
+        }
+        fs::write(left.join("new"), "new").unwrap();
+        fs::write(left.join("update"), "new").unwrap();
+        fs::write(right.join("update"), "old").unwrap();
+        fs::write(right.join("delete"), "obsolete").unwrap();
+        fs::write(left.join("skip"), "skip").unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            compare: Compare::Content,
+            detect_moves: false,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let mut plan =
+            engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+        plan.rows
+            .iter_mut()
+            .find(|r| r.rel == Path::new("skip"))
+            .unwrap()
+            .selected = false;
+        let mut view = View::for_scan(&plan.job);
+        view.refresh(&plan);
+        assert_eq!(view.indices.len(), 3);
+        assert!(view.indices.iter().all(|&i| plan.rows[i].active()));
+        assert_eq!(view.counts[PENDING], 3);
+        assert_eq!(view.hidden_actions(), 0);
+        view.toggle();
+        view.refilter(&plan);
+        assert_eq!(view.indices.len(), 3);
+        view.category = 0;
+        view.refilter(&plan);
+        assert_eq!(view.indices.len(), 5);
+        assert_eq!(view.totals.count, 3);
+    }
+
     #[test]
     fn category_and_search_only_change_visible_rows_and_not_the_write_plan() {
         let tmp = tempfile::tempdir().unwrap();

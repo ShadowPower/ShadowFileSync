@@ -484,7 +484,8 @@ impl Desktop {
                                 ui.switch(&mut a.tls, tr("显式 TLS 加密"));
                             }
                             if a.protocol == Protocol::Sftp {
-                                let mut n = a.channels.unwrap_or(1);
+                                let mut n =
+                                    a.channels.unwrap_or(engine::remote::DEFAULT_SFTP_CHANNELS);
                                 ui.text(tr("遍历通道")).muted().text_size(13);
                                 if ui.number_input(&mut n, 1..=32).w(62).changed() {
                                     a.channels = Some(n);

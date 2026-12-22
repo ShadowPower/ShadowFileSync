@@ -373,11 +373,12 @@ impl Desktop {
         };
         let s = self.results.totals;
         let creating = plan.new_roots().next().is_some();
-        let has_diff_warn = !self
+        let has_warnings = self
             .results
-            .differences
-            .get_or_init(|| plan.difference_warnings())
-            .is_empty();
+            .plan_warnings
+            .get_or_init(|| plan.warnings())
+            .count()
+            != 0;
         let has_external = plan.job.allow_external_links
             && !self
                 .results
@@ -391,7 +392,7 @@ impl Desktop {
                 .is_empty();
         let must_confirm = self.settings.confirm.sync
             || self.job().any_permanent()
-            || has_diff_warn
+            || has_warnings
             || has_external
             || creating
             || self.results.scoped.is_some()
@@ -682,7 +683,7 @@ impl Desktop {
                     self.settings.folders.remember(1, &pair.right);
                 }
             }
-            self.results = results::View::default();
+            self.results = results::View::for_scan(&plan.job);
             self.results.prefs = plan.job.view;
             self.results.prefs.tree = plan.job.tree_at(self.scale);
             self.results.prefs.columns = plan.job.columns_at(self.scale);

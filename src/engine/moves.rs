@@ -466,6 +466,49 @@ impl Bucket {
     }
 }
 
+// Candidates are single-sided rows. For a linked computer use the same
+// two independently computed digests as exact peer content comparison.
+// Read failures still go through the normal per-entry retry/skip handler.
+fn peer_digests(
+    scanner: &Scanner<'_>,
+    rows: &[Row],
+    indices: impl Iterator<Item = usize>,
+) -> Result<HashMap<usize, (Digest, [u8; 32])>> {
+    let mut result = HashMap::new();
+    let servers = [scanner.state.server(0), scanner.state.server(1)];
+    if !servers.iter().flatten().any(|s| s.peer.is_some())
+        || servers.iter().flatten().any(|s| s.peer.is_none())
+    {
+        return Ok(result);
+    }
+    let mut indices: Vec<_> = indices.collect();
+    indices.sort_unstable();
+    indices.dedup();
+    let mut rest = indices.as_slice();
+    while !rest.is_empty() {
+        let mut bytes = 0usize;
+        let count = rest
+            .iter()
+            .take(16384)
+            .take_while(|&&i| {
+                bytes += rows[i].rel.as_os_str().len();
+                bytes <= 2 * 1024 * 1024
+            })
+            .count()
+            .max(1);
+        let (window, tail) = rest.split_at(count);
+        rest = tail;
+        for map in scanner.hash_sides(rows, window, true)? {
+            for (idx, entry) in map {
+                if let Ok((hash, Some(sha))) = entry {
+                    result.insert(idx, (hash, sha));
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: bool) -> Result<()> {
     let (job, state, p) = (scanner.job, scanner.state, scanner.progress);
     let Some(first) = rows.first() else {
@@ -597,6 +640,14 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     // Split timestamp collisions by content in one parallel batch. A digest is
     // only a nomination: exact_row still checks each proposed pair.
     if !hash_tasks.is_empty() {
+        let batch = peer_digests(
+            scanner,
+            rows,
+            hash_tasks.iter().filter_map(|&(_, side, i)| {
+                let row = &rows[i];
+                (!row.omitted && row.sides[side].as_ref()?.hash.is_none()).then_some(i)
+            }),
+        )?;
         let hashes = hash_tasks
             .into_par_iter()
             .map(|(bid, side, index)| -> Result<_> {
@@ -606,6 +657,7 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
                 let hash = match stamp.hash {
                     _ if row.omitted => None,
                     Some(hash) => Some(hash),
+                    None if batch.contains_key(&index) => Some(batch[&index].0),
                     None => scanner.read_step(&row.rel, "读取移动候选文件", || {
                         row.validate_side(state, side, p, false)?;
                         row.content_hash(state, side, p)
@@ -709,6 +761,15 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
     if candidates.is_empty() && removed.is_empty() {
         return Ok(());
     }
+    let batch = if incomplete {
+        HashMap::new()
+    } else {
+        peer_digests(
+            scanner,
+            rows,
+            candidates.iter().flat_map(|c| [c.new, c.old]),
+        )?
+    };
     let confirm = |candidate: Candidate<'_>| -> Result<_> {
         p.check()?;
         let Candidate { side, new, old, .. } = candidate;
@@ -722,6 +783,27 @@ pub(super) fn identify(rows: &mut Vec<Row>, scanner: &Scanner<'_>, incomplete: b
         let mut previous = previous_ref.clone();
         let a = state.roots[side].join(&rows[new].rel);
         let b = state.roots[t].join(&rows[old].rel);
+        if let (Some(&(a_hash, a_sha)), Some(&(b_hash, b_sha))) = (batch.get(&new), batch.get(&old))
+        {
+            ensure!(
+                current.hash.is_none_or(|h| h == a_hash)
+                    && previous.hash.is_none_or(|h| h == b_hash),
+                "识别远程移动期间文件已改变，请重新比较"
+            );
+            ensure!(
+                a_hash != b_hash || a_sha == b_sha,
+                "内容不同但摘要相同，已停止比较"
+            );
+            if a_hash != b_hash
+                || !single_link(state, side, rows[new].path(side))?
+                || !single_link(state, t, rows[old].path(t))?
+            {
+                return Ok(None);
+            }
+            current.hash = Some(a_hash);
+            previous.hash = Some(b_hash);
+            return Ok(Some((current, previous)));
+        }
         if state.remote() {
             let mut pair = [&rows[new]; 2];
             pair[t] = &rows[old];

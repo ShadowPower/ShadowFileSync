@@ -19,12 +19,73 @@ pub(super) fn key(anchor: &roots::Anchor, devices: &mut crate::storage::Devices)
     }
 }
 
+// RPCs spend most of their lifetime waiting for the server. Use separate
+// limits for mounts and connection-based services, even on low-core clients.
+// Pair settings and per-device caps take precedence in configure().
+fn network_workers(policy: Policy, protocols: [Option<remote::Protocol>; 2]) -> usize {
+    use crate::storage::{Medium::*, Relation};
+    use remote::Protocol::{Drive, Ftp, Sftp};
+    // FTP relay jobs share one file worker pool across both endpoints.
+    if protocols.contains(&Some(Ftp)) {
+        return 10;
+    }
+    if protocols.contains(&Some(Sftp)) {
+        return remote::DEFAULT_SFTP_CHANNELS as usize;
+    }
+    if !matches!(policy.left, Network) && !matches!(policy.right, Network)
+        || matches!(policy.left, Hdd)
+        || matches!(policy.right, Hdd)
+        || protocols
+            .iter()
+            .flatten()
+            .any(|proto| !matches!(proto, Drive))
+    {
+        return policy.workers;
+    }
+    if protocols.contains(&Some(Drive)) || policy.relation == Relation::Shared {
+        8
+    } else {
+        12
+    }
+}
+
+#[test]
+fn automatic_file_workers_for_network_pairs() {
+    use crate::storage::{Medium, Relation, Tuning};
+    use remote::Protocol::{Drive, Ftp, Sftp};
+    let policy = Policy::for_roots(
+        Path::new("."),
+        Path::new("."),
+        &Tuning {
+            left: Medium::Network,
+            right: Medium::Ssd,
+            relation: Relation::Separate,
+            ..Default::default()
+        },
+    );
+    for other in [None, Some(Ftp), Some(Sftp), Some(Drive)] {
+        assert_eq!(network_workers(policy, [other, Some(Ftp)]), 10);
+        assert_eq!(network_workers(policy, [Some(Ftp), other]), 10);
+    }
+    assert_eq!(network_workers(policy, [None, Some(Sftp)]), 8);
+    assert_eq!(network_workers(policy, [Some(Drive), None]), 8);
+    assert_eq!(network_workers(policy, [None, None]), 12);
+}
+
 pub(super) fn configure(
     job: &Job,
     pairs: &mut [PairState],
     devices: &mut crate::storage::Devices,
     at: crate::paths::Instant,
 ) {
+    for (state, pair) in pairs.iter_mut().zip(&job.pairs) {
+        if pair.local.io.workers == 0 {
+            let protocols = [0, 1].map(|side| state.server(side).map(|s| s.address.protocol));
+            // chan=N applies to directory traversal. File concurrency is
+            // configured separately through the per-pair and device limits.
+            state.policy.workers = network_workers(state.policy, protocols);
+        }
+    }
     if job
         .pairs
         .iter()

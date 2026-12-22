@@ -171,6 +171,7 @@ mod tests {
         };
         job.pairs[0].left = left.display().to_string();
         job.pairs[0].right = right.display().to_string();
+        job.protection.deletion = Deletion::Versions;
         if let Some(path) = vault {
             job.protection.folder = path.display().to_string();
         }

@@ -300,7 +300,7 @@ mod tests {
         b.compare = Compare::Content;
         b.mode = Mode::Changes;
         b.changes.0[0][1] = Skip;
-        b.protection.deletion = Deletion::Recycle;
+        b.protection.deletion = Deletion::Versions;
         b.retry_delay = 8;
         b.verify = true;
         let merged = Job::merge(&[a.clone(), b.clone()]).unwrap();

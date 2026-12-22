@@ -24,6 +24,7 @@ impl<T> RwLockExt<T> for RwLock<T> {
 use suppaftp::{RustlsFtpStream as Ftp, Status, types::FileType};
 
 mod creation;
+mod ftp_pool;
 mod lease;
 pub(super) use creation::{CreatedParents, RootCreation};
 mod write;
@@ -39,6 +40,7 @@ pub(super) use drive::tests::{workspace_entry, workspace_server};
 mod oauth;
 pub(crate) use oauth::Grant;
 mod sftp;
+pub(crate) const DEFAULT_SFTP_CHANNELS: u32 = 8;
 enum Client {
     Ftp(Box<Ftp>),
     Sftp(sftp::Channel),
@@ -825,6 +827,8 @@ impl Address {
                 None => bail!("无法解析远程服务器地址"),
             },
         };
+        // Keep adjacent short control writes off the delayed-ACK timer.
+        socket.set_nodelay(true)?;
         if self.protocol == Protocol::Sftp {
             return Ok(Client::Sftp(sftp::connect(self, socket, password)?));
         }
@@ -931,7 +935,10 @@ enum DriveAuth {
 pub(crate) struct Remote {
     pub(super) address: Address,
     pub(super) archived: Mutex<Vec<(PathBuf, Stamp)>>,
-    idle: Mutex<Vec<(Client, std::time::Instant)>>,
+    idle: ftp_pool::Idle,
+    ftp_quota: Option<std::sync::Arc<ftp_pool::Quota>>,
+    ftp_listings: write::FtpListings,
+    creating: Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<()>>>>,
     traversal: (Mutex<usize>, std::sync::Condvar),
     lease: RwLock<Option<String>>,
     pub(super) lock_disabled: AtomicBool,
@@ -942,7 +949,7 @@ pub(crate) struct Remote {
     drive_http: std::sync::OnceLock<ureq::Agent>,
     drive_folders: drive::FolderCache,
     drive_auth: RwLock<Option<DriveAuth>>,
-    pub(super) verified_dirs: RwLock<HashSet<PathBuf>>,
+    pub(super) verified_dirs: RwLock<std::collections::BTreeSet<PathBuf>>,
     pub(super) sftp_symlink_first: std::sync::Arc<std::sync::OnceLock<bool>>,
     pub(in crate::engine) peer: Option<std::sync::Arc<peer::PeerRemote>>,
 }
@@ -953,10 +960,16 @@ impl Remote {
         }
         let peer = (address.protocol == Protocol::Peer)
             .then(|| std::sync::Arc::new(peer::PeerRemote::new(&address)));
+        let idle = Default::default();
+        let ftp_quota = (address.protocol == Protocol::Ftp)
+            .then(|| ftp_pool::Quota::for_server(&address, &idle));
         Self {
             address,
             archived: Default::default(),
-            idle: Default::default(),
+            idle,
+            ftp_quota,
+            ftp_listings: Default::default(),
+            creating: Default::default(),
             traversal: (Mutex::new(0), std::sync::Condvar::new()),
             lease: Default::default(),
             lock_disabled: AtomicBool::new(false),
@@ -1158,6 +1171,45 @@ impl Remote {
         }
         self.address.connect()
     }
+    fn checkout_client(&self) -> Result<Client> {
+        let (cached, expired) = {
+            let mut idle = self.idle.lock_ok();
+            let now = std::time::Instant::now();
+            let count =
+                idle.partition_point(|(_, at)| now.duration_since(*at) >= Duration::from_secs(20));
+            let expired: Vec<_> = idle.drain(..count).collect();
+            (idle.pop(), expired)
+        };
+        // Drop expired clients (whose SFTP Drop may perform blocking network
+        // shutdown I/O) outside `self.idle` so other workers and the lease
+        // heartbeat thread are never starved.
+        drop(expired);
+        if let Some((mut client, returned_at)) = cached {
+            // Probe FTP/SFTP connections idle >= 2s before handing them to callers
+            // so server/NAT-closed sockets transparently reconnect instead of failing.
+            let alive = if returned_at.elapsed() < Duration::from_secs(2) {
+                true
+            } else {
+                match &mut client {
+                    Client::Ftp(ftp) => ftp.noop().is_ok(),
+                    Client::Sftp(ch) => match ch.lstat(Path::new("/")) {
+                        Ok(_) => true,
+                        Err(e) => !retry::sftp_interrupted(&e),
+                    },
+                    Client::Drive(_) | Client::Mtp(_) => true,
+                }
+            };
+            if alive {
+                Ok(client)
+            } else {
+                drop(client);
+                self.connect_client()
+            }
+        } else {
+            self.connect_client()
+        }
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
         self.with_client(false, f)
     }
@@ -1185,7 +1237,7 @@ impl Remote {
                 self.0.1.notify_one();
             }
         }
-        let limit = self.address.channels.unwrap_or(1) as usize;
+        let limit = self.address.channels.unwrap_or(DEFAULT_SFTP_CHANNELS) as usize;
         let _permit = if listing && self.address.protocol == Protocol::Sftp {
             let mut active = self.traversal.0.lock_ok();
             while *active >= limit {
@@ -1200,47 +1252,11 @@ impl Remote {
         } else {
             None
         };
-        let (cached, expired) = {
-            let mut idle = self.idle.lock_ok();
-            let mut expired = Vec::new();
-            let mut keep = Vec::with_capacity(idle.len());
-            for entry in idle.drain(..) {
-                if entry.1.elapsed() < Duration::from_secs(20) {
-                    keep.push(entry);
-                } else {
-                    expired.push(entry);
-                }
-            }
-            *idle = keep;
-            (idle.pop(), expired)
-        };
-        // Drop expired clients (whose SFTP Drop may perform blocking network
-        // shutdown I/O) outside `self.idle` so other workers and the lease
-        // heartbeat thread are never starved.
-        drop(expired);
-        let mut client = if let Some((mut client, returned_at)) = cached {
-            // Probe FTP/SFTP connections idle >= 2s before handing them to callers
-            // so server/NAT-closed sockets transparently reconnect instead of failing.
-            let alive = if returned_at.elapsed() < Duration::from_secs(2) {
-                true
-            } else {
-                match &mut client {
-                    Client::Ftp(ftp) => ftp.noop().is_ok(),
-                    Client::Sftp(ch) => match ch.lstat(Path::new("/")) {
-                        Ok(_) => true,
-                        Err(e) => !retry::sftp_interrupted(&e),
-                    },
-                    Client::Drive(_) | Client::Mtp(_) => true,
-                }
-            };
-            if alive {
-                client
-            } else {
-                drop(client);
-                self.connect_client()?
-            }
+        let (_slot, mut client) = if let Some(quota) = &self.ftp_quota {
+            let (slot, client) = quota.checkout(&self.idle, || self.checkout_client())?;
+            (Some(slot), client)
         } else {
-            self.connect_client()?
+            (None, self.checkout_client()?)
         };
         if let Client::Drive(d) = &mut client {
             let location = self
@@ -1394,7 +1410,11 @@ impl Remote {
             });
         }
         self.read_stream_with_progress(rel, p, |stream| {
-            let (size, hash) = pump(stream, dst, limit, p, &p.read)?;
+            let (size, hash) = if self.address.protocol == Protocol::Sftp {
+                sftp::pump_stream(stream, dst, limit, p, &p.read)?
+            } else {
+                pump(stream, dst, limit, p, &p.read)?
+            };
             ensure!(size == limit, "远程文件大小与预览不一致，请重新比较");
             Ok(hash)
         })
@@ -1424,7 +1444,12 @@ impl Remote {
         const MAX_POOLED: u64 = 64 * 1024;
         let ftp = self.address.protocol == Protocol::Ftp;
         if ftp && size > MAX_POOLED {
-            let Client::Ftp(mut client) = self.address.connect()? else {
+            let (_slot, client) = self
+                .ftp_quota
+                .as_ref()
+                .unwrap()
+                .checkout(&self.idle, || self.checkout_client())?;
+            let Client::Ftp(mut client) = client else {
                 unreachable!()
             };
             client
@@ -1440,6 +1465,51 @@ impl Remote {
             }
             Ok(())
         })
+    }
+
+    // A server may admit one control connection for both sides. Only
+    // retry a Busy from acquiring the *inner* connection, before its first
+    // file command. A failed STOR, rename or delete is never replayed here.
+    pub(super) fn read_for_transfer<T>(
+        &self,
+        destination: &Remote,
+        rel: &Path,
+        size: u64,
+        p: &Progress,
+        mut send: impl FnMut(&mut (dyn Read + Send)) -> Result<T>,
+    ) -> Result<T> {
+        let (Some(source), Some(target)) = (&self.ftp_quota, &destination.ftp_quota) else {
+            return self.read_stream_with_progress(rel, p, send);
+        };
+        enum Relay<T> {
+            Complete(T),
+            Staged(File),
+        }
+        let direct = !std::sync::Arc::ptr_eq(source, target) || source.can_stream_pair();
+        let result = self.read_stream_with_progress(rel, p, |input| {
+            if direct {
+                match send(input) {
+                    Ok(value) => return Ok(Relay::Complete(value)),
+                    Err(error) if error.is::<ftp_pool::Busy>() => (),
+                    Err(error) => return Err(error),
+                }
+            }
+            // Retain this RETR if the second slot was unavailable. Only
+            // file handles cross the boundary where the first slot returns.
+            p.check()?;
+            let mut file = tempfile::tempfile()?;
+            let (read, _) = pump(input, &mut file, size, p, &p.read)?;
+            ensure!(read == size, "远程文件大小与预览不一致，请重新比较");
+            Ok(Relay::Staged(file))
+        })?;
+        match result {
+            Relay::Complete(value) => Ok(value),
+            Relay::Staged(mut file) => {
+                file.rewind()?;
+                p.check()?;
+                send(&mut file)
+            }
+        }
     }
 
     pub(super) fn read_stream_with_progress<T>(
@@ -1515,9 +1585,23 @@ fn pump(
     p: &Progress,
     counter: &AtomicU64,
 ) -> Result<(u64, Digest)> {
-    let want = limit.clamp(1, 256 * 1024) as usize;
+    pump_buffered(input, output, limit, p, counter, 256 * 1024)
+}
+
+fn pump_buffered(
+    input: &mut (impl Read + ?Sized),
+    output: &mut impl Write,
+    limit: u64,
+    p: &Progress,
+    counter: &AtomicU64,
+    capacity: u64,
+) -> Result<(u64, Digest)> {
+    let want = limit.clamp(1, capacity) as usize;
     PUMP_BUF.with(|cell| {
-        let mut borrowed = cell.try_borrow_mut().ok();
+        // The larger SFTP windows live only for this transfer.
+        let mut borrowed = (want <= 256 * 1024)
+            .then(|| cell.try_borrow_mut().ok())
+            .flatten();
         let mut fallback = Vec::new();
         let storage: &mut Vec<u8> = match borrowed.as_deref_mut() {
             Some(v) => v,

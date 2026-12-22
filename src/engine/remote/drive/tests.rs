@@ -2708,3 +2708,79 @@ fn publish_verified_rejects_preflight_errors_and_records_recovered_drive_stage()
         w2.join().unwrap();
     }
 }
+
+#[test]
+fn drive_checked_download_resolves_metadata_once_and_pins_the_object() {
+    let item: Entry = serde_json::from_value(page()["files"][0].clone()).unwrap();
+    let mut stamp = item.stamp(false, false).unwrap().unwrap();
+    stamp.hash = Some(transfer::digest(b"hello"));
+    for replace in [false, true] {
+        let mut listing = page();
+        if replace {
+            listing["files"][0]["id"] = json!("substitute");
+        }
+        let mut script = vec![("GET /drive/v3/files?", listing.to_string())];
+        if !replace {
+            script.push(("GET /drive/v3/files/file_1?", "hello".into()));
+        }
+        let (server, task) = workspace_server(script);
+        let p = Progress::default();
+        let result = server.validate(Path::new("hello.txt"), Some(&stamp), true, &p);
+        assert_eq!(result.is_ok(), !replace, "{result:?}");
+        assert_eq!(p.read.load(Relaxed), if replace { 0 } else { 5 });
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn drive_preflight_checks_a_directory_with_one_fresh_listing() {
+    let mut entries = Vec::new();
+    let mut rows = Vec::new();
+    for i in 0..24 {
+        let mut item = page()["files"][0].clone();
+        item["name"] = json!(format!("name{i}"));
+        item["id"] = json!(format!("id{i}"));
+        let entry: Entry = serde_json::from_value(item.clone()).unwrap();
+        let stamp = entry.stamp(false, false).unwrap();
+        rows.push(Row {
+            browse_only: false,
+            route: Default::default(),
+            pair: 0,
+            rel: entry.name.into(),
+            names: None,
+            sides: [stamp.clone(), stamp],
+            diff: Diff::Different,
+            action: Action::ToRight,
+            suggested: Action::ToRight,
+            selected: true,
+            omitted: false,
+            included_by_user: false,
+            can_delete: false,
+        });
+        if i == 7 {
+            item["id"] = json!("changed");
+        }
+        entries.push(item);
+    }
+    let (server, task) = workspace_server(vec![(
+        "GET /drive/v3/files?",
+        json!({"incompleteSearch":false,"files":entries}).to_string(),
+    )]);
+    let checked = server
+        .preflight_files(&rows.iter().collect::<Vec<_>>(), 1, &Progress::default())
+        .unwrap();
+    assert_eq!(checked.len(), 23);
+    assert!(!checked.contains(&7));
+    task.join().unwrap();
+}
+
+#[test]
+fn upload_range_pool_bounds_extra_memory_and_releases_it() {
+    let guards: Vec<_> = (0..12).map(|_| UploadRange::reserve(64 << 20)).collect();
+    let bytes: usize = guards.iter().map(|g| g.bytes() - RESUMABLE_CHUNK).sum();
+    assert!(bytes <= 24 << 20);
+    assert_eq!(UploadRange::reserve(64 << 20).bytes(), RESUMABLE_CHUNK);
+    drop(guards);
+    assert_eq!(UploadRange::reserve(64 << 20).bytes(), 16 << 20);
+    assert_eq!(UploadRange::reserve(6 << 20).bytes(), 8 << 20);
+}

@@ -140,6 +140,17 @@ fn read_remote(
     p: &Progress,
     capture: Option<&mut Vec<u8>>,
 ) -> Result<(Option<PathBuf>, Option<Digest>)> {
+    if let Some(peer) = &server.peer {
+        return Ok(
+            match peer
+                .session()?
+                .read_record(&peer.root_wire, false, capture, p)?
+            {
+                Some((path, digest)) => (Some(PathBuf::from(path)), Some(digest)),
+                None => (None, None),
+            },
+        );
+    }
     // MLST 550 can mean either a missing file or a permissions failure.
     // A visible database must never be replaced on the latter response.
     let entries = if server.address.protocol == remote::Protocol::Ftp

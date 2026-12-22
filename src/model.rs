@@ -1119,8 +1119,8 @@ fn persist_json(path: &Path, value: &impl Serialize, limit: u64) -> Result<()> {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Deletion {
-    #[default]
     Versions,
+    #[default]
     Recycle,
     Permanent,
 }
@@ -1198,7 +1198,10 @@ fn read_protection<'de, D: serde::Deserializer<'de>>(
             deletion: Deletion::Permanent,
             ..Default::default()
         },
-        Format::Legacy(true) => Protection::default(),
+        Format::Legacy(true) => Protection {
+            deletion: Deletion::Versions,
+            ..Default::default()
+        },
         Format::Current(v) => v,
     })
 }
@@ -1292,4 +1295,33 @@ fn overrides_has_rules_includes_additional_shifts() {
     assert!(!ov.has_rules());
     ov.additional_shifts.push(60);
     assert!(ov.has_rules());
+}
+
+#[test]
+fn new_jobs_recycle_and_explicit_versions_survive_loading() {
+    assert_eq!(
+        Settings::default().new_job().protection.deletion,
+        Deletion::Recycle
+    );
+    for (raw, expected) in [
+        (r#"{}"#, Deletion::Recycle),
+        (r#"{"protection":{}}"#, Deletion::Recycle),
+        (r#"{"versions":true}"#, Deletion::Versions),
+        (r#"{"versions":false}"#, Deletion::Permanent),
+        (
+            r#"{"protection":{"deletion":"versions"}}"#,
+            Deletion::Versions,
+        ),
+    ] {
+        let job: Job = serde_json::from_str(raw).unwrap();
+        assert_eq!(job.protection.deletion, expected);
+        let saved = serde_json::to_string(&job).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Job>(&saved)
+                .unwrap()
+                .protection
+                .deletion,
+            expected
+        );
+    }
 }

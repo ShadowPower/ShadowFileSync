@@ -714,7 +714,7 @@ impl Operation<'_> {
 
 impl Plan {
     pub(super) fn validate(&self, row: &Row, p: &Progress, hash: bool) -> Result<()> {
-        self.validate_with_parents(row, p, hash, None)
+        self.validate_with_parents(row, p, hash, None, [false; 2])
     }
 
     fn validate_side_with_parents(
@@ -759,6 +759,7 @@ impl Plan {
         p: &Progress,
         hash: bool,
         parents: Option<&CheckedParents>,
+        listed: [bool; 2],
     ) -> Result<()> {
         let state = &self.pairs[row.pair];
         if !row.moves_only()
@@ -772,7 +773,7 @@ impl Plan {
                 ensure!(!self.job.verify, "Google 在线文档不支持逐字节写后校验");
             }
             if let Some(doc) = row.sides[t].as_ref().filter(|s| s.document.is_some()) {
-                let rule = self.job.protection_for(row.pair);
+                let rule = self.target_protection(row.pair, t);
                 if rule.deletion == Deletion::Versions {
                     if !rule.folder.is_empty() {
                         let vault = remote::Address::at(&rule.folder, self.at)
@@ -799,7 +800,14 @@ impl Plan {
         let policy = row.policy(state);
         let check = |i: usize| -> Result<()> {
             let root = &state.roots[i];
-            let validation = Self::validate_side_with_parents(row, state, i, p, hash, parents);
+            let validation = if listed[i] && parents.is_some() && hash {
+                state
+                    .server(i)
+                    .unwrap()
+                    .validate_contents(row.path(i), row.sides[i].as_ref(), p)
+            } else {
+                Self::validate_side_with_parents(row, state, i, p, hash, parents)
+            };
             #[cfg(windows)]
             let validation = if self.job.copy_locked
                 && hash
@@ -1026,7 +1034,11 @@ impl Plan {
                     preflight::check_ffs_lock(&state.roots[side])?;
                 }
             }
-            if let Some(db) = &state.foreign {
+            // Peer roots have no external lock wait. Verify their history
+            // once under the local lock and again at the publication boundary.
+            if let Some(db) = &state.foreign
+                && (!wait || !peer_batch::pair_has_peer(state))
+            {
                 db.verify(p)?;
             }
             if state.tracked {
@@ -1081,7 +1093,7 @@ impl Plan {
             let t = r.action.target().unwrap();
             if let Some(server) = &state.anchors[t].server {
                 if !r.is_dir() && r.sides[t].is_some() && !r.moves_only() {
-                    server.check_rule(self.job.protection_for(r.pair))?;
+                    server.check_rule(self.target_protection(r.pair, t))?;
                 }
                 if self.copy_destination.is_some() {
                     if let Some(previous) = export_server {
@@ -1196,12 +1208,44 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
-                    if peer_batch::peer_preflight(self, group, p, combine_names)? {
-                        names_checked.store(combine_names, Relaxed);
-                        return Ok(());
+                    // A followed link needs additional route checks.
+                    // Keep the rest of a large peer tree on the batched preflight.
+                    let mut special = Vec::new();
+                    let mut group = *group;
+                    if peer_batch::pair_has_peer(&self.pairs[group[0].pair]) {
+                        let mut ordinary = Vec::new();
+                        if group.iter().any(|r| r.follows_links()) {
+                            (special, ordinary) =
+                                group.iter().copied().partition(|r| r.follows_links());
+                        }
+                        let batch = if special.is_empty() { group } else { &ordinary };
+                        let names = combine_names && special.is_empty();
+                        if peer_batch::peer_preflight(self, batch, p, names)? {
+                            names_checked.store(names, Relaxed);
+                            if special.is_empty() {
+                                return Ok(());
+                            }
+                            group = &special;
+                        }
                     }
                     let parents = CheckedParents::prepare_rows(&self.pairs, group);
-                    let check = |r: &&Row| {
+                    let state = &self.pairs[group[0].pair];
+                    let listed = |side| -> Result<Vec<bool>> {
+                        let mut flags = Vec::new();
+                        if let Some(remote) = state.server(side) {
+                            let ids = remote.preflight_files(group, side, p)?;
+                            if !ids.is_empty() {
+                                flags.resize(group.len(), false);
+                                for i in ids {
+                                    flags[i] = true;
+                                }
+                            }
+                        }
+                        Ok(flags)
+                    };
+                    let (left, right) = rayon::join(|| listed(0), || listed(1));
+                    let listed = [left?, right?];
+                    let check = |(idx, r): (usize, &&Row)| {
                         let t = r.action.target().unwrap();
                         let side = if r.action.deletes() || r.moves_only() {
                             t
@@ -1215,23 +1259,33 @@ impl Plan {
                             retry::run(&self.job, p, || {
                                 let cache = first.then_some(&parents);
                                 first = false;
-                                self.validate_with_parents(r, p, true, cache)
+                                self.validate_with_parents(
+                                    r,
+                                    p,
+                                    true,
+                                    cache,
+                                    listed
+                                        .each_ref()
+                                        .map(|s| s.get(idx).copied().unwrap_or(false)),
+                                )
                             })
                         })
                         .map(|_| ())
                     };
                     if !self.job.continue_on_error && !p.can_prompt() {
-                        return group.par_iter().try_for_each(check);
+                        return group.par_iter().enumerate().try_for_each(check);
                     }
                     for row in group
                         .iter()
-                        .filter(|r| r.is_dir() && !r.action.deletes() && !r.moves_only())
+                        .enumerate()
+                        .filter(|(_, r)| r.is_dir() && !r.action.deletes() && !r.moves_only())
                     {
                         check(row)?;
                     }
                     group
                         .par_iter()
-                        .filter(|r| !r.is_dir() || r.action.deletes() || r.moves_only())
+                        .enumerate()
+                        .filter(|(_, r)| !r.is_dir() || r.action.deletes() || r.moves_only())
                         .try_for_each(check)
                 })
             },
@@ -1762,7 +1816,7 @@ impl Plan {
                                         row, state, t, p, false, cache,
                                     )?;
                                 } else {
-                                    self.validate_with_parents(row, p, false, cache)?;
+                                    self.validate_with_parents(row, p, false, cache, [false; 2])?;
                                 }
                                 // copyToAlternateFolderFrom counts a selected directory
                                 // even when it already exists. Do not change its metadata.
@@ -1819,18 +1873,64 @@ impl Plan {
             |_, wave| {
                 let groups: Vec<_> = wave.chunk_by(|a, b| a.pair == b.pair).collect();
                 groups.into_par_iter().try_for_each(|group| -> Result<()> {
+                    let transfer = |row: &Operation<'_>| {
+                        let _file = p.track(self.file_task(row));
+                        if row.moves_only() {
+                            return self.transfer_move(row, commit, p);
+                        }
+                        let Err(error) = self.transfer_file(row, commit, p) else {
+                            return Ok(());
+                        };
+                        self.publication_error(row, archives, writers, p, error)
+                    };
                     if let Some(unhandled) = peer_batch::peer_batch_files(self, group, commit, p)? {
-                        return unhandled.par_iter().try_for_each(|&idx| {
-                            let row = &group[idx];
-                            let _file = p.track(self.file_task(row));
-                            if row.moves_only() {
-                                return self.transfer_move(row, commit, p);
-                            }
-                            let Err(error) = self.transfer_file(row, commit, p) else {
-                                return Ok(());
-                            };
-                            self.publication_error(row, archives, writers, p, error)
-                        });
+                        return unhandled
+                            .par_iter()
+                            .try_for_each(|&idx| transfer(&group[idx]));
+                    }
+                    let state = &self.pairs[group[0].pair];
+                    if group.len() > 1
+                        && state.policy.workers > 1
+                        && state.policy.network_volume.contains(&true)
+                        && (0..2).all(|side| {
+                            state.server(side).is_none_or(|server| {
+                                matches!(
+                                    server.address.protocol,
+                                    remote::Protocol::Ftp
+                                        | remote::Protocol::Sftp
+                                        | remote::Protocol::Drive
+                                )
+                            })
+                        })
+                        && group.iter().all(|op| op.independent_copy())
+                    {
+                        // Submit the largest assets early, interleaved with
+                        // small files. Workers pull the next ready operation
+                        // without waiting for a fixed partition to complete.
+                        let size = |op: &Operation<'_>| {
+                            op.sides[1 - op.action.target().unwrap()]
+                                .as_ref()
+                                .unwrap()
+                                .size
+                        };
+                        const LARGE: u64 = 2 << 20;
+                        let mut assets: Vec<_> =
+                            group.iter().filter(|op| size(op) > LARGE).collect();
+                        if !assets.is_empty() {
+                            assets.sort_unstable_by_key(|op| size(op));
+                            let mut small = group.iter().filter(|op| size(op) <= LARGE);
+                            let mut asset_turn = false;
+                            return std::iter::from_fn(|| {
+                                asset_turn = !asset_turn;
+                                if asset_turn {
+                                    assets.pop().or_else(|| small.next())
+                                } else {
+                                    small.next().or_else(|| assets.pop())
+                                }
+                            })
+                            .par_bridge()
+                            .try_for_each(transfer);
+                        }
                     }
                     #[cfg(target_os = "linux")]
                     let group = {
@@ -1847,16 +1947,7 @@ impl Plan {
                             group
                         }
                     };
-                    group.par_iter().try_for_each(|row| {
-                        let _file = p.track(self.file_task(row));
-                        if row.moves_only() {
-                            return self.transfer_move(row, commit, p);
-                        }
-                        let Err(error) = self.transfer_file(row, commit, p) else {
-                            return Ok(());
-                        };
-                        self.publication_error(row, archives, writers, p, error)
-                    })
+                    group.par_iter().try_for_each(transfer)
                 })
             },
         )?;
@@ -2025,7 +2116,7 @@ impl Plan {
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
         let stamp = row.entry_stamp(t);
-        let rule = self.job.protection_for(row.pair);
+        let rule = self.target_protection(row.pair, t);
         let external = !stamp.dir && archives.external(row);
         let target = row.physical(state, t, true);
         self.validate(row, p, true)?;
@@ -2453,7 +2544,8 @@ impl Plan {
                 },
             );
         }
-        let Some(tmp) = self.file_step(row, p, |retry| self.prepare(row, true, retry, false, p))?
+        let Some(tmp) =
+            self.file_step(row, p, |retry| self.prepare(row, true, retry, false, 4, p))?
         else {
             return Ok(());
         };
@@ -2531,7 +2623,7 @@ impl Plan {
                     let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
                         self.validate(row, p, retry)?;
                         row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
-                        return self.prepare(row, false, false, false, p);
+                        return self.prepare(row, false, false, false, 4, p);
                     };
                     row.ensure_parents(
                         self,
@@ -2543,7 +2635,7 @@ impl Plan {
                     if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true) {
                         self.validate(row, p, false)?;
                     }
-                    self.prepare(row, false, false, true, p)
+                    self.prepare(row, false, false, true, 4, p)
                 })
             })
             .collect();
@@ -2612,6 +2704,7 @@ impl Plan {
         flush: bool,
         retry: bool,
         verify_source: bool,
+        lanes: usize,
         p: &Progress,
     ) -> Result<Staged> {
         let t = row.action.target().unwrap();
@@ -2637,7 +2730,7 @@ impl Plan {
                 };
                 if let Some(remote) = state.server(1 - t) {
                     let hash = if let Some(peer) = &remote.peer {
-                        peer.download_checked(row.path(1 - t), tmp.as_file_mut(), stamp, p)?
+                        peer.download_checked(row.path(1 - t), tmp.as_file_mut(), stamp, lanes, p)?
                     } else {
                         remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?
                     };
@@ -2695,14 +2788,27 @@ impl Plan {
     ) -> Result<()> {
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
-        let dst = row.physical(state, t, false);
         // The source was hashed while copying. Recheck both routes and
         // hash the old destination before replacing it.
         Self::validate_side_with_parents(row, state, 1 - t, p, false, parents)?;
+        self.commit_checked_source(row, tmp, archives, p, parents)
+    }
+
+    fn commit_checked_source(
+        &self,
+        row: &Row,
+        tmp: Staged,
+        archives: &Archives,
+        p: &Progress,
+        parents: Option<&CheckedParents>,
+    ) -> Result<()> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let dst = row.physical(state, t, false);
         Self::validate_side_with_parents(row, state, t, p, true, parents)?;
         let needs_archive = row.sides[t].is_some()
             && (archives.external(row)
-                || self.job.protection_for(row.pair).deletion != Deletion::Permanent);
+                || self.target_protection(row.pair, t).deletion != Deletion::Permanent);
         if needs_archive {
             tmp.check()?;
         }
@@ -2738,9 +2844,20 @@ impl Plan {
                 }
                 return Err(error);
             }
-        } else if self.job.protection_for(row.pair).deletion == Deletion::Permanent {
+        } else if self.target_protection(row.pair, t).deletion == Deletion::Permanent {
             write(true)?;
         } else {
+            #[cfg(target_os = "linux")]
+            if self.target_protection(row.pair, t).deletion == Deletion::Recycle
+                && let Some(old) = recycle::home::put(dst)?
+            {
+                if let Err(error) = write(false) {
+                    old.rollback(dst)
+                        .with_context(|| format!("提交失败，回滚原件失败：{error:#}"))?;
+                    return Err(error);
+                }
+                return Ok(());
+            }
             match archives.remove(self, row, p)? {
                 versions::Removal::Copied(_) => {
                     if let Err(error) = write(true) {

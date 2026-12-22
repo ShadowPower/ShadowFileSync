@@ -5,10 +5,11 @@
 //! - Native remote OS locking (`AcquireLock` / `ReleaseLock`)
 //! - Fast batch operations (preflight, mkdir, small-file PackFrame streams, large-file delta/resume, move, delete, flush)
 use super::*;
-use crate::peer::client::{PeerSession, UploadFile};
+use crate::peer::client::{BatchLanes, PeerSession, UploadFile};
 use crate::peer::fs_ops;
 use crate::peer::protocol::*;
 use crate::safety::MutexExt;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -16,6 +17,13 @@ pub const SMALL_FILE_THRESHOLD: u64 = 2 * 1024 * 1024; // 2 MiB
 
 type ScanDirResult = std::result::Result<Vec<(String, Option<Stamp>)>, String>;
 type ScanTreeMap = HashMap<String, ScanDirResult>;
+
+#[derive(Default)]
+struct RuleCache {
+    pending: Vec<([u8; 32], String, u64, u64)>,
+    contents: HashMap<[u8; 32], Vec<u8>>,
+    bytes: usize,
+}
 
 pub(crate) struct PeerRemote {
     pub(crate) device_id: String,
@@ -26,6 +34,8 @@ pub(crate) struct PeerRemote {
     /// Key = normalized relative dir path ("" for root, "a/b" for subdir).
     /// Stores `Err(msg)` when the remote peer could not read the directory or an entry inside it.
     scan_cache: Mutex<Option<ScanTreeMap>>,
+    rule_hashes: Mutex<HashMap<PathBuf, [u8; 32]>>,
+    rules: Mutex<RuleCache>,
     /// Active remote OS lock ID acquired via `AcquireLock`.
     pub(crate) lock_id: Mutex<Option<u64>>,
 }
@@ -51,6 +61,8 @@ impl PeerRemote {
             session: OnceLock::new(),
             probe: OnceLock::new(),
             scan_cache: Mutex::new(None),
+            rule_hashes: Mutex::default(),
+            rules: Mutex::default(),
             lock_id: Mutex::new(None),
         }
     }
@@ -84,6 +96,14 @@ impl PeerRemote {
         Ok(self.probe.get().unwrap())
     }
 
+    // Read only the initial probe. Checking the policy must never issue an RPC.
+    pub(super) fn can_recycle(&self) -> bool {
+        !self.probe.get().is_some_and(|root| {
+            root.os == crate::peer::identity::PeerOs::Windows
+                && root.medium == crate::storage::Medium::Network
+        })
+    }
+
     pub fn preferred_lanes(&self) -> usize {
         match self
             .probe()
@@ -114,57 +134,203 @@ impl PeerRemote {
             sub_path: String::new(),
             non_recursive: false,
         };
-        let tree = sess.scan_tree(&req, progress, |tree: &mut ScanTreeMap, batches| {
-            for batch in batches {
-                let mut items = Vec::with_capacity(batch.entries.len());
-                let mut scan_err: Option<String> = None;
-                for entry in batch.entries {
-                    if entry.flags & SCAN_FLAG_SCAN_ERROR != 0 {
-                        // Never silently drop a failed entry in a directory with readable siblings:
-                        // mark the directory as failed so Mirror/TwoWay can never delete opposite-side
-                        // files based on a partial listing.
-                        let reason = entry
-                            .reason
-                            .unwrap_or_else(|| "远程读取目录或文件失败".into());
-                        if scan_err.is_none() {
-                            scan_err = Some(if entry.name.is_empty() {
-                                reason
-                            } else {
-                                format!("{}：{reason}", entry.name)
-                            });
-                        }
-                        continue;
+        let (tree, hashes) = sess.scan_tree(
+            &req,
+            progress,
+            |(tree, hashes): &mut (ScanTreeMap, HashMap<PathBuf, [u8; 32]>), batches| {
+                for batch in batches {
+                    for (name, hash) in batch.rules {
+                        ensure!(
+                            hashes
+                                .insert(Path::new(&batch.rel_path).join(name), hash)
+                                .is_none(),
+                            "远程扫描返回重复的忽略文件"
+                        );
                     }
-                    let stamp = scan_entry_to_stamp(&entry);
-                    items.push((entry.name, stamp));
-                }
-                // Merge chunks for wide directories (flushed in 2,048-entry chunks)
-                match tree.entry(batch.rel_path) {
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        if let Some(err) = scan_err {
-                            v.insert(Err(err));
-                        } else {
-                            v.insert(Ok(items));
-                        }
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut o) => {
-                        if let Some(err) = scan_err {
-                            if o.get().is_ok() {
-                                let _ = o.insert(Err(err));
+                    let mut items = Vec::with_capacity(batch.entries.len());
+                    let mut scan_err: Option<String> = None;
+                    for entry in batch.entries {
+                        if entry.flags & SCAN_FLAG_SCAN_ERROR != 0 {
+                            // Never silently drop a failed entry in a directory with readable siblings:
+                            // mark the directory as failed so Mirror/TwoWay can never delete opposite-side
+                            // files based on a partial listing.
+                            let reason = entry
+                                .reason
+                                .unwrap_or_else(|| "远程读取目录或文件失败".into());
+                            if scan_err.is_none() {
+                                scan_err = Some(if entry.name.is_empty() {
+                                    reason
+                                } else {
+                                    format!("{}：{reason}", entry.name)
+                                });
                             }
-                        } else if let Ok(existing) = o.get_mut() {
-                            existing.extend(items);
+                            continue;
+                        }
+                        let stamp = scan_entry_to_stamp(&entry);
+                        items.push((entry.name, stamp));
+                    }
+                    // Merge chunks for wide directories (flushed in 2,048-entry chunks)
+                    match tree.entry(batch.rel_path) {
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            if let Some(err) = scan_err {
+                                v.insert(Err(err));
+                            } else {
+                                v.insert(Ok(items));
+                            }
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut o) => {
+                            if let Some(err) = scan_err {
+                                if o.get().is_ok() {
+                                    let _ = o.insert(Err(err));
+                                }
+                            } else if let Ok(existing) = o.get_mut() {
+                                existing.extend(items);
+                            }
                         }
                     }
                 }
+                Ok(())
+            },
+        )?;
+        // Queue each distinct rule once. Don't request file contents at
+        // all when both sides have matching hashes.
+        let mut seen = HashSet::new();
+        let mut rules = RuleCache::default();
+        for (path, hash) in &hashes {
+            if path.file_name().is_some_and(|s| s == filter::CACHE_TAG) || seen.contains(hash) {
+                continue;
             }
-            Ok(())
-        })?;
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let Ok(dir) = rel_to_wire(parent) else {
+                continue;
+            };
+            let Some(Ok(entries)) = tree.get(&dir) else {
+                continue;
+            };
+            let Some((_, Some(stamp))) = entries
+                .iter()
+                .find(|(name, _)| Some(std::ffi::OsStr::new(name)) == path.file_name())
+            else {
+                continue;
+            };
+            if stamp.size <= SMALL_FILE_THRESHOLD && !stamp.dir && stamp.extra().link.is_none() {
+                rules.pending.push((
+                    *hash,
+                    rel_to_wire(path)?,
+                    stamp.size,
+                    stamp.file_id.map_or(0, |id| id.get()),
+                ));
+                seen.insert(*hash);
+            }
+        }
+        *self.rule_hashes.lock_ok() = hashes;
+        *self.rules.lock_ok() = rules;
         *self.scan_cache.lock_ok() = Some(tree);
         Ok(())
     }
 
+    pub fn rule_hash(&self, path: &Path) -> Option<[u8; 32]> {
+        self.rule_hashes.lock_ok().get(path).copied()
+    }
+
+    // A cache miss fetches one bounded group over an existing small-file
+    // lane. Discard all values on leaving the scan, including error exits.
+    pub fn rule_bytes(
+        &self,
+        path: &Path,
+        listed: &Stamp,
+        hash: [u8; 32],
+        local: Option<&Path>,
+        p: &Progress,
+    ) -> Result<Vec<u8>> {
+        const BUDGET: usize = 8 * 1024 * 1024;
+        ensure!(listed.size <= SMALL_FILE_THRESHOLD, "远程忽略文件过大");
+        let mut cache = self.rules.lock_ok();
+        if let Some(bytes) = cache.contents.get(&hash) {
+            return Ok(bytes.clone());
+        }
+        let mut batch = vec![(
+            0,
+            rel_to_wire(path)?,
+            listed.size,
+            listed.file_id.map_or(0, |id| id.get()),
+        )];
+        let mut hashes = vec![hash];
+        let mut bytes = listed.size as usize;
+        let mut checked = 0usize;
+        while batch.len() < 512
+            && checked < BUDGET
+            && let Some((other, name, size, id)) = cache.pending.pop()
+        {
+            if other == hash || cache.contents.contains_key(&other) {
+                continue;
+            }
+            if bytes + size as usize > BUDGET {
+                cache.pending.push((other, name, size, id));
+                break;
+            }
+            // One remote-only rule should not cause the other, identical
+            // rules in a checkout to be fetched as collateral prefetches.
+            checked += size as usize + name.len();
+            p.check()?;
+            if let Some(root) = local
+                && local_rule_matches(root, Path::new(&name), size, other).unwrap_or(false)
+            {
+                continue;
+            }
+            batch.push((batch.len() as u32, name, size, id));
+            hashes.push(other);
+            bytes += size as usize;
+        }
+        if cache.bytes + bytes > BUDGET || cache.contents.len() + batch.len() > 4096 {
+            cache.contents.clear();
+            cache.bytes = 0;
+        }
+        let received = Mutex::new(Vec::new());
+        let fetch = self.session()?.stream_get_small_files(
+            &self.root_wire,
+            &batch,
+            BatchLanes::only(1),
+            p,
+            &|files| {
+                for f in files {
+                    let digest: [u8; 32] = Sha256::digest(&f.data).into();
+                    ensure!(
+                        digest == hashes[f.op_id as usize],
+                        "远程忽略文件已改变，请重新比较"
+                    );
+                    received.lock_ok().push((digest, f.data.clone()));
+                }
+                Ok(())
+            },
+        );
+        for (digest, data) in received.into_inner().unwrap() {
+            cache.bytes += data.len();
+            cache.contents.insert(digest, data);
+        }
+        if let Some(bytes) = cache.contents.get(&hash) {
+            return Ok(bytes.clone());
+        }
+        if batch.len() == 1 {
+            fetch?;
+        }
+        // Speculative siblings can disappear, even in excluded directories.
+        // Retry only the requested file, never trust changed rules.
+        p.check()?;
+        let mut data = Vec::new();
+        self.download_to_writer(path, &mut data, listed.size, p)?;
+        ensure!(
+            <[u8; 32]>::from(Sha256::digest(&data)) == hash,
+            "远程忽略文件已改变，请重新比较"
+        );
+        Ok(data)
+    }
+
     pub fn clear_scan_cache(&self) {
+        *self.rule_hashes.lock_ok() = HashMap::new();
+        *self.rules.lock_ok() = RuleCache::default();
         *self.scan_cache.lock_ok() = None;
     }
 
@@ -282,6 +448,44 @@ impl PeerRemote {
         Ok(())
     }
 
+    /// Expired files require a verified receipt. Empty directories can
+    /// only be removed by rmdir, which skips nonempty directories.
+    pub(in crate::engine) fn remove_versions<'a>(
+        &self,
+        entries: impl Iterator<Item = (&'a Path, Option<&'a Stamp>)>,
+    ) -> Result<usize> {
+        let mut items = Vec::new();
+        for (op, (path, stamp)) in entries.enumerate() {
+            ensure!(
+                stamp.is_none_or(|s| s.hash.is_some() && s.verified_receipt()),
+                "缺少版本摘要"
+            );
+            let (sec, nsec) = stamp
+                .map(|s| fs_ops::system_time_to_sec_nsec(s.modified))
+                .unwrap_or_default();
+            items.push(BatchDeleteItem {
+                op_id: op as u32,
+                rel_path: rel_to_wire(path)?,
+                is_dir: stamp.is_none(),
+                expected_size: stamp.map_or(0, |s| s.size),
+                expected_mtime_sec: sec,
+                expected_mtime_nsec: nsec,
+                expected_file_id: stamp.and_then(|s| s.file_id).map_or(0, |id| id.get()),
+                expected_hash: stamp.and_then(|s| s.hash),
+            });
+        }
+        let response = self.session()?.batch_delete(&BatchDeleteReq {
+            root_path: self.root_wire.clone(),
+            items,
+            retain: false,
+            deletion: crate::model::Deletion::Permanent,
+            version_folder: String::new(),
+            version_style: Default::default(),
+            timestamp_tag: String::new(),
+        })?;
+        Ok(response.iter().take_while(|r| r.ok).count())
+    }
+
     pub fn remove_one(
         &self,
         rel: &Path,
@@ -303,6 +507,7 @@ impl PeerRemote {
         };
         let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
         let outcomes = sess.batch_delete(&BatchDeleteReq {
+            retain: false,
             root_path: self.root_wire.clone(),
             deletion,
             version_folder: version_folder.to_owned(),
@@ -356,7 +561,14 @@ impl PeerRemote {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
         Ok(sess
-            .get_file_to_writer(&self.root_wire, &rel_wire, dst, expected_size, p)?
+            .get_file_to_writer(
+                &self.root_wire,
+                &rel_wire,
+                dst,
+                DownloadSource::Size(expected_size),
+                4,
+                p,
+            )?
             .0)
     }
 
@@ -365,20 +577,17 @@ impl PeerRemote {
         rel: &Path,
         dst: &mut fs::File,
         stamp: &Stamp,
+        lanes: usize,
         p: &Progress,
     ) -> Result<Digest> {
         let (digest, meta) = self.session()?.get_file_to_writer(
             &self.root_wire,
             &rel_to_wire(rel)?,
             dst,
-            stamp.size,
+            DownloadSource::Preview(stamp.into()),
+            lanes,
             p,
         )?;
-        ensure!(
-            fs_ops::system_time_to_sec_nsec(stamp.modified) == (meta.mtime_sec, meta.mtime_nsec)
-                && (meta.file_id == 0 || stamp.file_id.is_none_or(|id| id.get() == meta.file_id)),
-            "远程来源文件已改变，请重新比较"
-        );
         fs_ops::apply_unix_mode(dst, meta.mode)?;
         Ok(digest)
     }
@@ -390,6 +599,7 @@ impl PeerRemote {
                 root_path: self.root_wire.clone(),
                 dual_hash: false,
                 items: vec![HashItemReq {
+                    expected_file_id: stamp.file_id.map_or(0, |id| id.get()),
                     item_id: 0,
                     rel_path: rel_to_wire(rel)?,
                     expected_size: stamp.size,
@@ -402,6 +612,65 @@ impl PeerRemote {
         let result = &results[0];
         ensure!(result.ok, "{}", result.error);
         Ok(result.xxh3_128)
+    }
+
+    // Publish a checked metadata file in one transfer. The receiver verifies
+    // its private stage and rechecks the previous digest before replacing it.
+    pub(in crate::engine) fn write_record(
+        &self,
+        rel: &Path,
+        bytes: &[u8],
+        previous: Option<Digest>,
+        p: &Progress,
+    ) -> Result<Stamp> {
+        let target = if let Some(hash) = previous {
+            let stamp = self.stat(rel)?.context("远程记录已消失")?;
+            ensure!(
+                !stamp.dir && stamp.extra().link.is_none(),
+                "远程记录已被替换"
+            );
+            Some(FileExpectation {
+                hash: Some(hash),
+                ..FileExpectation::from(&stamp)
+            })
+        } else {
+            None
+        };
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        tmp.write_all(bytes)?;
+        tmp.flush()?;
+        let digest = transfer::digest(bytes);
+        let mut saved = remote_stamp(false, bytes.len() as u64, SystemTime::now());
+        saved.hash = Some(digest);
+        let file = UploadFile {
+            op_id: 0,
+            rel: rel_to_wire(rel)?,
+            path: tmp.path().to_owned(),
+            staged: true,
+            source: FileExpectation::from(&saved),
+            target,
+        };
+        let (outcome, _) = self.session()?.put_large_file(
+            &self.root_wire,
+            &file,
+            crate::model::Deletion::Permanent,
+            "",
+            crate::model::Style::Folder,
+            "",
+            false,
+            1,
+            &temporary_name()?,
+            true,
+            p,
+        )?;
+        ensure!(outcome.ok, "{}", outcome.error);
+        saved.modified = fs_ops::sec_nsec_to_system_time(
+            outcome.published_mtime_sec,
+            outcome.published_mtime_nsec,
+        );
+        saved.file_id = std::num::NonZeroU64::new(outcome.published_file_id);
+        p.verified.fetch_add(saved.size, Relaxed);
+        Ok(saved)
     }
 
     pub fn upload_path(
@@ -428,6 +697,8 @@ impl PeerRemote {
             "",
             crate::model::Style::Folder,
             "",
+            false,
+            4,
             &token,
             false,
             p,
@@ -502,6 +773,28 @@ impl PeerRemote {
         let sess = self.session()?;
         sess.flush_volumes(vec![self.root_wire.clone()])
     }
+}
+
+// A hint for speculative batching only. The normal scanner independently
+// checks and parses the actual local rule when it visits the directory.
+fn local_rule_matches(root: &Path, rel: &Path, size: u64, digest: [u8; 32]) -> Result<bool> {
+    if !rel
+        .components()
+        .all(|p| matches!(p, std::path::Component::Normal(_)))
+        || rel.ancestors().any(filter::internal)
+        || !apply::check_parents(root, rel, false)?
+    {
+        return Ok(false);
+    }
+    let path = root.join(rel);
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file() || special(&meta) || meta.len() != size {
+        return Ok(false);
+    }
+    let mut input = read_nofollow(&path)?;
+    let mut bytes = vec![0; size as usize];
+    input.read_exact(&mut bytes)?;
+    Ok(<[u8; 32]>::from(Sha256::digest(&bytes)) == digest)
 }
 
 pub(crate) fn rel_to_wire(rel: &Path) -> Result<String> {

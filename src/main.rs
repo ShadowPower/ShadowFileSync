@@ -169,7 +169,7 @@ struct Args {
     /// 按目录名排除应用、Web、Python 和编译缓存
     #[arg(long)]
     exclude_caches: bool,
-    /// 覆盖和删除文件时的处理方式
+    /// 默认移到系统回收站。不支持回收站的目标会警告并永久删除旧文件。指定版本选项可启用历史版本。
     #[arg(long)]
     deletion: Option<model::Deletion>,
     /// 自定义存档目录，首次存档时可创建

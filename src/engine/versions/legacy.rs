@@ -113,6 +113,7 @@ pub fn legacy_versions(
         return Ok(items);
     }
     let config = Protection {
+        deletion: Deletion::Versions,
         folder: folder.to_string(),
         ..Default::default()
     };

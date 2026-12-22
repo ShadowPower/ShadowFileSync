@@ -113,6 +113,7 @@ fn protection(node: Node<'_, '_>, warnings: &mut Vec<String>) -> Result<Option<P
         }
         "RecycleBin" => rule.deletion = Deletion::Recycle,
         "Versioning" => {
+            rule.deletion = Deletion::Versions;
             let n = child(node, "VersioningFolder").context("缺少版本目录")?;
             rule.folder = value(node, "VersioningFolder").into();
             rule.workers = threads(n, warnings)?;
@@ -511,7 +512,7 @@ fn parse(xml: &str, name: &str) -> Result<Job> {
         Some(rule) => rule,
         None => {
             warnings.push(
-                "原任务未指定 DeletionPolicy，已默认采用历史版本保护，请执行前核对覆盖与删除策略。"
+                "原任务未指定 DeletionPolicy，默认移到系统回收站。不支持回收站的目标将永久删除旧文件。"
                     .into(),
             );
             Protection::default()

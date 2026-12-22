@@ -100,7 +100,7 @@ impl Options {
                 "[{}] {}   {}",
                 i + 1,
                 plan.policy(i).summary(),
-                job.protection_for(i).deletion.label()
+                plan.protection_summary(i)
             );
         }
         println!(
@@ -193,24 +193,28 @@ impl Options {
                 settled = true;
                 return Ok(());
             }
-            let differences = plan.difference_warnings();
-            p.difference_count.store(differences.len() as u64, Relaxed);
+            let warnings = plan.warnings();
+            for warning in &warnings.recycle {
+                eprintln!("警告：{warning}");
+            }
+            p.difference_count.store(warnings.count() as u64, Relaxed);
             report.total = total;
             if let Some(csv) = &self.export_csv {
                 plan.export_csv(csv)?;
             }
             if !self.json && !self.quiet {
-                self.preview(job, &plan, total, elapsed, &differences);
+                self.preview(job, &plan, total, elapsed, &warnings.differences);
             }
 
             if self.json || report.file.is_some() {
                 report.values["compareTimeSec"] = json!(elapsed.as_secs_f64());
-                report.compared(&plan, &differences);
+                report.compared(&plan, &warnings);
             }
             let mut completed = std::collections::HashSet::new();
             let start = Instant::now();
             let blocked = total.conflicts != 0 && !job.skip_conflicts;
-            let difference = self.apply && job.stop_on_difference && !differences.is_empty();
+            let difference =
+                self.apply && job.stop_on_difference && !warnings.differences.is_empty();
             let outcome = if self.apply && !blocked && !difference {
                 Some(plan.apply_recorded(p, self.details.then_some(&mut completed)))
             } else {

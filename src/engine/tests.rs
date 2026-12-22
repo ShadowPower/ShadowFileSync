@@ -17,6 +17,8 @@ impl Sandbox {
         fs::create_dir(&l).unwrap();
         fs::create_dir(&r).unwrap();
         let mut job = Job::default();
+        // Keep old files in the sandbox, never in the developer's system trash.
+        job.protection.deletion = crate::model::Deletion::Versions;
         job.pairs[0] = Pair {
             local: Overrides::default(),
             left: l.display().to_string(),
@@ -5814,7 +5816,7 @@ fn significant_difference_threshold_uses_each_pair_and_current_selection() {
         right: r.display().to_string(),
         local: Default::default(),
     });
-    let warnings = s.plan().difference_warnings();
+    let warnings = s.plan().warnings().differences;
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("第 1 组"));
 }
@@ -7513,16 +7515,19 @@ fn wide_directory_batches_keep_order_identity_and_errors() {
         .num_threads(3)
         .build()
         .unwrap();
-    pool.install(|| {
-        batch_metadata(fs::read_dir(root).unwrap(), &p, |name, m| {
-            found.push((name, Stamp::read(&m?)?));
-            Ok(())
+    for network in [false, true] {
+        found.clear();
+        pool.install(|| {
+            batch_metadata(fs::read_dir(root).unwrap(), &p, network, |name, m| {
+                found.push((name, Stamp::read(&m?)?));
+                Ok(())
+            })
         })
-    })
-    .unwrap();
-    assert_eq!(found, expected);
+        .unwrap();
+        assert_eq!(found, expected);
+    }
     let mut seen = 0;
-    let error = batch_metadata(fs::read_dir(root).unwrap(), &p, |_, _| {
+    let error = batch_metadata(fs::read_dir(root).unwrap(), &p, true, |_, _| {
         seen += 1;
         if seen == 514 {
             bail!("stop");
@@ -7533,7 +7538,7 @@ fn wide_directory_batches_keep_order_identity_and_errors() {
     assert_eq!(seen, 514);
     assert_eq!(error.to_string(), "stop");
     p.cancel.store(true, Relaxed);
-    assert!(batch_metadata(fs::read_dir(root).unwrap(), &p, |_, _| panic!()).is_err());
+    assert!(batch_metadata(fs::read_dir(root).unwrap(), &p, true, |_, _| panic!()).is_err());
 }
 
 #[test]
@@ -8090,4 +8095,29 @@ fn many_new_readonly_dirs_under_case_renamed_ancestor_seal_cleanly() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn network_mixed_copies_preserve_small_files_and_assets() {
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.verify = true;
+    s.job.pairs[0].local.io.right = crate::storage::Medium::Network;
+    put(s.l.join("asset"), &"A".repeat(3 << 20), 100);
+    for i in 0..33 {
+        put(s.l.join(format!("src/{i}")), "new", 100);
+        put(s.r.join(format!("src/{i}")), "old", 10);
+    }
+    let mut plan = s.plan();
+    let policy = &mut plan.pairs[0].policy;
+    policy.network_volume[1] = true;
+    policy.workers = 4;
+    let p = Progress::default();
+    let totals = plan.apply(&p).unwrap();
+    assert_eq!(totals.count, 34);
+    assert_eq!(read(s.r.join("asset")), "A".repeat(3 << 20));
+    for i in 0..33 {
+        assert_eq!(read(s.r.join(format!("src/{i}"))), "new");
+    }
+    assert_eq!(Totals::calculate(&s.plan().rows).count, 0);
 }

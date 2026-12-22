@@ -32,6 +32,9 @@ pub const CAP_FS_WATCH: u32 = 1 << 5;
 pub const CAP_LZ4: u32 = 1 << 6;
 /// Required for the bounded batch and file streams. Earlier v1 builds used different frames.
 pub const CAP_FLOW_CONTROL: u32 = 1 << 7;
+/// v1 scan chunks carry rule digests and batch acks can carry archive receipts.
+pub const CAP_RULES_AND_ARCHIVES: u32 = 1 << 8;
+const REQUIRED: u32 = CAP_FLOW_CONTROL | CAP_RULES_AND_ARCHIVES;
 pub const MAX_IN_FLIGHT_PACKS: usize = 8;
 pub const MAX_VALIDATE_ITEMS: usize = 32768;
 
@@ -42,7 +45,7 @@ pub const ALL_CAPABILITIES: u32 = CAP_FAST_SCAN
     | CAP_DELTA_SYNC
     | CAP_FS_WATCH
     | CAP_LZ4
-    | CAP_FLOW_CONTROL;
+    | REQUIRED;
 
 pub fn check_protocol(version: u8, capabilities: u32) -> Result<()> {
     ensure!(
@@ -50,7 +53,7 @@ pub fn check_protocol(version: u8, capabilities: u32) -> Result<()> {
         "联机协议版本不一致，请将两台设备更新至相同版本（本机 v{PROTOCOL_VERSION}，对端 v{version}）"
     );
     ensure!(
-        capabilities & CAP_FLOW_CONTROL != 0,
+        capabilities & REQUIRED == REQUIRED,
         "联机传输格式不一致，请在两台设备上重新下载并安装最新版本"
     );
     Ok(())
@@ -85,6 +88,8 @@ pub enum MsgType {
     ScanChunk = 33,
     BatchHash = 34,
     HashChunk = 35,
+    ReadRecord = 36,
+    ReadRecordResp = 37,
 
     AcquireLock = 40,
     AcquireLockResp = 41,
@@ -151,6 +156,8 @@ impl MsgType {
             33 => Self::ScanChunk,
             34 => Self::BatchHash,
             35 => Self::HashChunk,
+            36 => Self::ReadRecord,
+            37 => Self::ReadRecordResp,
             40 => Self::AcquireLock,
             41 => Self::AcquireLockResp,
             42 => Self::ReleaseLock,
@@ -653,11 +660,36 @@ pub struct BatchHashReq {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HashItemReq {
+    pub expected_file_id: u64,
     pub item_id: u32,
     pub rel_path: String,
     pub expected_size: u64,
     pub expected_mtime_sec: i64,
     pub expected_mtime_nsec: u32,
+}
+
+/// A record probe has a fixed set of names. Only a caller rebuilding a
+/// database requests bytes. Large records use the normal streaming window.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadRecordReq {
+    pub root_path: String,
+    pub catalog: bool,
+    pub capture: bool,
+}
+
+pub const INLINE_RECORD: u64 = 2 * 1024 * 1024;
+pub const PEER_CATALOG: &str = ".shadowfilesync/retention-v1.json";
+impl ReadRecordReq {
+    pub fn paths(&self) -> &'static [&'static str] {
+        if self.catalog {
+            &[PEER_CATALOG]
+        } else {
+            &[".sync.ffs_db", "sync.ffs_db"]
+        }
+    }
+    pub fn limit(&self) -> u64 {
+        if self.catalog { 64 << 20 } else { 256 << 20 }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -693,7 +725,7 @@ pub struct StatPathResp {
     pub link_target: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ValidateItemReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_hash: Option<[u8; 16]>,
@@ -821,7 +853,15 @@ pub struct BatchMkdirReq {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArchiveReceipt {
+    pub offset: u16,
+    pub hash: [u8; 16],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchOpOutcome {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveReceipt>,
     pub op_id: u32,
     pub ok: bool,
     #[serde(default)]
@@ -873,6 +913,8 @@ pub struct BatchDeleteItem {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchDeleteReq {
+    #[serde(default)]
+    pub retain: bool,
     pub root_path: String,
     pub deletion: Deletion,
     pub version_folder: String,
@@ -897,11 +939,12 @@ pub struct FlushVolumesResp {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamPutInitReq {
     #[serde(default)]
+    pub retain: bool,
+    #[serde(default)]
     pub verify: bool,
     #[serde(default)]
     pub expected: std::collections::HashMap<u32, FileExpectation>,
     pub root_path: String,
-    pub replace_existing: bool,
     pub deletion: Deletion,
     pub version_folder: String,
     pub version_style: Style,
@@ -930,6 +973,11 @@ pub struct StreamGetItem {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PutFileInitReq {
+    /// A new, unique transfer starts sending immediately. Reconnects must
+    /// query the retained receipt or resume offset before sending any bytes.
+    pub fresh: bool,
+    #[serde(default)]
+    pub retain: bool,
     #[serde(default)]
     pub verify: bool,
     #[serde(default)]
@@ -967,12 +1015,27 @@ pub struct PutFileFinishReq {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum DownloadSource {
+    Size(u64),
+    Preview(FileExpectation),
+}
+
+impl DownloadSource {
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Size(size) => *size,
+            Self::Preview(file) => file.size,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetFileInitReq {
     pub window_bytes: u32,
     pub root_path: String,
     pub rel_path: String,
     pub offset: u64,
-    pub expected_size: u64,
+    pub source: DownloadSource,
     pub allow_lz4: bool,
 }
 
@@ -1137,6 +1200,8 @@ pub struct ScanDirBatch {
     pub parent_dir_id: u32,
     pub rel_path: String,
     pub entries: Vec<ScanEntry>,
+    /// SHA-256 of enabled ignore files, or of the 43-byte cache marker header.
+    pub rules: Vec<(String, [u8; 32])>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1159,6 +1224,11 @@ pub fn encode_scan_chunk(batches: &[ScanDirBatch]) -> Vec<u8> {
         w.put_varu64(b.dir_id as u64);
         w.put_varu64(b.parent_dir_id as u64);
         w.put_str(&b.rel_path);
+        w.put_varu64(b.rules.len() as u64);
+        for (name, hash) in &b.rules {
+            w.put_str(name);
+            w.put_fixed(hash);
+        }
         w.put_varu64(b.entries.len() as u64);
         for e in &b.entries {
             w.put_str(&e.name);
@@ -1187,6 +1257,18 @@ pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
         let dir_id = u32::try_from(r.get_varu64()?)?;
         let parent_dir_id = u32::try_from(r.get_varu64()?)?;
         let rel_path = r.get_str()?;
+        let count = r.get_varu64()?;
+        ensure!(count <= 8, "忽略文件数量无效");
+        let mut rules = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let name = r.get_str()?;
+            ensure!(
+                name == "CACHEDIR.TAG"
+                    || crate::model::IGNORE_FILES.iter().any(|(n, _)| name == *n),
+                "忽略文件名称无效"
+            );
+            rules.push((name, r.get_fixed::<32>()?));
+        }
         let n = r.get_varu64()? as usize;
         ensure!(n <= 1_000_000, "ScanChunk 条目数超限");
         let mut entries = Vec::with_capacity(n.min(r.remaining().min(4096)));
@@ -1221,6 +1303,7 @@ pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
             });
         }
         out.push(ScanDirBatch {
+            rules,
             dir_id,
             parent_dir_id,
             rel_path,
@@ -1368,6 +1451,11 @@ pub fn encode_batch_ack(items: &[BatchOpOutcome]) -> Vec<u8> {
         w.put_u32(it.op_id);
         let status = if !it.ok {
             0u8
+        } else if !it.error.is_empty() {
+            // A committed change with a cleanup warning is never retryable.
+            4u8
+        } else if it.archive.is_some() {
+            3u8
         } else if it.skipped {
             2u8
         } else {
@@ -1378,6 +1466,12 @@ pub fn encode_batch_ack(items: &[BatchOpOutcome]) -> Vec<u8> {
             w.put_vari64(it.published_mtime_sec);
             w.put_varu64(it.published_mtime_nsec as u64);
             w.put_varu64(it.published_file_id);
+            if status == 4 {
+                w.put_str(&it.error);
+            } else if let Some(a) = &it.archive {
+                w.put_varu64(u64::from(a.offset));
+                w.put_fixed(&a.hash);
+            }
         } else {
             w.put_str(&it.error);
         }
@@ -1393,7 +1487,7 @@ pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
     for _ in 0..n {
         let op_id = r.get_u32()?;
         let status = r.get_u8()?;
-        ensure!(status <= 2, "无效的批量确认状态");
+        ensure!(status <= 4, "无效的批量确认状态");
         let ok = status != 0;
         let skipped = status == 2;
         if ok {
@@ -1401,11 +1495,26 @@ pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
             let published_mtime_nsec = u32::try_from(r.get_varu64()?)?;
             ensure!(published_mtime_nsec < 1_000_000_000, "无效的批量确认时间");
             let published_file_id = r.get_varu64()?;
+            let archive = if status == 3 {
+                let offset = u16::try_from(r.get_varu64()?)?;
+                ensure!(offset < 3600, "无效的存档时间");
+                Some(ArchiveReceipt {
+                    offset,
+                    hash: r.get_fixed::<16>()?,
+                })
+            } else {
+                None
+            };
             out.push(BatchOpOutcome {
+                archive,
                 op_id,
                 ok: true,
                 skipped,
-                error: String::new(),
+                error: if status == 4 {
+                    r.get_str()?
+                } else {
+                    String::new()
+                },
                 published_mtime_sec,
                 published_mtime_nsec,
                 published_file_id,
@@ -1413,6 +1522,7 @@ pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
         } else {
             let error = r.get_str()?;
             out.push(BatchOpOutcome {
+                archive: None,
                 op_id,
                 ok: false,
                 skipped: false,
@@ -1519,10 +1629,51 @@ mod tests {
 
     #[test]
     fn v1_handshake_requires_flow_control() {
-        check_protocol(1, ALL_CAPABILITIES).unwrap();
-        check_protocol(1, ALL_CAPABILITIES | (1 << 31)).unwrap();
-        assert!(check_protocol(1, ALL_CAPABILITIES & !CAP_FLOW_CONTROL).is_err());
+        check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES).unwrap();
+        check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES | (1 << 31)).unwrap();
+        assert!(check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES & !CAP_FLOW_CONTROL).is_err());
+        assert!(check_protocol(1, ALL_CAPABILITIES & !CAP_RULES_AND_ARCHIVES).is_err());
         assert!(check_protocol(2, ALL_CAPABILITIES).is_err());
+    }
+
+    #[test]
+    fn archived_and_committed_with_warning_are_successful_receipts() {
+        let saved = BatchOpOutcome {
+            op_id: 1,
+            ok: true,
+            skipped: false,
+            archive: Some(ArchiveReceipt {
+                offset: 23,
+                hash: [77; 16],
+            }),
+            published_mtime_sec: -1,
+            published_mtime_nsec: 1234,
+            published_file_id: 41,
+            error: String::new(),
+        };
+        let warning = BatchOpOutcome {
+            op_id: 2,
+            archive: None,
+            error: "recycle failed".into(),
+            ..saved.clone()
+        };
+        let encoded = encode_batch_ack(&[saved.clone(), warning]);
+        let decoded = decode_batch_ack(&encoded).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded.iter().all(|o| o.ok && !o.skipped));
+        let archive = decoded[0].archive.as_ref().unwrap();
+        assert_eq!((archive.offset, archive.hash), (23, [77; 16]));
+        assert_eq!(decoded[1].error, "recycle failed");
+        assert!(decoded[1].archive.is_none());
+        assert!(decode_batch_ack(&encoded[..encoded.len() - 1]).is_err());
+        let invalid = BatchOpOutcome {
+            archive: Some(ArchiveReceipt {
+                offset: 3600,
+                hash: [0; 16],
+            }),
+            ..saved
+        };
+        assert!(decode_batch_ack(&encode_batch_ack(&[invalid])).is_err());
     }
 
     #[test]
@@ -1548,6 +1699,7 @@ mod tests {
     #[test]
     fn scan_chunk_and_pack_frame_roundtrip() {
         let batches = vec![ScanDirBatch {
+            rules: vec![(".gitignore".into(), [8; 32])],
             dir_id: 1,
             parent_dir_id: 0,
             rel_path: "sub/dir".into(),

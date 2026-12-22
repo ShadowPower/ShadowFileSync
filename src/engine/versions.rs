@@ -12,7 +12,7 @@ use crate::model::{Deletion, Protection, Style, write_json};
 use chrono::{DateTime, Local};
 pub use legacy::legacy_versions;
 use retention::Retention;
-pub(super) use server::remote_archive;
+pub(crate) use server::remote_archive;
 use std::path::Component;
 use std::sync::Mutex;
 pub(super) use vault::Vaults;
@@ -70,7 +70,7 @@ impl ReplaceLayout {
     }
 }
 
-fn replace_path(rel: &Path, scoped: bool) -> PathBuf {
+pub(crate) fn replace_path(rel: &Path, scoped: bool) -> PathBuf {
     if scoped {
         PathBuf::from(format!("latest-{}", rel.components().count())).join(rel)
     } else {
@@ -1233,7 +1233,7 @@ impl Archives {
         } else {
             row.sides[side].as_ref().unwrap()
         };
-        match plan.job.protection_for(row.pair).deletion {
+        match plan.target_protection(row.pair, side).deletion {
             Deletion::Versions => {
                 let store = &self.stores[&(row.pair, side)];
                 let removal =
@@ -1270,7 +1270,7 @@ impl Archives {
                 }
                 return Ok(removal);
             }
-            Deletion::Recycle => trash::delete(&path)
+            Deletion::Recycle => crate::engine::recycle::file(&path)
                 .with_context(|| format!("无法移至系统回收站：{}", path.display()))?,
             Deletion::Permanent => stamp
                 .unlink(&path)
@@ -1822,6 +1822,7 @@ fn replace_cleanup_waits_for_a_successful_commit_and_protects_other_writers() {
         let mut job = Job::default();
         job.pairs[0].left = left.display().to_string();
         job.pairs[0].right = right.display().to_string();
+        job.protection.deletion = Deletion::Versions;
         job.protection.style = Style::Replace;
         let p = Progress::default();
         let plan = compare(job, &root.join("data"), &p).unwrap();

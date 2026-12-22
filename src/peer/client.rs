@@ -59,28 +59,73 @@ fn checked_ack(
     Ok(outcomes)
 }
 
-/// Chunk large tables without scheduling more concurrent network streams
-/// than the volume's lane limit. Each lane serializes its own windows.
+/// A group can share its byte budget with concurrent large files.
+#[derive(Clone, Copy)]
+pub struct BatchLanes {
+    pub limit: usize,
+    pub other: usize,
+}
+impl BatchLanes {
+    pub fn only(limit: usize) -> Self {
+        Self { limit, other: 0 }
+    }
+}
+
+// Include both per-file work and payload size. Otherwise a directory of
+// thumbnails can use just one connection, or all assets can land on one lane.
 fn for_data_lanes<T: Sync>(
     files: &[T],
-    lanes: usize,
+    lanes: BatchLanes,
     wide: bool,
+    size: impl Fn(&T) -> u64,
+    path_len: impl Fn(&T) -> usize + Sync,
     send: impl Fn(&[T], usize) -> Result<()> + Sync,
 ) -> Result<()> {
-    let count = lanes.clamp(1, 6).min(files.len().div_ceil(32).max(1));
-    let per_lane = files.len().div_ceil(count).max(1);
-    // A lane waiting for the shared budget must never block a disk
-    // worker needed to complete and release another reservation.
-    let chunk = if wide { 8192 } else { 2048 };
+    let weight = |f: &T| size(f).saturating_add(48 * 1024);
+    let mut remaining = files.iter().map(&weight).fold(0u64, u64::saturating_add);
+    let count = lanes
+        .limit
+        .clamp(1, 6)
+        .min(files.len())
+        .min(remaining.div_ceil(1536 * 1024) as usize);
+    // Waiting for a shared reservation must never block a disk worker
+    // needed to complete and release another lane's reservation.
     std::thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(count);
-        for lane in files.chunks(per_lane) {
+        let mut rest = files;
+        for slots in (1..=count).rev() {
+            let target = remaining.div_ceil(slots as u64);
+            let mut work = 0u64;
+            let mut n = 0;
+            while n < rest.len() - (slots - 1) && (work < target || slots == 1 || n == 0) {
+                work = work.saturating_add(weight(&rest[n]));
+                n += 1;
+            }
+            remaining = remaining.saturating_sub(work);
+            let (mut lane, tail) = rest.split_at(n);
+            rest = tail;
             let send = &send;
+            let path_len = &path_len;
             jobs.push(
                 std::thread::Builder::new()
                     .name("peer-batch".into())
                     .spawn_scoped(scope, move || {
-                        lane.chunks(chunk).try_for_each(|items| send(items, count))
+                        while !lane.is_empty() {
+                            let mut bytes = 0usize;
+                            let n = lane
+                                .iter()
+                                .take(if wide { 8192 } else { 2048 })
+                                .take_while(|f| {
+                                    bytes += path_len(f);
+                                    bytes <= 2 * 1024 * 1024
+                                })
+                                .count()
+                                .max(1);
+                            let (items, rest) = lane.split_at(n);
+                            send(items, count + lanes.other)?;
+                            lane = rest;
+                        }
+                        Ok::<_, anyhow::Error>(())
                     })?,
             );
         }
@@ -874,6 +919,73 @@ impl PeerSession {
         Ok(results)
     }
 
+    pub fn read_record(
+        &self,
+        root_path: &str,
+        catalog: bool,
+        capture: Option<&mut Vec<u8>>,
+        p: &Progress,
+    ) -> Result<Option<(&'static str, [u8; 16])>> {
+        p.check()?;
+        let req = ReadRecordReq {
+            root_path: root_path.to_owned(),
+            catalog,
+            capture: capture.is_some(),
+        };
+        let reservation = if req.capture {
+            Some(self.budget.reserve(6, p)?)
+        } else {
+            None
+        };
+        let reply = self.control_rpc_with_timeout(
+            &Frame::json(MsgType::ReadRecord, self.next_id(), &req)?,
+            false,
+            Duration::from_secs(180),
+        )?;
+        drop(reservation);
+        reply.check_error()?;
+        ensure!(
+            reply.msg_type == MsgType::ReadRecordResp,
+            "远程历史确认不匹配"
+        );
+        if reply.payload.is_empty() {
+            return Ok(None);
+        }
+        let mut r = BinReader::new(&reply.payload);
+        let path = *req
+            .paths()
+            .get(r.get_u8()? as usize)
+            .context("无效的历史文件名称")?;
+        let size = r.get_varu64()?;
+        ensure!(size <= req.limit(), "远程历史文件过大");
+        let digest = if let Some(bytes) = capture {
+            ensure!(bytes.is_empty(), "历史读取缓冲区非空");
+            bytes.reserve(size as usize);
+            if size <= INLINE_RECORD {
+                while bytes.len() < size as usize {
+                    let part = r.get_bytes()?;
+                    ensure!(
+                        !part.is_empty() && part.len() <= size as usize - bytes.len(),
+                        "历史文件长度无效"
+                    );
+                    bytes.extend_from_slice(part);
+                }
+                self.bytes_recv.fetch_add(size, Relaxed);
+                XxHash3_128::oneshot(bytes).to_le_bytes()
+            } else {
+                self.get_file_to_writer(root_path, path, bytes, DownloadSource::Size(size), 1, p)?
+                    .0
+            }
+        } else {
+            r.get_fixed::<16>()?
+        };
+        if req.capture {
+            ensure!(digest == r.get_fixed::<16>()?, "远程历史在读取期间已改变");
+        }
+        ensure!(r.remaining() == 0, "无效的远程历史确认");
+        Ok(Some((path, digest)))
+    }
+
     pub fn acquire_lock(&self, root_path: &str) -> Result<u64> {
         let sid = self.next_id();
         let resp = self.control_rpc(
@@ -1037,6 +1149,10 @@ impl PeerSession {
         }
     }
 
+    pub(crate) fn lane_limit(&self, preferred: usize) -> usize {
+        preferred.clamp(1, 6).min(self.budget.max_lanes())
+    }
+
     pub(crate) fn long_link(&self) -> bool {
         self.rtt >= Duration::from_millis(8)
     }
@@ -1141,7 +1257,8 @@ impl PeerSession {
         version_folder: &str,
         version_style: Style,
         timestamp_tag: &str,
-        lanes: usize,
+        retain: bool,
+        lanes: BatchLanes,
         progress: &Progress,
         on_ack: &(dyn Fn(Vec<BatchOpOutcome>) + Sync),
     ) -> Result<()> {
@@ -1150,23 +1267,23 @@ impl PeerSession {
         }
         for_data_lanes(
             files,
-            lanes.min(self.budget.max_lanes()),
+            BatchLanes {
+                limit: self.lane_limit(lanes.limit),
+                ..lanes
+            },
             self.long_link(),
+            |f| f.source.size,
+            |f| f.rel.len(),
             |slice, count| -> Result<()> {
-                let reservation = self.budget.reserve(count, progress)?;
+                let mut reservation = self.budget.reserve(count, progress)?;
                 // Build deduplicated directory table for this lane
                 let mut dir_index: HashMap<String, u32> = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert(String::new(), 0);
 
                 let mut mapped = Vec::with_capacity(slice.len());
-                let replace_existing = slice[0].target.is_some();
                 let mut expected = HashMap::new();
                 for file in slice {
-                    ensure!(
-                        replace_existing == file.target.is_some(),
-                        "上传批次覆盖规则不一致"
-                    );
                     if let Some(target) = &file.target {
                         expected.insert(file.op_id, target.clone());
                     }
@@ -1182,10 +1299,10 @@ impl PeerSession {
                 let mut lane = None;
                 let sid = self.next_id();
                 let init = StreamPutInitReq {
+                    retain,
                     verify,
                     expected,
                     root_path: root_path.to_owned(),
-                    replace_existing,
                     deletion,
                     version_folder: version_folder.to_owned(),
                     version_style,
@@ -1200,13 +1317,16 @@ impl PeerSession {
 
                 // Send immediately and keep a bounded window in flight. The peer
                 // retains every receipt in this window, including across reconnects.
-                let depth = if windowed { MAX_IN_FLIGHT_PACKS } else { 1 };
+                let depth = if windowed { MAX_IN_FLIGHT_PACKS } else { 2 };
                 let mut pending = std::collections::VecDeque::with_capacity(depth);
                 let mut queued = 0usize;
                 let mut sent = 0usize;
                 let mut failure = None;
                 let mut idx = 0usize;
                 loop {
+                    if idx != 0 && queued > 0 {
+                        reservation.grow();
+                    }
                     let mut pack_end = idx;
                     let mut acc_bytes = 0usize;
                     let mut bound = 10; // varint item count
@@ -1381,7 +1501,7 @@ impl PeerSession {
         &self,
         root_path: &str,
         files: &[(u32, String, u64, u64)], // (op_id, rel_path, expected_size, expected_file_id)
-        lanes: usize,
+        lanes: BatchLanes,
         progress: &Progress,
         on_pack: &(dyn Fn(&[PackedFile]) -> Result<()> + Sync),
     ) -> Result<()> {
@@ -1390,10 +1510,15 @@ impl PeerSession {
         }
         for_data_lanes(
             files,
-            lanes.min(self.budget.max_lanes()),
+            BatchLanes {
+                limit: self.lane_limit(lanes.limit),
+                ..lanes
+            },
             self.long_link(),
+            |f| f.2,
+            |f| f.1.len(),
             |slice, count| -> Result<()> {
-                let reservation = self.budget.reserve(count, progress)?;
+                let mut reservation = self.budget.reserve(count, progress)?;
                 let mut dir_index: HashMap<String, u32> = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert(String::new(), 0);
@@ -1420,66 +1545,87 @@ impl PeerSession {
                     });
                 }
 
-                let mut received = 0;
-                let mut lane = None;
-                loop {
-                    let (frame, sid) = self.retry_lane(progress, || {
-                        let (mut stream, sid) = if let Some(pair) = lane.take() {
-                            pair
-                        } else {
-                            let mut stream = self.checkout_data_lane(LaneKind::SmallBatch)?;
-                            let sid = self.next_id();
-                            let init = StreamGetInitReq {
-                                window_bytes: reservation.bytes as u32,
-                                root_path: root_path.to_owned(),
-                                dirs: dirs.clone(),
-                                files: items[received..].to_vec(),
-                            };
-                            write_frame(
-                                &mut stream,
-                                &Frame::json(MsgType::StreamGetInit, sid, &init)?,
-                                true,
-                            )?;
-                            (stream, sid)
-                        };
-                        let frame = read_frame(&mut stream)?;
-                        if frame.stream_id == sid && frame.msg_type == MsgType::PackFrame {
-                            flow::acknowledge(&mut stream, &frame)?;
-                        }
-                        lane = Some((stream, sid));
-                        Ok((frame, sid))
-                    })?;
-                    frame.check_error()?;
-                    ensure!(
-                        frame.stream_id == sid && frame.msg_type == MsgType::PackFrame,
-                        "小文件下载流收到意外帧"
-                    );
-                    if !frame.payload.is_empty() {
-                        let packed = decode_pack_frame(&frame.payload)?;
-                        for pf in &packed {
-                            let item = items.get(received).context("下载批次文件过多")?;
+                let (tx, rx) = crossbeam_channel::bounded::<Vec<PackedFile>>(0);
+                std::thread::scope(|scope| -> Result<()> {
+                    let writer = std::thread::Builder::new()
+                        .name("peer-unpack".into())
+                        .spawn_scoped(scope, move || {
+                            rx.into_iter().try_for_each(|pack| on_pack(&pack))
+                        })?;
+                    let result = (|| -> Result<()> {
+                        let mut received = 0;
+                        let mut lane = None;
+                        loop {
+                            let (frame, sid) = self.retry_lane(progress, || {
+                                let (mut stream, sid) = if let Some(pair) = lane.take() {
+                                    pair
+                                } else {
+                                    let mut stream =
+                                        self.checkout_data_lane(LaneKind::SmallBatch)?;
+                                    let sid = self.next_id();
+                                    let init = StreamGetInitReq {
+                                        window_bytes: reservation.bytes as u32,
+                                        root_path: root_path.to_owned(),
+                                        dirs: dirs.clone(),
+                                        files: items[received..].to_vec(),
+                                    };
+                                    write_frame(
+                                        &mut stream,
+                                        &Frame::json(MsgType::StreamGetInit, sid, &init)?,
+                                        true,
+                                    )?;
+                                    (stream, sid)
+                                };
+                                let frame = read_frame(&mut stream)?;
+                                if frame.stream_id == sid && frame.msg_type == MsgType::PackFrame {
+                                    flow::acknowledge(&mut stream, &frame, Some(&mut reservation))?;
+                                }
+                                lane = Some((stream, sid));
+                                Ok((frame, sid))
+                            })?;
+                            frame.check_error()?;
                             ensure!(
-                                pf.op_id == item.op_id
-                                    && pf.name == item.name
-                                    && pf.dir_id == item.dir_id
-                                    && pf.data.len() as u64 == item.expected_size,
-                                "下载批次与请求不符"
+                                frame.stream_id == sid && frame.msg_type == MsgType::PackFrame,
+                                "小文件下载流收到意外帧"
                             );
-                            received += 1;
+                            let eos = frame.is_eos();
+                            if !frame.payload.is_empty() {
+                                let packed = decode_pack_frame(&frame.payload)?;
+                                drop(frame.payload);
+                                for pf in &packed {
+                                    let item = items.get(received).context("下载批次文件过多")?;
+                                    ensure!(
+                                        pf.op_id == item.op_id
+                                            && pf.name == item.name
+                                            && pf.dir_id == item.dir_id
+                                            && pf.data.len() as u64 == item.expected_size,
+                                        "下载批次与请求不符"
+                                    );
+                                    received += 1;
+                                }
+                                let bytes: u64 = packed.iter().map(|p| p.data.len() as u64).sum();
+                                self.bytes_recv.fetch_add(bytes, Relaxed);
+                                // Hand off the decoded data before reading the next
+                                // frame. No queued third pack while a disk is busy.
+                                tx.send(packed)
+                                    .map_err(|_| anyhow::anyhow!("小文件写入队列已关闭"))?;
+                            }
+                            if eos {
+                                ensure!(received == items.len(), "下载批次缺少文件");
+                                break;
+                            }
                         }
-                        let bytes: u64 = packed.iter().map(|p| p.data.len() as u64).sum();
-                        self.bytes_recv.fetch_add(bytes, Relaxed);
-                        on_pack(&packed)?;
-                    }
-                    if frame.is_eos() {
-                        ensure!(received == items.len(), "下载批次缺少文件");
-                        break;
-                    }
-                }
-                if let Some((stream, _)) = lane {
-                    self.checkin_data_lane(stream);
-                }
-                Ok(())
+                        if let Some((stream, _)) = lane {
+                            self.checkin_data_lane(stream);
+                        }
+                        Ok(())
+                    })();
+                    drop(tx);
+                    writer
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("小文件写入线程中断"))??;
+                    result
+                })
             },
         )
     }
@@ -1495,12 +1641,15 @@ impl PeerSession {
         version_folder: &str,
         version_style: Style,
         timestamp_tag: &str,
+        retain: bool,
+        lanes: usize,
         transfer_token: &str,
         verify: bool,
         progress: &Progress,
     ) -> Result<(BatchOpOutcome, [u8; 16])> {
         let sid = self.next_id();
-        let reservation = self.budget.reserve(4, progress)?;
+        let mut reservation = self.budget.reserve(lanes, progress)?;
+        let mut first = true;
         let mut sent_digest = None;
         let mut counted = 0u64;
         let result = self.retry_lane(progress, || {
@@ -1536,8 +1685,12 @@ impl PeerSession {
 
             // After a lost finish receipt, ask for the cached result before
             // doing any more work on the (possibly already replaced) target.
-            let want_delta =
-                sent_digest.is_none() && replace_existing && size >= DELTA_MIN_FILE_SIZE;
+            let want_delta = sent_digest.is_none()
+                && file
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.size >= DELTA_MIN_FILE_SIZE)
+                && size >= DELTA_MIN_FILE_SIZE;
 
             // Fetch delta signatures on the SAME lane BEFORE `PutFileInit` so slow HDD hashing never
             // times out an idle `PutFileInit` or opens a second concurrent lane.
@@ -1555,6 +1708,8 @@ impl PeerSession {
             };
 
             let init = PutFileInitReq {
+                fresh: std::mem::take(&mut first),
+                retain,
                 verify,
                 expected: file.target.clone(),
                 root_path: root_path.to_owned(),
@@ -1576,18 +1731,27 @@ impl PeerSession {
                 &Frame::json(MsgType::PutFileInit, sid, &init)?,
                 false,
             )?;
-            let resp_frame = read_frame(&mut lane)?;
-            ensure!(resp_frame.stream_id == sid, "上传确认编号不匹配");
-            if resp_frame.msg_type == MsgType::PutFileFinishResp {
-                let receipt = resp_frame.decode_json()?;
-                self.checkin_data_lane(lane);
-                return Ok(receipt);
-            }
-            ensure!(
-                resp_frame.msg_type == MsgType::PutFileInitResp,
-                "上传确认类型不匹配"
-            );
-            let resp: PutFileInitResp = resp_frame.decode_json()?;
+            let resp = if init.fresh {
+                PutFileInitResp {
+                    resume_offset: 0,
+                    resume_tail_hash: None,
+                    can_delta: init.want_delta,
+                    existing_size: 0,
+                }
+            } else {
+                let resp_frame = read_frame(&mut lane)?;
+                ensure!(resp_frame.stream_id == sid, "上传确认编号不匹配");
+                if resp_frame.msg_type == MsgType::PutFileFinishResp {
+                    let receipt = resp_frame.decode_json()?;
+                    self.checkin_data_lane(lane);
+                    return Ok(receipt);
+                }
+                ensure!(
+                    resp_frame.msg_type == MsgType::PutFileInitResp,
+                    "上传确认类型不匹配"
+                );
+                resp_frame.decode_json()?
+            };
 
             let delta_sig = if resp.can_delta && resp.resume_offset == 0 {
                 prefetched_sig
@@ -1604,6 +1768,9 @@ impl PeerSession {
                     fs_ops::build_delta_ops(src_path, &sig, &progress.cancel, |ops| {
                         let payload = encode_delta_ops(&ops);
                         let wire_len = payload.len() as u64;
+                        if let Some(n) = reservation.grow() {
+                            window.grow(n)?;
+                        }
                         window.send(&mut lane, MsgType::DeltaPatchFrame, 0, &payload, use_lz4)?;
                         self.bytes_sent.fetch_add(wire_len, Relaxed);
                         let logical: u64 = ops
@@ -1694,6 +1861,9 @@ impl PeerSession {
                     } else {
                         0
                     };
+                    if let Some(n) = reservation.grow() {
+                        window.grow(n)?;
+                    }
                     window.send(
                         &mut lane,
                         MsgType::FileDataChunk,
@@ -1725,7 +1895,18 @@ impl PeerSession {
                 false,
             )?;
             window.finish(&mut lane)?;
+            // Read-back, hashing an old version and flushing a large stage can
+            // take longer than a socket's normal per-chunk timeout.
+            let slow_finish =
+                verify || retain || file.target.as_ref().is_some_and(|f| f.hash.is_some());
+            if slow_finish {
+                lane.set_read_timeout(Some(Duration::from_secs(180)))?;
+            }
             let fin_frame = read_frame(&mut lane)?;
+            fin_frame.check_error()?;
+            if slow_finish {
+                lane.set_read_timeout(Some(Duration::from_secs(60)))?;
+            }
             ensure!(
                 fin_frame.msg_type == MsgType::PutFileFinishResp && fin_frame.stream_id == sid,
                 "大文件提交确认不匹配"
@@ -1783,12 +1964,14 @@ impl PeerSession {
         root_path: &str,
         rel_path: &str,
         dst: &mut impl Write,
-        expected_size: u64,
+        source: DownloadSource,
+        lanes: usize,
         progress: &Progress,
     ) -> Result<([u8; 16], GetFileInitResp)> {
+        let expected_size = source.size();
         let mut hasher = XxHash3_128::new();
         let mut total = 0u64;
-        let reservation = self.budget.reserve(4, progress)?;
+        let mut reservation = self.budget.reserve(lanes, progress)?;
         let mut original: Option<GetFileInitResp> = None;
         let mut lane = None;
         let mut resumed = false;
@@ -1806,7 +1989,7 @@ impl PeerSession {
                         root_path: root_path.to_owned(),
                         rel_path: rel_path.to_owned(),
                         offset: total,
-                        expected_size,
+                        source: source.clone(),
                         allow_lz4: true,
                     };
                     write_frame(
@@ -1821,6 +2004,14 @@ impl PeerSession {
                     );
                     let resp: GetFileInitResp = first.decode_json()?;
                     ensure!(resp.size == expected_size, "远程文件大小与预览不一致");
+                    if let DownloadSource::Preview(expected) = &source {
+                        ensure!(
+                            expected.mtime_sec == resp.mtime_sec
+                                && expected.mtime_nsec == resp.mtime_nsec
+                                && (expected.file_id == 0 || expected.file_id == resp.file_id),
+                            "远程来源文件已改变，请重新比较"
+                        );
+                    }
                     if let Some(old) = &original {
                         ensure!(
                             old.mtime_sec == resp.mtime_sec
@@ -1840,7 +2031,7 @@ impl PeerSession {
                     frame.stream_id == sid && frame.msg_type == MsgType::FileDataChunk,
                     "下载文件收到意外帧"
                 );
-                flow::acknowledge(&mut stream, &frame)?;
+                flow::acknowledge(&mut stream, &frame, Some(&mut reservation))?;
                 lane = Some((stream, sid));
                 Ok(frame)
             })?;
@@ -1862,6 +2053,9 @@ impl PeerSession {
             self.checkin_data_lane(lane);
         }
         let digest = hasher.finish_128().to_le_bytes();
+        if let DownloadSource::Preview(expected) = source {
+            expected.check_digest(digest)?;
+        }
         let meta = original.context("缺少来源文件信息")?;
         if resumed {
             let check = self.batch_hash(
@@ -1869,6 +2063,7 @@ impl PeerSession {
                     root_path: root_path.to_owned(),
                     dual_hash: false,
                     items: vec![HashItemReq {
+                        expected_file_id: meta.file_id,
                         item_id: 0,
                         rel_path: rel_path.to_owned(),
                         expected_size,

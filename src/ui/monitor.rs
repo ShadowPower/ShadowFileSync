@@ -242,6 +242,13 @@ impl Desktop {
                         .w_fill()
                         .tooltip(&post.command);
                 }
+                if (0..self.draft.pairs.len()).any(|i| {
+                    self.draft.protection_for(i).deletion == crate::model::Deletion::Recycle
+                }) {
+                    ui.text(tr("自动同步时，不支持回收站的目标将永久删除旧文件。"))
+                        .text_color(t.danger)
+                        .w_fill();
+                }
                 if self.draft.any_permanent() {
                     ui.text(tr("已启用永久删除，操作无法撤销。"))
                         .text_color(t.danger)

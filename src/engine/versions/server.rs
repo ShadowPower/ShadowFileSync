@@ -9,7 +9,7 @@ const BASE: &str = ".shadowfilesync/versions";
 // formatted like a run timestamp. Older unprefixed names remain readable.
 const FILES: &str = ".shadowfilesync/files";
 
-pub(in crate::engine) fn remote_archive(rel: &Path, style: Style, stamp: &str) -> Result<PathBuf> {
+pub(crate) fn remote_archive(rel: &Path, style: Style, stamp: &str) -> Result<PathBuf> {
     let base = Path::new(BASE);
     Ok(match style {
         Style::Folder => base.join(stamp).join(rel),
@@ -227,6 +227,19 @@ impl ReceiptListing {
     }
 }
 
+fn removed_version(dirs: &mut shared::EmptyDirs, path: &Path) {
+    let base = Path::new(BASE);
+    let files = base.join(FILES);
+    dirs.removed(
+        if path.starts_with(&files) {
+            &files
+        } else {
+            base
+        },
+        path,
+    );
+}
+
 impl remote::Remote {
     // Server-only archives have no local index. Inspect the original layout
     // one component at a time, stopping at the first file/directory mismatch.
@@ -259,6 +272,116 @@ impl remote::Remote {
         let id = transfer::key(&(self.address.key(), self.address.uri()))?;
         Ok(data.join("versions").join(format!("remote-{id}.json")))
     }
+    /// Check the existence of a whole window before counting versions. The
+    /// metadata check is not authorization to delete: the receiver reopens
+    /// and hashes every expired file immediately before removing it.
+    fn trim_peer_versions(
+        &self,
+        cleanup: &Retention,
+        candidates: Vec<(PathBuf, Saved)>,
+        keep: &mut Vec<(PathBuf, Stamp)>,
+        limits: &mut Limits<'_>,
+        dirs: &mut shared::EmptyDirs,
+    ) -> Result<()> {
+        use crate::peer::protocol::{BatchValidateReq, ValidateItemReq};
+        let peer = self.peer.as_ref().unwrap();
+        let session = peer.session()?;
+        let p = cleanup.p;
+        let mut rest = candidates.into_iter();
+        while rest.len() > 0 {
+            p.check()?;
+            let mut bytes = 0usize;
+            let n = rest
+                .as_slice()
+                .iter()
+                .take(4096)
+                .take_while(|(path, _)| {
+                    bytes += path.as_os_str().len();
+                    bytes <= 2 * 1024 * 1024
+                })
+                .count()
+                .max(1);
+            let window = &rest.as_slice()[..n];
+            let mut req = BatchValidateReq {
+                root_path: peer.root_wire.clone(),
+                items: Vec::with_capacity(n),
+            };
+            for (index, (path, item)) in window.iter().enumerate() {
+                let stamp = &item.file;
+                let (sec, nsec) = crate::peer::fs_ops::system_time_to_sec_nsec(stamp.modified);
+                req.items.push(ValidateItemReq {
+                    op_id: index as u32,
+                    rel_path: remote::peer::rel_to_wire(path)?,
+                    expect_exists: true,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: stamp.size,
+                    expect_mtime_sec: sec,
+                    expect_mtime_nsec: nsec,
+                    seconds_only: stamp.seconds_only,
+                    expected_file_id: stamp.file_id.map_or(0, |id| id.get()),
+                    expected_hash: None,
+                });
+            }
+            let mut matches = vec![true; n];
+            for mismatch in session.batch_validate(&req, false)?.mismatches {
+                *matches
+                    .get_mut(mismatch.op_id as usize)
+                    .context("无效的版本预检确认")? = false;
+            }
+            let mut expired = Vec::new();
+            for ((path, item), matched) in rest.by_ref().take(n).zip(matches) {
+                if !matched
+                    && (!self.archive_parents(&path)?
+                        || !self.stat(&path)?.is_some_and(|m| m.same(&item.file)))
+                {
+                    continue;
+                }
+                if limits.excess(&item) {
+                    expired.push((path, item.file));
+                } else {
+                    keep.push((path, item.file));
+                }
+            }
+            // Bound the hash work in one RPC. Only a confirmed prefix may
+            // be dropped from the catalog after a partial failure.
+            let mut pending = expired.as_slice();
+            while !pending.is_empty() {
+                p.check()?;
+                self.check_writer()?;
+                let mut total = 0u64;
+                let len = pending
+                    .iter()
+                    .take(1024)
+                    .take_while(|(_, s)| {
+                        total = total.saturating_add(s.size);
+                        total <= 128 * 1024 * 1024
+                    })
+                    .count()
+                    .max(1);
+                let removed = peer.remove_versions(
+                    pending[..len]
+                        .iter()
+                        .map(|(path, stamp)| (path.as_path(), Some(stamp))),
+                )?;
+                for (path, _) in &pending[..removed] {
+                    removed_version(dirs, path);
+                }
+                pending = &pending[removed..];
+                if removed < len {
+                    let (path, stamp) = &pending[0];
+                    if cleanup.remote(self, self, path, stamp)? {
+                        removed_version(dirs, path);
+                    } else {
+                        keep.push((path.clone(), stamp.clone()));
+                    }
+                    pending = &pending[1..];
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_versions(&self, cleanup: &Retention, success: bool) -> Result<()> {
         let plan = cleanup.plan;
         let pair = cleanup.pair;
@@ -266,7 +389,7 @@ impl remote::Remote {
         let portable = plan.job.portable_history && plan.pairs[pair].tracked;
         let rule = plan.job.protection_for(pair);
         let data = &plan.data;
-        let added = std::mem::take(&mut *self.archived.lock_ok());
+        let mut added = std::mem::take(&mut *self.archived.lock_ok());
         let trim = success && plan.trim_versions(pair);
         let portable =
             portable && rule.deletion == Deletion::Versions && rule.style != Style::Replace;
@@ -281,6 +404,32 @@ impl remote::Remote {
             Vec::new()
         };
         if !added.is_empty() {
+            // A same-second archive can reuse a name freed by retention
+            // (00 -> 01 -> 00). Order by receipt time, never by that hole.
+            if self.peer.is_some() {
+                let mut latest = HashMap::<PathBuf, i64>::new();
+                for (path, stamp) in &receipts {
+                    if let Some(time) = stamp.extra().archived_utc
+                        && time >= plan.at.timestamp()
+                        && let Some(entry) = decode(path, stamp)
+                    {
+                        latest
+                            .entry(entry.rel)
+                            .and_modify(|v| *v = (*v).max(time))
+                            .or_insert(time);
+                    }
+                }
+                if !latest.is_empty() {
+                    for (path, stamp) in &mut added {
+                        if let Some(entry) = decode(path, stamp)
+                            && let Some(&last) = latest.get(&entry.rel)
+                            && last >= entry.time.timestamp()
+                        {
+                            stamp.extra_mut().archived_utc = Some(last.saturating_add(1));
+                        }
+                    }
+                }
+            }
             let paths: std::collections::HashSet<_> = added
                 .iter()
                 .map(|(path, _)| shared::wire_key(path))
@@ -347,6 +496,22 @@ impl remote::Remote {
         candidates.sort_by_key(|(_, item)| std::cmp::Reverse(item.time));
         let mut limits = Limits::new(rule, Local::now());
         let mut dirs = shared::EmptyDirs::default();
+        if self.peer.is_some()
+            && candidates.iter().all(|(_, s)| {
+                s.file.hash.is_some()
+                    && s.file.extra().link.is_none()
+                    && s.file.extra().drive_revision.is_none()
+                    && !s.file.seconds_only
+            })
+        {
+            self.trim_peer_versions(
+                cleanup,
+                std::mem::take(&mut candidates),
+                &mut keep,
+                &mut limits,
+                &mut dirs,
+            )?;
+        }
         let mut candidates = candidates.into_iter();
         let mut current_dir = None;
         let mut listing = ReceiptListing::default();
@@ -387,16 +552,7 @@ impl remote::Remote {
                     keep.push((path, item.file));
                     continue;
                 }
-                let base = Path::new(BASE);
-                let files = base.join(FILES);
-                dirs.removed(
-                    if path.starts_with(&files) {
-                        &files
-                    } else {
-                        base
-                    },
-                    &path,
-                );
+                removed_version(&mut dirs, &path);
             } else {
                 keep.push((path, item.file));
             }

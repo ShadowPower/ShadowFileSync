@@ -708,7 +708,7 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         multi_cfg.write_text(json.dumps({"mode": "mirror", "pairs": [
             {"left": f"ftp://{account}/seed", "right": f"ftp://{account}/common/live"},
             {"left": f"ftp://{account}/empty-mirror-source", "right": f"ftp://{account}/old-destination"}],
-            "protection": {"folder": f"ftp://{account}/common/after-mkdir"}}))
+            "protection": {"deletion": "versions", "folder": f"ftp://{account}/common/after-mkdir"}}))
         preview = sync(paths=[multi_cfg])
         assert not common.exists() and len(preview["foldersToCreate"]) == 2, preview
         Handler.fault = "read-created"
@@ -1040,7 +1040,7 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
             dest = remote.parent / label
             endpoints_later = [source, f"ftp://{account}/{label}"]
             vault = dest if kind == "internal" else (home if kind == "local" else remote.parent) / (label + "-vault")
-            settings = list(portable)
+            settings = [*portable, "--deletion", "versions"]
             if kind != "internal":
                 settings += ["--versions-dir", vault if kind == "local" else f"ftp://{account}/{vault.name}"]
             for version in range(3):
@@ -1096,7 +1096,7 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
                 source, dest = home / label, remote.parent / label
                 source.mkdir()
                 paths = [source, f"ftp://{account}/{label}"]
-                options = list(portable)
+                options = [*portable, "--deletion", "versions"]
                 vault = dest / ".shadowfilesync"
                 if kind == "ftp":
                     vault = remote.parent / (label + "-vault")
@@ -1360,7 +1360,7 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         sync("--apply", "--verify", "--exclude-caches")
         assert (local / file).read_text() == "new remote version"
         (local / file).write_text("local update")
-        sync("--apply", "--verify", "--exclude-caches")
+        sync("--apply", "--verify", "--exclude-caches", "--deletion", "versions")
         assert (remote / file).read_text() == "local update"
         assert any(p.read_text() == "new remote version" for p in (remote / ".shadowfilesync").rglob("*.txt"))
         assert sync("--compare", "content", "--exclude-caches", "--exact-content", "true")["totalItems"] == 0
@@ -1403,6 +1403,39 @@ with tempfile.TemporaryDirectory(prefix="sfs-ftp-") as tmp:
         sync("--mode", "mirror", "--apply", "--verify", paths=[uri, f"ftp://{account}/peer"])
         assert (peer / file).read_bytes() == (remote / file).read_bytes()
         print("Passed: FTP to FTP")
+        # Start every run with ten workers, including when the FTP service
+        # permits a single control socket shared between both roots.
+        limited = home / "limited-source"
+        limited.mkdir()
+        for i in range(16):
+            (limited / f"item-{i}").write_bytes(os.urandom(8192))
+        (limited / "asset").write_bytes(os.urandom(3 << 20))
+        try:
+            for cap in (1, 2):
+                server.max_cons_per_ip = cap
+                dest = remote.parent / f"limited-{cap}"
+                dest.mkdir()
+                target = f"ftp://{account}/{dest.name}"
+                created = sync("--mode", "mirror", "--apply", "--verify", paths=[limited, target])
+                assert not created["recycleWarnings"]
+                (dest / "item-0").write_text("old")
+                (dest / "extra").write_text("remove")
+                updated = sync("--mode", "mirror", "--apply", "--verify", paths=[limited, target])
+                assert len(updated["recycleWarnings"]) == 1 and "2" in updated["recycleWarnings"][0]
+                assert updated["syncResult"] == "warning"
+                assert not (dest / "extra").exists() and not (dest / ".shadowfilesync/versions").exists()
+                for path in limited.iterdir():
+                    assert (dest / path.name).read_bytes() == path.read_bytes()
+                if cap == 1:
+                    second = remote.parent / "single-slot-copy"
+                    second.mkdir()
+                    uri2 = f"ftp://{account}/{second.name}"
+                    sync("--mode", "mirror", "--apply", paths=[target, uri2])
+                    assert sync("--compare", "content", "--exact-content", "true",
+                                paths=[target, uri2])["totalItems"] == 0
+        finally:
+            server.max_cons_per_ip = 0
+        print("Passed: multi-worker FTP copies with one or two control slots")
         (local / "change").write_text("new content")
         (remote / "change").write_text("old")
         latest = remote / ".shadowfilesync" / "versions" / "latest" / "change"

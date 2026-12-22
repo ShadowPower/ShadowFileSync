@@ -334,6 +334,8 @@ pub(super) fn make_agent(timeout: Duration) -> ureq::Agent {
                 .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(12)
         .timeout_resolve(Some(timeout))
         .timeout_connect(Some(timeout))
         .timeout_per_write(Some(timeout))
@@ -347,6 +349,42 @@ pub(super) fn make_agent(timeout: Duration) -> ureq::Agent {
 
 const RESUMABLE_THRESHOLD: u64 = 5 * 1024 * 1024;
 const RESUMABLE_CHUNK: usize = 4 * 1024 * 1024;
+
+// Drive requires a server offset before each subsequent PUT. Give large
+// streams bigger ranges without multiplying the extra memory by the number
+// of upload workers. A busy pool keeps the usual 4 MiB retry buffer.
+struct UploadRange(usize);
+static EXTRA_RANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(6);
+
+impl UploadRange {
+    fn reserve(size: u64) -> Self {
+        let wanted = size
+            .div_ceil(RESUMABLE_CHUNK as u64)
+            .saturating_sub(1)
+            .min(3) as usize;
+        let mut available = EXTRA_RANGES.load(Relaxed);
+        loop {
+            let extra = wanted.min(available);
+            if extra == 0 {
+                return Self(0);
+            }
+            match EXTRA_RANGES.compare_exchange_weak(available, available - extra, Relaxed, Relaxed)
+            {
+                Ok(_) => return Self(extra),
+                Err(current) => available = current,
+            }
+        }
+    }
+    fn bytes(&self) -> usize {
+        (1 + self.0) * RESUMABLE_CHUNK
+    }
+}
+
+impl Drop for UploadRange {
+    fn drop(&mut self) {
+        EXTRA_RANGES.fetch_add(self.0, Relaxed);
+    }
+}
 
 pub(super) struct Drive {
     http: ureq::Agent,
@@ -975,6 +1013,25 @@ impl Drive {
         }
         Ok((parent, name, guard))
     }
+    pub(super) fn preflight_children(
+        &self,
+        path: &str,
+        p: &Progress,
+    ) -> Result<Vec<(String, Option<Stamp>)>> {
+        ensure!(self.targets.is_none(), "快捷方式需逐项核对");
+        let Some((parent, _)) = self.resolve_dir_opt(path, false)? else {
+            return Ok(Vec::new());
+        };
+        self.children(&parent, None, Some(p))?
+            .into_iter()
+            .map(|entry| {
+                ensure!(entry.id != parent, "Drive 目录循环");
+                let stamp = entry.stamp(self.direct, self.documents)?;
+                Ok((entry.name, stamp))
+            })
+            .collect()
+    }
+
     pub(super) fn list(&self, path: &str, p: &Progress) -> Result<Vec<(String, Option<Stamp>)>> {
         self.list_entries(path, p, false)
     }
@@ -1084,6 +1141,40 @@ impl Drive {
     pub(super) fn open(&self, path: &str) -> Result<impl Read + Send + use<>> {
         let item = self.find_fresh(path)?.context("Drive 文件已不存在")?;
         self.download(&item)
+    }
+
+    // Resolve once and download that exact object. Re-resolving every path
+    // component between stat and alt=media could select a different object.
+    pub(super) fn digest_checked(
+        &self,
+        path: &str,
+        expected: &Stamp,
+        stage: bool,
+        p: &Progress,
+    ) -> Result<(Stamp, Digest)> {
+        p.check()?;
+        let item = self.find_fresh(path)?.context("Drive 文件已不存在")?;
+        let stamp = item
+            .stamp(self.direct, self.documents)?
+            .context("无法核对 Drive 文件")?;
+        if stage {
+            self.check_stage(path, &item.id)?;
+            ensure!(
+                !stamp.dir
+                    && stamp.size == expected.size
+                    && timestamp::seconds(stamp.modified) == timestamp::seconds(expected.modified),
+                "远程暂存文件大小或修改时间不一致"
+            );
+        } else {
+            ensure!(
+                stamp.matches_drive(expected),
+                "远程文件已改变，请重新比较：{path}"
+            );
+        }
+        let mut stream = self.download(&item)?;
+        let (len, digest) = pump(&mut stream, &mut std::io::sink(), expected.size, p, &p.read)?;
+        ensure!(len == expected.size, "远程文件大小与预览不一致，请重新比较");
+        Ok((stamp, digest))
     }
 
     // Folder shortcuts can be part of the configured root. Never resolve
@@ -1833,13 +1924,14 @@ impl Drive {
         // Single-step resumable creation (`POST /upload/drive/v3/files?uploadType=resumable`):
         // Google Drive only materializes the file once the final chunk succeeds, so a
         // cancelled or failed upload never leaves a blob-less placeholder behind.
+        let range = UploadRange::reserve(stamp.size);
         let hash = self.upload_resumable_create(
             &upload,
             path,
             file,
             stamp.size,
             stamp.modified,
-            RESUMABLE_CHUNK,
+            range.bytes(),
             Duration::from_millis(500),
             p,
             counter,
@@ -2080,7 +2172,7 @@ impl Drive {
             p.check()
         };
         let mut hasher = twox_hash::XxHash3_128::new();
-        let mut buf = vec![0u8; chunk_size];
+        let mut buf = vec![0u8; total.min(chunk_size as u64) as usize];
         let mut offset = 0u64;
         let mut uploaded_id = None;
         while offset < total {

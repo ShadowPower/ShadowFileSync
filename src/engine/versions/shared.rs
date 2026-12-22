@@ -4,7 +4,7 @@
 use super::*;
 use std::io::Read as _;
 
-const INDEX: &str = ".shadowfilesync/retention-v1.json";
+const INDEX: &str = crate::peer::protocol::PEER_CATALOG;
 const LIMIT: u64 = 64 * 1024 * 1024;
 type Receipts = Vec<(PathBuf, Stamp)>;
 
@@ -30,6 +30,15 @@ impl Pending {
 }
 
 fn payload(server: &remote::Remote, path: &Path, p: &Progress) -> Result<Option<Vec<u8>>> {
+    if let Some(peer) = &server.peer
+        && path == Path::new(INDEX)
+    {
+        let mut bytes = Vec::new();
+        return Ok(peer
+            .session()?
+            .read_record(&peer.root_wire, true, Some(&mut bytes), p)?
+            .map(|_| bytes));
+    }
     if !server.archive_parents(path)? {
         return Ok(None);
     }
@@ -258,6 +267,14 @@ impl<'a> Catalog<'a> {
                 return Ok(());
             }
         };
+        if let Some(peer) = &server.peer
+            && path == Path::new(INDEX)
+        {
+            server.check_writer()?;
+            peer.write_record(path, &bytes, self.revision, p)?;
+            self.revision = Some(digest);
+            return Ok(());
+        }
         let temp = path.with_file_name(remote::temporary_name()?);
         let stamp = remote::remote_stamp(false, bytes.len() as u64, SystemTime::now());
         server.check_writer()?;
@@ -395,7 +412,37 @@ impl EmptyDirs {
     }
 
     pub fn prune(self, vault: Vault<'_>, p: &Progress) -> Result<()> {
-        for dir in self.0.into_iter().rev() {
+        let mut dirs = self.0.into_iter().rev().peekable();
+        while let Some(dir) = dirs.next() {
+            if let Vault::Remote(server) = vault
+                && let Some(peer) = &server.peer
+            {
+                p.check()?;
+                server.check_writer()?;
+                let mut batch = vec![dir];
+                let mut bytes = 0;
+                while batch.len() < 512
+                    && let Some(next) = dirs.peek()
+                {
+                    bytes += next.as_os_str().len();
+                    if bytes > 1024 * 1024 {
+                        break;
+                    }
+                    batch.push(dirs.next().unwrap());
+                }
+                let count = peer.remove_versions(batch.iter().map(|p| (p.as_path(), None)))?;
+                for path in &batch[count..] {
+                    p.check()?;
+                    server.check_writer()?;
+                    if server.archive_parents(path)?
+                        && let Some(stamp) = server.stat(path)?.filter(|s| s.dir)
+                        && server.list(path, p)?.is_empty()
+                    {
+                        p.cleanup(path, server.remove_checked(path, &stamp, p));
+                    }
+                }
+                continue;
+            }
             p.check()?;
             match vault {
                 Vault::Local(root, writers) => {

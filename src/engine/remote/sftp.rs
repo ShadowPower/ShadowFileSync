@@ -389,6 +389,18 @@ impl std::fmt::Display for UnownedStage {
     }
 }
 
+// libssh2 pipelines up to four read buffers and constructs multiple
+// outstanding write packets from one input slice. Keep small files cheap.
+pub(super) fn pump_stream(
+    input: &mut (impl Read + ?Sized),
+    output: &mut impl Write,
+    size: u64,
+    p: &Progress,
+    counter: &AtomicU64,
+) -> Result<(u64, Digest)> {
+    pump_buffered(input, output, size, p, counter, 2 * 1024 * 1024)
+}
+
 pub(super) fn upload(
     channel: &Channel,
     path: &str,
@@ -413,7 +425,7 @@ pub(super) fn upload(
         file: out,
         session: channel.session.clone(),
     };
-    let result = pump(file, &mut out, stamp.size, p, counter)?;
+    let result = pump_stream(file, &mut out, stamp.size, p, counter)?;
     // Close handle BEFORE setting mtime so servers backed by Win32-OpenSSH,
     // NFS/SMB/FUSE, or cloud gateways neither reset mtime on flush nor fail
     // with SSH_FX_OP_UNSUPPORTED on FSETSTAT.
