@@ -1,5 +1,6 @@
-"""Linux RSS regression test. Run against a release build on a dedicated display.
+"""Linux RSS, thread and open file regression test. Use a release build.
 xvfb-run -a -s '-screen 0 1440x900x24' python3 scripts/check_scan_memory.py
+python3 scripts/check_scan_memory.py --only hooks --rounds 200
 """
 import argparse
 import json
@@ -7,8 +8,10 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 from statistics import median
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
@@ -18,16 +21,22 @@ def sample(child, samples):
     lines = Path(f"/proc/{child.pid}/status").read_text().splitlines()
     values = {line.split(":")[0]: int(line.split()[1]) / 1024
               for line in lines if line.startswith(("VmRSS:", "VmHWM:"))}
-    samples.append(values["VmRSS"])
+    proc = Path(f"/proc/{child.pid}")
+    threads = len(list((proc / "task").iterdir()))
+    files = len(list((proc / "fd").iterdir()))
+    samples.append((values["VmRSS"], threads, files))
     if len(samples) == 1 or len(samples) % 10 == 0:
-        print(f'{len(samples):3d}  RSS {samples[-1]:.1f} MiB  peak {values["VmHWM"]:.1f} MiB', flush=True)
+        print(f'{len(samples):3d}  RSS {values["VmRSS"]:.1f} MiB  peak {values["VmHWM"]:.1f} MiB'
+              f'  threads {threads}  fds {files}', flush=True)
 
 
 def check(samples):
     # Compare windows to tolerate scheduling noise and thread/renderer warmup.
-    early, late = median(samples[5:10]), median(samples[-5:])
-    print(f"Median RSS {early:.1f} -> {late:.1f} MiB", flush=True)
-    assert late <= early + max(16, early * .15), samples
+    for metric, series in zip(("RSS (MiB)", "threads", "fds"), zip(*samples)):
+        early, late = median(series[5:10]), median(series[-5:])
+        print(f"Median {metric} {early:.1f} -> {late:.1f}", flush=True)
+        tolerance = max(16, early * .15) if metric.startswith("RSS") else 3
+        assert late <= early + tolerance, (metric, series)
 
 
 def desktop(mode):
@@ -85,14 +94,62 @@ def realtime():
     check(samples)
 
 
+def hooks():
+    # Hold a copy of each command's stderr open, as an inherited pipe in
+    # a long-running grandchild would, without spawning orphan processes.
+    print("Real-time mirror with inherited post-command stderr", flush=True)
+    trigger = base / "trigger"
+    trigger.mkdir()
+    (trigger / "wake").touch()
+    hook = base / "hook.py"
+    hook.write_text("""import os, socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+    sock.connect(os.path.join(os.environ["HOME"], "pipes"))
+    socket.send_fds(sock, [b'x'], [2])
+""")
+    cmd = [exe, left, right, "--mode", "mirror", "--realtime", "0", "--watch-dir", trigger,
+           "--post-command", f'"{sys.executable}" "{hook}"', "--apply", "--json", "--quiet",
+           "--ffs-exit-codes", "--deletion", "permanent"]
+    held, samples = [], []
+    item = left / "item"
+    item.write_text("0")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
+        server.bind(str(base / "pipes"))
+        server.settimeout(10)
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, bufsize=0) as child:
+            try:
+                for n in range(rounds):
+                    if n:
+                        item.write_text(str(n))
+                        os.utime(item, (1700000000 + n * 10,) * 2)
+                        os.utime(trigger / "wake", (1700000000 + n * 10,) * 2)
+                    assert select.select([child.stdout], [], [], 15)[0], n
+                    data = json.loads(child.stdout.readline())
+                    assert data["syncResult"] == "success", data
+                    assert (right / "item").read_text() == str(n), (n, data)
+                    _, fds, _, _ = socket.recv_fds(server, 1, 1)
+                    assert len(fds) == 1
+                    held.extend(fds)
+                    sleep(.05)
+                    sample(child, samples)
+                child.send_signal(signal.SIGINT)
+                assert child.wait(timeout=10) == 3
+            finally:
+                for fd in held:
+                    os.close(fd)
+                if child.poll() is None:
+                    child.kill()
+    check(samples)
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("--bin", type=Path, default=Path("target/release/shadowfilesync"))
 parser.add_argument("--rounds", type=int, default=50)
 parser.add_argument("--files", type=int, default=100000)
-parser.add_argument("--only", choices=["mirror", "two-way", "realtime"])
+parser.add_argument("--only", choices=["mirror", "two-way", "realtime", "hooks"])
 args = parser.parse_args()
 exe, rounds, files = args.bin.absolute(), args.rounds, args.files
-if rounds < 15 or files < 1 or (rounds > 200 and args.only != "realtime"):
+if rounds < 15 or files < 1 or (rounds > 200 and args.only not in ("realtime", "hooks")):
     parser.error("Use a positive file count and at least 15 rounds. Desktop history holds 200 rounds.")
 
 with TemporaryDirectory(prefix="sfs-memory-") as directory:
@@ -104,6 +161,8 @@ with TemporaryDirectory(prefix="sfs-memory-") as directory:
                XDG_DATA_HOME=str(base / "data"), XDG_SESSION_TYPE="x11", WINIT_X11_SCALE_FACTOR="1")
     for root in (left, right):
         root.mkdir()
+        if args.only == "hooks":
+            continue
         for i in range(files):
             path = root / f"file-{i:06d}.txt"
             path.touch()
@@ -116,3 +175,5 @@ with TemporaryDirectory(prefix="sfs-memory-") as directory:
         desktop("two-way")
     if args.only in (None, "realtime"):
         realtime()
+    if args.only == "hooks":
+        hooks()

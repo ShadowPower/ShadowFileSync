@@ -1,5 +1,6 @@
 //! Expand FreeFileSync file macros directly into process arguments. Paths are
 //! opaque OS strings and never pass through a shell or a second expansion.
+use crate::safety::MutexExt;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -10,8 +11,30 @@ use std::{
 
 pub type Item = [PathBuf; 2];
 pub type Sources = HashMap<PathBuf, crate::engine::remote::Snapshot>;
+// A detached viewer can outlive its launcher. Keep a single parent alive
+// until desktop exit, without retaining a TempDir per successful preview.
+// Editors use independent directories so recovery survives desktop exit.
+#[derive(Clone, Default)]
+pub struct ViewCache(std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>);
+
+fn session_dir(cache: Option<&ViewCache>) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.prefix("shadow-view-");
+    let Some(cache) = cache else {
+        return builder.tempdir();
+    };
+    let mut parent = cache.0.lock_ok();
+    if parent.is_none() {
+        *parent = Some(builder.tempdir()?);
+    }
+    builder.tempdir_in(parent.as_ref().unwrap().path())
+}
+
 #[derive(Default)]
 struct Copies {
+    views: Option<ViewCache>,
     sources: Sources,
     paths: HashMap<PathBuf, PathBuf>,
     dir: Option<tempfile::TempDir>,
@@ -32,10 +55,7 @@ impl Copies {
             .context("远程文件不在比较结果中，请重新比较")?;
         // One recoverable session, separate directories for identical basenames.
         if self.dir.is_none() {
-            let mut builder = tempfile::Builder::new();
-            #[cfg(unix)]
-            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-            self.dir = Some(builder.prefix("shadow-view-").tempdir()?);
+            self.dir = Some(session_dir(self.views.as_ref())?);
         }
         let folder = self
             .dir
@@ -271,7 +291,18 @@ pub fn prepare(
     sources: Sources,
     progress: std::sync::Arc<crate::engine::Progress>,
 ) -> Result<Prepared> {
+    prepare_with_cache(command, items, sources, progress, None)
+}
+
+pub fn prepare_with_cache(
+    command: Option<&str>,
+    items: &[Item],
+    sources: Sources,
+    progress: std::sync::Arc<crate::engine::Progress>,
+    views: Option<ViewCache>,
+) -> Result<Prepared> {
     let mut copies = Copies {
+        views,
         sources,
         progress,
         ..Default::default()
@@ -312,6 +343,7 @@ impl Prepared {
             !self.calls.is_empty() && !self.copies.order.is_empty(),
             "回写需要自定义编辑器和远程临时副本，请使用 %local_path% 或 %local_paths%"
         );
+        ensure!(self.copies.views.is_none(), "查看副本不能回写");
         let copies = &mut self.copies;
         for remote in &copies.order {
             ensure!(
@@ -373,20 +405,25 @@ impl Prepared {
         })
     }
 
-    pub fn launch(self, cache: &mut Vec<tempfile::TempDir>) -> Result<()> {
-        cache.extend(self.copies.dir);
+    pub fn launch(mut self) -> Result<()> {
+        ensure!(
+            self.copies.dir.is_none() || self.copies.views.is_some(),
+            "查看副本缺少临时目录"
+        );
+        // On a failed first launch the unneeded session is removed immediately.
+        let mut launched = || {
+            if let Some(dir) = self.copies.dir.take() {
+                let _ = dir.keep();
+            }
+        };
         for path in self.paths {
             crate::safety::open_detached_clean(path)?;
+            launched();
         }
         for args in self.calls {
-            let mut child = application(&args)
-                .spawn()
+            crate::safety::spawn_detached(&mut application(&args))
                 .with_context(|| format!("无法启动 {}", args[0].to_string_lossy()))?;
-            std::thread::Builder::new()
-                .name("external-app".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                })?;
+            launched();
         }
         Ok(())
     }
@@ -398,6 +435,20 @@ mod tests {
     fn expand(command: &str, items: &[Item]) -> Result<Vec<Vec<OsString>>> {
         super::expand(command, items, &mut Copies::default())
     }
+    #[test]
+    fn viewer_copies_live_until_exit_but_editor_recovery_is_independent() {
+        let cache = ViewCache::default();
+        let first = session_dir(Some(&cache)).unwrap().keep();
+        let second = session_dir(Some(&cache)).unwrap().keep();
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), second.parent());
+        let editor = session_dir(None).unwrap();
+        assert!(first.exists() && second.exists());
+        drop(cache);
+        assert!(!first.exists() && !second.exists());
+        assert!(editor.path().exists());
+    }
+
     #[test]
     fn time_macros_are_single_arguments_in_both_contexts() {
         let args = post_arguments("log --at=%TimeStamp% 100%%").unwrap();

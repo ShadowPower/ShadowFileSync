@@ -1,5 +1,5 @@
 use super::*;
-use crate::external::{Item, Prepared, Sources, prepare};
+use crate::external::{Item, Prepared, Sources, prepare_with_cache};
 struct Pending {
     progress: Arc<Progress>,
     receiver: mpsc::Receiver<Result<Prepared>>,
@@ -116,7 +116,9 @@ impl Desktop {
     }
     pub(super) fn external_dialog(&mut self, ui: &mut Ui<'_>) {
         if !ui.is_dialog_open("external") {
-            self.results.external.pending = None;
+            if !self.results.external.items.is_empty() || self.results.external.pending.is_some() {
+                self.results.external = Default::default();
+            }
             return;
         }
         let mut changed = false;
@@ -145,7 +147,7 @@ impl Desktop {
                             self.editors.push(rx);
                             Ok(())
                         } else {
-                            p.launch(&mut self.external_cache)
+                            p.launch()
                         }
                     }) {
                         Ok(()) => ui.close_dialog("external"),
@@ -375,8 +377,15 @@ impl Desktop {
                     progress: progress.clone(),
                     receiver,
                 });
+                let views = (!dialog.write_back).then(|| self.external_cache.clone());
                 std::thread::spawn(move || {
-                    let _ = sender.send(prepare(command.as_deref(), &items, sources, progress));
+                    let _ = sender.send(prepare_with_cache(
+                        command.as_deref(),
+                        &items,
+                        sources,
+                        progress,
+                        views,
+                    ));
                 });
             }
         });

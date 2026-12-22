@@ -151,6 +151,74 @@ pub fn scrub_sfs_env(cmd: &mut Command) {
     }
 }
 
+// Dropping Child leaves a zombie on Unix. A thread per detached program
+// would also accumulate when several long-running apps are launched.
+struct Reaper {
+    running: bool,
+    children: Vec<(std::process::Child, Option<String>)>,
+}
+
+fn reaper() -> io::Result<MutexGuard<'static, Reaper>> {
+    static QUEUE: Mutex<Reaper> = Mutex::new(Reaper {
+        running: false,
+        children: Vec::new(),
+    });
+    let mut queue = QUEUE.lock_ok();
+    if !queue.running {
+        std::thread::Builder::new()
+            .name("child-wait".into())
+            .spawn(|| {
+                loop {
+                    {
+                        let mut queue = QUEUE.lock_ok();
+                        queue.children.retain_mut(|(child, name)| {
+                            match child.try_wait() {
+                                Ok(None) => return true,
+                                Ok(Some(status)) if !status.success() => {
+                                    if let Some(name) = name {
+                                        eprintln!("同步后命令 {name} 退出异常：{status}");
+                                    }
+                                }
+                                _ => {}
+                            }
+                            false
+                        });
+                        if queue.children.is_empty() {
+                            queue.running = false;
+                            queue.children = Vec::new();
+                            return;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            })?;
+        queue.running = true;
+    }
+    Ok(queue)
+}
+
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    #[cfg(unix)]
+    reaper()?.children.push((cmd.spawn()?, None));
+    #[cfg(not(unix))]
+    drop(cmd.spawn()?);
+    Ok(())
+}
+
+pub fn reap_post_command(mut child: std::process::Child, name: String) -> io::Result<()> {
+    match reaper() {
+        Ok(mut queue) => {
+            queue.children.push((child, Some(name)));
+            Ok(())
+        }
+        Err(e) => {
+            // Already running. Reap it on the desktop worker if no new thread is available.
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
 /// Launch a file or URL with the OS default handler after scrubbing all `SFS_*` secrets.
 pub fn open_detached_clean(target: impl AsRef<OsStr>) -> Result<()> {
     let mut commands = open::commands(target.as_ref());
@@ -163,8 +231,8 @@ pub fn open_detached_clean(target: impl AsRef<OsStr>) -> Result<()> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        match cmd.spawn() {
-            Ok(_) => return Ok(()),
+        match spawn_detached(&mut cmd) {
+            Ok(()) => return Ok(()),
             Err(err) => last_error = Some(err),
         }
     }
@@ -190,6 +258,35 @@ pub fn is_windows_unc_or_device(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_viewers_are_reaped_while_the_app_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            let file = dir.path().join(i.to_string());
+            spawn_detached(
+                Command::new("sh")
+                    .args(["-c", "echo $$ > \"$1\"", "sh"])
+                    .arg(file),
+            )
+            .unwrap();
+        }
+        let start = std::time::Instant::now();
+        for i in 0..8 {
+            let file = dir.path().join(i.to_string());
+            loop {
+                if let Ok(pid) = fs::read_to_string(&file)
+                    && !pid.trim().is_empty()
+                    && !Path::new("/proc").join(pid.trim()).exists()
+                {
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
 
     #[test]
     fn read_limited_rejects_oversized_file() {

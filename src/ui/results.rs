@@ -1802,9 +1802,8 @@ impl Desktop {
                                                     Default::default(),
                                                     Arc::new(Progress::default()),
                                                 )
-                                                .and_then(|prep| {
-                                                    prep.launch(&mut self.external_cache)
-                                                }) {
+                                                .and_then(crate::external::Prepared::launch)
+                                                {
                                                     Ok(()) => (),
                                                     Err(e) => {
                                                         ui.toast(error_text("启动失败：{0}", &e))
@@ -1845,7 +1844,7 @@ impl Desktop {
                                     Default::default(),
                                     Arc::new(Progress::default()),
                                 )
-                                .and_then(|prep| prep.launch(&mut self.external_cache))
+                                .and_then(crate::external::Prepared::launch)
                                 {
                                     ui.toast(error_text("启动对比工具失败：{0}", &e)).danger();
                                 }

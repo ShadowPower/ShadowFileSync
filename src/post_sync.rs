@@ -11,6 +11,81 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A detached descendant may inherit stderr indefinitely. Drain available
+// bytes on the waiting thread instead of leaving a blocking reader behind.
+fn wait_with_stderr(child: &mut std::process::Child, p: &Progress) -> Result<()> {
+    use std::io::{ErrorKind, Read};
+    const MAX_STDERR: usize = 64 * 1024;
+    let mut pipe = child.stderr.take().context("无法读取程序错误输出")?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+    }
+    let mut stderr = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let status = child.try_wait()?;
+        if status.is_some_and(|s| s.success()) {
+            return Ok(());
+        }
+        ensure!(!p.cancel.load(Relaxed), "操作已取消");
+        // Bound each drain even for a continuously writing process.
+        let mut drained = 0;
+        while drained < MAX_STDERR {
+            #[cfg(windows)]
+            {
+                use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+                use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+                let mut available = 0;
+                // SAFETY: the pipe is live and has one reader. No data buffer is passed.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        pipe.as_raw_handle(),
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        &mut available,
+                        null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == ErrorKind::BrokenPipe {
+                        break;
+                    }
+                    return Err(error.into());
+                }
+                if available == 0 {
+                    break;
+                }
+            }
+            let n = match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::BrokenPipe) => {
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            drained += n;
+            stderr.extend_from_slice(&buf[..n.min(MAX_STDERR - stderr.len())]);
+        }
+        if let Some(status) = status {
+            let text = String::from_utf8_lossy(&stderr);
+            let detail = text.trim();
+            if detail.is_empty() {
+                anyhow::bail!("程序返回 {status}");
+            }
+            anyhow::bail!("程序返回 {status}：{detail}");
+        }
+        if drained == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl PostSync {
     pub fn validate(&self) -> Result<()> {
         if self.enabled {
@@ -51,7 +126,6 @@ impl PostSync {
         }
     }
     fn run(&self, name: &str, success: bool, wait: bool, p: &Progress) -> Result<()> {
-        const MAX_STDERR_BYTES: u64 = 64 * 1024;
         let args = crate::external::post_arguments(&self.command)?;
         let mut command = Command::new(&args[0]);
         crate::safety::scrub_sfs_env(&mut command);
@@ -62,54 +136,16 @@ impl PostSync {
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         if wait {
-            use std::io::Read;
             let mut child = command
                 .stderr(Stdio::piped())
                 .spawn()
                 .context("无法启动指定程序")?;
-            let stderr_handle = child.stderr.take().map(|mut pipe| {
-                std::thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = (&mut pipe).take(MAX_STDERR_BYTES).read_to_end(&mut buf);
-                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-                    buf
-                })
-            });
-            let status = loop {
-                if let Some(status) = child.try_wait()? {
-                    break status;
-                }
-                if p.cancel.load(Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    anyhow::bail!("操作已取消");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            if !status.success() {
-                // A detached descendant may inherit stderr and keep the pipe
-                // open after the program we launched has already exited.
-                let stderr = stderr_handle
-                    .and_then(|h| {
-                        let start = Instant::now();
-                        while !h.is_finished() {
-                            if p.cancel.load(Relaxed)
-                                || start.elapsed() >= Duration::from_millis(150)
-                            {
-                                return None;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        h.join().ok()
-                    })
-                    .unwrap_or_default();
-                let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
-                if detail.is_empty() {
-                    anyhow::bail!("程序返回 {status}");
-                }
-                anyhow::bail!("程序返回 {status}：{detail}");
+            let result = wait_with_stderr(&mut child, p);
+            if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            return Ok(());
+            return result;
         }
         let mut child = command
             .stderr(Stdio::null())
@@ -123,15 +159,7 @@ impl PostSync {
             }
             if start.elapsed() >= Duration::from_millis(250) {
                 let cmd_name = args[0].to_string_lossy().into_owned();
-                std::thread::Builder::new()
-                    .name("post-sync".into())
-                    .spawn(move || {
-                        if let Ok(status) = child.wait()
-                            && !status.success()
-                        {
-                            eprintln!("同步后命令 {cmd_name} 退出异常：{status}");
-                        }
-                    })?;
+                crate::safety::reap_post_command(child, cmd_name)?;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -156,6 +184,22 @@ mod tests {
             assert_eq!(result.is_ok(), code == 0);
             assert!(start.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_command_drains_large_stderr_and_limits_the_error_detail() {
+        let post = PostSync {
+            enabled: true,
+            command: r#"/bin/sh -c "echo marker >&2; head -c 262144 /dev/zero >&2; exit 1""#.into(),
+            ..Default::default()
+        };
+        let err = post
+            .finish_blocking("test", &Progress::default(), Ok(()))
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("marker"));
+        assert!(message.len() < 66 * 1024);
     }
 
     #[test]
