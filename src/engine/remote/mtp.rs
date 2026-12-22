@@ -59,6 +59,8 @@ struct MtpPool {
     idle: Vec<PooledMtp>,
     active: HashSet<MtpKey>,
     refs: HashMap<MtpKey, usize>,
+    #[cfg(target_os = "linux")]
+    gvfs_mounts: HashMap<MtpKey, PathBuf>,
     active_usb: usize,
     #[cfg(any(not(windows), test))]
     enumerating: bool,
@@ -148,6 +150,8 @@ impl SharedMtpPool {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     pool.refs.remove(key);
+                    #[cfg(target_os = "linux")]
+                    pool.gvfs_mounts.remove(key);
                     drop_idle = true;
                 }
             }

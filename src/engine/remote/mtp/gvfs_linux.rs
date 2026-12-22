@@ -7,8 +7,9 @@
 //! When no GVFS mount is present (e.g. minimal WMs or headless Linux), the
 //! caller transparently falls back to the pure-Rust kernel `usbfs` backend.
 
-use super::{DeviceInfo, Digest, StorageInfo};
+use super::{DeviceInfo, Digest, MTP_POOL, MtpKey, SharedMtpPool, StorageInfo};
 use crate::engine::remote::{Address, Progress, Stamp, remote_stamp};
+use crate::safety::MutexExt;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::CString,
@@ -187,28 +188,31 @@ pub(super) struct GvfsMtp {
     root: PathBuf,
 }
 
-static GVFS_MOUNT_CACHE: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(String, String), PathBuf>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
 impl GvfsMtp {
     pub(super) fn try_connect(addr: &Address) -> Option<Self> {
-        let root = gvfs_root()?;
-        let cache_key = (
-            addr.host.trim().to_ascii_lowercase(),
-            addr.user.trim().to_ascii_lowercase(),
-        );
-        if let Some(cached) = crate::safety::MutexExt::lock_ok(&*GVFS_MOUNT_CACHE)
-            .get(&cache_key)
-            .cloned()
-            && cached.starts_with(&root)
+        Self::connect_cached(&MTP_POOL, &gvfs_root()?, addr)
+    }
+
+    fn connect_cached(pool: &SharedMtpPool, root: &Path, addr: &Address) -> Option<Self> {
+        let key = MtpKey::from_addr(addr);
+        // Do not hold the pool mutex during potentially slow GVFS I/O.
+        let cached = pool.state.lock_ok().gvfs_mounts.get(&key).cloned();
+        if let Some(cached) = cached
+            && cached.starts_with(root)
             && fs::symlink_metadata(&cached).is_ok_and(|m| m.is_dir())
         {
             return Some(Self { root: cached });
         }
-        let found = Self::try_connect_in(&root, addr)?;
-        crate::safety::MutexExt::lock_ok(&*GVFS_MOUNT_CACHE).insert(cache_key, found.root.clone());
-        Some(found)
+        let found = Self::try_connect_in(root, addr);
+        let mut state = pool.state.lock_ok();
+        if let Some(mount) = &found {
+            if state.refs.contains_key(&key) {
+                state.gvfs_mounts.insert(key, mount.root.clone());
+            }
+        } else {
+            state.gvfs_mounts.remove(&key);
+        }
+        found
     }
 
     fn try_connect_in(gvfs_dir: &Path, addr: &Address) -> Option<Self> {
@@ -449,6 +453,31 @@ mod tests {
             );
             assert!(!root.join("stage").exists());
         }
+    }
+
+    #[test]
+    fn mount_cache_is_released_with_the_last_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = tmp.path().join("mtp:host=Phone_ABCD/Internal");
+        fs::create_dir_all(&storage).unwrap();
+        let addr = Address {
+            protocol: Protocol::Mtp,
+            host: "Phone_ABCD".into(),
+            user: "Internal".into(),
+            ..Address::default()
+        };
+        let pool = SharedMtpPool::new();
+        let key = MtpKey::from_addr(&addr);
+        let connect = || GvfsMtp::connect_cached(&pool, tmp.path(), &addr);
+        assert!(connect().is_some());
+        assert!(pool.state.lock_ok().gvfs_mounts.is_empty());
+        pool.register(key.clone());
+        pool.register(key.clone());
+        assert!(connect().is_some());
+        pool.unregister(&key);
+        assert_eq!(pool.state.lock_ok().gvfs_mounts[&key], storage);
+        pool.unregister(&key);
+        assert!(pool.state.lock_ok().gvfs_mounts.is_empty());
     }
 
     #[test]
