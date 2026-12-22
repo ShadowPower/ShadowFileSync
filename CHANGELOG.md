@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+### Fixed
+- Real-time mirror jobs wait for the original directory when a followed external link points to a directory that goes offline or is replaced. This prevents an empty replacement from triggering deletions on the other side.
+- Command Watch preserves a change to another file when the running command also updates the file that triggered it.
+- Post-sync commands no longer leave a reader thread and pipe open when a child process inherits standard error. On Unix, the desktop also reaps exited file viewers.
+- Content comparison detects files that grow or shrink between directory enumeration and reading. Manual edits and copies retain cleanup warnings after the automatic recheck.
+- Device Link discards stale directory listings after a refresh, prefers current device addresses and releases expired connections. Linux releases cached GVFS mount paths when the last connection to an MTP device closes.
+
+### Changed
+- Large exclusion reports use less memory. Scans reuse more of their existing storage, and manual operations release the previous preview before rechecking.
+- The remote folder picker shares cached directory listings and keeps up to 512 back and forward history entries per session.
+
 ## [0.2.1] - 2026-12-21
 
 ### Added
