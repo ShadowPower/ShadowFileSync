@@ -678,7 +678,7 @@ impl Desktop {
                                                 ui.row().w_fill().items_center().gap(6).children(
                                                     |ui| {
                                                         ui.text(&p.device_name)
-                                                            .w_fill()
+                                                            .layout_priority(-1.)
                                                             .truncate()
                                                             .tooltip(&p.device_name)
                                                             .font_semibold()
