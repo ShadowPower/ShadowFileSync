@@ -8,13 +8,13 @@ use std::io::{Read, Write};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-pub const DEFAULT_MIB: u32 = 32;
+pub const DEFAULT_MIB: u32 = 256;
 pub const MIN_MIB: u32 = 4;
-pub const MAX_MIB: u32 = 256;
+pub const MAX_MIB: u32 = 1024;
 const MIB: usize = 1024 * 1024;
-// Each lane can always fit one packed file, including its metadata.
+// Each lane can always fit one small file, including its metadata.
 const MIN_WINDOW: usize = MIN_MIB as usize * MIB;
-const REQUEST_RECEIPT: u16 = 0x0020;
+pub(super) const REQUEST_RECEIPT: u16 = 0x0020;
 
 struct State {
     limit: usize,
@@ -39,6 +39,11 @@ impl Budget {
             }),
             available: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn reserved_bytes(&self) -> usize {
+        self.state.lock_ok().reserved
     }
 
     pub fn max_lanes(&self) -> usize {
@@ -113,7 +118,7 @@ impl Drop for Reservation<'_> {
 }
 
 /// Streaming downloads and large uploads use lightweight receipts on the
-/// same ordered TLS connection. Packed uploads already carry commit receipts.
+/// same ordered TLS connection. Small-file uploads already carry commit receipts.
 /// A transport receipt never counts as a commit or advances file progress.
 pub struct SendWindow {
     limit: usize,
@@ -173,20 +178,25 @@ impl SendWindow {
         }
         self.outstanding += payload.len();
         self.unreported += payload.len();
-        // Coalesce tiny delta instructions. Full chunks request a
-        // receipt immediately so most receipts arrive before demand.
-        // Once the tail fits in the window, further acknowledgments
-        // cannot unblock the sender and would waste TLS records.
-        if self.needed != 0
-            && flags & FLAG_EOS == 0
-            && (kind != MsgType::DeltaPatchFrame || self.unreported >= 64 * 1024)
-        {
+        // Coalesce tiny delta instructions and small-file streams so receipts
+        // never fragment TLS coalescing. Once the tail fits in the window,
+        // further acknowledgments cannot unblock the sender.
+        let receipt_stride = match kind {
+            MsgType::DeltaPatchFrame => 64 * 1024,
+            MsgType::SmallFile => (self.limit / 8).clamp(256 * 1024, 2 * 1024 * 1024),
+            _ => 0,
+        };
+        if self.needed != 0 && flags & FLAG_EOS == 0 && self.unreported >= receipt_stride {
             flags |= REQUEST_RECEIPT;
             self.needed = self.needed.saturating_sub(self.unreported as u64);
             self.receipts
                 .push_back(std::mem::take(&mut self.unreported));
         }
-        write_payload(stream, kind, flags, self.sid, payload, compress)
+        if kind == MsgType::SmallFile && flags & FLAG_EOS == 0 {
+            super::protocol::queue_payload(stream, kind, flags, self.sid, payload, compress)
+        } else {
+            write_payload(stream, kind, flags, self.sid, payload, compress)
+        }
     }
 
     fn receive(&mut self, stream: &mut impl Read) -> Result<()> {

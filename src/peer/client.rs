@@ -1,17 +1,16 @@
 //! Controller-side PeerSession client: manages mTLS control stream + parallel Data TCP lanes,
 //! directory browser cache/prefetch, streaming tree scan, remote batch hashing, zero-RTT
-//! small-file PackFrame pipelines, and large-file adaptive/delta transfers.
+//! per-file pipelines, and large-file adaptive/delta transfers.
 use super::flow::{self, Budget, SendWindow};
 use super::fs_ops::{self, DELTA_MIN_FILE_SIZE};
 use super::identity::{LocalIdentity, PeerOs, SasCode};
-use super::lz4;
 use super::protocol::*;
 use super::transport::{self, PeerStream};
+use super::{lz4, stream};
 use crate::engine::Progress;
 use crate::model::{Deletion, Style};
 use crate::safety::{MutexExt, open_read_nofollow};
 use anyhow::{Context, Result, bail, ensure};
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -76,12 +75,11 @@ impl BatchLanes {
 fn for_data_lanes<T: Sync>(
     files: &[T],
     lanes: BatchLanes,
-    wide: bool,
     size: impl Fn(&T) -> u64,
     path_len: impl Fn(&T) -> usize + Sync,
     send: impl Fn(&[T], usize) -> Result<()> + Sync,
 ) -> Result<()> {
-    let weight = |f: &T| size(f).saturating_add(48 * 1024);
+    let weight = |f: &T| size(f).saturating_add(crate::engine::ITEM_COST_BYTES);
     let mut remaining = files.iter().map(&weight).fold(0u64, u64::saturating_add);
     let count = lanes
         .limit
@@ -108,16 +106,15 @@ fn for_data_lanes<T: Sync>(
             let path_len = &path_len;
             jobs.push(
                 std::thread::Builder::new()
-                    .name("peer-batch".into())
+                    .name("peer-stream".into())
                     .spawn_scoped(scope, move || {
                         while !lane.is_empty() {
                             let mut bytes = 0usize;
                             let n = lane
                                 .iter()
-                                .take(if wide { 8192 } else { 2048 })
                                 .take_while(|f| {
-                                    bytes += path_len(f);
-                                    bytes <= 2 * 1024 * 1024
+                                    bytes += path_len(f) + 128;
+                                    bytes <= MAX_STREAM_METADATA
                                 })
                                 .count()
                                 .max(1);
@@ -136,6 +133,8 @@ fn for_data_lanes<T: Sync>(
         Ok(())
     })
 }
+
+pub type IncomingFiles = crossbeam_channel::Receiver<stream::Ready>;
 
 pub struct UploadFile {
     pub op_id: u32,
@@ -1174,7 +1173,7 @@ impl PeerSession {
             let _ = std::thread::Builder::new()
                 .name("peer-warm".into())
                 .spawn(move || {
-                    if let Ok(stream) = session.open_lane(LaneKind::SmallBatch) {
+                    if let Ok(stream) = session.open_lane(LaneKind::FileStream) {
                         session.checkin_data_lane(stream);
                     }
                 });
@@ -1191,7 +1190,7 @@ impl PeerSession {
             let Some((mut lane, at)) = candidate else {
                 break;
             };
-            if at.elapsed() >= LANE_TTL {
+            if at.elapsed() >= LANE_TTL || !lane.is_idle_alive() {
                 lane.shutdown();
                 continue;
             }
@@ -1200,7 +1199,7 @@ impl PeerSession {
         self.open_lane(kind)
     }
 
-    fn open_lane(&self, kind: LaneKind) -> Result<PeerStream> {
+    pub(super) fn open_lane(&self, kind: LaneKind) -> Result<PeerStream> {
         let resuming = kind == LaneKind::ResumeControl;
         let sock = std::net::TcpStream::connect_timeout(
             &self.remote_addr,
@@ -1245,7 +1244,7 @@ impl PeerSession {
         }
     }
 
-    // --- High-Throughput Small-File Packed Upload (Zero Per-File RTT) ---
+    // --- High-Throughput Small-File Streaming Upload (Zero Per-File RTT) ---
 
     #[allow(clippy::too_many_arguments)]
     pub fn stream_put_small_files(
@@ -1260,7 +1259,7 @@ impl PeerSession {
         retain: bool,
         lanes: BatchLanes,
         progress: &Progress,
-        on_ack: &(dyn Fn(Vec<BatchOpOutcome>) + Sync),
+        on_ack: &(dyn Fn(BatchOpOutcome) + Sync),
     ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
@@ -1271,7 +1270,6 @@ impl PeerSession {
                 limit: self.lane_limit(lanes.limit),
                 ..lanes
             },
-            self.long_link(),
             |f| f.source.size,
             |f| f.rel.len(),
             |slice, count| -> Result<()> {
@@ -1296,9 +1294,9 @@ impl PeerSession {
                     mapped.push((file, dir_id, name));
                 }
 
-                let mut lane = None;
                 let sid = self.next_id();
-                let init = StreamPutInitReq {
+                let mut init = StreamPutInitReq {
+                    retry: false,
                     retain,
                     verify,
                     expected,
@@ -1309,59 +1307,22 @@ impl PeerSession {
                     timestamp_tag: timestamp_tag.to_owned(),
                     dirs,
                 };
-                let init_frame = Frame::json(MsgType::StreamPutInit, sid, &init)?;
-
-                const TARGET_PACK_BYTES: usize = 1536 * 1024;
-                let windowed = self.long_link();
-                let max_pack_files = if windowed { 1024 } else { 512 };
-
-                // Send immediately and keep a bounded window in flight. The peer
-                // retains every receipt in this window, including across reconnects.
-                let depth = if windowed { MAX_IN_FLIGHT_PACKS } else { 2 };
-                let mut pending = std::collections::VecDeque::with_capacity(depth);
-                let mut queued = 0usize;
-                let mut sent = 0usize;
-                let mut failure = None;
-                let mut idx = 0usize;
-                loop {
-                    if idx != 0 && queued > 0 {
-                        reservation.grow();
-                    }
-                    let mut pack_end = idx;
-                    let mut acc_bytes = 0usize;
-                    let mut bound = 10; // varint item count
-                    while failure.is_none()
-                        && pack_end < mapped.len()
-                        && pack_end - idx < max_pack_files
-                        && pending.len() < depth
-                    {
-                        let (file, _, name) = mapped[pack_end];
-                        let size = usize::try_from(file.source.size)?;
-                        if pack_end != idx && acc_bytes + size > TARGET_PACK_BYTES {
-                            break;
-                        }
-                        // Upper bound on all fields of encode_pack_frame, before
-                        // allocating data. Never overshoot by a final pack.
-                        bound += 64 + name.len() + size;
-                        if queued + bound > reservation.bytes {
-                            // Drain a receipt instead of splitting a regular
-                            // pack into tiny fragments to fill the last gap.
-                            if !pending.is_empty() {
-                                pack_end = idx;
+                let buffer = stream::Buffer::new(reservation.bytes);
+                let ahead = stream::Buffer::new(reservation.bytes);
+                let pending = Mutex::new(std::collections::VecDeque::<stream::Pending>::new());
+                let mut acknowledged = 0;
+                let failure = Mutex::new(None);
+                let transfer = stream::pipe(
+                    |tx, stopped| {
+                        for (file, dir_id, name) in &mapped {
+                            progress.check()?;
+                            if failure.lock_ok().is_some() {
+                                break;
                             }
-                            break;
-                        }
-                        acc_bytes += size;
-                        pack_end += 1;
-                    }
-                    let enqueue = pack_end > idx;
-                    if enqueue {
-                        progress.check()?;
-                        let window = &mapped[idx..pack_end];
-                        // Parallel disk read + hash within this pack window
-                        let packed: Result<Vec<PackedFile>> = window
-                            .par_iter()
-                            .map(|(file, dir_id, name)| {
+                            let cost = usize::try_from(file.source.size)? + name.len() + 64;
+                            let prefetch = ahead.prefetch(cost, stopped)?;
+                            let space = buffer.reserve(cost, stopped)?;
+                            let record = (|| -> Result<StreamFile> {
                                 let abs = &file.path;
                                 let mut f = open_read_nofollow(abs).with_context(|| {
                                     format!("读取本地文件失败：{}", abs.display())
@@ -1384,7 +1345,7 @@ impl PeerSession {
                                 };
                                 #[cfg(not(unix))]
                                 let mode = 0u32;
-                                Ok(PackedFile {
+                                Ok(StreamFile {
                                     op_id: file.op_id,
                                     dir_id: *dir_id,
                                     name: (*name).to_owned(),
@@ -1394,108 +1355,188 @@ impl PeerSession {
                                     xxh3_128: digest,
                                     data,
                                 })
-                            })
-                            .collect();
-                        match packed {
-                            Ok(packed) => {
-                                let frame = Frame {
-                                    msg_type: MsgType::PackFrame,
-                                    flags: if pack_end == mapped.len() {
-                                        FLAG_EOS
-                                    } else {
-                                        0
-                                    },
-                                    stream_id: sid,
-                                    payload: encode_pack_frame(&packed),
-                                };
-                                queued += frame.payload.len();
-                                ensure!(queued <= reservation.bytes, "联机数据包超出传输窗口");
-                                pending.push_back((frame, idx..pack_end, acc_bytes as u64));
-                                idx = pack_end;
+                            })()?;
+                            let frame = Frame {
+                                msg_type: MsgType::SmallFile,
+                                flags: 0,
+                                stream_id: sid,
+                                payload: encode_stream_file(&record),
+                            };
+                            if tx.send((prefetch, (space, Arc::new(frame)))).is_err() {
+                                break;
                             }
-                            Err(e) => failure = Some(e),
                         }
-                    }
-                    let Some((head, range, _)) = pending.front() else {
-                        ensure!(
-                            failure.is_some() || idx == mapped.len(),
-                            "联机数据包超出传输窗口"
-                        );
-                        break;
-                    };
-                    let window = &mapped[range.clone()];
-                    let drain = failure.is_some()
-                        || idx == mapped.len()
-                        || pending.len() == depth
-                        || !enqueue;
-                    let response = self.retry_lane(progress, || {
-                        let mut stream = if let Some(s) = lane.take() {
-                            s
-                        } else {
-                            sent = 0;
-                            let mut s = self.checkout_data_lane(LaneKind::SmallBatch)?;
-                            write_frame(&mut s, &init_frame, true)?;
-                            s
-                        };
-                        for (frame, _, bytes) in pending.iter().skip(sent) {
-                            write_frame(&mut stream, frame, true)?;
-                            self.bytes_sent.fetch_add(*bytes, Relaxed);
-                        }
-                        sent = pending.len();
-                        let result = if drain {
-                            let ack = read_frame(&mut stream)?;
-                            ack.check_error()?;
-                            ensure!(
-                                ack.stream_id == sid && ack.is_eos() == head.is_eos(),
-                                "小文件批量确认不匹配"
-                            );
-                            Some(checked_ack(
-                                &ack,
-                                MsgType::BatchAck,
-                                window.iter().map(|w| w.0.op_id),
-                            )?)
-                        } else {
-                            None
-                        };
-                        lane = Some(stream);
-                        Ok(result)
-                    })?;
-                    let Some(outcomes) = response else {
-                        continue;
-                    };
-                    queued -= head.payload.len();
-                    pending.pop_front();
-                    sent -= 1;
-                    let committed: u64 = outcomes
-                        .iter()
-                        .zip(window)
-                        .filter(|(o, _)| o.ok)
-                        .map(|(_, item)| item.0.source.size)
-                        .sum();
-                    progress.bytes.fetch_add(committed, Relaxed);
-                    if verify {
-                        progress.verified.fetch_add(committed, Relaxed);
-                    }
-                    if failure.is_none()
-                        && let Some(o) = outcomes.iter().find(|o| !o.ok)
-                    {
-                        failure = Some(anyhow::anyhow!("远程小文件上传失败：{}", o.error));
-                    }
-                    on_ack(outcomes);
+                        Ok(())
+                    },
+                    |rx| {
+                        let mut next = 0;
+                        self.retry_lane(progress, || {
+                            let mut lane = self.checkout_data_lane(LaneKind::FileStream)?;
+                            init.retry = next != 0;
+                            write_frame(
+                                &mut lane,
+                                &Frame::json(MsgType::StreamPutInit, sid, &init)?,
+                                true,
+                            )?;
+                            let replay: Vec<_> =
+                                pending.lock_ok().iter().map(|(_, f)| f.clone()).collect();
+                            stream::duplex(
+                                &mut lane,
+                                |mut input, _| {
+                                    let mut active = None;
+                                    let mut last_track = Instant::now();
+                                    loop {
+                                        if active.is_none()
+                                            || last_track.elapsed() >= Duration::from_millis(50)
+                                        {
+                                            active = slice.get(acknowledged).map(|file| {
+                                                progress.track(crate::engine::FileTask::Copy(
+                                                    file.path.clone(),
+                                                    std::path::Path::new(root_path).join(&file.rel),
+                                                ))
+                                            });
+                                            last_track = Instant::now();
+                                        }
+                                        let ack = read_frame(&mut input)?;
+                                        ack.check_error()?;
+                                        ensure!(
+                                            ack.stream_id == sid
+                                                && ack.msg_type == MsgType::FileAck
+                                                && matches!(ack.flags, 0 | FLAG_EOS),
+                                            "联机文件确认不匹配"
+                                        );
+                                        if ack.is_eos() {
+                                            ensure!(
+                                                ack.payload.is_empty()
+                                                    && pending.lock_ok().is_empty(),
+                                                "缺少联机文件确认"
+                                            );
+                                            break;
+                                        }
+                                        let outcome = decode_file_ack(&ack.payload)?;
+                                        let file =
+                                            slice.get(acknowledged).context("联机文件确认过多")?;
+                                        ensure!(
+                                            outcome.op_id == file.op_id && !outcome.skipped,
+                                            "联机文件确认编号不匹配"
+                                        );
+                                        pending
+                                            .lock_ok()
+                                            .pop_front()
+                                            .context("重复的联机文件确认")?;
+                                        acknowledged += 1;
+                                        if outcome.ok {
+                                            progress.bytes.fetch_add(file.source.size, Relaxed);
+                                            if verify {
+                                                progress
+                                                    .verified
+                                                    .fetch_add(file.source.size, Relaxed);
+                                            }
+                                        } else {
+                                            failure.lock_ok().get_or_insert_with(|| {
+                                                anyhow::anyhow!(
+                                                    "远程小文件上传失败：{}",
+                                                    outcome.error
+                                                )
+                                            });
+                                        }
+                                        on_ack(outcome);
+                                    }
+                                    Ok(())
+                                },
+                                |output, stopped| {
+                                    let mut output =
+                                        std::io::BufWriter::with_capacity(16 * 1024, output);
+                                    let send = |output: &mut std::io::BufWriter<&mut dyn Write>,
+                                                frame: &Frame,
+                                                index: usize|
+                                     -> Result<()> {
+                                        queue_payload(
+                                            output,
+                                            MsgType::SmallFile,
+                                            0,
+                                            sid,
+                                            &frame.payload,
+                                            !lz4::is_precompressed_name(&slice[index].rel),
+                                        )?;
+                                        self.bytes_sent
+                                            .fetch_add(slice[index].source.size, Relaxed);
+                                        Ok(())
+                                    };
+                                    for (index, frame) in (next - replay.len()..).zip(replay) {
+                                        send(&mut output, &frame, index)?;
+                                    }
+                                    while !stopped.load(Relaxed)
+                                        && !progress.stopping()
+                                        && failure.lock_ok().is_none()
+                                    {
+                                        if progress.waiting_for_input() {
+                                            output.flush()?;
+                                            std::thread::sleep(Duration::from_millis(50));
+                                            continue;
+                                        }
+                                        if rx.is_empty() {
+                                            output.flush()?;
+                                        }
+                                        if let Some(bytes) = reservation.grow() {
+                                            buffer.resize(bytes);
+                                            ahead.resize(bytes);
+                                        }
+                                        let item = match rx.recv_timeout(Duration::from_millis(50))
+                                        {
+                                            Ok((_prefetch, item)) => item,
+                                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                                continue;
+                                            }
+                                            Err(
+                                                crossbeam_channel::RecvTimeoutError::Disconnected,
+                                            ) => break,
+                                        };
+                                        let frame = item.1.clone();
+                                        pending.lock_ok().push_back(item);
+                                        next += 1;
+                                        send(&mut output, &frame, next - 1)?;
+                                    }
+                                    if !stopped.load(Relaxed) {
+                                        write_payload(
+                                            &mut output,
+                                            MsgType::SmallFile,
+                                            FLAG_EOS,
+                                            sid,
+                                            &[],
+                                            false,
+                                        )?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            ensure!(acknowledged == next, "缺少联机文件确认");
+                            // No additional round trip. A failed release only retires
+                            // the lane, and must never replay confirmed operations.
+                            if write_payload(&mut lane, MsgType::StreamRelease, 0, sid, &[], false)
+                                .is_ok()
+                            {
+                                self.checkin_data_lane(lane);
+                            }
+                            progress.check()
+                        })
+                    },
+                );
+                self.dir_cache.lock_ok().clear();
+                // A producer stopped while waiting for space must not hide the
+                // peer's original publication error or the user's cancellation.
+                if progress.stopping() {
+                    progress.check()?;
                 }
-                if let Some(e) = failure {
+                if let Some(e) = failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
                     return Err(e);
                 }
-                self.dir_cache.lock_ok().clear();
-                if let Some(lane) = lane {
-                    self.checkin_data_lane(lane);
-                }
-                Ok(())
+                transfer
             },
         )
     }
 
-    // --- High-Throughput Small-File Packed Download (Zero Per-File RTT) ---
+    // --- High-Throughput Small-File Streaming Download (Zero Per-File RTT) ---
 
     pub fn stream_get_small_files(
         &self,
@@ -1503,7 +1544,7 @@ impl PeerSession {
         files: &[(u32, String, u64, u64)], // (op_id, rel_path, expected_size, expected_file_id)
         lanes: BatchLanes,
         progress: &Progress,
-        on_pack: &(dyn Fn(&[PackedFile]) -> Result<()> + Sync),
+        on_ready: &(dyn Fn(IncomingFiles) -> Result<()> + Sync),
     ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
@@ -1514,7 +1555,6 @@ impl PeerSession {
                 limit: self.lane_limit(lanes.limit),
                 ..lanes
             },
-            self.long_link(),
             |f| f.2,
             |f| f.1.len(),
             |slice, count| -> Result<()> {
@@ -1545,23 +1585,20 @@ impl PeerSession {
                     });
                 }
 
-                let (tx, rx) = crossbeam_channel::bounded::<Vec<PackedFile>>(0);
-                std::thread::scope(|scope| -> Result<()> {
-                    let writer = std::thread::Builder::new()
-                        .name("peer-unpack".into())
-                        .spawn_scoped(scope, move || {
-                            rx.into_iter().try_for_each(|pack| on_pack(&pack))
-                        })?;
-                    let result = (|| -> Result<()> {
+                let buffer = stream::Buffer::new(reservation.bytes);
+                stream::pipe(
+                    |tx, stopped| {
                         let mut received = 0;
                         let mut lane = None;
                         loop {
-                            let (frame, sid) = self.retry_lane(progress, || {
+                            ensure!(!stopped.load(Relaxed), "联机数据流已停止");
+                            let (frame, space) = self.retry_lane(progress, || {
+                                ensure!(!stopped.load(Relaxed), "联机数据流已停止");
                                 let (mut stream, sid) = if let Some(pair) = lane.take() {
                                     pair
                                 } else {
                                     let mut stream =
-                                        self.checkout_data_lane(LaneKind::SmallBatch)?;
+                                        self.checkout_data_lane(LaneKind::FileStream)?;
                                     let sid = self.next_id();
                                     let init = StreamGetInitReq {
                                         window_bytes: reservation.bytes as u32,
@@ -1577,55 +1614,61 @@ impl PeerSession {
                                     (stream, sid)
                                 };
                                 let frame = read_frame(&mut stream)?;
-                                if frame.stream_id == sid && frame.msg_type == MsgType::PackFrame {
+                                frame.check_error()?;
+                                ensure!(
+                                    frame.stream_id == sid
+                                        && frame.msg_type == MsgType::SmallFile
+                                        && matches!(
+                                            frame.flags,
+                                            0 | flow::REQUEST_RECEIPT | FLAG_EOS
+                                        ),
+                                    "小文件下载流收到意外帧"
+                                );
+                                // Reserve local buffer capacity before granting send credits,
+                                // so a slower disk backpressures the peer end to end.
+                                let space = if !frame.is_eos() {
+                                    let space = buffer.reserve(frame.payload.len(), stopped)?;
+                                    let old_size = reservation.bytes;
                                     flow::acknowledge(&mut stream, &frame, Some(&mut reservation))?;
-                                }
+                                    if reservation.bytes != old_size {
+                                        buffer.resize(reservation.bytes);
+                                    }
+                                    Some(space)
+                                } else {
+                                    None
+                                };
                                 lane = Some((stream, sid));
-                                Ok((frame, sid))
+                                Ok((frame, space))
                             })?;
-                            frame.check_error()?;
-                            ensure!(
-                                frame.stream_id == sid && frame.msg_type == MsgType::PackFrame,
-                                "小文件下载流收到意外帧"
-                            );
-                            let eos = frame.is_eos();
-                            if !frame.payload.is_empty() {
-                                let packed = decode_pack_frame(&frame.payload)?;
-                                drop(frame.payload);
-                                for pf in &packed {
-                                    let item = items.get(received).context("下载批次文件过多")?;
-                                    ensure!(
-                                        pf.op_id == item.op_id
-                                            && pf.name == item.name
-                                            && pf.dir_id == item.dir_id
-                                            && pf.data.len() as u64 == item.expected_size,
-                                        "下载批次与请求不符"
-                                    );
-                                    received += 1;
-                                }
-                                let bytes: u64 = packed.iter().map(|p| p.data.len() as u64).sum();
-                                self.bytes_recv.fetch_add(bytes, Relaxed);
-                                // Hand off the decoded data before reading the next
-                                // frame. No queued third pack while a disk is busy.
-                                tx.send(packed)
-                                    .map_err(|_| anyhow::anyhow!("小文件写入队列已关闭"))?;
-                            }
-                            if eos {
-                                ensure!(received == items.len(), "下载批次缺少文件");
+                            if frame.is_eos() {
+                                ensure!(
+                                    frame.payload.is_empty() && received == items.len(),
+                                    "下载流缺少文件"
+                                );
                                 break;
                             }
+                            let space = space.context("缺少联机数据缓冲区空间")?;
+                            let file = decode_stream_file(&frame.payload)?;
+                            let item = items.get(received).context("下载流文件过多")?;
+                            ensure!(
+                                file.op_id == item.op_id
+                                    && file.name == item.name
+                                    && file.dir_id == item.dir_id
+                                    && file.data.len() as u64 == item.expected_size,
+                                "下载文件与请求不符"
+                            );
+                            received += 1;
+                            self.bytes_recv.fetch_add(file.data.len() as u64, Relaxed);
+                            tx.send((space, file))
+                                .map_err(|_| anyhow::anyhow!("小文件写入队列已关闭"))?;
                         }
                         if let Some((stream, _)) = lane {
                             self.checkin_data_lane(stream);
                         }
                         Ok(())
-                    })();
-                    drop(tx);
-                    writer
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("小文件写入线程中断"))??;
-                    result
-                })
+                    },
+                    on_ready,
+                )
             },
         )
     }

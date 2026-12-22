@@ -199,13 +199,16 @@ impl Progress {
     pub fn toggle_pause(&self) {
         self.paused.fetch_xor(true, Relaxed);
     }
+    pub(crate) fn waiting_for_input(&self) -> bool {
+        self.paused() || self.decisions.asking.load(Relaxed)
+    }
+    pub(crate) fn stopping(&self) -> bool {
+        self.cancel.load(Relaxed) || self.lock_lost.load(Relaxed)
+    }
     pub(crate) fn check(&self) -> Result<()> {
         // Wait only at safe boundaries. A paused job keeps its writer
         // locks and can be cancelled without having to resume it first.
-        while (self.paused() || self.decisions.asking.load(Relaxed))
-            && !self.cancel.load(Relaxed)
-            && !self.lock_lost.load(Relaxed)
-        {
+        while self.waiting_for_input() && !self.stopping() {
             std::thread::sleep(Duration::from_millis(50));
         }
         ensure!(
@@ -887,6 +890,10 @@ pub struct Plan {
     pub(crate) at: crate::paths::Instant,
     data: PathBuf,
 }
+/// Approximate the fixed work of opening, checking and publishing each entry
+/// in byte units for lane balancing and time estimates. Never count it as I/O.
+pub(crate) const ITEM_COST_BYTES: u64 = 48 * 1024;
+
 #[derive(Default, Clone, Copy)]
 pub struct Totals {
     pub count: usize,

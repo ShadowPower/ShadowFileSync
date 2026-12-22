@@ -59,7 +59,7 @@ struct ActiveFile {
 }
 
 #[must_use]
-pub(super) struct FileGuard<'a> {
+pub(crate) struct FileGuard<'a> {
     progress: &'a Progress,
     id: u64,
     verification: bool,
@@ -80,7 +80,7 @@ impl Drop for FileGuard<'_> {
 }
 
 impl Progress {
-    pub(super) fn track(&self, task: FileTask) -> FileGuard<'_> {
+    pub(crate) fn track(&self, task: FileTask) -> FileGuard<'_> {
         let mut active = self.active.lock_ok();
         let id = active.next;
         active.next += 1;

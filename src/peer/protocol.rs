@@ -1,5 +1,5 @@
 //! Binary wire framing and RPC message definitions for ShadowFileSync Peer-to-Peer protocol v1.
-//! Hot-path payloads (ScanChunk, PackFrame, BatchAck, HashChunk, FileDataChunk, DeltaPatch)
+//! Hot-path payloads (ScanChunk, SmallFile, FileAck, HashChunk, FileDataChunk, DeltaPatch)
 //! use compact binary encoding + optional LZ4 compression to eliminate per-file RTT and JSON overhead.
 use super::identity::{AccessScope, PeerOs};
 use super::lz4;
@@ -24,28 +24,25 @@ pub const FLAG_CHECK_NAMES: u16 = 0x0010;
 
 // Capabilities bitmask exchanged in Hello/HelloAck.
 pub const CAP_FAST_SCAN: u32 = 1 << 0;
-pub const CAP_BATCH_STREAM: u32 = 1 << 1;
 pub const CAP_REMOTE_HASH: u32 = 1 << 2;
 pub const CAP_REMOTE_TRASH: u32 = 1 << 3;
 pub const CAP_DELTA_SYNC: u32 = 1 << 4;
 pub const CAP_FS_WATCH: u32 = 1 << 5;
 pub const CAP_LZ4: u32 = 1 << 6;
-/// Required for the bounded batch and file streams. Earlier v1 builds used different frames.
-pub const CAP_FLOW_CONTROL: u32 = 1 << 7;
-/// v1 scan chunks carry rule digests and batch acks can carry archive receipts.
-pub const CAP_RULES_AND_ARCHIVES: u32 = 1 << 8;
-const REQUIRED: u32 = CAP_FLOW_CONTROL | CAP_RULES_AND_ARCHIVES;
-pub const MAX_IN_FLIGHT_PACKS: usize = 8;
+/// Independent file records and asynchronous publication receipts.
+/// Use a distinct bit because earlier v1 builds advertised bits 0 through 8.
+pub const CAP_FILE_STREAM: u32 = 1 << 9;
+/// Limit indexed names and receipt metadata per stream, independently of data size.
+pub const MAX_STREAM_METADATA: usize = 2 * 1024 * 1024;
 pub const MAX_VALIDATE_ITEMS: usize = 32768;
 
 pub const ALL_CAPABILITIES: u32 = CAP_FAST_SCAN
-    | CAP_BATCH_STREAM
+    | CAP_FILE_STREAM
     | CAP_REMOTE_HASH
     | CAP_REMOTE_TRASH
     | CAP_DELTA_SYNC
     | CAP_FS_WATCH
-    | CAP_LZ4
-    | REQUIRED;
+    | CAP_LZ4;
 
 pub fn check_protocol(version: u8, capabilities: u32) -> Result<()> {
     ensure!(
@@ -53,7 +50,7 @@ pub fn check_protocol(version: u8, capabilities: u32) -> Result<()> {
         "联机协议版本不一致，请将两台设备更新至相同版本（本机 v{PROTOCOL_VERSION}，对端 v{version}）"
     );
     ensure!(
-        capabilities & REQUIRED == REQUIRED,
+        capabilities & CAP_FILE_STREAM == CAP_FILE_STREAM,
         "联机传输格式不一致，请在两台设备上重新下载并安装最新版本"
     );
     Ok(())
@@ -110,8 +107,8 @@ pub enum MsgType {
     CheckNamesResp = 56,
 
     StreamPutInit = 60,
-    PackFrame = 61,
-    BatchAck = 62,
+    SmallFile = 61,
+    FileAck = 62,
     StreamGetInit = 63,
     PutFileInit = 64,
     PutFileInitResp = 65,
@@ -124,6 +121,7 @@ pub enum MsgType {
     DeltaPatchFrame = 72,
     PutFileFinishResp = 73,
     DataAck = 74,
+    StreamRelease = 75,
 
     WatchStart = 80,
     WatchEvent = 81,
@@ -176,8 +174,8 @@ impl MsgType {
             55 => Self::CheckNames,
             56 => Self::CheckNamesResp,
             60 => Self::StreamPutInit,
-            61 => Self::PackFrame,
-            62 => Self::BatchAck,
+            61 => Self::SmallFile,
+            62 => Self::FileAck,
             63 => Self::StreamGetInit,
             64 => Self::PutFileInit,
             65 => Self::PutFileInitResp,
@@ -190,6 +188,7 @@ impl MsgType {
             72 => Self::DeltaPatchFrame,
             73 => Self::PutFileFinishResp,
             74 => Self::DataAck,
+            75 => Self::StreamRelease,
             80 => Self::WatchStart,
             81 => Self::WatchEvent,
             82 => Self::WatchStop,
@@ -305,6 +304,21 @@ pub fn write_frame(w: &mut impl Write, frame: &Frame, allow_lz4: bool) -> Result
 pub fn write_payload(
     w: &mut impl Write,
     msg_type: MsgType,
+    flags: u16,
+    stream_id: u32,
+    payload: &[u8],
+    allow_lz4: bool,
+) -> Result<()> {
+    queue_payload(w, msg_type, flags, stream_id, payload, allow_lz4)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Append one independently decodable frame to a buffered stream. Callers
+/// must flush before waiting for input, credit or the end of the stream.
+pub(super) fn queue_payload(
+    w: &mut impl Write,
+    msg_type: MsgType,
     mut flags: u16,
     stream_id: u32,
     payload: &[u8],
@@ -354,7 +368,6 @@ pub fn write_payload(
         w.write_all(&hdr)?;
         w.write_all(payload)?;
     }
-    w.flush()?;
     Ok(())
 }
 
@@ -511,7 +524,7 @@ pub struct DataAuthMsg {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaneKind {
-    SmallBatch,
+    FileStream,
     LargeFile,
     ResumeControl,
 }
@@ -938,6 +951,7 @@ pub struct FlushVolumesResp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamPutInitReq {
+    pub retry: bool,
     #[serde(default)]
     pub retain: bool,
     #[serde(default)]
@@ -1383,10 +1397,10 @@ pub fn decode_hash_chunk(bytes: &[u8]) -> Result<Vec<HashResultItem>> {
     Ok(out)
 }
 
-// --- Small-File PackFrame & BatchAck ---
+// --- Small-File SmallFile & FileAck ---
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackedFile {
+pub struct StreamFile {
     pub op_id: u32,
     pub dir_id: u32,
     pub name: String,
@@ -1397,144 +1411,155 @@ pub struct PackedFile {
     pub data: Vec<u8>,
 }
 
-pub fn encode_pack_frame(files: &[PackedFile]) -> Vec<u8> {
-    let cap: usize = files.iter().map(|f| 48 + f.name.len() + f.data.len()).sum();
-    let mut w = BinWriter::with_capacity(cap + 8);
-    w.put_varu64(files.len() as u64);
-    for f in files {
-        w.put_u32(f.op_id);
-        w.put_varu64(f.dir_id as u64);
-        w.put_str(&f.name);
-        w.put_vari64(f.mtime_sec);
-        w.put_varu64(f.mtime_nsec as u64);
-        w.put_varu64(f.mode as u64);
-        w.put_fixed(&f.xxh3_128);
-        w.put_bytes(&f.data);
-    }
+pub fn encode_stream_file(f: &StreamFile) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(64 + f.name.len() + f.data.len());
+    w.put_u32(f.op_id);
+    w.put_varu64(f.dir_id as u64);
+    w.put_str(&f.name);
+    w.put_vari64(f.mtime_sec);
+    w.put_varu64(f.mtime_nsec as u64);
+    w.put_varu64(f.mode as u64);
+    w.put_fixed(&f.xxh3_128);
+    w.put_bytes(&f.data);
     w.into_inner()
 }
 
-pub fn decode_pack_frame(bytes: &[u8]) -> Result<Vec<PackedFile>> {
+pub fn decode_stream_file(bytes: &[u8]) -> Result<StreamFile> {
     let mut r = BinReader::new(bytes);
-    let n = r.get_varu64()? as usize;
-    ensure!(n <= 65536, "PackFrame 文件数超限");
-    let mut out = Vec::with_capacity(n.min(r.remaining().min(4096)));
-    for _ in 0..n {
-        let op_id = r.get_u32()?;
-        let dir_id = u32::try_from(r.get_varu64()?)?;
-        let name = r.get_str()?;
-        let mtime_sec = r.get_vari64()?;
-        let mtime_nsec = u32::try_from(r.get_varu64()?)?;
-        ensure!(mtime_nsec < 1_000_000_000, "远程修改时间无效");
-        let mode = u32::try_from(r.get_varu64()?)?;
-        let xxh3_128 = r.get_fixed::<16>()?;
-        let data = r.get_bytes()?.to_vec();
-        out.push(PackedFile {
-            op_id,
-            dir_id,
-            name,
-            mtime_sec,
-            mtime_nsec,
-            mode,
-            xxh3_128,
-            data,
-        });
-    }
-    ensure!(r.remaining() == 0, "联机数据中存在多余记录");
-    Ok(out)
+    let file = StreamFile {
+        op_id: r.get_u32()?,
+        dir_id: u32::try_from(r.get_varu64()?)?,
+        name: r.get_str()?,
+        mtime_sec: r.get_vari64()?,
+        mtime_nsec: u32::try_from(r.get_varu64()?)?,
+        mode: u32::try_from(r.get_varu64()?)?,
+        xxh3_128: r.get_fixed::<16>()?,
+        data: r.get_bytes()?.to_vec(),
+    };
+    ensure!(
+        !matches!(file.name.as_str(), "" | "." | "..") && !file.name.contains(['/', '\\']),
+        "联机文件名无效"
+    );
+    ensure!(file.mtime_nsec < 1_000_000_000, "远程修改时间无效");
+    ensure!(
+        r.remaining() == 0 && file.data.len() <= 2 << 20,
+        "联机小文件记录无效"
+    );
+    Ok(file)
 }
 
 pub fn encode_batch_ack(items: &[BatchOpOutcome]) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(items.len() * 28 + 8);
     w.put_varu64(items.len() as u64);
     for it in items {
-        w.put_u32(it.op_id);
-        let status = if !it.ok {
-            0u8
-        } else if !it.error.is_empty() {
-            // A committed change with a cleanup warning is never retryable.
-            4u8
-        } else if it.archive.is_some() {
-            3u8
-        } else if it.skipped {
-            2u8
-        } else {
-            1u8
-        };
-        w.put_u8(status);
-        if it.ok {
-            w.put_vari64(it.published_mtime_sec);
-            w.put_varu64(it.published_mtime_nsec as u64);
-            w.put_varu64(it.published_file_id);
-            if status == 4 {
-                w.put_str(&it.error);
-            } else if let Some(a) = &it.archive {
-                w.put_varu64(u64::from(a.offset));
-                w.put_fixed(&a.hash);
-            }
-        } else {
-            w.put_str(&it.error);
-        }
+        put_outcome(&mut w, it);
     }
     w.into_inner()
+}
+
+pub fn encode_file_ack(item: &BatchOpOutcome) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(40);
+    put_outcome(&mut w, item);
+    w.into_inner()
+}
+
+fn put_outcome(w: &mut BinWriter, it: &BatchOpOutcome) {
+    w.put_u32(it.op_id);
+    let status = if !it.ok {
+        0u8
+    } else if !it.error.is_empty() {
+        // A committed change with a cleanup warning is never retryable.
+        4u8
+    } else if it.archive.is_some() {
+        3u8
+    } else if it.skipped {
+        2u8
+    } else {
+        1u8
+    };
+    w.put_u8(status);
+    if it.ok {
+        w.put_vari64(it.published_mtime_sec);
+        w.put_varu64(it.published_mtime_nsec as u64);
+        w.put_varu64(it.published_file_id);
+        if status == 4 {
+            w.put_str(&it.error);
+        } else if let Some(a) = &it.archive {
+            w.put_varu64(u64::from(a.offset));
+            w.put_fixed(&a.hash);
+        }
+    } else {
+        w.put_str(&it.error);
+    }
 }
 
 pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
     let mut r = BinReader::new(bytes);
     let n = r.get_varu64()? as usize;
-    ensure!(n <= 100_000, "BatchAck 条目数超限");
+    ensure!(n <= 100_000, "FileAck 条目数超限");
     let mut out = Vec::with_capacity(n.min(r.remaining().min(4096)));
     for _ in 0..n {
-        let op_id = r.get_u32()?;
-        let status = r.get_u8()?;
-        ensure!(status <= 4, "无效的批量确认状态");
-        let ok = status != 0;
-        let skipped = status == 2;
-        if ok {
-            let published_mtime_sec = r.get_vari64()?;
-            let published_mtime_nsec = u32::try_from(r.get_varu64()?)?;
-            ensure!(published_mtime_nsec < 1_000_000_000, "无效的批量确认时间");
-            let published_file_id = r.get_varu64()?;
-            let archive = if status == 3 {
-                let offset = u16::try_from(r.get_varu64()?)?;
-                ensure!(offset < 3600, "无效的存档时间");
-                Some(ArchiveReceipt {
-                    offset,
-                    hash: r.get_fixed::<16>()?,
-                })
-            } else {
-                None
-            };
-            out.push(BatchOpOutcome {
-                archive,
-                op_id,
-                ok: true,
-                skipped,
-                error: if status == 4 {
-                    r.get_str()?
-                } else {
-                    String::new()
-                },
-                published_mtime_sec,
-                published_mtime_nsec,
-                published_file_id,
-            });
-        } else {
-            let error = r.get_str()?;
-            out.push(BatchOpOutcome {
-                archive: None,
-                op_id,
-                ok: false,
-                skipped: false,
-                error,
-                published_mtime_sec: 0,
-                published_mtime_nsec: 0,
-                published_file_id: 0,
-            });
-        }
+        out.push(get_outcome(&mut r)?);
     }
     ensure!(r.remaining() == 0, "批量确认包含多余数据");
     Ok(out)
+}
+
+pub fn decode_file_ack(bytes: &[u8]) -> Result<BatchOpOutcome> {
+    let mut r = BinReader::new(bytes);
+    let item = get_outcome(&mut r)?;
+    ensure!(r.remaining() == 0, "联机文件确认包含多余数据");
+    Ok(item)
+}
+
+fn get_outcome(r: &mut BinReader<'_>) -> Result<BatchOpOutcome> {
+    let op_id = r.get_u32()?;
+    let status = r.get_u8()?;
+    ensure!(status <= 4, "无效的批量确认状态");
+    let ok = status != 0;
+    let skipped = status == 2;
+    if ok {
+        let published_mtime_sec = r.get_vari64()?;
+        let published_mtime_nsec = u32::try_from(r.get_varu64()?)?;
+        ensure!(published_mtime_nsec < 1_000_000_000, "无效的批量确认时间");
+        let published_file_id = r.get_varu64()?;
+        let archive = if status == 3 {
+            let offset = u16::try_from(r.get_varu64()?)?;
+            ensure!(offset < 3600, "无效的存档时间");
+            Some(ArchiveReceipt {
+                offset,
+                hash: r.get_fixed::<16>()?,
+            })
+        } else {
+            None
+        };
+        Ok(BatchOpOutcome {
+            archive,
+            op_id,
+            ok: true,
+            skipped,
+            error: if status == 4 {
+                r.get_str()?
+            } else {
+                String::new()
+            },
+            published_mtime_sec,
+            published_mtime_nsec,
+            published_file_id,
+        })
+    } else {
+        let error = r.get_str()?;
+        Ok(BatchOpOutcome {
+            archive: None,
+            op_id,
+            ok: false,
+            skipped: false,
+            error,
+            published_mtime_sec: 0,
+            published_mtime_nsec: 0,
+            published_file_id: 0,
+        })
+    }
 }
 
 pub fn encode_delta_sig(sig: &DeltaSigResp) -> Vec<u8> {
@@ -1628,12 +1653,13 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
-    fn v1_handshake_requires_flow_control() {
-        check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES).unwrap();
+    fn handshake_requires_matching_protocol_version_and_file_stream() {
+        check_protocol(1, ALL_CAPABILITIES).unwrap();
         check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES | (1 << 31)).unwrap();
-        assert!(check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES & !CAP_FLOW_CONTROL).is_err());
-        assert!(check_protocol(1, ALL_CAPABILITIES & !CAP_RULES_AND_ARCHIVES).is_err());
-        assert!(check_protocol(2, ALL_CAPABILITIES).is_err());
+        assert!(check_protocol(PROTOCOL_VERSION, ALL_CAPABILITIES & !CAP_FILE_STREAM).is_err());
+        assert!(check_protocol(1, (1 << 9) - 1).is_err());
+        assert!(check_protocol(0, ALL_CAPABILITIES).is_err());
+        assert!(check_protocol(PROTOCOL_VERSION + 1, ALL_CAPABILITIES).is_err());
     }
 
     #[test]
@@ -1697,7 +1723,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_chunk_and_pack_frame_roundtrip() {
+    fn scan_chunk_and_single_file_roundtrip() {
         let batches = vec![ScanDirBatch {
             rules: vec![(".gitignore".into(), [8; 32])],
             dir_id: 1,
@@ -1729,7 +1755,7 @@ mod tests {
         let enc = encode_scan_chunk(&batches);
         assert_eq!(decode_scan_chunk(&enc).unwrap(), batches);
 
-        let packed = vec![PackedFile {
+        let single = StreamFile {
             op_id: 7,
             dir_id: 2,
             name: "a.bin".into(),
@@ -1738,9 +1764,17 @@ mod tests {
             mode: 0o644,
             xxh3_128: [5; 16],
             data: vec![1, 2, 3, 4],
-        }];
-        let penc = encode_pack_frame(&packed);
-        assert_eq!(decode_pack_frame(&penc).unwrap(), packed);
+        };
+        let encoded = encode_stream_file(&single);
+        assert_eq!(decode_stream_file(&encoded).unwrap(), single);
+        assert!(decode_stream_file(&[encoded.as_slice(), &encoded].concat()).is_err());
+        for name in ["", ".", "..", "dir/file", "dir\\file"] {
+            let invalid = StreamFile {
+                name: name.into(),
+                ..single.clone()
+            };
+            assert!(decode_stream_file(&encode_stream_file(&invalid)).is_err());
+        }
 
         let ops = vec![
             DeltaOp::CopyOld {

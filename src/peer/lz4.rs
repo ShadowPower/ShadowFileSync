@@ -1,6 +1,7 @@
 //! Fast pure-Rust LZ4 block compression and decompression with strict bounds checking.
 //! Implements the standard LZ4 block format for high-throughput LAN metadata and small-file framing.
 use anyhow::{Result, bail, ensure};
+use std::cell::RefCell;
 
 const MIN_MATCH: usize = 4;
 const LAST_LITERALS: usize = 5;
@@ -8,6 +9,35 @@ const MF_LIMIT: usize = 12;
 const HASH_LOG: usize = 14;
 const HASH_SIZE: usize = 1 << HASH_LOG;
 const MAX_DISTANCE: usize = 65535;
+
+struct ScratchTable {
+    epoch: u32,
+    entries: Box<[u32; HASH_SIZE]>,
+}
+
+impl ScratchTable {
+    fn new() -> Self {
+        Self {
+            epoch: 1,
+            entries: vec![0u32; HASH_SIZE].into_boxed_slice().try_into().unwrap(),
+        }
+    }
+
+    fn begin(&mut self, len: usize) -> u32 {
+        let span = u32::try_from(len).unwrap_or(u32::MAX).saturating_add(1);
+        if self.epoch.checked_add(span).is_none() {
+            self.entries.fill(0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        self.epoch = epoch.wrapping_add(span);
+        epoch
+    }
+}
+
+thread_local! {
+    static LZ4_TABLE: RefCell<ScratchTable> = RefCell::new(ScratchTable::new());
+}
 
 #[inline(always)]
 fn read_u32_le(src: &[u8], pos: usize) -> u32 {
@@ -45,90 +75,99 @@ fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
         return out;
     }
 
-    let mut table = vec![0u32; HASH_SIZE];
-    let mut pos = 0usize;
-    let mut anchor = 0usize;
-    let mflimit = src.len() - MF_LIMIT;
-    let match_limit = src.len() - LAST_LITERALS;
+    LZ4_TABLE.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let epoch = scratch.begin(src.len());
+        let table = &mut *scratch.entries;
+        let mut pos = 0usize;
+        let mut anchor = 0usize;
+        let mflimit = src.len() - MF_LIMIT;
+        let match_limit = src.len() - LAST_LITERALS;
 
-    // Seed position 0 in hash table and advance to 1.
-    table[hash4(read_u32_le(src, 0))] = 0;
-    pos += 1;
-
-    while pos <= mflimit {
-        let mut step = 1usize;
-        let mut search_match_nb = 1usize << 6;
-        let mut match_pos = 0usize;
-        let mut found = false;
+        // Seed position 0 in hash table and advance to 1.
+        table[hash4(read_u32_le(src, 0))] = epoch;
+        pos += 1;
 
         while pos <= mflimit {
-            let seq = read_u32_le(src, pos);
-            let h = hash4(seq);
-            let candidate = table[h] as usize;
-            table[h] = pos as u32;
-            if pos > candidate
-                && pos - candidate <= MAX_DISTANCE
-                && read_u32_le(src, candidate) == seq
+            let mut step = 1usize;
+            let mut search_match_nb = 1usize << 6;
+            let mut match_pos = 0usize;
+            let mut found = false;
+
+            while pos <= mflimit {
+                let seq = read_u32_le(src, pos);
+                let h = hash4(seq);
+                let stored = table[h];
+                table[h] = epoch + pos as u32;
+                if stored >= epoch {
+                    let candidate = (stored - epoch) as usize;
+                    if pos > candidate
+                        && pos - candidate <= MAX_DISTANCE
+                        && read_u32_le(src, candidate) == seq
+                    {
+                        match_pos = candidate;
+                        found = true;
+                        break;
+                    }
+                }
+                pos += step;
+                search_match_nb += 1;
+                step = search_match_nb >> 6;
+            }
+
+            if !found {
+                break;
+            }
+
+            // Extend match backwards while possible.
+            while pos > anchor && match_pos > 0 && src[pos - 1] == src[match_pos - 1] {
+                pos -= 1;
+                match_pos -= 1;
+            }
+
+            // Extend match forwards up to match_limit.
+            let mut match_len = MIN_MATCH;
+            while pos + match_len + 8 <= match_limit {
+                let i = pos + match_len;
+                let j = match_pos + match_len;
+                let a = u64::from_le_bytes(src[i..i + 8].try_into().unwrap());
+                let b = u64::from_le_bytes(src[j..j + 8].try_into().unwrap());
+                if a != b {
+                    match_len += (a ^ b).trailing_zeros() as usize / 8;
+                    break;
+                }
+                match_len += 8;
+            }
+            while pos + match_len < match_limit
+                && src[pos + match_len] == src[match_pos + match_len]
             {
-                match_pos = candidate;
-                found = true;
-                break;
+                match_len += 1;
             }
-            pos += step;
-            search_match_nb += 1;
-            step = search_match_nb >> 6;
-        }
 
-        if !found {
-            break;
-        }
+            let lit_len = pos - anchor;
+            let offset = (pos - match_pos) as u16;
+            let ml_code = match_len - MIN_MATCH;
 
-        // Extend match backwards while possible.
-        while pos > anchor && match_pos > 0 && src[pos - 1] == src[match_pos - 1] {
-            pos -= 1;
-            match_pos -= 1;
-        }
-
-        // Extend match forwards up to match_limit.
-        let mut match_len = MIN_MATCH;
-        while pos + match_len + 8 <= match_limit {
-            let i = pos + match_len;
-            let j = match_pos + match_len;
-            let a = u64::from_le_bytes(src[i..i + 8].try_into().unwrap());
-            let b = u64::from_le_bytes(src[j..j + 8].try_into().unwrap());
-            if a != b {
-                match_len += (a ^ b).trailing_zeros() as usize / 8;
-                break;
+            let token = ((lit_len.min(15) as u8) << 4) | (ml_code.min(15) as u8);
+            out.push(token);
+            if lit_len >= 15 {
+                write_len(&mut out, lit_len - 15);
             }
-            match_len += 8;
-        }
-        while pos + match_len < match_limit && src[pos + match_len] == src[match_pos + match_len] {
-            match_len += 1;
+            out.extend_from_slice(&src[anchor..pos]);
+            out.extend_from_slice(&offset.to_le_bytes());
+            if ml_code >= 15 {
+                write_len(&mut out, ml_code - 15);
+            }
+
+            pos += match_len;
+            anchor = pos;
+            if pos <= mflimit {
+                table[hash4(read_u32_le(src, pos - 2))] = epoch + (pos - 2) as u32;
+            }
         }
 
-        let lit_len = pos - anchor;
-        let offset = (pos - match_pos) as u16;
-        let ml_code = match_len - MIN_MATCH;
-
-        let token = ((lit_len.min(15) as u8) << 4) | (ml_code.min(15) as u8);
-        out.push(token);
-        if lit_len >= 15 {
-            write_len(&mut out, lit_len - 15);
-        }
-        out.extend_from_slice(&src[anchor..pos]);
-        out.extend_from_slice(&offset.to_le_bytes());
-        if ml_code >= 15 {
-            write_len(&mut out, ml_code - 15);
-        }
-
-        pos += match_len;
-        anchor = pos;
-        if pos <= mflimit {
-            table[hash4(read_u32_le(src, pos - 2))] = (pos - 2) as u32;
-        }
-    }
-
-    emit_last_literals(&mut out, &src[anchor..]);
+        emit_last_literals(&mut out, &src[anchor..]);
+    });
     out
 }
 
@@ -352,5 +391,18 @@ mod tests {
         assert!(is_precompressed_name("archive.tar.zst"));
         assert!(!is_precompressed_name("notes.txt"));
         assert!(!is_precompressed_name("Makefile"));
+    }
+
+    #[test]
+    fn thread_local_scratch_table_wraps_epoch_cleanly() {
+        LZ4_TABLE.with(|cell| {
+            cell.borrow_mut().epoch = u32::MAX - 64;
+        });
+        let a = b"alpha-beta-gamma-delta-".repeat(128);
+        let b = b"1234567890-repeating-block-".repeat(128);
+        for data in [&a, &b, &a] {
+            let enc = compress(data);
+            assert_eq!(decompress(&enc, data.len()).unwrap(), *data);
+        }
     }
 }

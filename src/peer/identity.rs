@@ -416,7 +416,7 @@ impl TrustedPeer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PeerStore {
-    pub in_flight_mib: u32,
+    pub buffer_mib: u32,
     pub device_name: String,
     pub access_scope: AccessScope,
     pub read_only: bool,
@@ -439,7 +439,7 @@ impl Default for PeerStore {
             device_name,
             access_scope: AccessScope::FullAccess,
             read_only: false,
-            in_flight_mib: super::flow::DEFAULT_MIB,
+            buffer_mib: super::flow::DEFAULT_MIB,
             auto_accept_trusted: true,
             trusted: HashMap::new(),
         }
@@ -457,8 +457,8 @@ impl PeerStore {
             return Self::default();
         };
         let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
-        store.in_flight_mib = store
-            .in_flight_mib
+        store.buffer_mib = store
+            .buffer_mib
             .clamp(super::flow::MIN_MIB, super::flow::MAX_MIB);
         store
     }

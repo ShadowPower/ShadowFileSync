@@ -15,6 +15,7 @@ pub mod identity;
 pub mod lz4;
 pub mod protocol;
 pub mod server;
+mod stream;
 #[cfg(test)]
 mod tests;
 pub mod transport;
@@ -105,7 +106,7 @@ pub struct OutgoingConnectJob {
 impl PeerManager {
     pub fn new(data_dir: PathBuf) -> Self {
         let prefs = PeerStore::load(&data_dir);
-        let budget = Arc::new(flow::Budget::new(prefs.in_flight_mib));
+        let budget = Arc::new(flow::Budget::new(prefs.buffer_mib));
         let store = Arc::new(RwLock::new(prefs));
         Self {
             budget,
@@ -289,22 +290,25 @@ impl PeerManager {
         }
     }
 
-    pub fn in_flight_mib(&self) -> u32 {
+    pub fn buffer_mib(&self) -> u32 {
         self.store
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .in_flight_mib
+            .buffer_mib
     }
 
-    pub fn set_in_flight_mib(&self, mib: u32) -> Result<()> {
+    pub fn set_buffer_mib(&self, mib: u32) -> Result<()> {
         let mut prefs = self.store.write().unwrap_or_else(|e| e.into_inner());
         let value = mib.clamp(flow::MIN_MIB, flow::MAX_MIB);
-        let old = std::mem::replace(&mut prefs.in_flight_mib, value);
+        let old = std::mem::replace(&mut prefs.buffer_mib, value);
         if let Err(e) = prefs.save(&self.data_dir) {
-            prefs.in_flight_mib = old;
+            prefs.buffer_mib = old;
             return Err(e);
         }
         self.budget.resize(value);
+        if let Some(server) = &self.server {
+            server.state.buffer.resize(value as usize * 1024 * 1024);
+        }
         Ok(())
     }
 

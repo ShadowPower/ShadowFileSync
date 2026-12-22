@@ -200,6 +200,52 @@ impl PeerStream {
         }
     }
 
+    /// Return true only if the pooled TLS session is still open and has no
+    /// unexpected application data pending. Consumes benign TLS 1.3
+    /// post-handshake records (such as NewSessionTicket) while checking.
+    pub fn is_idle_alive(&mut self) -> bool {
+        fn check_conn<D: rustls::SideData>(
+            conn: &mut rustls::ConnectionCommon<D>,
+            sock: &mut TcpStream,
+        ) -> bool {
+            if sock.set_nonblocking(true).is_err() {
+                return false;
+            }
+            let alive = match conn.process_new_packets() {
+                Ok(state) if state.peer_has_closed() || state.plaintext_bytes_to_read() > 0 => {
+                    false
+                }
+                Err(_) => false,
+                Ok(_) => loop {
+                    match conn.read_tls(sock) {
+                        Ok(0) => break false,
+                        Ok(_) => match conn.process_new_packets() {
+                            Ok(state)
+                                if state.peer_has_closed()
+                                    || state.plaintext_bytes_to_read() > 0 =>
+                            {
+                                break false;
+                            }
+                            Ok(_) => continue,
+                            Err(_) => break false,
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break true,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break false,
+                    }
+                },
+            };
+            if sock.set_nonblocking(false).is_err() {
+                return false;
+            }
+            alive
+        }
+        match self {
+            Self::Client(s) => check_conn(&mut s.conn, &mut s.sock),
+            Self::Server(s) => check_conn(&mut s.conn, &mut s.sock),
+        }
+    }
+
     pub fn shutdown(&mut self) {
         match self {
             Self::Client(s) => {
@@ -507,5 +553,49 @@ mod tests {
             .is_err()
         );
         let _ = h2.join();
+    }
+
+    #[test]
+    fn idle_liveness_detects_closed_and_unexpected_bytes_without_losing_timeout() {
+        let id_server = LocalIdentity::generate_ephemeral().unwrap();
+        let id_client = LocalIdentity::generate_ephemeral().unwrap();
+        let server_cfg = build_server_config(&id_server).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let id_s = id_server.clone();
+        let handle = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            handshake_server(sock, &id_s, server_cfg, true, Duration::from_secs(5)).unwrap()
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        let mut client = handshake_client(
+            sock,
+            &id_client,
+            Some(id_server.pubkey),
+            true,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut server = handle.join().unwrap();
+
+        assert!(client.stream.is_idle_alive());
+        client
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(60)))
+            .unwrap();
+        assert!(client.stream.is_idle_alive());
+        let mut byte = [0u8; 1];
+        let err = client.stream.read(&mut byte).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+
+        server.stream.shutdown();
+        let start = Instant::now();
+        while client.stream.is_idle_alive() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!client.stream.is_idle_alive());
     }
 }

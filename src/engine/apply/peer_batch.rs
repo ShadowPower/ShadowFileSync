@@ -1,7 +1,7 @@
 //! High-throughput Peer-to-Peer batch execution paths for `apply.rs`:
 //! - Windowed metadata and digest preflight
 //! - Single-RTT `BatchMkdir` directory creation
-//! - Packed small-file `StreamPutBatch` / `StreamGetBatch` across parallel Data TCP lanes
+//! - Individual small-file records across parallel Data TCP lanes
 //! - Large-file dedicated lanes with adaptive LZ4, block-level `DeltaPatch`, and resume tokens
 //! - Single-RTT `BatchMove`, `BatchDelete` (with remote OS Recycle Bin & Versions), and `FlushVolumes`
 use super::*;
@@ -461,16 +461,16 @@ pub(super) fn peer_batch_dirs(plan: &Plan, group: &[Operation<'_>], p: &Progress
 }
 
 /// Overlap large-file handshakes, transfers and verification with small
-/// packs. Never exceed the volume limit or starve the small-file workers.
+/// streams. Never exceed the volume limit or starve the small-file workers.
 fn run_mixed(
     limit: usize,
     small: usize,
     large: usize,
-    packs: impl FnOnce(BatchLanes) -> Result<()>,
+    streams: impl FnOnce(BatchLanes) -> Result<()>,
     assets: impl FnOnce(usize, usize) -> Result<()> + Send,
 ) -> Result<()> {
     if large == 0 {
-        return packs(BatchLanes::only(limit));
+        return streams(BatchLanes::only(limit));
     }
     let reserved = small.min(if large < limit {
         1
@@ -491,14 +491,14 @@ fn run_mixed(
         return if small == 0 {
             Ok(())
         } else {
-            packs(BatchLanes::only(limit))
+            streams(BatchLanes::only(limit))
         };
     }
     std::thread::scope(|scope| {
         let job = std::thread::Builder::new()
             .name("peer-assets".into())
             .spawn_scoped(scope, run)?;
-        let result = packs(BatchLanes {
+        let result = streams(BatchLanes {
             limit: slots,
             other: width,
         });
@@ -510,8 +510,8 @@ fn run_mixed(
 
 /// High-throughput Peer file transfer wave:
 /// - BatchMove for peer-side moves/renames
-/// - Zero-RTT pipelined `StreamPutBatch` for Local -> Peer small files
-/// - Zero-RTT pipelined `StreamGetBatch` for Peer -> Local small files
+/// - Zero-RTT pipelined uploads for Local -> Peer small files
+/// - Zero-RTT pipelined downloads for Peer -> Local small files
 /// - Parallel dedicated-lane `PutFile` (adaptive LZ4 + DeltaPatch + resume) for Local -> Peer large files
 ///
 /// Return indices requiring individual handling, such as symbolic links.
@@ -529,13 +529,22 @@ pub(super) fn peer_batch_files(
     }
     let interactive = p.can_prompt() || plan.job.continue_on_error;
     let mut fallback = Vec::new();
-    let window_size = if wide_windows(&plan.pairs[group[0].pair]) {
-        32768
-    } else {
-        8192
-    };
-    for (index, window) in group.chunks(window_size).enumerate() {
-        let base = index * window_size;
+    // Bound temporary path copies and operation descriptors by memory.
+    // File size and the number of files do not set stream boundaries.
+    let mut base = 0;
+    while base < group.len() {
+        let mut metadata = 0usize;
+        let count = group[base..]
+            .iter()
+            .take_while(|op| {
+                metadata += std::mem::size_of::<UploadFile>()
+                    + op.path(0).as_os_str().len()
+                    + op.path(1).as_os_str().len();
+                metadata <= MAX_FRAME_LEN
+            })
+            .count()
+            .max(1);
+        let window = &group[base..base + count];
         p.check()?;
         match transfer_window(plan, window, commit, p, interactive) {
             Ok(indices) => fallback.extend(indices.into_iter().map(|i| base + i)),
@@ -580,6 +589,7 @@ pub(super) fn peer_batch_files(
             }
             Err(e) => return Err(e),
         }
+        base += count;
     }
     Ok(Some(fallback))
 }
@@ -602,7 +612,7 @@ fn transfer_window(
     let mut peer_moves: [Vec<BatchMoveItem>; 2] = [Vec::new(), Vec::new()];
     let mut local_moves: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     // Each replacement has its own expected destination. New files in the
-    // same pack still use no-clobber publication.
+    // same stream still use no-clobber publication.
     let mut put_small: [Vec<UploadFile>; 2] = [Vec::new(), Vec::new()];
     let mut get_large: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     let mut put_large: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
@@ -799,20 +809,18 @@ fn transfer_window(
                     retain,
                     lanes,
                     p,
-                    &|acks| {
-                        for a in acks {
-                            if a.ok {
-                                let pub_info = Published {
-                                    modified: fs_ops::sec_nsec_to_system_time(
-                                        a.published_mtime_sec,
-                                        a.published_mtime_nsec,
-                                    ),
-                                    file_id: std::num::NonZeroU64::new(a.published_file_id),
-                                };
-                                let op = &group[a.op_id as usize];
-                                op.finish(p, Some(pub_info));
-                                record_archive(plan, op, target_side, &a, p);
-                            }
+                    &|a| {
+                        if a.ok {
+                            let pub_info = Published {
+                                modified: fs_ops::sec_nsec_to_system_time(
+                                    a.published_mtime_sec,
+                                    a.published_mtime_nsec,
+                                ),
+                                file_id: std::num::NonZeroU64::new(a.published_file_id),
+                            };
+                            let op = &group[a.op_id as usize];
+                            op.finish(p, Some(pub_info));
+                            record_archive(plan, op, target_side, &a, p);
                         }
                     },
                 )
@@ -904,14 +912,11 @@ fn transfer_window(
                     }
                 }
 
-                sess.stream_get_small_files(&peer.root_wire, batch, lanes, p, &|files| {
-                    let replace = files
-                        .iter()
-                        .any(|file| group[file.op_id as usize].sides[target_side].is_some());
-                    let outcomes = fs_ops::apply_pack(
-                        files,
-                        plan.job.verify,
-                        replace,
+                sess.stream_get_small_files(&peer.root_wire, batch, lanes, p, &|input| {
+                    let mut active = None;
+                    let mut last_track = std::time::Instant::now();
+                    fs_ops::stage_stream(
+                        input,
                         |pf| {
                             p.check()?;
                             let op = &group[pf.op_id as usize];
@@ -923,63 +928,87 @@ fn transfer_window(
                                 "远程来源文件已改变：{}",
                                 pf.name
                             );
+                            ensure!(
+                                check_parents(target_root, op.path(target_side), false)?,
+                                "目标父目录已改变"
+                            );
                             let dst = target_root.join(op.path(target_side));
                             let parent = dst.parent().context("目标缺少父目录")?;
-                            Ok((fs_ops::pack_tempfile(parent)?, dst))
+                            Ok(Some((fs_ops::stream_tempfile(parent)?, dst)))
                         },
-                        |pf, tmp, dst| {
-                            let op = &group[pf.op_id as usize];
-                            op.validate_side(state, target_side, p, true)?;
-
-                            p.check()?;
-                            let mut persisted_file: Option<fs::File> = None;
-                            let mut tmp_opt = Some(tmp);
-                            plan.publish(op, commit.archives, p, &dst, |overwrite| {
-                                let t = tmp_opt.take().context("临时文件缺失")?;
-                                if overwrite {
-                                    fs_ops::clear_readonly_windows(&dst);
-                                    persisted_file = Some(t.persist(&dst).map_err(|e| {
-                                        anyhow::anyhow!(
-                                            "提交本地小文件失败 {}：{}",
-                                            dst.display(),
-                                            e.error
-                                        )
-                                    })?);
-                                } else {
-                                    persisted_file =
-                                        Some(t.persist_noclobber(&dst).map_err(|e| {
-                                            anyhow::anyhow!(
-                                                "提交本地小文件失败（目标已存在）{}：{}",
-                                                dst.display(),
-                                                e.error
-                                            )
-                                        })?);
-                                }
-                                Ok(())
-                            })?;
-                            op.partial.store(true, Relaxed);
-                            let persisted = persisted_file.context("提交本地小文件未返回句柄")?;
-                            let meta = persisted.metadata()?;
-                            let modified = meta.modified()?;
-                            #[cfg(windows)]
-                            let fid = file_id::handle(&persisted);
-                            #[cfg(not(windows))]
-                            let fid = file_id::metadata(&meta);
-                            p.bytes.fetch_add(pf.data.len() as u64, Relaxed);
-                            if plan.job.verify {
-                                p.verified.fetch_add(pf.data.len() as u64, Relaxed);
+                        |files| {
+                            if active.is_none()
+                                || last_track.elapsed() >= std::time::Duration::from_millis(50)
+                            {
+                                active = Some(
+                                    p.track(plan.file_task(&group[files[0].file.op_id as usize])),
+                                );
+                                last_track = std::time::Instant::now();
                             }
-                            op.finish(
-                                p,
-                                Some(Published {
-                                    modified,
-                                    file_id: fid,
-                                }),
+                            let replace = files.iter().any(|entry| {
+                                group[entry.file.op_id as usize].sides[target_side].is_some()
+                            });
+                            let outcomes = fs_ops::publish_ready(
+                                files,
+                                plan.job.verify,
+                                replace,
+                                |pf, tmp, dst| {
+                                    let op = &group[pf.op_id as usize];
+                                    op.validate_side(state, target_side, p, true)?;
+
+                                    p.check()?;
+                                    let mut persisted_file: Option<fs::File> = None;
+                                    let mut tmp_opt = Some(tmp);
+                                    plan.publish(op, commit.archives, p, &dst, |overwrite| {
+                                        let t = tmp_opt.take().context("临时文件缺失")?;
+                                        if overwrite {
+                                            fs_ops::clear_readonly_windows(&dst);
+                                            persisted_file =
+                                                Some(t.persist(&dst).map_err(|e| {
+                                                    anyhow::anyhow!(
+                                                        "提交本地小文件失败 {}：{}",
+                                                        dst.display(),
+                                                        e.error
+                                                    )
+                                                })?);
+                                        } else {
+                                            persisted_file =
+                                                Some(t.persist_noclobber(&dst).map_err(|e| {
+                                                    anyhow::anyhow!(
+                                                        "提交本地小文件失败（目标已存在）{}：{}",
+                                                        dst.display(),
+                                                        e.error
+                                                    )
+                                                })?);
+                                        }
+                                        Ok(())
+                                    })?;
+                                    op.partial.store(true, Relaxed);
+                                    let persisted =
+                                        persisted_file.context("提交本地小文件未返回句柄")?;
+                                    let meta = persisted.metadata()?;
+                                    let modified = meta.modified()?;
+                                    #[cfg(windows)]
+                                    let fid = file_id::handle(&persisted);
+                                    #[cfg(not(windows))]
+                                    let fid = file_id::metadata(&meta);
+                                    p.bytes.fetch_add(pf.data.len() as u64, Relaxed);
+                                    if plan.job.verify {
+                                        p.verified.fetch_add(pf.data.len() as u64, Relaxed);
+                                    }
+                                    op.finish(
+                                        p,
+                                        Some(Published {
+                                            modified,
+                                            file_id: fid,
+                                        }),
+                                    );
+                                    Ok(())
+                                },
                             );
-                            Ok(())
+                            outcomes.into_iter().try_for_each(|(_, result)| result)
                         },
-                    );
-                    outcomes.into_iter().collect()
+                    )
                 })
             },
             |width, total| {

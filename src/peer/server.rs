@@ -6,10 +6,10 @@ use super::fs_ops::{self, DELTA_BLOCK_SIZE, DELTA_MIN_FILE_SIZE, SecurityPolicy}
 use super::identity::{AccessScope, LocalIdentity, PeerOs, PeerStore, SasCode};
 use super::lz4;
 use super::protocol::*;
+use super::stream;
 use super::transport::{self, PeerStream};
 use crate::safety::MutexExt;
 use anyhow::{Context, Result, bail, ensure};
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -58,7 +58,57 @@ pub struct UserPairReply {
     pub access_scope: AccessScope,
 }
 
-type UploadReceipt = Arc<Mutex<std::collections::VecDeque<(u32, Frame)>>>;
+#[derive(Default)]
+struct UploadJournal {
+    next_attempt: AtomicU64,
+    active: Mutex<Option<(u64, TcpStream)>>,
+    frames: Mutex<HashMap<u32, Frame>>,
+}
+
+struct ActiveAttempt<'a> {
+    journal: &'a UploadJournal,
+    id: u64,
+}
+
+impl Drop for ActiveAttempt<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.journal.active.lock_ok();
+        if slot.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *slot = None;
+        }
+    }
+}
+
+impl UploadJournal {
+    /// Wake any superseded half-open lane immediately, then wait for its
+    /// in-progress disk commit to finish journaling before proceeding.
+    fn claim(
+        &self,
+        stream: &PeerStream,
+    ) -> Result<(
+        ActiveAttempt<'_>,
+        std::sync::MutexGuard<'_, HashMap<u32, Frame>>,
+    )> {
+        let id = self.next_attempt.fetch_add(1, Relaxed);
+        let sock = stream.try_clone_socket()?;
+        let previous = self.active.lock_ok().replace((id, sock));
+        if let Some((_, old)) = previous {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
+        let guard = ActiveAttempt { journal: self, id };
+        let frames = self.frames.lock_ok();
+        ensure!(
+            self.active
+                .lock_ok()
+                .as_ref()
+                .is_some_and(|(active, _)| *active == id),
+            "联机传输已由新连接接管"
+        );
+        Ok((guard, frames))
+    }
+}
+
+type UploadReceipt = Arc<UploadJournal>;
 
 struct ActiveController {
     held_locks: Mutex<HashMap<u64, HeldPeerLock>>,
@@ -84,19 +134,21 @@ impl ActiveController {
 
     // Keep a bounded receipt window for each stream. Serialize a retry with a
     // previous attempt that may still be committing, even on a different lane.
-    fn receipt(&self, sid: u32) -> UploadReceipt {
+    fn receipt(&self, sid: u32, retry: bool) -> Result<UploadReceipt> {
         let mut entries = self.receipts.lock_ok();
         if let Some((_, receipt)) = entries.iter().find(|(id, _)| *id == sid) {
-            return receipt.clone();
+            return Ok(receipt.clone());
         }
+        ensure!(!retry, "文件提交记录已过期，请重新比较");
         if entries.len() >= 64
             && let Some(index) = entries.iter().position(|(_, r)| Arc::strong_count(r) == 1)
         {
             entries.remove(index);
         }
+        ensure!(entries.len() < 64, "联机传输通道过多");
         let receipt = UploadReceipt::default();
         entries.push_back((sid, receipt.clone()));
-        receipt
+        Ok(receipt)
     }
 }
 
@@ -110,6 +162,7 @@ struct StagedResume {
 
 pub struct ServerConfigState {
     pub store: Arc<RwLock<PeerStore>>,
+    pub(super) buffer: Arc<stream::Buffer>,
     pub data_dir: PathBuf,
     pub status: Mutex<ServerLiveStatus>,
     pub bytes_sent: AtomicU64,
@@ -184,7 +237,9 @@ impl PeerServerHandle {
         let stop_accept = Arc::new(AtomicBool::new(false));
         let active_controller: Arc<Mutex<Option<Arc<ActiveController>>>> =
             Arc::new(Mutex::new(None));
+        let mib = store.read().unwrap_or_else(|e| e.into_inner()).buffer_mib;
         let state = Arc::new(ServerConfigState {
+            buffer: stream::Buffer::new(mib as usize * 1024 * 1024),
             store,
             data_dir,
             status: Mutex::new(ServerLiveStatus::default()),
@@ -565,30 +620,6 @@ fn handle_control_session(
         }
     };
 
-    let ack = HelloAckMsg {
-        protocol_version: PROTOCOL_VERSION,
-        capabilities: ALL_CAPABILITIES,
-        device_id: identity.device_id.clone(),
-        device_name: my_name,
-        os: PeerOs::current(),
-        app_version: env!("CARGO_PKG_VERSION").to_owned(),
-        authorized: is_trusted_auto,
-        read_only,
-        restricted,
-        session_token: if is_trusted_auto {
-            session_token.clone()
-        } else {
-            String::new()
-        },
-    };
-    if let Ok(f) = Frame::json(MsgType::HelloAck, hello_frame.stream_id, &ack) {
-        if write_frame(&mut stream, &f, false).is_err() {
-            return;
-        }
-    } else {
-        return;
-    }
-
     let dialback_port = if hello.listen_port != 0 {
         hello.listen_port
     } else {
@@ -596,8 +627,69 @@ fn handle_control_session(
     };
     let dialback_addr = SocketAddr::new(remote_addr.ip(), dialback_port).to_string();
 
-    let final_token = if is_trusted_auto {
-        // Refresh last_seen / name in store
+    let register_controller = |stream: &PeerStream, token: String| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut initial_socks = HashMap::new();
+        if let Ok(s) = stream.try_clone_socket() {
+            initial_socks.insert(0, s);
+        }
+        let (resume_control, replacements) = crossbeam_channel::bounded(1);
+        let ctrl = Arc::new(ActiveController {
+            resume_control,
+            held_locks: Mutex::default(),
+            receipts: Mutex::default(),
+            device_id: peer_device_id.clone(),
+            pubkey: peer_pubkey,
+            session_token: token,
+            cancel,
+            next_sock_id: AtomicU64::new(1),
+            sockets: Mutex::new(initial_socks),
+            resumable: Mutex::new(HashMap::new()),
+        });
+        {
+            let mut slot = active_controller.lock_ok();
+            if let Some(prev) = slot.as_ref()
+                && prev.device_id != peer_device_id
+            {
+                return None;
+            }
+            if let Some(prev) = slot.replace(ctrl.clone()) {
+                prev.cancel.store(true, Relaxed);
+                for (_, s) in prev.sockets.lock_ok().drain() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+                cleanup_resumables(&prev);
+            }
+        }
+        state.bytes_sent.store(0, Relaxed);
+        state.bytes_recv.store(0, Relaxed);
+        state.items_processed.store(0, Relaxed);
+        {
+            let mut st = state.status.lock_ok();
+            st.serving = true;
+            st.controller_device_id = peer_device_id.clone();
+            st.controller_name = hello.device_name.clone();
+            st.controller_os = hello.os;
+            st.controller_addr = remote_addr.ip().to_string();
+            st.current_activity = "已连接，等待主控端操作".into();
+        }
+        on_serving_changed(true);
+        Some((ctrl, replacements))
+    };
+
+    let unregister_controller = |ctrl: &Arc<ActiveController>| {
+        ctrl.cancel.store(true, Relaxed);
+        let mut slot = active_controller.lock_ok();
+        if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, ctrl)) {
+            *slot = None;
+            *state.status.lock_ok() = ServerLiveStatus::default();
+            on_serving_changed(false);
+        }
+    };
+
+    let (ctrl, replacements) = if is_trusted_auto {
+        // Refresh last_seen / name in store and install the session BEFORE
+        // sending the session token so immediate data lanes always authenticate.
         {
             let mut s = state.store.write().unwrap_or_else(|e| e.into_inner());
             s.trust_peer(
@@ -605,12 +697,63 @@ fn handle_control_session(
                 &peer_pubkey,
                 hello.device_name.clone(),
                 hello.os,
-                Some(dialback_addr.clone()),
+                Some(dialback_addr),
             );
             let _ = s.save(&state.data_dir);
         }
-        session_token
+        let Some((ctrl, replacements)) = register_controller(&stream, session_token.clone()) else {
+            let _ = write_frame(
+                &mut stream,
+                &Frame::error(
+                    MsgType::HelloAck,
+                    hello_frame.stream_id,
+                    "ERR_BUSY",
+                    "远程设备正在与另一台设备联机中",
+                ),
+                false,
+            );
+            return;
+        };
+        let ack = HelloAckMsg {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: ALL_CAPABILITIES,
+            device_id: identity.device_id.clone(),
+            device_name: my_name,
+            os: PeerOs::current(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            authorized: true,
+            read_only,
+            restricted,
+            session_token,
+        };
+        let sent = Frame::json(MsgType::HelloAck, hello_frame.stream_id, &ack)
+            .is_ok_and(|f| write_frame(&mut stream, &f, false).is_ok());
+        if !sent {
+            unregister_controller(&ctrl);
+            return;
+        }
+        (ctrl, replacements)
     } else {
+        let ack = HelloAckMsg {
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: ALL_CAPABILITIES,
+            device_id: identity.device_id.clone(),
+            device_name: my_name,
+            os: PeerOs::current(),
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            authorized: false,
+            read_only,
+            restricted,
+            session_token: String::new(),
+        };
+        if let Ok(f) = Frame::json(MsgType::HelloAck, hello_frame.stream_id, &ack) {
+            if write_frame(&mut stream, &f, false).is_err() {
+                return;
+            }
+        } else {
+            return;
+        }
+
         // Wait for PairRequest and prompt local user
         let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
         let Ok(req_frame) = read_frame(&mut stream) else {
@@ -682,27 +825,21 @@ fn handle_control_session(
             return;
         }
 
-        // Re-check busy under mutex before granting session (prevents concurrent pairing TOCTOU)
-        {
-            let guard = active_controller.lock_ok();
-            if let Some(cur) = guard.as_ref()
-                && cur.device_id != peer_device_id
-            {
-                let dec_msg = PairDecisionMsg {
-                    accepted: false,
-                    read_only: false,
-                    restricted: false,
-                    session_token: String::new(),
-                    reason: "远程设备已与另一台设备建立联机".into(),
-                };
-                if let Ok(f) = Frame::json(MsgType::PairDecision, req_frame.stream_id, &dec_msg) {
-                    let _ = write_frame(&mut stream, &f, false);
-                }
-                return;
+        // Register active controller atomically before granting the session token.
+        let Some((ctrl, replacements)) = register_controller(&stream, session_token.clone()) else {
+            let dec_msg = PairDecisionMsg {
+                accepted: false,
+                read_only: false,
+                restricted: false,
+                session_token: String::new(),
+                reason: "远程设备已与另一台设备建立联机".into(),
+            };
+            if let Ok(f) = Frame::json(MsgType::PairDecision, req_frame.stream_id, &dec_msg) {
+                let _ = write_frame(&mut stream, &f, false);
             }
-        }
+            return;
+        };
 
-        let tok = session_token;
         {
             let mut s = state.store.write().unwrap_or_else(|e| e.into_inner());
             s.read_only = decision.read_only;
@@ -722,77 +859,18 @@ fn handle_control_session(
             accepted: true,
             read_only: decision.read_only,
             restricted: matches!(decision.access_scope, AccessScope::RestrictedRoots { .. }),
-            session_token: tok.clone(),
+            session_token,
             reason: String::new(),
         };
-        if let Ok(f) = Frame::json(MsgType::PairDecision, req_frame.stream_id, &dec_msg) {
-            if write_frame(&mut stream, &f, false).is_err() {
-                return;
-            }
-        } else {
+        let sent = Frame::json(MsgType::PairDecision, req_frame.stream_id, &dec_msg)
+            .is_ok_and(|f| write_frame(&mut stream, &f, false).is_ok());
+        if !sent {
+            unregister_controller(&ctrl);
             return;
         }
-        tok
+        (ctrl, replacements)
     };
-
-    // Register active controller session atomically (re-checking busy!)
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut initial_socks = HashMap::new();
-    if let Ok(s) = stream.try_clone_socket() {
-        initial_socks.insert(0, s);
-    }
-    let (resume_control, replacements) = crossbeam_channel::bounded(1);
-    let ctrl = Arc::new(ActiveController {
-        resume_control,
-        held_locks: Mutex::default(),
-        receipts: Mutex::default(),
-        device_id: peer_device_id.clone(),
-        pubkey: peer_pubkey,
-        session_token: final_token,
-        cancel: cancel.clone(),
-        next_sock_id: AtomicU64::new(1),
-        sockets: Mutex::new(initial_socks),
-        resumable: Mutex::new(HashMap::new()),
-    });
-    {
-        let mut slot = active_controller.lock_ok();
-        if let Some(prev) = slot.as_ref()
-            && prev.device_id != peer_device_id
-        {
-            let _ = write_frame(
-                &mut stream,
-                &Frame {
-                    msg_type: MsgType::Disconnect,
-                    flags: FLAG_EOS,
-                    stream_id: 0,
-                    payload: Vec::new(),
-                },
-                false,
-            );
-            stream.shutdown();
-            return;
-        }
-        if let Some(prev) = slot.replace(ctrl.clone()) {
-            prev.cancel.store(true, Relaxed);
-            for (_, s) in prev.sockets.lock_ok().drain() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
-            cleanup_resumables(&prev);
-        }
-    }
-    state.bytes_sent.store(0, Relaxed);
-    state.bytes_recv.store(0, Relaxed);
-    state.items_processed.store(0, Relaxed);
-    {
-        let mut st = state.status.lock_ok();
-        st.serving = true;
-        st.controller_device_id = peer_device_id.clone();
-        st.controller_name = hello.device_name.clone();
-        st.controller_os = hello.os;
-        st.controller_addr = remote_addr.ip().to_string();
-        st.current_activity = "已连接，等待主控端操作".into();
-    }
-    on_serving_changed(true);
+    let cancel = ctrl.cancel.clone();
 
     // Run control RPC loop (start from `last_policy_gen` captured BEFORE HelloAck so updates
     // triggered right after handshake are never missed).
@@ -1517,6 +1595,12 @@ fn handle_data_lane(
             break;
         }
         let res = match frame.msg_type {
+            MsgType::StreamRelease => {
+                ctrl.receipts
+                    .lock_ok()
+                    .retain(|(id, r)| *id != frame.stream_id || Arc::strong_count(r) > 1);
+                Ok(())
+            }
             MsgType::StreamPutInit => handle_stream_put(&mut stream, frame, &ctrl, &state),
             MsgType::StreamGetInit => handle_stream_get(&mut stream, frame, &ctrl, &state),
             MsgType::PutFileInit => handle_put_file(&mut stream, frame, &ctrl, &state),
@@ -1542,7 +1626,7 @@ fn handle_data_lane(
     stream.shutdown();
 }
 
-/// Receive pipelined small-file PackFrames, write files in parallel, and stream back BatchAcks.
+/// Read ahead while staged files are verified, published and acknowledged.
 fn handle_stream_put(
     stream: &mut PeerStream,
     init_frame: Frame,
@@ -1557,6 +1641,7 @@ fn handle_stream_put(
         policy.require_writable()?;
         let root = policy.authorize_root(&init.root_path, false)?;
         if !root.exists() {
+            ensure!(!init.retry, "重试时目标根目录已消失，请重新比较");
             fs::create_dir_all(&root)?;
         }
         // Pre-create all referenced directories once to avoid per-file stat overhead
@@ -1564,8 +1649,14 @@ fn handle_stream_put(
             if !rel_dir.is_empty() {
                 let full_dir = policy.resolve_rel(&root, rel_dir, false)?;
                 if !full_dir.exists() {
+                    ensure!(!init.retry, "重试时目标目录已消失，请重新比较");
                     fs::create_dir_all(&full_dir)?;
                 }
+                ensure!(
+                    full_dir.is_dir(),
+                    "目标路径不是目录：{}",
+                    full_dir.display()
+                );
             }
         }
         Ok(root)
@@ -1574,130 +1665,204 @@ fn handle_stream_put(
         Err(e) => {
             let _ = write_frame(
                 stream,
-                &Frame::error(MsgType::BatchAck, sid, "ERR_PUT_INIT", format!("{e:#}")),
+                &Frame::error(MsgType::FileAck, sid, "ERR_PUT_INIT", format!("{e:#}")),
                 false,
             );
             return Err(e);
         }
     };
 
-    state.set_activity("正在接收小文件打包流");
-    let receipt = ctrl.receipt(sid);
-
-    loop {
-        ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
-        let frame = read_frame(stream)?;
-        ensure!(
-            frame.stream_id == sid && frame.msg_type == MsgType::PackFrame,
-            "期望 PackFrame"
-        );
-        let eos = frame.is_eos();
-        if !frame.payload.is_empty() {
-            let files = decode_pack_frame(&frame.payload)?;
-            let first = files.first().context("空文件批次")?.op_id;
-            let mut last = receipt.lock_ok();
-            if let Some((_, reply)) = last.iter().find(|(id, _)| *id == first) {
-                write_frame(stream, reply, true)?;
-                if eos {
-                    break;
-                }
-                continue;
-            }
-            let batch_bytes: u64 = files.iter().map(|f| f.data.len() as u64).sum();
-            state.bytes_recv.fetch_add(batch_bytes, Relaxed);
-            state.items_processed.fetch_add(files.len() as u64, Relaxed);
-
-            // Re-check write permission per batch in case user clicked "切换为只读" mid-sync
-            let cur_policy = state.security_policy();
-            if let Err(e) = ctrl.check_writers() {
-                write_frame(
-                    stream,
-                    &Frame::error(MsgType::BatchAck, sid, "ERR_LOCK", format!("{e:#}")),
-                    false,
-                )?;
-                return Err(e);
-            }
-            let writes =
-                fs_ops::write_packed_files(&cur_policy, &root, &files, &init, &ctrl.cancel);
-            // Bound the queued replies even if every file fails with a long
-            // path. The controller reports the first error and checks every ID.
-            let mut detail_budget = 16 * 1024usize;
-            let mut detail = |text: String, fallback: &str| {
-                if text.len() > detail_budget {
-                    return fallback.to_owned();
-                }
-                detail_budget -= text.len();
-                text
-            };
-            let outcomes: Vec<BatchOpOutcome> = files
-                .iter()
-                .zip(writes)
-                .map(|(f, result)| match result {
-                    Ok((sec, nsec, fid, archive)) => BatchOpOutcome {
-                        archive: archive.receipt,
-                        op_id: f.op_id,
-                        ok: true,
-                        skipped: false,
-                        error: detail(archive.warning, "已写入，清理失败"),
-                        published_mtime_sec: sec,
-                        published_mtime_nsec: nsec,
-                        published_file_id: fid,
-                    },
-                    Err(e) => BatchOpOutcome {
-                        archive: None,
-                        op_id: f.op_id,
-                        ok: false,
-                        skipped: false,
-                        error: detail(format!("{e:#}"), "写入失败"),
-                        published_mtime_sec: 0,
-                        published_mtime_nsec: 0,
-                        published_file_id: 0,
-                    },
-                })
-                .collect();
-
-            let reply = Frame {
-                msg_type: MsgType::BatchAck,
-                flags: if eos { FLAG_EOS } else { 0 },
-                stream_id: sid,
-                payload: encode_batch_ack(&outcomes),
-            };
-            if last.len() >= MAX_IN_FLIGHT_PACKS {
-                last.pop_front();
-            }
-            last.push_back((first, reply.clone()));
-            drop(last);
-            #[cfg(test)]
-            {
-                // Simulate several durable packs with no acknowledgments
-                // delivered before the entire socket is lost.
-                if !eos && *state.drop_frame.lock_ok() == Some(MsgType::PackFrame) {
-                    continue;
-                }
-                state.interrupt_once(stream, MsgType::PackFrame)?;
-                state.interrupt_once(stream, MsgType::BatchAck)?;
-            }
-            write_frame(stream, &reply, true)?;
-        } else if eos {
+    state.set_activity("正在接收小文件");
+    let receipt = match ctrl.receipt(sid, init.retry) {
+        Ok(receipt) => receipt,
+        Err(e) => {
             write_frame(
                 stream,
-                &Frame {
-                    msg_type: MsgType::BatchAck,
-                    flags: FLAG_EOS,
-                    stream_id: sid,
-                    payload: encode_batch_ack(&[]),
-                },
+                &Frame::error(MsgType::FileAck, sid, "ERR_RECEIPT", format!("{e:#}")),
                 false,
             )?;
+            return Err(e);
         }
-        if eos {
-            break;
-        }
-    }
-    Ok(())
+    };
+    // Reconnects wake any superseded lane and serialize with in-progress writes.
+    let (_attempt, mut saved) = receipt.claim(stream)?;
+    let replays: std::collections::HashSet<_> = saved.keys().copied().collect();
+    let (tx, rx) = crossbeam_channel::unbounded::<stream::Ready>();
+    #[cfg(test)]
+    let socket = stream.try_clone_socket()?;
+    stream::duplex(
+        stream,
+        move |mut input, stopped| {
+            let mut metadata = 0usize;
+            let mut seen = std::collections::HashSet::new();
+            while !ctrl.cancel.load(Relaxed) {
+                let frame = read_frame(&mut input)?;
+                ensure!(
+                    frame.stream_id == sid
+                        && frame.msg_type == MsgType::SmallFile
+                        && matches!(frame.flags, 0 | FLAG_EOS),
+                    "期望联机文件记录"
+                );
+                if frame.is_eos() {
+                    ensure!(frame.payload.is_empty(), "联机文件流结束标志无效");
+                    return Ok(());
+                }
+                let space = state.buffer.reserve(frame.payload.len(), stopped)?;
+                let file = decode_stream_file(&frame.payload)?;
+                state.bytes_recv.fetch_add(file.data.len() as u64, Relaxed);
+                // Bound journal storage independently of payload and file count.
+                metadata += 128 + file.name.len();
+                ensure!(metadata <= MAX_STREAM_METADATA, "联机文件元数据过大");
+                ensure!(seen.insert(file.op_id), "联机文件编号重复");
+                tx.send((space, file))
+                    .map_err(|_| anyhow::anyhow!("文件写入已停止"))?;
+            }
+            bail!("会话已取消")
+        },
+        |mut output, stopped| {
+            let mut detail_budget = 16 * 1024usize;
+            let mut output = std::io::BufWriter::new(&mut output);
+            fs_ops::stage_stream(
+                rx,
+                |file| {
+                    ensure!(
+                        !stopped.load(Relaxed) && !ctrl.cancel.load(Relaxed),
+                        "联机数据流已停止"
+                    );
+                    if replays.contains(&file.op_id) {
+                        return Ok(None);
+                    }
+                    fs_ops::prepare_upload(&state.security_policy(), &root, file, &init).map(Some)
+                },
+                |files| {
+                    ensure!(!stopped.load(Relaxed), "联机数据流已停止");
+                    if let Err(e) = ctrl.check_writers() {
+                        let _ = write_frame(
+                            &mut output,
+                            &Frame::error(MsgType::FileAck, sid, "ERR_LOCK", format!("{e:#}")),
+                            false,
+                        );
+                        return Err(e);
+                    }
+                    let current = state.security_policy();
+                    if let Err(e) = current.require_writable() {
+                        let _ = write_frame(
+                            &mut output,
+                            &Frame::error(MsgType::FileAck, sid, "ERR_READ_ONLY", format!("{e:#}")),
+                            false,
+                        );
+                        return Err(e);
+                    }
+                    let ids: Vec<_> = files.iter().map(|entry| entry.file.op_id).collect();
+                    let fresh = ids.iter().filter(|id| !replays.contains(id)).count();
+                    ensure!(
+                        saved.len() + fresh <= MAX_STREAM_METADATA / 128,
+                        "联机文件提交记录过多"
+                    );
+                    let writes =
+                        fs_ops::publish_ready(files, init.verify, true, |file, tmp, rel| {
+                            fs_ops::publish_stage(
+                                &current,
+                                &root,
+                                &rel,
+                                tmp,
+                                init.expected.contains_key(&file.op_id),
+                                init.expected.get(&file.op_id),
+                                init.deletion,
+                                &init.version_folder,
+                                init.version_style,
+                                &init.timestamp_tag,
+                                init.retain,
+                                &ctrl.cancel,
+                            )
+                        });
+                    for (op_id, result) in writes {
+                        let mut outcome = match result {
+                            Ok((sec, nsec, fid, archive)) => BatchOpOutcome {
+                                archive: archive.receipt,
+                                op_id,
+                                ok: true,
+                                skipped: false,
+                                error: archive.warning,
+                                published_mtime_sec: sec,
+                                published_mtime_nsec: nsec,
+                                published_file_id: fid,
+                            },
+                            Err(e) => BatchOpOutcome {
+                                archive: None,
+                                op_id,
+                                ok: false,
+                                skipped: false,
+                                error: format!("{e:#}"),
+                                published_mtime_sec: 0,
+                                published_mtime_nsec: 0,
+                                published_file_id: 0,
+                            },
+                        };
+                        if outcome.error.len() > detail_budget {
+                            outcome.error = if outcome.ok {
+                                "已写入，清理失败"
+                            } else {
+                                "写入失败"
+                            }
+                            .into();
+                        } else {
+                            detail_budget -= outcome.error.len();
+                        }
+                        if outcome.ok {
+                            state.items_processed.fetch_add(1, Relaxed);
+                        }
+                        saved.insert(
+                            op_id,
+                            Frame {
+                                msg_type: MsgType::FileAck,
+                                flags: 0,
+                                stream_id: sid,
+                                payload: encode_file_ack(&outcome),
+                            },
+                        );
+                    }
+                    // Journal every completed publication before sending any reply.
+                    #[cfg(test)]
+                    {
+                        let mut drop_frame = state.drop_frame.lock_ok();
+                        if *drop_frame == Some(MsgType::SmallFile) {
+                            return Ok(());
+                        }
+                        if *drop_frame == Some(MsgType::FileAck) {
+                            *drop_frame = None;
+                            socket.shutdown(std::net::Shutdown::Both)?;
+                            bail!("测试连接中断");
+                        }
+                    }
+                    for op_id in ids {
+                        queue_payload(
+                            &mut output,
+                            MsgType::FileAck,
+                            0,
+                            sid,
+                            &saved[&op_id].payload,
+                            false,
+                        )?;
+                    }
+                    output.flush()?;
+                    Ok(())
+                },
+            )?;
+            #[cfg(test)]
+            {
+                let mut drop_frame = state.drop_frame.lock_ok();
+                if *drop_frame == Some(MsgType::SmallFile) {
+                    *drop_frame = None;
+                    socket.shutdown(std::net::Shutdown::Both)?;
+                    bail!("测试连接中断");
+                }
+            }
+            write_payload(&mut output, MsgType::FileAck, FLAG_EOS, sid, &[], false)
+        },
+    )
 }
 
-/// Read requested small files in parallel and stream packed PackFrames back continuously.
 fn handle_stream_get(
     stream: &mut PeerStream,
     init_frame: Frame,
@@ -1707,7 +1872,7 @@ fn handle_stream_get(
     let policy = state.security_policy();
     let sid = init_frame.stream_id;
     let init: StreamGetInitReq = init_frame.decode_json()?;
-    // Include all integer fields, names, hashes and per-pack counts.
+    // Include names and the fixed fields of each record.
     let upper_bound = init.files.iter().fold(0u64, |bytes, item| {
         bytes
             .saturating_add(item.expected_size)
@@ -1715,129 +1880,109 @@ fn handle_stream_get(
     });
     let mut flow = SendWindow::download(sid, init.window_bytes, upper_bound)?;
     let root = policy.authorize_root(&init.root_path, true)?;
-    state.set_activity(format!("正在打包发送 {} 个小文件", init.files.len()));
-
-    // Limit retained file bytes as well as entry count (per data lane).
-    const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-    const TARGET_PACK_BYTES: usize = 1536 * 1024; // 1.5 MiB per PackFrame
-
-    let mut current_pack: Vec<PackedFile> = Vec::new();
-    let mut current_bytes = 0usize;
-
-    const MAX_STREAM_GET_FILE: u64 = 4 * 1024 * 1024;
-    let mut pending = init.files.as_slice();
-    while !pending.is_empty() {
-        let mut bytes = 0u64;
-        let n = pending
-            .iter()
-            .take(128)
-            .take_while(|it| {
-                bytes = bytes.saturating_add(it.expected_size);
-                bytes <= WINDOW_BYTES
-            })
-            .count()
-            .max(1);
-        let (window, rest) = pending.split_at(n);
-        pending = rest;
-        ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
-        let read_results: Vec<Result<PackedFile>> = window
-            .par_iter()
-            .map(|item| {
-                let rel_dir = init
-                    .dirs
-                    .get(item.dir_id as usize)
-                    .map(String::as_str)
-                    .with_context(|| format!("无效的目录索引：{}", item.dir_id))?;
-                ensure!(
-                    item.expected_size <= MAX_STREAM_GET_FILE,
-                    "批量小文件通道不支持超过 4 MiB 的文件：{}",
-                    item.name
-                );
-                let rel = if rel_dir.is_empty() {
-                    item.name.clone()
-                } else {
-                    format!("{rel_dir}/{}", item.name)
-                };
-                let full = policy.resolve_rel_nonempty(&root, &rel, false)?;
-                let f = crate::safety::open_read_nofollow(&full)?;
-                let meta = f.metadata()?;
-                ensure!(meta.is_file(), "来源不是普通文件：{rel}");
-                ensure!(
-                    item.expected_file_id == 0
-                        || item.expected_file_id == fs_ops::meta_file_id(&meta),
-                    "来源文件已被替换，请重新比较：{rel}"
-                );
-                ensure!(
-                    meta.len() == item.expected_size,
-                    "文件大小在读取时发生变化：{rel}"
-                );
-                let mut data = vec![0; item.expected_size as usize];
-                (&f).read_exact(&mut data)?;
-                let after = f.metadata()?;
-                ensure!(
-                    after.len() == item.expected_size && after.modified()? == meta.modified()?,
-                    "文件大小在读取时发生变化：{rel}"
-                );
-                let digest = XxHash3_128::oneshot(&data).to_le_bytes();
-                let (mtime_sec, mtime_nsec) = fs_ops::system_time_to_sec_nsec(meta.modified()?);
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    meta.permissions().mode()
-                };
-                #[cfg(not(unix))]
-                let mode = 0u32;
-                Ok(PackedFile {
-                    op_id: item.op_id,
-                    dir_id: item.dir_id,
-                    name: item.name.clone(),
-                    mtime_sec,
-                    mtime_nsec,
-                    mode,
-                    xxh3_128: digest,
-                    data,
-                })
-            })
-            .collect();
-
-        for res in read_results {
-            let pf = match res {
-                Ok(p) => p,
-                Err(e) => {
-                    write_frame(
-                        stream,
-                        &Frame::error(MsgType::PackFrame, sid, "ERR_READ", format!("{e:#}")),
-                        false,
-                    )?;
-                    return Ok(());
+    state.set_activity("正在发送小文件");
+    stream::pipe(
+        |tx, stopped| {
+            for item in &init.files {
+                ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
+                let result = (|| -> Result<_> {
+                    ensure!(item.expected_size <= 2 << 20, "联机小文件超过大小限制");
+                    let space = state
+                        .buffer
+                        .prefetch(item.expected_size as usize + item.name.len() + 64, stopped)?;
+                    let file = (|| -> Result<StreamFile> {
+                        let rel_dir = init
+                            .dirs
+                            .get(item.dir_id as usize)
+                            .map(String::as_str)
+                            .with_context(|| format!("无效的目录索引：{}", item.dir_id))?;
+                        let rel = if rel_dir.is_empty() {
+                            item.name.clone()
+                        } else {
+                            format!("{rel_dir}/{}", item.name)
+                        };
+                        let full = policy.resolve_rel_nonempty(&root, &rel, false)?;
+                        let f = crate::safety::open_read_nofollow(&full)?;
+                        let meta = f.metadata()?;
+                        ensure!(meta.is_file(), "来源不是普通文件：{rel}");
+                        ensure!(
+                            item.expected_file_id == 0
+                                || item.expected_file_id == fs_ops::meta_file_id(&meta),
+                            "来源文件已被替换，请重新比较：{rel}"
+                        );
+                        ensure!(
+                            meta.len() == item.expected_size,
+                            "文件大小在读取时发生变化：{rel}"
+                        );
+                        let mut data = vec![0; item.expected_size as usize];
+                        (&f).read_exact(&mut data)?;
+                        let after = f.metadata()?;
+                        ensure!(
+                            after.len() == item.expected_size
+                                && after.modified()? == meta.modified()?,
+                            "文件大小在读取时发生变化：{rel}"
+                        );
+                        let digest = XxHash3_128::oneshot(&data).to_le_bytes();
+                        let (mtime_sec, mtime_nsec) =
+                            fs_ops::system_time_to_sec_nsec(meta.modified()?);
+                        #[cfg(unix)]
+                        let mode = {
+                            use std::os::unix::fs::PermissionsExt;
+                            meta.permissions().mode()
+                        };
+                        #[cfg(not(unix))]
+                        let mode = 0u32;
+                        Ok(StreamFile {
+                            op_id: item.op_id,
+                            dir_id: item.dir_id,
+                            name: item.name.clone(),
+                            mtime_sec,
+                            mtime_nsec,
+                            mode,
+                            xxh3_128: digest,
+                            data,
+                        })
+                    })()?;
+                    Ok((space, file))
+                })();
+                let failed = result.is_err();
+                if tx.send(result).is_err() || failed {
+                    break;
                 }
-            };
-            state.bytes_sent.fetch_add(pf.data.len() as u64, Relaxed);
-            state.items_processed.fetch_add(1, Relaxed);
-            current_bytes += pf.data.len();
-            current_pack.push(pf);
-            if current_bytes >= TARGET_PACK_BYTES || current_pack.len() >= 1024 {
-                let payload = encode_pack_frame(&current_pack);
-                flow.send(stream, MsgType::PackFrame, 0, &payload, true)?;
-                current_pack.clear();
-                current_bytes = 0;
             }
-        }
-    }
-
-    let final_payload = if current_pack.is_empty() {
-        Vec::new()
-    } else {
-        encode_pack_frame(&current_pack)
-    };
-    flow.send(
-        stream,
-        MsgType::PackFrame,
-        FLAG_EOS,
-        &final_payload,
-        !current_pack.is_empty(),
-    )?;
-    flow.finish(stream)
+            Ok(())
+        },
+        |rx| {
+            let mut output = stream::BufferedOutput::new(stream);
+            for result in &rx {
+                let (_space, file) = match result {
+                    Ok(value) => value,
+                    Err(e) => {
+                        write_frame(
+                            &mut output,
+                            &Frame::error(MsgType::SmallFile, sid, "ERR_READ", format!("{e:#}")),
+                            false,
+                        )?;
+                        return Err(e);
+                    }
+                };
+                flow.send(
+                    &mut output,
+                    MsgType::SmallFile,
+                    0,
+                    &encode_stream_file(&file),
+                    !lz4::is_precompressed_name(&file.name),
+                )?;
+                if rx.is_empty() {
+                    output.flush()?;
+                }
+                state.bytes_sent.fetch_add(file.data.len() as u64, Relaxed);
+                state.items_processed.fetch_add(1, Relaxed);
+            }
+            flow.send(&mut output, MsgType::SmallFile, FLAG_EOS, &[], false)?;
+            flow.finish(&mut output)
+        },
+    )
 }
 
 /// Receive a single large file (supports full stream, resume from offset, and block-level DeltaPatch).
@@ -1850,9 +1995,9 @@ fn handle_put_file(
     let policy = state.security_policy();
     let sid = init_frame.stream_id;
     let init: PutFileInitReq = init_frame.decode_json()?;
-    let receipt = ctrl.receipt(sid);
-    let mut last = receipt.lock_ok();
-    if let Some((_, reply)) = last.front() {
+    let receipt = ctrl.receipt(sid, false)?;
+    let (_attempt, mut last) = receipt.claim(stream)?;
+    if let Some(reply) = last.get(&0) {
         return write_frame(stream, reply, false);
     }
     if let Err(e) = policy.require_writable().and_then(|_| ctrl.check_writers()) {
@@ -2139,7 +2284,7 @@ fn handle_put_file(
         },
     };
     let reply = Frame::json(MsgType::PutFileFinishResp, sid, &outcome)?;
-    last.push_back((0, reply.clone()));
+    last.insert(0, reply.clone());
     drop(last);
     #[cfg(test)]
     state.interrupt_once(stream, MsgType::PutFileFinishResp)?;

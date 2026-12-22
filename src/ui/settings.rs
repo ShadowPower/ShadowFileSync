@@ -345,12 +345,12 @@ impl Desktop {
     pub(super) fn peer_transfer_settings(&self, ui: &mut Ui<'_>, details: bool) {
         use crate::peer::flow::{DEFAULT_MIB, MAX_MIB, MIN_MIB};
         let t = ui.theme();
-        let before = self.peer.in_flight_mib();
+        let before = self.peer.buffer_mib();
         let mut limit = before;
         ui.column().w_fill().gap(10).p(14).rounded(10).border(1, t.border).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.icon(I::Zap).size(17).text_color(t.accent);
-                ui.text(tr("在途数据上限")).text_size(14).font_semibold();
+                ui.text(tr("数据缓冲区大小")).text_size(14).font_semibold();
                 ui.spacer();
                 ui.number_input(&mut limit, MIN_MIB..=MAX_MIB).w(136);
                 ui.text("MiB").muted().text_size(13);
@@ -358,10 +358,10 @@ impl Desktop {
                     limit = DEFAULT_MIB;
                 }
             });
-            help(ui, tr("本机发起的联机同步共用此额度。它限制上传和下载中尚未确认的数据量，按压缩前大小计算。"));
+            help(ui, tr("两台设备各自使用本机设置。发送端预读文件，接收端缓存待写入的数据。缓冲区按需占用内存。"));
             if details {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    for (n, label) in [(8, tr("节省内存")), (DEFAULT_MIB, tr("均衡")), (128, tr("高带宽"))] {
+                    for (n, label) in [(32, tr("节省内存")), (DEFAULT_MIB, tr("均衡")), (MAX_MIB, tr("高带宽"))] {
                         let text = format!("{label}  {n} MiB");
                         let button = ui.button(text).small().w_fill();
                         let button = if n == before { button.primary() } else { button.outline() };
@@ -371,19 +371,25 @@ impl Desktop {
                     }
                 });
             }
-            ui.text(tr("可设为 4–256 MiB，默认 32 MiB。新文件或新批次会使用调整后的上限。"))
+            ui.text(tr("可设为 4–1024 MiB，默认 256 MiB。"))
                 .text_size(12).muted().w_fill();
         });
         if details {
             ui.column().w_fill().gap(8).py(12).children(|ui| {
-                caption(ui, tr("如何选择上限"));
-                help(ui, tr("内存紧张时可调低上限。在带宽大、延迟高的网络中，调高上限能减少等待。"));
-                help(ui, tr("例如，1 Gbit/s 的网络往返延迟为 80 毫秒时，约有 10 MiB 数据在途。建议从默认值开始。"));
+                caption(ui, tr("如何选择缓冲区大小"));
+                help(
+                    ui,
+                    tr("内存紧张时可调小缓冲区。网络带宽大、延迟高时，增大缓冲区能减少等待。"),
+                );
+                help(
+                    ui,
+                    tr("例如，1 Gbit/s 的网络在 80 毫秒内可传输约 10 MiB。建议从默认值开始。"),
+                );
                 help(ui, tr("目录索引、读写缓存和系统网络缓冲另占内存。"));
             });
         }
         if limit != before
-            && let Err(e) = self.peer.set_in_flight_mib(limit)
+            && let Err(e) = self.peer.set_buffer_mib(limit)
         {
             ui.toast(error_text("无法保存联机设置：{0}", &e)).danger();
         }

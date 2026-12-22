@@ -1185,7 +1185,7 @@ fn walk_dir_task<'scope>(
                             size: 0,
                             mtime_sec,
                             mtime_nsec,
-                            file_id: 0,
+                            file_id: if need_file_id { meta_file_id(&meta) } else { 0 },
                             link_target: None,
                             reason: None,
                         });
@@ -1716,6 +1716,15 @@ pub fn batch_validate(
                             reason: "远程路径类型已改变，请重新比较".into(),
                         });
                     }
+                    if item.expect_dir
+                        && item.expected_file_id != 0
+                        && item.expected_file_id != meta_file_id(&m)
+                    {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: "远程目录已被替换，请重新比较".into(),
+                        });
+                    }
                     if !item.expect_dir {
                         if (!item.expect_symlink && !m.is_file())
                             || m.len() != item.expect_size
@@ -1783,7 +1792,11 @@ pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<B
             ensure!(!stopped, "前一个目录创建失败，已停止本批操作");
             let full = policy.resolve_rel_nonempty(&root, rel, false)?;
             if let Ok(m) = fs::symlink_metadata(&full) {
-                ensure!(m.is_dir(), "目标已存在且不是目录：{}", full.display());
+                ensure!(
+                    m.is_dir() && !m.file_type().is_symlink(),
+                    "目标已存在且不是目录：{}",
+                    full.display()
+                );
             } else {
                 fs::create_dir_all(&full)?;
             }
@@ -1830,7 +1843,11 @@ pub fn batch_move(policy: &SecurityPolicy, req: &BatchMoveReq) -> Result<Vec<Bat
             if let Some(expected) = &item.expected {
                 expected.check_path(&src)?;
             } else if item.is_dir {
-                ensure!(fs::symlink_metadata(&src)?.is_dir(), "待移动目录类型已改变");
+                let meta = fs::symlink_metadata(&src)?;
+                ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "待移动目录类型已改变"
+                );
             }
             // Reject overwriting an unrelated existing destination unless case-only spelling rename
             // of the exact same filesystem object.
@@ -2170,9 +2187,14 @@ pub fn batch_delete(
             ensure!(!cancel.load(Relaxed), "会话已取消");
             let target = policy.resolve_rel_nonempty(&root, &item.rel_path, true)?;
             if item.is_dir {
+                let meta = fs::symlink_metadata(&target)?;
                 ensure!(
-                    fs::symlink_metadata(&target)?.is_dir(),
+                    meta.is_dir() && !meta.file_type().is_symlink(),
                     "待删除目录类型已改变"
+                );
+                ensure!(
+                    item.expected_file_id == 0 || item.expected_file_id == meta_file_id(&meta),
+                    "待删除目录已被替换，请重新比较"
                 );
                 return match fs::remove_dir(target) {
                     Ok(()) => Ok(true),
@@ -2257,9 +2279,9 @@ pub fn apply_unix_mode(file: &File, mode: u32) -> Result<()> {
     Ok(())
 }
 
-/// Compare the stored bytes with the authenticated pack before the original
+/// Compare the stored bytes with the authenticated file record before the original
 /// destination can be replaced. Never needs a second transfer or a file-sized copy.
-pub fn verify_pack_stage(file: &mut File, data: &[u8]) -> Result<()> {
+pub fn verify_stream_stage(file: &mut File, data: &[u8]) -> Result<()> {
     crate::engine::drop_page_cache(file);
     file.rewind()?;
     let mut buffer = [0; 16 * 1024];
@@ -2297,141 +2319,182 @@ pub fn verify_file_stage(
     Ok(())
 }
 
-pub fn pack_tempfile(parent: &Path) -> Result<tempfile::NamedTempFile> {
+pub fn stream_tempfile(parent: &Path) -> Result<tempfile::NamedTempFile> {
     Ok(tempfile::Builder::new()
         .prefix(".shadow-")
         .suffix(".sfs_tmp")
         .tempfile_in(parent)?)
 }
 
-/// Limit concurrent handles and keep an open descriptor from before the
-/// first write on each filesystem. Linux syncfs reports delayed write errors
-/// since the descriptor was opened. Read-back and publication come afterwards.
-pub fn apply_pack<T: Send, R: Send>(
-    files: &[PackedFile],
+/// Temporary handles are a separate resource from the transfer buffer. Keep
+/// room for both the writer and publisher on every lane, even on systems with
+/// a low open-file limit. Neither side waits for a specific number of files.
+fn stage_handle_budget() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // Leave half the descriptors for the rest of the process. Six lanes
+        // can each have a writer queue and a set of handles being flushed.
+        // SAFETY: sysconf takes a constant and has no pointer arguments.
+        let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        (usize::try_from(limit).unwrap_or(1024) / 24).clamp(1, 64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        12
+    }
+}
+
+pub struct StagedFile<T> {
+    _space: super::stream::Space,
+    pub file: StreamFile,
+    // A replay already has a commit receipt and needs no disk work.
+    stage: Result<Option<(tempfile::NamedTempFile, T)>>,
+}
+
+/// A writer per lane writes each record as soon as it arrives. The consumer
+/// can flush and publish earlier files while this writer stages the next.
+pub fn stage_stream<T: Send>(
+    input: super::client::IncomingFiles,
+    mut create: impl FnMut(&StreamFile) -> Result<Option<(tempfile::NamedTempFile, T)>> + Send,
+    mut commit: impl FnMut(Vec<StagedFile<T>>) -> Result<()>,
+) -> Result<()> {
+    let handles = stage_handle_budget();
+    let (tx, rx) = crossbeam_channel::bounded(handles);
+    let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+    std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new()
+            .name("peer-stage".into())
+            .spawn_scoped(scope, move || {
+                loop {
+                    let Ok((space, file)) = (crossbeam_channel::select_biased! {
+                        recv(stopped) -> _ => break,
+                        recv(input) -> item => item,
+                    }) else {
+                        break;
+                    };
+                    let stage = (|| {
+                        let Some((mut tmp, target)) = create(&file)? else {
+                            return Ok(None);
+                        };
+                        ensure!(
+                            XxHash3_128::oneshot(&file.data).to_le_bytes() == file.xxh3_128,
+                            "小文件数据校验不匹配：{}",
+                            file.name
+                        );
+                        tmp.write_all(&file.data)?;
+                        tmp.as_file().set_modified(sec_nsec_to_system_time(
+                            file.mtime_sec,
+                            file.mtime_nsec,
+                        ))?;
+                        apply_unix_mode(tmp.as_file(), file.mode)?;
+                        Ok(Some((tmp, target)))
+                    })();
+                    if tx
+                        .send(StagedFile {
+                            _space: space,
+                            file,
+                            stage,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        // Drop both endpoints *before* joining, including on an error or panic.
+        let result = (move || {
+            let _stop = stop;
+            while let Ok(first) = rx.recv() {
+                let ready = std::iter::once(first)
+                    .chain(rx.try_iter())
+                    .take(handles)
+                    .collect();
+                commit(ready)?;
+            }
+            Ok(())
+        })();
+        writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("联机临时文件写入线程中断"))?;
+        result
+    })
+}
+
+/// Only already-written handles are passed here. On Linux the first handle
+/// on each filesystem predates every write it covers, so syncfs reports
+/// delayed errors before verification or replacement of any original.
+pub fn publish_ready<T: Send, R: Send>(
+    files: Vec<StagedFile<T>>,
     verify: bool,
     flush_before_publish: bool,
-    create: impl Fn(&PackedFile) -> Result<(tempfile::NamedTempFile, T)> + Sync,
-    publish: impl Fn(&PackedFile, tempfile::NamedTempFile, T) -> Result<R> + Sync,
-) -> Vec<Result<R>> {
-    let prepare = |file: &PackedFile| {
-        ensure!(
-            XxHash3_128::oneshot(&file.data).to_le_bytes() == file.xxh3_128,
-            "小文件数据校验不匹配：{}",
-            file.name
-        );
-        create(file)
-    };
-    let write = |file: &PackedFile, tmp: &mut tempfile::NamedTempFile| -> Result<()> {
-        tmp.write_all(&file.data)?;
-        tmp.as_file()
-            .set_modified(sec_nsec_to_system_time(file.mtime_sec, file.mtime_nsec))?;
-        apply_unix_mode(tmp.as_file(), file.mode)?;
-        Ok(())
-    };
-    let finish = |file: &PackedFile, mut tmp: tempfile::NamedTempFile, target: T| {
-        if verify {
-            verify_pack_stage(tmp.as_file_mut(), &file.data)?;
-        }
-        publish(file, tmp, target)
-    };
+    publish: impl Fn(&StreamFile, tempfile::NamedTempFile, T) -> Result<R> + Sync,
+) -> Vec<(u32, Result<R>)> {
     #[cfg(target_os = "linux")]
-    if verify || flush_before_publish {
+    let flushed = (|| -> Result<()> {
         use std::os::unix::fs::MetadataExt;
-        let mut results = Vec::with_capacity(files.len());
-        for window in files.chunks(96) {
-            let mut stages: Vec<_> = window.par_iter().map(&prepare).collect();
-            stages.par_iter_mut().zip(window).for_each(|(stage, file)| {
-                if let Ok((tmp, _)) = stage
-                    && let Err(e) = write(file, tmp)
-                {
-                    *stage = Err(e);
-                }
-            });
+        if verify || flush_before_publish {
             let mut volumes = std::collections::HashSet::new();
-            let flushed = stages
-                .iter()
-                .flatten()
-                .try_for_each(|(tmp, _)| -> Result<()> {
-                    if volumes.insert(tmp.as_file().metadata()?.dev()) {
-                        rustix::fs::syncfs(tmp.as_file())?;
-                    }
-                    Ok(())
-                });
-            if let Err(e) = flushed {
-                results.extend(
-                    (results.len()..files.len())
-                        .map(|_| Err(anyhow::anyhow!("批量落盘失败，未提交文件：{e:#}"))),
-                );
-                break;
+            for entry in &files {
+                if let Ok(Some((tmp, _))) = &entry.stage
+                    && volumes.insert(tmp.as_file().metadata()?.dev())
+                {
+                    rustix::fs::syncfs(tmp.as_file())?;
+                }
             }
-            results.par_extend(stages.into_par_iter().zip(window).map(|(stage, file)| {
-                let (tmp, target) = stage?;
-                finish(file, tmp, target)
-            }));
         }
-        return results;
-    }
-    files
-        .par_iter()
-        .map(|file| {
-            let (mut tmp, target) = prepare(file)?;
-            write(file, &mut tmp)?;
-            if flush_before_publish || verify || !cfg!(target_os = "linux") {
-                tmp.as_file().sync_all()?;
+        Ok(())
+    })();
+    let finish = |entry: StagedFile<T>| {
+        let file = &entry.file;
+        let (mut tmp, target) = match entry.stage {
+            Ok(Some(stage)) => stage,
+            Ok(None) => return None,
+            Err(e) => return Some((file.op_id, Err(e))),
+        };
+        let outcome = (|| {
+            #[cfg(target_os = "linux")]
+            if let Err(e) = &flushed {
+                bail!("落盘失败，未提交文件：{e:#}");
             }
-            finish(file, tmp, target)
-        })
-        .collect()
+            #[cfg(not(target_os = "linux"))]
+            tmp.as_file().sync_all()?;
+            if verify {
+                verify_stream_stage(tmp.as_file_mut(), &file.data)?;
+            }
+            publish(file, tmp, target)
+        })();
+        Some((file.op_id, outcome))
+    };
+    // Each lane already has its own publisher. Avoid waking the shared
+    // Rayon pool for individual files and inexpensive new-file renames.
+    if files.len() == 1 || (cfg!(target_os = "linux") && !verify && !flush_before_publish) {
+        files.into_iter().filter_map(finish).collect()
+    } else {
+        files.into_par_iter().filter_map(finish).collect()
+    }
 }
 
 pub type Publication = (i64, u32, u64, ArchiveOutcome);
 
-pub fn write_packed_files(
+pub fn prepare_upload(
     policy: &SecurityPolicy,
     root: &Path,
-    files: &[PackedFile],
+    file: &StreamFile,
     init: &StreamPutInitReq,
-    cancel: &AtomicBool,
-) -> Vec<Result<Publication>> {
-    apply_pack(
-        files,
-        init.verify,
-        true,
-        |file| {
-            policy.require_writable()?;
-            ensure!(!cancel.load(Relaxed), "会话已取消");
-            ensure!(!file.name.is_empty(), "文件名不能为空");
-            let dir = init
-                .dirs
-                .get(file.dir_id as usize)
-                .context("无效的目录索引")?;
-            let rel = if dir.is_empty() {
-                file.name.clone()
-            } else {
-                format!("{dir}/{}", file.name)
-            };
-            let target = policy.resolve_rel_nonempty(root, &rel, false)?;
-            let parent = target.parent().context("目标缺少父目录")?;
-            Ok((pack_tempfile(parent)?, rel))
-        },
-        |file, tmp, rel| {
-            publish_stage(
-                policy,
-                root,
-                &rel,
-                tmp,
-                init.expected.contains_key(&file.op_id),
-                init.expected.get(&file.op_id),
-                init.deletion,
-                &init.version_folder,
-                init.version_style,
-                &init.timestamp_tag,
-                init.retain,
-                cancel,
-            )
-        },
-    )
+) -> Result<(tempfile::NamedTempFile, String)> {
+    policy.require_writable()?;
+    let dir = init
+        .dirs
+        .get(file.dir_id as usize)
+        .context("无效的目录索引")?;
+    let rel = if dir.is_empty() {
+        file.name.clone()
+    } else {
+        format!("{dir}/{}", file.name)
+    };
+    let target = policy.resolve_rel_nonempty(root, &rel, false)?;
+    let parent = target.parent().context("目标缺少父目录")?;
+    Ok((stream_tempfile(parent)?, rel))
 }
 
 /// Durability and the destination precondition are checked before removing
@@ -2782,7 +2845,7 @@ pub fn meta_file_id(meta: &Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.is_file() && meta.nlink() == 1 {
+        if meta.is_dir() || (meta.is_file() && meta.nlink() == 1) {
             meta.ino()
         } else {
             0

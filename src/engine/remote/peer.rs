@@ -3,7 +3,7 @@
 //! - One-shot streaming tree pre-scan cache (`ScanTree` -> O(1) RAM lookup during `Scanner::walk`)
 //! - Parallel remote content hashing (`BatchHash` -> 16 bytes/file instead of downloading files)
 //! - Native remote OS locking (`AcquireLock` / `ReleaseLock`)
-//! - Fast batch operations (preflight, mkdir, small-file PackFrame streams, large-file delta/resume, move, delete, flush)
+//! - Fast batch operations (preflight, mkdir, small-file streams, large-file delta/resume, move, delete, flush)
 use super::*;
 use crate::peer::client::{BatchLanes, PeerSession, UploadFile};
 use crate::peer::fs_ops;
@@ -295,13 +295,13 @@ impl PeerRemote {
             BatchLanes::only(1),
             p,
             &|files| {
-                for f in files {
+                for (_space, f) in files {
                     let digest: [u8; 32] = Sha256::digest(&f.data).into();
                     ensure!(
                         digest == hashes[f.op_id as usize],
                         "远程忽略文件已改变，请重新比较"
                     );
-                    received.lock_ok().push((digest, f.data.clone()));
+                    received.lock_ok().push((digest, f.data));
                 }
                 Ok(())
             },
