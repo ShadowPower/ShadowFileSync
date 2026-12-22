@@ -71,6 +71,12 @@ fn component_overlap(a: &Path, b: &Path) -> bool {
     component_overlap_icase(a, b)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum RemoteIdentity {
+    Drive(std::sync::Arc<remote::DrivePath>),
+    Peer((String, Option<(u64, u64)>)),
+}
+
 #[derive(Clone)]
 pub(crate) struct Anchor {
     existing: PathBuf,
@@ -366,6 +372,30 @@ impl Anchor {
     }
     pub fn path(&self) -> &Path {
         &self.existing
+    }
+    #[cfg(unix)]
+    pub(super) fn watch_identity(&self) -> Option<watch::Identity> {
+        let identity = self.identity.as_ref()?;
+        let meta = identity.as_file().metadata().ok()?;
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino(), meta.created().ok()))
+    }
+    #[cfg(windows)]
+    pub(super) fn watch_identity(&self) -> Option<watch::Identity> {
+        if let Some(wide) = self.wide {
+            return Some(wide);
+        }
+        let identity = self.identity.as_ref()?;
+        watch::windows_handle_identity(identity.as_file()).ok()
+    }
+    pub(super) fn remote_identity(&self) -> Option<RemoteIdentity> {
+        if let Some(drive) = &self.drive {
+            return Some(RemoteIdentity::Drive(std::sync::Arc::clone(drive)));
+        }
+        if let Some(peer) = &self.peer_ancestor {
+            return Some(RemoteIdentity::Peer(peer.clone()));
+        }
+        None
     }
     pub fn same(&self, other: &Self) -> bool {
         #[cfg(windows)]

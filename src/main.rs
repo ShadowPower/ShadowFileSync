@@ -640,6 +640,11 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
     } else {
         None
     };
+    let mut watch_guard = if args.watch.is_some() {
+        Some(engine::watch::Guard::start(&jobs, progress)?)
+    } else {
+        None
+    };
     if let Ok(settings) = model::Settings::load(&data.join("tasks.json")) {
         post_actions::set_smtp_config(settings.smtp);
     }
@@ -664,9 +669,13 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
     };
     let mut first_error: Option<anyhow::Error> = None;
     loop {
-        let at = monitor
-            .as_mut()
-            .map_or_else(chrono::Local::now, |w| w.pass_time());
+        let at = if let Some(w) = &mut monitor {
+            w.pass_time()
+        } else if let Some(g) = &mut watch_guard {
+            g.pass_time()
+        } else {
+            chrono::Local::now()
+        };
         for (i, job) in jobs.iter().enumerate() {
             if jobs.len() > 1 && !args.json && !args.quiet {
                 println!("任务 {}/{}  {}", i + 1, jobs.len(), job.name);
@@ -675,15 +684,15 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
                 && progress.done.load(Relaxed) > 0;
             progress.start_pass();
             ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-            let step = run.execute(
-                job,
-                &jobs,
-                &data,
-                progress,
-                at,
-                monitor.as_mut(),
-                rechecking,
-            );
+            let session = monitor
+                .as_mut()
+                .map(engine::watch::Session::Monitor)
+                .or_else(|| {
+                    watch_guard
+                        .as_mut()
+                        .map(|g| engine::watch::Session::Watch(g, i))
+                });
+            let step = run.execute(job, &jobs, &data, progress, at, session, rechecking);
             match step {
                 Ok(w) => warnings |= w,
                 Err(err) if progress.cancel.load(Relaxed) => return Err(err),

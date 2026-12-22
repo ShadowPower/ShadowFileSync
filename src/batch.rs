@@ -168,7 +168,7 @@ impl Options {
         data: &Path,
         p: &Progress,
         at: paths::Instant,
-        monitor: Option<&mut engine::watch::Monitor>,
+        mut session: Option<engine::watch::Session<'_>>,
         rechecking: bool,
     ) -> Result<bool> {
         let start = Instant::now();
@@ -179,9 +179,12 @@ impl Options {
                 crate::run_log::directory(job, all_jobs, data, at)?;
             }
             report.prepare(job, data, at)?;
+            if let Some(session) = session.as_mut() {
+                session.before_compare(job, p)?;
+            }
             let plan = engine::compare_at(job.clone(), data, p, at)?;
-            if let Some(monitor) = monitor {
-                monitor.verify(&plan, p)?;
+            if let Some(session) = session.as_mut() {
+                session.verify(&plan, p)?;
             }
             let elapsed = start.elapsed();
             let total = Totals::calculate(&plan.rows);
@@ -216,7 +219,11 @@ impl Options {
             let difference =
                 self.apply && job.stop_on_difference && !warnings.differences.is_empty();
             let outcome = if self.apply && !blocked && !difference {
-                Some(plan.apply_recorded(p, self.details.then_some(&mut completed)))
+                let applied = plan.apply_recorded(p, self.details.then_some(&mut completed));
+                if let Some(session) = session.as_mut() {
+                    session.after_apply(&plan, p);
+                }
+                Some(applied)
             } else {
                 None
             };

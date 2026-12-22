@@ -76,25 +76,17 @@ struct Native {
 // Do not hold additional directory descriptors on Unix. They can prevent
 // removable volumes from being unmounted while the monitor is idle.
 #[cfg(unix)]
-type Identity = (u64, u64);
+pub(super) type Identity = (u64, u64, Option<SystemTime>);
 #[cfg(windows)]
-type Identity = (u64, [u8; 16]);
+pub(super) type Identity = (u64, [u8; 16]);
 
 // Query identity without retaining a directory handle across an offline
 // interval. Prefer a 128-bit ReFS identifier over the legacy file index.
 #[cfg(windows)]
-fn windows_identity(path: &Path) -> std::io::Result<Identity> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+pub(super) fn windows_handle_identity(dir: &File) -> std::io::Result<Identity> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::*;
-    let dir = File::options()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let meta = dir.metadata()?;
-    if !meta.is_dir() || special(&meta) {
-        return Err(std::io::ErrorKind::NotADirectory.into());
-    }
-    if let Some(id) = file_id::wide(&dir) {
+    if let Some(id) = file_id::wide(dir) {
         return Ok(id);
     }
     // SAFETY: the directory and record live through the synchronous query.
@@ -112,6 +104,21 @@ fn windows_identity(path: &Path) -> std::io::Result<Identity> {
             u128::from(index).to_le_bytes(),
         ))
     }
+}
+
+#[cfg(windows)]
+fn windows_identity(path: &Path) -> std::io::Result<Identity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let dir = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || special(&meta) {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    windows_handle_identity(&dir)
 }
 
 struct Binding {
@@ -132,7 +139,7 @@ impl Binding {
         #[cfg(unix)]
         let identity = {
             use std::os::unix::fs::MetadataExt;
-            (meta.dev(), meta.ino())
+            (meta.dev(), meta.ino(), meta.created().ok())
         };
         #[cfg(windows)]
         let identity = windows_identity(&resolved)?;
@@ -184,12 +191,18 @@ fn next_probe<T>(rx: &mpsc::Receiver<T>, p: &Progress) -> Result<T> {
     }
 }
 
+enum ProbeOutcome {
+    Present(Binding),
+    Missing,
+    VolumeOffline,
+}
+
 enum Probe {
     Directory {
         phrase: String,
         raw: Option<PathBuf>,
         at: crate::paths::Instant,
-        reply: mpsc::Sender<(String, Result<Option<Binding>>)>,
+        reply: mpsc::Sender<(String, Result<ProbeOutcome>)>,
     },
     Links {
         root: PathBuf,
@@ -198,21 +211,25 @@ enum Probe {
     },
 }
 
-fn probe(phrase: &str, raw: Option<PathBuf>, at: crate::paths::Instant) -> Result<Option<Binding>> {
+fn probe(phrase: &str, raw: Option<PathBuf>, at: crate::paths::Instant) -> Result<ProbeOutcome> {
     let raw = if let Some(path) = raw {
         path
     } else {
         match crate::paths::resolve(phrase, at) {
             Ok(path) => path,
             Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(disconnected) => {
-                return Ok(None);
+                return Ok(if phrase.starts_with('[') {
+                    ProbeOutcome::VolumeOffline
+                } else {
+                    ProbeOutcome::Missing
+                });
             }
             Err(e) => return Err(e),
         }
     };
     match Binding::read(raw) {
-        Ok(binding) => Ok(Some(binding)),
-        Err(e) if disconnected(&e) => Ok(None),
+        Ok(binding) => Ok(ProbeOutcome::Present(binding)),
+        Err(e) if disconnected(&e) => Ok(ProbeOutcome::Missing),
         Err(e) => Err(e).with_context(|| format!("无法监视目录 {phrase}")),
     }
 }
@@ -343,6 +360,553 @@ impl Plan {
     }
 }
 
+fn phrase_rolled_over(
+    phrase: &str,
+    original: Option<&Binding>,
+    previous: crate::paths::Instant,
+    now: crate::paths::Instant,
+) -> bool {
+    if !phrase.contains('%') {
+        return false;
+    }
+    // Avoid synchronous filesystem or mount queries here so an offline
+    // share cannot stall the monitor; probe_worker rebinds on demand.
+    if phrase.starts_with('[') {
+        crate::paths::expand_macros(phrase, previous, true).ok()
+            != crate::paths::expand_macros(phrase, now, true).ok()
+    } else {
+        crate::paths::resolve(phrase, now)
+            .is_ok_and(|new_raw| original.is_none_or(|b| b.raw != new_raw))
+    }
+}
+
+#[derive(Default)]
+struct GuardedDir {
+    original: Option<Binding>,
+    volume_offline: bool,
+}
+
+#[derive(Default)]
+struct JobTargets {
+    targets: Arc<follow::Targets>,
+    linked: std::collections::BTreeMap<PathBuf, Binding>,
+}
+
+/// Preserves root and external-link directory identities across `--watch`
+/// polling intervals so a replaced empty directory at the same path cannot
+/// trigger deletions on the opposite side.
+pub struct Guard {
+    probe: mpsc::Sender<Probe>,
+    at: crate::paths::Instant,
+    directories: std::collections::BTreeMap<String, GuardedDir>,
+    remote_roots: std::collections::BTreeMap<String, roots::RemoteIdentity>,
+    jobs: Vec<JobTargets>,
+}
+
+pub enum Session<'a> {
+    Monitor(&'a mut Monitor),
+    Watch(&'a mut Guard, usize),
+}
+
+impl Session<'_> {
+    pub fn before_compare(&mut self, job: &Job, p: &Progress) -> Result<()> {
+        match self {
+            Self::Monitor(_) => Ok(()),
+            Self::Watch(guard, index) => guard.before_compare(*index, job, p),
+        }
+    }
+
+    pub fn verify(&mut self, plan: &Plan, p: &Progress) -> Result<()> {
+        match self {
+            Self::Monitor(monitor) => monitor.verify(plan, p),
+            Self::Watch(guard, index) => guard.verify(*index, plan, p),
+        }
+    }
+
+    pub fn after_apply(&mut self, plan: &Plan, p: &Progress) {
+        if let Self::Watch(guard, _) = self {
+            guard.after_apply(plan, p);
+        }
+    }
+}
+
+impl Guard {
+    pub fn start(jobs: &[Job], p: &Progress) -> Result<Self> {
+        let mut directories = std::collections::BTreeMap::<String, GuardedDir>::new();
+        for job in jobs {
+            for pair in &job.pairs {
+                for path in [&pair.left, &pair.right] {
+                    if path.trim().is_empty() || remote::is_remote(path) {
+                        continue;
+                    }
+                    directories.entry(path.clone()).or_default();
+                }
+            }
+        }
+        let at = chrono::Local::now();
+        let probe = probe_worker()?;
+        let mut guard = Self {
+            probe,
+            at,
+            directories,
+            remote_roots: Default::default(),
+            jobs: (0..jobs.len()).map(|_| JobTargets::default()).collect(),
+        };
+        guard.bind_existing(p)?;
+        Ok(guard)
+    }
+
+    fn bind_existing(&mut self, p: &Progress) -> Result<()> {
+        if self.directories.is_empty() {
+            return Ok(());
+        }
+        let (reply, rx) = mpsc::channel();
+        for phrase in self.directories.keys() {
+            p.check()?;
+            self.probe
+                .send(Probe::Directory {
+                    phrase: phrase.clone(),
+                    raw: None,
+                    at: self.at,
+                    reply: reply.clone(),
+                })
+                .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+        }
+        drop(reply);
+        for dir in self.directories.values_mut() {
+            let (_, outcome) = next_probe(&rx, p)?;
+            if let Ok(ProbeOutcome::Present(binding)) = outcome {
+                dir.original = Some(binding);
+            }
+        }
+        Ok(())
+    }
+
+    fn pass_time_at(&mut self, now: crate::paths::Instant) -> crate::paths::Instant {
+        let previous = self.at;
+        self.at = now;
+        for (phrase, dir) in &mut self.directories {
+            if phrase_rolled_over(phrase, dir.original.as_ref(), previous, self.at) {
+                dir.original = None;
+                dir.volume_offline = false;
+            }
+        }
+        self.remote_roots.retain(|phrase, _| {
+            !phrase.contains('%')
+                || crate::paths::expand_macros(phrase, previous, false).ok()
+                    == crate::paths::expand_macros(phrase, self.at, false).ok()
+        });
+        self.at
+    }
+
+    pub fn pass_time(&mut self) -> crate::paths::Instant {
+        self.pass_time_at(chrono::Local::now())
+    }
+
+    fn check_still_linked(
+        &self,
+        root: &Path,
+        targets: Arc<follow::Targets>,
+        p: &Progress,
+    ) -> Result<bool> {
+        let (reply, rx) = mpsc::channel();
+        self.probe
+            .send(Probe::Links {
+                root: root.to_owned(),
+                targets,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+        next_probe(&rx, p)?
+    }
+
+    fn ensure_job_slot(&mut self, job_index: usize) {
+        if self.jobs.len() <= job_index {
+            self.jobs.resize_with(job_index + 1, JobTargets::default);
+        }
+    }
+
+    pub fn before_compare(&mut self, job_index: usize, job: &Job, p: &Progress) -> Result<()> {
+        self.ensure_job_slot(job_index);
+        let mut phrases = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for pair in &job.pairs {
+            for path in [&pair.left, &pair.right] {
+                if !path.trim().is_empty() && !remote::is_remote(path) && seen.insert(path.as_str())
+                {
+                    phrases.push(path.clone());
+                }
+            }
+        }
+        let linked_roots: Vec<PathBuf> = self.jobs[job_index].linked.keys().cloned().collect();
+        if phrases.is_empty() && linked_roots.is_empty() {
+            return Ok(());
+        }
+        let (reply, rx) = mpsc::channel();
+        for phrase in &phrases {
+            p.check()?;
+            let cached_raw = if phrase.starts_with('[') || phrase.contains('%') {
+                None
+            } else {
+                self.directories
+                    .get(phrase)
+                    .and_then(|d| d.original.as_ref())
+                    .map(|b| b.raw.clone())
+            };
+            self.probe
+                .send(Probe::Directory {
+                    phrase: phrase.clone(),
+                    raw: cached_raw,
+                    at: self.at,
+                    reply: reply.clone(),
+                })
+                .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+        }
+        for root in &linked_roots {
+            p.check()?;
+            self.probe
+                .send(Probe::Directory {
+                    phrase: root.display().to_string(),
+                    raw: Some(root.clone()),
+                    at: self.at,
+                    reply: reply.clone(),
+                })
+                .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+        }
+        drop(reply);
+
+        let mut failure: Option<anyhow::Error> = None;
+        for phrase in phrases {
+            let (_, outcome) = next_probe(&rx, p)?;
+            let slot = self.directories.entry(phrase.clone()).or_default();
+            match outcome {
+                Ok(ProbeOutcome::Present(current)) => {
+                    if let Some(old) = &slot.original {
+                        if old.identity == current.identity && old.resolved == current.resolved {
+                            slot.volume_offline = false;
+                        } else if (slot.volume_offline && phrase.starts_with('['))
+                            || (phrase.contains('%') && old.raw != current.raw)
+                        {
+                            slot.original = Some(current);
+                            slot.volume_offline = false;
+                        } else {
+                            failure.get_or_insert_with(|| {
+                                anyhow::anyhow!("原目录已被替换或路径已改变，已停止同步：{phrase}")
+                            });
+                        }
+                    } else {
+                        slot.original = Some(current);
+                        slot.volume_offline = false;
+                    }
+                }
+                Ok(ProbeOutcome::VolumeOffline) => {
+                    if slot.original.is_some() {
+                        slot.volume_offline = true;
+                        failure.get_or_insert_with(|| {
+                            anyhow::anyhow!("原目录已离线或不可访问，已停止同步：{phrase}")
+                        });
+                    }
+                }
+                Ok(ProbeOutcome::Missing) => {
+                    if slot.original.is_some() {
+                        failure.get_or_insert_with(|| {
+                            anyhow::anyhow!("原目录已离线或不可访问，已停止同步：{phrase}")
+                        });
+                    }
+                }
+                Err(e) => {
+                    if slot.original.is_some() {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+        }
+
+        let mut drop_links = Vec::new();
+        for root in linked_roots {
+            let (_, outcome) = next_probe(&rx, p)?;
+            let Some(old) = self.jobs[job_index].linked.get(&root) else {
+                continue;
+            };
+            let matches = matches!(
+                outcome,
+                Ok(ProbeOutcome::Present(ref now))
+                    if now.identity == old.identity && now.resolved == old.resolved
+            );
+            if !matches {
+                let targets = Arc::clone(&self.jobs[job_index].targets);
+                if self.check_still_linked(&root, targets, p)? {
+                    failure.get_or_insert_with(|| match outcome {
+                        Err(e) => e,
+                        _ => anyhow::anyhow!(
+                            "外部链接目标目录已离线或被替换，已停止同步：{}",
+                            root.display()
+                        ),
+                    });
+                } else {
+                    drop_links.push(root);
+                }
+            }
+        }
+        if !drop_links.is_empty() {
+            let jt = &mut self.jobs[job_index];
+            for root in drop_links {
+                jt.linked.remove(&root);
+                Arc::make_mut(&mut jt.targets)
+                    .retain(|path, target| target.watch_root(path) != root);
+            }
+        }
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn verify(&mut self, job_index: usize, plan: &Plan, p: &Progress) -> Result<()> {
+        self.ensure_job_slot(job_index);
+        let mut local_phrases = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (pair, state) in plan.job.pairs.iter().zip(&plan.pairs) {
+            for (side, phrase) in [&pair.left, &pair.right].into_iter().enumerate() {
+                if state.empty_side == Some(side) || phrase.trim().is_empty() {
+                    continue;
+                }
+                if remote::is_remote(phrase) {
+                    if state.exists(side) {
+                        if let Some(now_id) = state.anchors[side].remote_identity() {
+                            if let Some(old_id) = self.remote_roots.get(phrase) {
+                                ensure!(
+                                    old_id == &now_id,
+                                    "远程目录已离线或被替换，已停止同步：{phrase}"
+                                );
+                            } else {
+                                self.remote_roots.insert(phrase.clone(), now_id);
+                            }
+                        }
+                    } else {
+                        ensure!(
+                            !self.remote_roots.contains_key(phrase),
+                            "远程目录已离线或被替换，已停止同步：{phrase}"
+                        );
+                    }
+                    continue;
+                }
+                if state.exists(side) && seen.insert(phrase.as_str()) {
+                    local_phrases.push(phrase.clone());
+                }
+            }
+        }
+        let linked_roots: Vec<PathBuf> = self.jobs[job_index].linked.keys().cloned().collect();
+        let mut probed = HashMap::with_capacity(local_phrases.len());
+        let mut linked_outcomes = Vec::with_capacity(linked_roots.len());
+        if !local_phrases.is_empty() || !linked_roots.is_empty() {
+            let (reply, rx) = mpsc::channel();
+            for phrase in &local_phrases {
+                p.check()?;
+                let cached_raw = if phrase.starts_with('[') || phrase.contains('%') {
+                    None
+                } else {
+                    self.directories
+                        .get(phrase)
+                        .and_then(|d| d.original.as_ref())
+                        .map(|b| b.raw.clone())
+                };
+                self.probe
+                    .send(Probe::Directory {
+                        phrase: phrase.clone(),
+                        raw: cached_raw,
+                        at: self.at,
+                        reply: reply.clone(),
+                    })
+                    .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+            }
+            for root in &linked_roots {
+                p.check()?;
+                self.probe
+                    .send(Probe::Directory {
+                        phrase: root.display().to_string(),
+                        raw: Some(root.clone()),
+                        at: self.at,
+                        reply: reply.clone(),
+                    })
+                    .map_err(|_| anyhow::anyhow!("目录检查服务已停止"))?;
+            }
+            drop(reply);
+            for phrase in local_phrases {
+                let (_, outcome) = next_probe(&rx, p)?;
+                probed.insert(phrase, outcome);
+            }
+            for root in linked_roots {
+                let (_, outcome) = next_probe(&rx, p)?;
+                linked_outcomes.push((root, outcome));
+            }
+        }
+
+        for (pair, state) in plan.job.pairs.iter().zip(&plan.pairs) {
+            for (side, phrase) in [&pair.left, &pair.right].into_iter().enumerate() {
+                if state.empty_side == Some(side)
+                    || phrase.trim().is_empty()
+                    || remote::is_remote(phrase)
+                {
+                    continue;
+                }
+                let slot = self.directories.entry(phrase.clone()).or_default();
+                if !state.exists(side) {
+                    ensure!(
+                        slot.original.is_none(),
+                        "原目录在比较期间离线或被替换，已停止同步：{phrase}"
+                    );
+                    continue;
+                }
+                let plan_id = state.anchors[side].watch_identity();
+                let current = match probed.get(phrase) {
+                    Some(Ok(ProbeOutcome::Present(now))) => now,
+                    Some(Err(e)) => bail!("原目录在比较期间不可访问，已停止同步：{phrase}：{e:#}"),
+                    _ => bail!("原目录在比较期间离线或被替换，已停止同步：{phrase}"),
+                };
+                ensure!(
+                    current.resolved == state.roots[side] && plan_id == Some(current.identity),
+                    "原目录在比较期间改变，已停止同步：{phrase}"
+                );
+                if let Some(old) = &slot.original {
+                    ensure!(
+                        old.resolved == current.resolved && old.identity == current.identity,
+                        "原目录在比较期间离线或被替换，已停止同步：{phrase}"
+                    );
+                    slot.volume_offline = false;
+                } else {
+                    slot.original = Some(Binding {
+                        raw: current.raw.clone(),
+                        resolved: current.resolved.clone(),
+                        identity: current.identity,
+                    });
+                    slot.volume_offline = false;
+                }
+            }
+        }
+
+        for (root, outcome) in linked_outcomes {
+            let Some(old) = self.jobs[job_index].linked.get(&root) else {
+                continue;
+            };
+            let matches = matches!(
+                outcome,
+                Ok(ProbeOutcome::Present(ref now))
+                    if now.identity == old.identity && now.resolved == old.resolved
+            );
+            if !matches {
+                let targets = Arc::clone(&self.jobs[job_index].targets);
+                if self.check_still_linked(&root, targets, p)? {
+                    bail!(
+                        "外部链接目标目录在比较期间离线或被替换，已停止同步：{}",
+                        root.display()
+                    );
+                }
+            }
+        }
+
+        if self.jobs[job_index].targets != plan.external_targets {
+            let mut linked = std::collections::BTreeMap::new();
+            for (path, target) in plan.external_targets.iter() {
+                p.check()?;
+                let root = target.watch_root(path);
+                if !linked.contains_key(root) {
+                    let binding = Binding::read(root.to_owned())?;
+                    ensure!(
+                        binding.resolved == root,
+                        "外部链接目标已改变：{}",
+                        root.display()
+                    );
+                    if let Some(old) = self.jobs[job_index].linked.get(root) {
+                        ensure!(
+                            old.identity == binding.identity && old.resolved == binding.resolved,
+                            "外部链接目标目录已被替换，已停止同步：{}",
+                            root.display()
+                        );
+                    }
+                    linked.insert(root.to_owned(), binding);
+                }
+            }
+            let jt = &mut self.jobs[job_index];
+            jt.linked = linked;
+            jt.targets.clone_from(&plan.external_targets);
+        }
+        Ok(())
+    }
+
+    pub fn after_apply(&mut self, plan: &Plan, p: &Progress) {
+        if p.check().is_err() {
+            return;
+        }
+        let mut local_created = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (pair, state) in plan.job.pairs.iter().zip(&plan.pairs) {
+            for (side, phrase) in [&pair.left, &pair.right].into_iter().enumerate() {
+                if state.empty_side == Some(side) || state.exists(side) || phrase.trim().is_empty()
+                {
+                    continue;
+                }
+                if remote::is_remote(phrase) {
+                    if !self.remote_roots.contains_key(phrase)
+                        && state.anchors[side].server.as_ref().is_some_and(|s| {
+                            s.address.protocol == remote::Protocol::Drive || s.peer.is_some()
+                        })
+                        && let Ok((root, anchor)) = roots::Anchor::sync_endpoint(phrase, self.at, p)
+                        && root == anchor.path()
+                        && let Some(id) = anchor.remote_identity()
+                    {
+                        self.remote_roots.insert(phrase.clone(), id);
+                    }
+                    continue;
+                }
+                if self
+                    .directories
+                    .get(phrase)
+                    .and_then(|d| d.original.as_ref())
+                    .is_none()
+                    && seen.insert(phrase.as_str())
+                {
+                    local_created.push((phrase.clone(), state.roots[side].clone()));
+                }
+            }
+        }
+        if local_created.is_empty() {
+            return;
+        }
+        let (reply, rx) = mpsc::channel();
+        for (phrase, _) in &local_created {
+            if p.check().is_err() {
+                return;
+            }
+            if self
+                .probe
+                .send(Probe::Directory {
+                    phrase: phrase.clone(),
+                    raw: None,
+                    at: self.at,
+                    reply: reply.clone(),
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        drop(reply);
+        for (phrase, expected_root) in local_created {
+            let Ok((_, Ok(ProbeOutcome::Present(binding)))) = next_probe(&rx, p) else {
+                continue;
+            };
+            if binding.resolved == expected_root {
+                let slot = self.directories.entry(phrase).or_default();
+                if slot.original.is_none() {
+                    slot.original = Some(binding);
+                    slot.volume_offline = false;
+                }
+            }
+        }
+    }
+}
+
 impl Monitor {
     pub fn start(job: &Job, data: &Path, quiet: Duration, p: &Progress) -> Result<Self> {
         ensure!(
@@ -388,30 +952,10 @@ impl Monitor {
         Ok(monitor)
     }
 
-    fn phrase_rolled_over(
-        phrase: &str,
-        dir: &Directory,
-        previous: crate::paths::Instant,
-        now: crate::paths::Instant,
-    ) -> bool {
-        if !phrase.contains('%') {
-            return false;
-        }
-        // Avoid synchronous filesystem or mount queries here so an offline
-        // share cannot stall the monitor; probe_worker rebinds on demand.
-        if phrase.starts_with('[') {
-            crate::paths::expand_macros(phrase, previous, true).ok()
-                != crate::paths::expand_macros(phrase, now, true).ok()
-        } else {
-            crate::paths::resolve(phrase, now)
-                .is_ok_and(|new_raw| dir.original.as_ref().is_none_or(|b| b.raw != new_raw))
-        }
-    }
-
     fn macro_rolled_over(&self, now: crate::paths::Instant) -> bool {
         self.directories
             .iter()
-            .any(|(phrase, dir)| Self::phrase_rolled_over(phrase, dir, self.at, now))
+            .any(|(phrase, dir)| phrase_rolled_over(phrase, dir.original.as_ref(), self.at, now))
     }
 
     fn pass_time_at(&mut self, now: crate::paths::Instant) -> crate::paths::Instant {
@@ -419,7 +963,7 @@ impl Monitor {
         self.at = now;
         let mut rebound = false;
         for (phrase, dir) in &mut self.directories {
-            if Self::phrase_rolled_over(phrase, dir, previous, self.at) {
+            if phrase_rolled_over(phrase, dir.original.as_ref(), previous, self.at) {
                 dir.original = None;
                 rebound = true;
             }
@@ -607,7 +1151,7 @@ impl Monitor {
         for (phrase_key, dir) in &mut self.directories {
             let slot = &mut dir.original;
             let (phrase, current) = next_probe(&rx, p)?;
-            if let Some(current) = current? {
+            if let ProbeOutcome::Present(current) = current? {
                 if slot.is_none() {
                     *slot = Some(current);
                     continue;
@@ -634,7 +1178,8 @@ impl Monitor {
         }
         for old in self.linked.values() {
             let (_, current) = next_probe(&rx, p)?;
-            if !current?.is_some_and(|b| b.identity == old.identity && b.resolved == old.resolved) {
+            if !matches!(current?, ProbeOutcome::Present(b) if b.identity == old.identity && b.resolved == old.resolved)
+            {
                 missing.get_or_insert_with(|| Missing::Linked(old.raw.clone()));
             }
         }
@@ -713,7 +1258,9 @@ impl Monitor {
                     .and_then(|d| d.original.as_ref())
                     .context("同步目录未绑定")?;
                 ensure!(
-                    state.exists(side) && state.roots[side] == original.resolved,
+                    state.exists(side)
+                        && state.roots[side] == original.resolved
+                        && state.anchors[side].watch_identity() == Some(original.identity),
                     "监视目录在比较期间改变，已停止：{phrase}"
                 );
             }
@@ -1242,5 +1789,254 @@ mod tests {
         );
         assert!(!monitor.macro_rolled_over(day2));
         assert!(monitor.macro_rolled_over(day2 + chrono::Duration::days(1)));
+    }
+
+    #[test]
+    fn watch_guard_blocks_same_path_empty_replacement_in_mirror_and_two_way() {
+        for mode in [Mode::Mirror, Mode::TwoWay] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let left = base.join("left");
+            let right = base.join("right");
+            let saved = base.join("unplugged");
+            let data = base.join("app");
+            fs::create_dir(&left).unwrap();
+            fs::create_dir(&right).unwrap();
+            for i in 0..30 {
+                fs::write(
+                    left.join(format!("file-{i:02}.txt")),
+                    format!("payload-{i}"),
+                )
+                .unwrap();
+            }
+            let mut job = Job {
+                mode,
+                ..Default::default()
+            };
+            job.protection.deletion = crate::model::Deletion::Permanent;
+            job.pairs[0].left = left.display().to_string();
+            job.pairs[0].right = right.display().to_string();
+            let p = Progress::default();
+            let mut guard = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+
+            // Round 1: initial sync of 30 files.
+            guard.before_compare(0, &job, &p).unwrap();
+            let plan = compare(job.clone(), &data, &p).unwrap();
+            guard.verify(0, &plan, &p).unwrap();
+            plan.apply(&p).unwrap();
+            guard.after_apply(&plan, &p);
+            for i in 0..30 {
+                assert_eq!(
+                    fs::read_to_string(right.join(format!("file-{i:02}.txt"))).unwrap(),
+                    format!("payload-{i}")
+                );
+            }
+
+            // Replace left with an empty directory at the same path.
+            fs::rename(&left, &saved).unwrap();
+            fs::create_dir(&left).unwrap();
+
+            // Round 2: both before_compare and verify must refuse the replaced root.
+            assert!(guard.before_compare(0, &job, &p).is_err());
+            let bad_plan = compare(job.clone(), &data, &p).unwrap();
+            assert!(guard.verify(0, &bad_plan, &p).is_err());
+
+            // Round 3: repeated polling must not rebind to the replacement.
+            assert!(guard.before_compare(0, &job, &p).is_err());
+            for i in 0..30 {
+                assert_eq!(
+                    fs::read_to_string(right.join(format!("file-{i:02}.txt"))).unwrap(),
+                    format!("payload-{i}")
+                );
+            }
+
+            // Restore the original directory and confirm syncing resumes.
+            fs::remove_dir(&left).unwrap();
+            fs::rename(&saved, &left).unwrap();
+            fs::write(left.join("file-30.txt"), "resumed").unwrap();
+            guard.before_compare(0, &job, &p).unwrap();
+            let resumed = compare(job.clone(), &data, &p).unwrap();
+            guard.verify(0, &resumed, &p).unwrap();
+            resumed.apply(&p).unwrap();
+            assert_eq!(
+                fs::read_to_string(right.join("file-30.txt")).unwrap(),
+                "resumed"
+            );
+        }
+    }
+
+    #[test]
+    fn watch_guard_binds_newly_created_target_and_blocks_its_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let left = base.join("left");
+        let right = base.join("right");
+        let saved = base.join("saved-right");
+        let data = base.join("app");
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("a.txt"), "alpha").unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let p = Progress::default();
+        let mut guard = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+        assert!(!right.exists());
+
+        guard.before_compare(0, &job, &p).unwrap();
+        let plan = compare(job.clone(), &data, &p).unwrap();
+        guard.verify(0, &plan, &p).unwrap();
+        plan.apply(&p).unwrap();
+        guard.after_apply(&plan, &p);
+        assert_eq!(fs::read_to_string(right.join("a.txt")).unwrap(), "alpha");
+
+        // Replacing the newly created target must be detected on the next pass.
+        fs::rename(&right, &saved).unwrap();
+        fs::create_dir(&right).unwrap();
+        assert!(guard.before_compare(0, &job, &p).is_err());
+
+        fs::remove_dir(&right).unwrap();
+        fs::rename(&saved, &right).unwrap();
+        guard.before_compare(0, &job, &p).unwrap();
+    }
+
+    #[test]
+    fn verify_rejects_plan_scanned_from_transient_swap_and_swap_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let left = base.join("left");
+        let right = base.join("right");
+        let saved = base.join("saved");
+        let data = base.join("app");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("keep.txt"), "keep").unwrap();
+        fs::write(right.join("keep.txt"), "keep").unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let p = Progress::default();
+        let mut guard = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+        let mut monitor = Monitor::start(&job, &data, Duration::ZERO, &p).unwrap();
+
+        // Swap left with empty dir, build a stale plan from the replacement, then swap back.
+        fs::rename(&left, &saved).unwrap();
+        fs::create_dir(&left).unwrap();
+        let stale_plan = compare(job, &data, &p).unwrap();
+        fs::remove_dir(&left).unwrap();
+        fs::rename(&saved, &left).unwrap();
+
+        assert!(guard.verify(0, &stale_plan, &p).is_err());
+        assert!(monitor.verify(&stale_plan, &p).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_guard_blocks_replaced_external_link_target_until_unlinked() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let data = base.join("app");
+        let left = base.join("left");
+        let right = base.join("right");
+        let external = base.join("external");
+        let offline = base.join("offline");
+        for path in [&left, &right, &external] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(external.join("photo.jpg"), "data").unwrap();
+        symlink(&external, left.join("album")).unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            links: LinkMode::Follow,
+            allow_external_links: true,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let p = Progress::default();
+        let mut guard = Guard::start(std::slice::from_ref(&job), &p).unwrap();
+        guard.before_compare(0, &job, &p).unwrap();
+        let plan = compare(job.clone(), &data, &p).unwrap();
+        guard.verify(0, &plan, &p).unwrap();
+        plan.apply(&p).unwrap();
+        assert_eq!(fs::read(right.join("album/photo.jpg")).unwrap(), b"data");
+
+        fs::rename(&external, &offline).unwrap();
+        fs::create_dir(&external).unwrap();
+        assert!(guard.before_compare(0, &job, &p).is_err());
+        let bad_plan = compare(job.clone(), &data, &p).unwrap();
+        assert!(guard.verify(0, &bad_plan, &p).is_err());
+
+        // Removing the symlink releases the old external root binding.
+        fs::remove_file(left.join("album")).unwrap();
+        guard.before_compare(0, &job, &p).unwrap();
+    }
+
+    #[test]
+    fn watch_guard_allows_macro_date_rollover_but_blocks_in_place_replacement() {
+        use chrono::TimeZone;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let day1_dir = base.join("2026-06-01");
+        let day2_dir = base.join("2026-06-02");
+        let saved = base.join("saved-day2");
+        let right = base.join("right");
+        for path in [&day1_dir, &day2_dir, &right] {
+            fs::create_dir(path).unwrap();
+        }
+        let day1 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 1, 23, 59, 59)
+            .single()
+            .unwrap();
+        let day2 = chrono::Local
+            .with_ymd_and_hms(2026, 6, 2, 0, 0, 1)
+            .single()
+            .unwrap();
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = base.join("%Date%").display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        let p = Progress::default();
+        let mut guard = Guard {
+            probe: probe_worker().unwrap(),
+            at: day1,
+            directories: std::collections::BTreeMap::from([
+                (job.pairs[0].left.clone(), GuardedDir::default()),
+                (job.pairs[0].right.clone(), GuardedDir::default()),
+            ]),
+            remote_roots: Default::default(),
+            jobs: vec![JobTargets::default()],
+        };
+        guard.bind_existing(&p).unwrap();
+        assert_eq!(
+            guard.directories[&job.pairs[0].left]
+                .original
+                .as_ref()
+                .unwrap()
+                .resolved,
+            day1_dir
+        );
+        guard.pass_time_at(day2);
+        guard.before_compare(0, &job, &p).unwrap();
+        assert_eq!(
+            guard.directories[&job.pairs[0].left]
+                .original
+                .as_ref()
+                .unwrap()
+                .resolved,
+            day2_dir
+        );
+        // Same day in-place replacement is still blocked.
+        fs::rename(&day2_dir, &saved).unwrap();
+        fs::create_dir(&day2_dir).unwrap();
+        assert!(guard.before_compare(0, &job, &p).is_err());
     }
 }

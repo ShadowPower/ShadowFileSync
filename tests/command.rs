@@ -1050,3 +1050,128 @@ fn unsupported_legacy_ignore_blocks_mirror_until_reviewed() {
     );
     assert_eq!(fs::read(right.join("protected")).unwrap(), b"keep");
 }
+
+#[test]
+fn watch_mode_protects_mirror_and_two_way_from_same_path_empty_dir_replacement() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for (mode, replace_right) in [("mirror", false), ("two-way", false), ("two-way", true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let left = home.join("left");
+        let right = home.join("right");
+        let saved = home.join("unplugged");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        for i in 0..30 {
+            fs::write(left.join(format!("test-{i:02}.txt")), format!("data-{i}")).unwrap();
+        }
+
+        let mut child = isolated(&home)
+            .args([
+                "left",
+                "right",
+                "--mode",
+                mode,
+                "--deletion",
+                "permanent",
+                "--watch",
+                "1",
+                "--apply",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel::<Value>();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(json) = serde_json::from_str::<Value>(&line)
+                    && tx.send(json).is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let next_report = |label: &str| {
+            rx.recv_timeout(Duration::from_secs(15))
+                .unwrap_or_else(|e| panic!("{mode} ({label}): timed out waiting for report: {e}"))
+        };
+
+        // Round 1: initial sync copies all 30 files.
+        let first = next_report("initial");
+        assert_eq!(first["syncResult"], "success", "{mode}: {first}");
+        for i in 0..30 {
+            assert_eq!(
+                fs::read_to_string(right.join(format!("test-{i:02}.txt"))).unwrap(),
+                format!("data-{i}")
+            );
+        }
+
+        // Replace one side with an empty directory at the exact same path.
+        let (victim, survivor) = if replace_right {
+            (&right, &left)
+        } else {
+            (&left, &right)
+        };
+        fs::rename(victim, &saved).unwrap();
+        fs::create_dir(victim).unwrap();
+
+        // Subsequent watch passes must reject the replacement and keep all 30 files intact.
+        for round in ["replaced-1", "replaced-2"] {
+            let report = next_report(round);
+            assert_eq!(report["syncResult"], "error", "{mode} {round}: {report}");
+            let msg = report["error"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("原目录") && msg.contains("替换"),
+                "{mode} {round}: unexpected error: {report}"
+            );
+            for i in 0..30 {
+                assert_eq!(
+                    fs::read_to_string(survivor.join(format!("test-{i:02}.txt"))).unwrap(),
+                    format!("data-{i}"),
+                    "{mode} {round}: file {i} missing or modified"
+                );
+            }
+        }
+
+        // Restoring the original directory allows syncing to resume normally.
+        fs::remove_dir(victim).unwrap();
+        fs::rename(&saved, victim).unwrap();
+        fs::write(victim.join("test-30.txt"), "after-restore").unwrap();
+
+        let mut restored = false;
+        for _ in 0..5 {
+            let report = next_report("restore");
+            if report["syncResult"] == "success" && survivor.join("test-30.txt").is_file() {
+                restored = true;
+                break;
+            }
+        }
+        assert!(
+            restored,
+            "{mode}: did not resume after restoring original directory"
+        );
+        assert_eq!(
+            fs::read_to_string(survivor.join("test-30.txt")).unwrap(),
+            "after-restore"
+        );
+        for i in 0..30 {
+            assert_eq!(
+                fs::read_to_string(survivor.join(format!("test-{i:02}.txt"))).unwrap(),
+                format!("data-{i}")
+            );
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader.join();
+    }
+}
