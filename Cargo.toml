@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "shadowfilesync"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.89"
 description = "A native desktop directory comparison and synchronization tool"

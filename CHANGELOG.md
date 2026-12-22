@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-22
+
+### Fixed
+- Real-time mirror and Command Watch jobs check the identity of root directories and followed external links before applying changes. If a root or link target is replaced between passes, the job waits instead of syncing against an empty directory. On Unix, directory birth time guards against inode reuse.
+- Watch jobs on filesystems or remote protocols without stable directory IDs now run with a warning in stderr, run reports, emails and the desktop status bar.
+- A volume renamed in `[VolumeName]` within one watch interval can remount quickly again. In-place replacements and symlink swaps remain rejected.
+- Device Link keeps the trusted badge beside nearby device names when long names shorten.
+
 ## [0.2.4] - 2026-12-22
 
 ### Changed
