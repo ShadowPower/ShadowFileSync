@@ -64,7 +64,7 @@ def check(binary, base, wine):
 
     def sync():
         result = subprocess.run(
-            [*command, "--mode", "mirror", "--json", "--verify", "--apply"],
+            [*command, "--mode", "mirror", "--deletion", "versions", "--json", "--verify", "--apply"],
             capture_output=True, timeout=90, env={**os.environ, "SFS_DATA_DIR": data},
         )
         if result.returncode:
