@@ -5479,8 +5479,14 @@ fn local_retention_without_copy_locks_only_the_indexed_side() {
     put(s.l.join("file"), "replacement", 11);
     s.sync();
     let plan = s.plan();
-    let writers =
-        preflight::acquire(&plan, &[], &Default::default(), &Progress::default()).unwrap();
+    let writers = preflight::acquire(
+        &plan,
+        &[],
+        &preflight::shared_roots(&plan),
+        &Default::default(),
+        &Progress::default(),
+    )
+    .unwrap();
     assert!(!s.l.join("sync.ffs_lock").exists());
     assert!(s.r.join("sync.ffs_lock").is_file());
     drop(writers);

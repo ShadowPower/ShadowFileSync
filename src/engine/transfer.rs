@@ -106,6 +106,18 @@ pub(super) fn fingerprint(path: &Path, p: &Progress, buffer: usize) -> Result<Di
     Ok(stream(&mut input, None, p, buffer, true, len)?.unwrap())
 }
 
+// Use the length observed during enumeration. stream checks both premature
+// EOF and growth, even if the file changed before we opened it.
+pub(super) fn fingerprint_sized(
+    path: &Path,
+    size: u64,
+    p: &Progress,
+    buffer: usize,
+) -> Result<Digest> {
+    let mut input = open_input(path).context(SourceRead)?;
+    Ok(stream(&mut input, None, p, buffer, true, size)?.unwrap())
+}
+
 pub(super) fn verify_file_digest(
     file: &mut File,
     expected: Digest,
@@ -114,6 +126,7 @@ pub(super) fn verify_file_digest(
     buffer: usize,
 ) -> Result<()> {
     file.rewind()?;
+    let buffer = expected_len.min(buffer as u64).max(8192) as usize;
     let mut scratch = SCRATCH.take();
     let result = (|| {
         if scratch.len() < buffer {
@@ -128,8 +141,9 @@ pub(super) fn verify_file_digest(
             if n == 0 {
                 break;
             }
-            hasher.write(&buf[..n]);
             done += n as u64;
+            ensure!(done <= expected_len, "校验时文件长度改变");
+            hasher.write(&buf[..n]);
             p.verified.fetch_add(n as u64, Relaxed);
         }
         ensure!(done == expected_len, "校验时文件长度改变");
@@ -688,6 +702,24 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_hash_rejects_length_changes_before_open() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let p = Progress::default();
+        for size in [0, 17, 32769] {
+            let data = vec![1; size];
+            file.as_file_mut().set_len(0).unwrap();
+            file.as_file_mut().rewind().unwrap();
+            file.write_all(&data).unwrap();
+            let hash = |len| fingerprint_sized(file.path(), len, &p, 8192);
+            assert_eq!(hash(size as u64).unwrap(), digest(&data));
+            assert!(hash(size as u64 + 1).is_err());
+            if size > 0 {
+                assert!(hash(size as u64 - 1).is_err());
+            }
+        }
+    }
+
     #[test]
     fn buffered_tail_after_partial_kernel_copy() {
         let bytes = (0..131103).map(|n| (n % 251) as u8).collect::<Vec<_>>();

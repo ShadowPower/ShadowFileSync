@@ -63,14 +63,18 @@ impl Plan {
         }
 
         self.limited |= matches!(mode, Selection::Only);
-        let mut dirs = HashSet::new();
+        let mut dirs = HashMap::<usize, HashSet<String>>::new();
         let mut extensions = HashSet::new();
         for &id in ids {
             let Some(row) = self.rows.get(id) else {
                 continue;
             };
             if row.is_dir() {
-                dirs.insert((row.pair, names::key(&row.rel)));
+                if !matches!(mode, Selection::Extension) {
+                    dirs.entry(row.pair)
+                        .or_default()
+                        .insert(names::key(&row.rel));
+                }
             } else if matches!(mode, Selection::Extension)
                 && let Some(ext) = row.rel.extension()
             {
@@ -91,12 +95,15 @@ impl Plan {
                             }));
                 }
                 let hit = ids.contains(&id)
-                    || (!dirs.is_empty()
-                        && (0..2).any(|side| {
+                    || dirs.get(&row.pair).is_some_and(|selected| {
+                        (0..2).any(|side| {
+                            if side == 1 && row.alternate().is_none() {
+                                return false;
+                            }
                             let folded = names::key(row.path(side));
                             let mut slice = folded.as_str();
                             loop {
-                                if dirs.contains(&(row.pair, slice.to_owned())) {
+                                if selected.contains(slice) {
                                     return true;
                                 }
                                 let Some((parent, _)) =
@@ -106,7 +113,8 @@ impl Plan {
                                 };
                                 slice = parent;
                             }
-                        }));
+                        })
+                    });
                 match mode {
                     Selection::Only => row.omitted || !hit,
                     Selection::Include if hit => false,
@@ -122,26 +130,31 @@ impl Plan {
     fn set_omissions(&mut self, mut omitted: Vec<bool>) {
         // A folder rename would move even the children the user omitted.
         // Do not schedule that rename while a child remains protected.
-        let renames: HashMap<_, _> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.diff == Diff::Rename && r.is_dir())
-            .map(|(id, r)| ((r.pair, names::key(&r.rel)), id))
-            .collect();
+        let mut renames = HashMap::<usize, HashMap<String, usize>>::new();
+        for (id, row) in self.rows.iter().enumerate() {
+            if row.diff == Diff::Rename && row.is_dir() {
+                renames
+                    .entry(row.pair)
+                    .or_default()
+                    .insert(names::key(&row.rel), id);
+            }
+        }
         if !renames.is_empty() {
             for (i, r) in self.rows.iter().enumerate() {
                 if !omitted[i] {
                     continue;
                 }
+                let Some(pair) = renames.get(&r.pair) else {
+                    continue;
+                };
                 for side in 0..2 {
-                    if side == 1 && r.path(1) == r.path(0) {
+                    if side == 1 && r.alternate().is_none() {
                         continue;
                     }
                     let folded = names::key(r.path(side));
                     let mut slice = folded.as_str();
                     while let Some((parent, _)) = slice.rsplit_once(std::path::MAIN_SEPARATOR) {
-                        if let Some(&id) = renames.get(&(r.pair, parent.to_owned())) {
+                        if let Some(&id) = pair.get(parent) {
                             omitted[id] = true;
                         }
                         slice = parent;
@@ -177,9 +190,12 @@ impl Plan {
             ensure!(item.can_include, "不能临时覆盖路径或忽略规则");
             let selected = groups.entry(item.pair).or_default();
             selected.files.insert(item.path.clone());
-            selected
-                .parents
-                .extend(item.path.ancestors().skip(1).map(Path::to_owned));
+            for parent in item.path.ancestors().skip(1) {
+                if parent.as_os_str().is_empty() || selected.parents.contains(parent) {
+                    break;
+                }
+                selected.parents.insert(parent.to_owned());
+            }
         }
         let mut rules = Rules::global(&self.job, self.at)?;
         let mut workers = Workers::new(self.job.background_priority);

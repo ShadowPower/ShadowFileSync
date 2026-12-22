@@ -616,16 +616,13 @@ impl Row {
         }
     }
     fn content_hash(&self, state: &PairState, side: usize, p: &Progress) -> Result<Digest> {
+        let size = self.sides[side].as_ref().unwrap().size;
         if let Some(remote) = state.server(side) {
-            return remote.download(
-                self.path(side),
-                &mut std::io::sink(),
-                self.sides[side].as_ref().unwrap().size,
-                p,
-            );
+            return remote.download(self.path(side), &mut std::io::sink(), size, p);
         }
         let path = self.physical(state, side, false);
-        fingerprint(&path, p, self.policy(state).buffer).with_context(|| path.display().to_string())
+        transfer::fingerprint_sized(&path, size, p, self.policy(state).buffer)
+            .with_context(|| path.display().to_string())
     }
     fn close_time(&self, job: &Job, l: &Stamp, r: &Stamp) -> bool {
         // FreeFileSync compares integer UTC seconds, even on volumes with
@@ -1229,17 +1226,16 @@ impl Scanner<'_> {
         if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
         }
-        let mut chunks = rows_chunks.into_inner().unwrap_or_else(|e| e.into_inner());
-        let mut rows = if chunks.len() == 1 {
-            chunks.pop().unwrap()
-        } else {
-            let total: usize = chunks.iter().map(Vec::len).sum();
-            let mut merged = Vec::with_capacity(total);
-            for mut chunk in chunks {
-                merged.append(&mut chunk);
-            }
-            merged
-        };
+        let mut chunks = rows_chunks
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter();
+        // Reuse the first non-empty folder, including a large root listing.
+        let mut rows = chunks.next().unwrap_or_default();
+        rows.reserve_exact(chunks.as_slice().iter().map(Vec::len).sum());
+        for mut chunk in chunks {
+            rows.append(&mut chunk);
+        }
         if self.peer_content_mode() {
             // Batch only the files that need hashes. Sparse timestamp
             // mismatches in a large tree should share the same request.
@@ -1541,7 +1537,10 @@ impl Scanner<'_> {
             self.state,
             self.progress,
         )?;
-        let mut rows = Vec::with_capacity(entries.len());
+        let capacity = self
+            .subset
+            .map_or(entries.len(), |s| entries.len().min(s.files.len()));
+        let mut rows = Vec::with_capacity(capacity);
         let mut children = Vec::new();
         let mut skipped = Vec::new();
         // Share recurring labels within a folder. Never keep a process-wide
@@ -1826,6 +1825,8 @@ impl Scanner<'_> {
                 excluded.append(&mut skipped);
             }
         }
+        let peer_content = self.peer_content_mode();
+        let compare_content = self.job.compare_for(self.pair) == Compare::Content;
         rows.par_iter_mut().try_for_each(|row| -> Result<()> {
             self.progress.check()?;
             if row.diff == Diff::Ambiguous {
@@ -1841,12 +1842,12 @@ impl Scanner<'_> {
                 };
                 return Ok(());
             }
-            if self.peer_content_mode() && self.needs_peer_hash(row) {
+            if peer_content && self.needs_peer_hash(row) {
                 return Ok(());
             }
             let before = self.index.previous(self.state, row)?;
             let comparable = matches!(&row.sides,[Some(l),Some(r)] if l.size==r.size);
-            if self.job.compare_for(self.pair) == Compare::Content
+            if compare_content
                 && !row.is_dir()
                 && !row.sides.iter().flatten().any(|v| v.extra().link.is_some())
                 && (comparable || self.state.tracked)

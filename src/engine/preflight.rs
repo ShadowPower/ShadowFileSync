@@ -39,9 +39,28 @@ pub(super) fn writer(root: &Path) -> Result<crate::lock::Exclusive> {
         .with_context(|| format!("另一同步进程正在写入 {}", root.display()))
 }
 
+// Count each pair at most once, even if both sides use the same root.
+pub(super) fn shared_roots(plan: &Plan) -> std::collections::HashSet<&Path> {
+    let mut shared = std::collections::HashSet::new();
+    if plan.pairs.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(plan.pairs.len() * 2);
+        for state in &plan.pairs {
+            let [left, right] = &state.roots;
+            if !seen.insert(left) {
+                shared.insert(left.as_path());
+            }
+            if left != right && !seen.insert(right) {
+                shared.insert(right.as_path());
+            }
+        }
+    }
+    shared
+}
+
 pub(super) fn acquire(
     plan: &Plan,
     actions: &[&Row],
+    shared: &std::collections::HashSet<&Path>,
     skipped: &std::collections::HashSet<usize>,
     p: &Progress,
 ) -> Result<dir_lock::Writers> {
@@ -69,12 +88,7 @@ pub(super) fn acquire(
         }
         for (side, root) in state.roots.iter().enumerate() {
             if !roots.contains(root)
-                && plan
-                    .pairs
-                    .iter()
-                    .filter(|pair| pair.roots.contains(root))
-                    .count()
-                    == 1
+                && !shared.contains(root.as_path())
                 && versions::existing_retention_root(plan, i, side)?
             {
                 roots.insert(root);
@@ -83,13 +97,7 @@ pub(super) fn acquire(
     }
     for &root in &roots {
         ensure!(
-            plan.copy_destination.is_some()
-                || plan
-                    .pairs
-                    .iter()
-                    .filter(|pair| pair.roots.contains(root))
-                    .count()
-                    == 1,
+            plan.copy_destination.is_some() || !shared.contains(root.as_path()),
             "不能向多组共用的源目录写入，请检查手动指定的同步方向：{}",
             root.display()
         );

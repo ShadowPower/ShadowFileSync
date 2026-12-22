@@ -1070,6 +1070,7 @@ impl Plan {
         // Collect and deterministically sort every remote root that needs a
         // writer lease (actions, portable history, and retention cleanup) so
         // concurrent jobs acquire remote leases in the same canonical order.
+        let shared = preflight::shared_roots(self);
         let mut remote_locks = Vec::new();
         let mut export_server = None;
         let mut locked = std::collections::HashSet::new();
@@ -1092,12 +1093,7 @@ impl Plan {
                 if locked.insert((r.pair, t)) {
                     ensure!(
                         self.copy_destination.is_some()
-                            || self
-                                .pairs
-                                .iter()
-                                .filter(|s| s.roots.contains(&state.roots[t]))
-                                .count()
-                                == 1,
+                            || !shared.contains(state.roots[t].as_path()),
                         "不能写入多组共用的远程来源"
                     );
                     if state.exists(t) {
@@ -1137,12 +1133,7 @@ impl Plan {
                     && !locked.contains(&(i, side))
                     && !server.address.shortcuts
                     && server.retention_index(&self.data)?.try_exists()?
-                    && self
-                        .pairs
-                        .iter()
-                        .filter(|s| s.roots.contains(&state.roots[side]))
-                        .count()
-                        == 1
+                    && !shared.contains(state.roots[side].as_path())
                 {
                     pending_remote.insert(server.address.uri(), server.clone());
                     locked.insert((i, side));
@@ -1179,7 +1170,7 @@ impl Plan {
         if !skipped.is_empty() {
             actions.retain(|r| !skipped.contains(&r.pair));
         }
-        let writers = preflight::acquire(self, &actions, &skipped, p)?;
+        let writers = preflight::acquire(self, &actions, &shared, &skipped, p)?;
         if self.job.portable_history {
             for (i, state) in self.pairs.iter().enumerate() {
                 if !skipped.contains(&i)
@@ -1895,21 +1886,23 @@ impl Plan {
         }
         self.verify_operation_roots(deletes, writers, p, true)?;
         let mut created_parents = std::collections::HashSet::new();
-        for op in dirs.iter().chain(files.iter()) {
-            if op.completed.get().is_none() || op.action.deletes() {
-                continue;
-            }
-            if let Some(t) = op.action.target() {
-                let dest = if op.diff == Diff::Moved {
-                    op.path(1 - t)
-                } else {
-                    op.path(t)
-                };
-                for anc in dest.ancestors().skip(1) {
-                    if anc.as_os_str().is_empty() {
-                        break;
+        if deletes.iter().any(|op| op.is_dir()) {
+            for op in dirs.iter().chain(files.iter()) {
+                if op.completed.get().is_none() || op.action.deletes() {
+                    continue;
+                }
+                if let Some(t) = op.action.target() {
+                    let dest = if op.diff == Diff::Moved {
+                        op.path(1 - t)
+                    } else {
+                        op.path(t)
+                    };
+                    for anc in dest.ancestors().skip(1) {
+                        if anc.as_os_str().is_empty() {
+                            break;
+                        }
+                        created_parents.insert((op.pair, t, names::key(anc)));
                     }
-                    created_parents.insert((op.pair, t, names::key(anc)));
                 }
             }
         }

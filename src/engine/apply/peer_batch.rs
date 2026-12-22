@@ -25,16 +25,11 @@ pub(super) fn warm_data_lanes(plan: &Plan) {
                 && sess.long_link()
                 && !seen.contains(&peer.device_id)
             {
-                let files = plan
-                    .rows
+                let start = plan.rows.partition_point(|row| row.pair < i);
+                let files = plan.rows[start..]
                     .iter()
-                    .filter(|r| {
-                        r.pair == i
-                            && r.active()
-                            && !r.action.deletes()
-                            && !r.is_dir()
-                            && !r.moves_only()
-                    })
+                    .take_while(|row| row.pair == i)
+                    .filter(|r| r.active() && !r.action.deletes() && !r.is_dir() && !r.moves_only())
                     .take(192)
                     .count();
                 if files != 0 {
