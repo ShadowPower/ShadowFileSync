@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-22
+
+### Changed
+- Two-sided comparisons open on Pending. Select All to see unchanged and skipped entries. Switching tabs does not change the sync plan.
+- New jobs send replaced and deleted files to the recycle bin by default. Turn on Keep versions to archive them instead. Existing versioning settings are preserved.
+- When a destination has no recycle bin, the sync preview warns about permanent deletion and shows the affected side and file count. The CLI prints the warning before writing and includes it in JSON and logs. A failure while using a supported trash service does not trigger permanent deletion.
+- macOS uses the native file manager to recycle files during sync. Linux uses same-volume moves for the home trash and avoids repeated searches for a free name.
+- Device Link scans apply ignore rules on the computer that holds the files. Matching rule files and cache markers need only a digest. The controller fetches missing rules in batches and checks both sides before syncing.
+- Device Link batches checks, versioned overwrites, moves and retention cleanup. Small files and large assets can transfer concurrently and reuse the same in-flight budget. Peers check portable history locally when only a revision check is needed.
+- Device Link still uses protocol v1. Update both computers together. Earlier builds lack the required scan and transfer capabilities.
+- Automatic scheduling uses ten FTP file workers and adapts to server connection limits. A single-slot FTP service can still copy between two remote folders by staging the data locally.
+- SFTP uses up to eight traversal sessions by default and larger buffers for long transfers. FTP, SFTP and Google Drive check groups of files from fresh directory listings. Drive reuses the verified object ID for read-back and can send larger resumable upload ranges.
+- Network mounts and remote services start large assets alongside small files. Linux and macOS can check SMB directory entries in parallel.
+
 ## [0.2.2] - 2026-12-22
 
 ### Fixed
