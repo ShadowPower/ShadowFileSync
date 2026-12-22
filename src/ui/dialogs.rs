@@ -451,6 +451,15 @@ impl Desktop {
                 });
                 ui.row().w_fill().gap(16).children(|ui| {
                     ui.checkbox(&mut self.sync_minimize, tr("启动后最小化到托盘"));
+                    if ui
+                        .checkbox(
+                            &mut self.settings.recompare_after_sync,
+                            tr("同步后自动重新比较"),
+                        )
+                        .changed()
+                    {
+                        self.changed();
+                    }
                 });
                 let mut skip_confirm = !self.settings.confirm.sync;
                 if ui

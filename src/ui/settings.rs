@@ -402,6 +402,23 @@ impl Desktop {
             Page::Mail => self.mail_and_confirm_prefs(ui),
             Page::ExternalApps => self.external_apps_prefs(ui),
             Page::Data => {
+                caption(ui, tr("比较结果"));
+                if ui
+                    .switch(
+                        &mut self.settings.recompare_after_sync,
+                        tr("同步后自动重新比较"),
+                    )
+                    .changed()
+                {
+                    self.changed();
+                }
+                help(
+                    ui,
+                    tr(
+                        "关闭后，手动同步完成时会清空列表。下次同步前请先比较。同步期间出现的新冲突也要等到下次比较才能发现。",
+                    ),
+                );
+                line(ui);
                 caption(ui, tr("路径历史"));
                 ui.row().w_fill().children(|ui| {
                     let mut enabled = !self.settings.disable_history;

@@ -2,6 +2,27 @@ use super::*;
 use chrono::{DateTime, Local, NaiveDate};
 use std::cmp::Reverse;
 
+/// Consume the old preview even when the user opts out of refreshing it.
+/// Reporting and history writes still run to completion in either case.
+pub(super) fn manual_sync(
+    plan: Plan,
+    p: &Progress,
+    tx: &mpsc::SyncSender<Result<Outcome>>,
+    post: &PostSync,
+    recompare: bool,
+) -> Result<Outcome> {
+    apply(&plan, p, false, tx, post)?;
+    if !recompare {
+        return Ok(Outcome::Results(None, None));
+    }
+    let data = plan.data_dir().to_owned();
+    let job = plan.job.clone();
+    drop(plan);
+    let fresh = engine::compare(job, &data, p)?;
+    let totals = Totals::calculate(&fresh.rows);
+    Ok(Outcome::Results(Some((fresh, totals)), None))
+}
+
 // Publish statistics before the follow-up comparison can fail or change
 // counters. Both manual and monitored runs use the same reporting path.
 pub(super) fn apply(
@@ -528,6 +549,42 @@ impl TaskList {
 mod tests {
     use super::*;
     use crate::migration;
+
+    #[test]
+    fn manual_sync_only_rebuilds_the_preview_when_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let mut job = Job::default();
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        for refresh in [false, true] {
+            let name = refresh.to_string();
+            fs::write(left.join(&name), "copy").unwrap();
+            let plan = engine::compare(job.clone(), &data, &Progress::default()).unwrap();
+            let p = Progress::default();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let result = manual_sync(plan, &p, &tx, &PostSync::default(), refresh).unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Ok(Outcome::RunFinished(..)))));
+            assert_eq!(p.done.load(Relaxed), 1);
+            assert_eq!(p.bytes.load(Relaxed), 4);
+            assert_eq!(fs::read(right.join(name)).unwrap(), b"copy");
+            if refresh {
+                assert!(
+                    matches!(result, Outcome::Results(Some((_, totals)), None) if totals.count == 0)
+                );
+                assert!(p.phase() == engine::Phase::Rechecking);
+                assert!(p.scanned.load(Relaxed) > 0);
+            } else {
+                assert!(matches!(result, Outcome::Results(None, None)));
+                assert!(p.phase() == engine::Phase::Saving);
+                assert_eq!(p.scanned.load(Relaxed), 0);
+            }
+        }
+    }
 
     #[test]
     fn deleting_a_sorted_or_duplicate_task_preserves_the_intended_selection() {

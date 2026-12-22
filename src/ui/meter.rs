@@ -11,9 +11,89 @@ pub(super) struct Meter {
     last: Option<(Instant, u64, u64)>,
     rate: f64,
     item_rate: f64,
+    estimate: TransferEstimate,
     pause: Option<Instant>,
     idle: Duration,
     show_issues: bool,
+}
+
+/// Average over complete intervals between progress updates. A zero delta
+/// between two acknowledgements is part of the next interval, not a new rate.
+#[derive(Default)]
+struct TransferEstimate {
+    points: VecDeque<(Instant, u64, u64)>,
+    remaining: Option<f64>,
+}
+
+impl TransferEstimate {
+    const WINDOW: Duration = Duration::from_secs(12);
+    const STALE: Duration = Duration::from_secs(8);
+
+    fn record(&mut self, now: Instant, total: Totals, bytes: u64, done: u64) {
+        // Directory creation before the first payload is a poor predictor
+        // of transfer speed. Item-only jobs can start estimating immediately.
+        if total.bytes > 0 && bytes == 0 {
+            return;
+        }
+        let bytes = bytes.min(total.bytes);
+        let done = done.min(total.count as u64);
+        if bytes == total.bytes && done == total.count as u64 {
+            *self = Self::default();
+            return;
+        }
+        if let Some(&(at, b, n)) = self.points.back() {
+            if bytes == b && done == n {
+                return;
+            }
+            if bytes < b || done < n || now.saturating_duration_since(at) >= Self::STALE {
+                *self = Self::default();
+            }
+        }
+        let previous = self.points.back().map(|&(at, ..)| at);
+        self.points.push_back((now, bytes, done));
+        while self.points.len() > 2
+            && now.saturating_duration_since(self.points[1].0) >= Self::WINDOW
+        {
+            self.points.pop_front();
+        }
+        let (start, b, n) = self.points[0];
+        let elapsed = now.saturating_duration_since(start).as_secs_f64();
+        if elapsed < 1. {
+            return;
+        }
+        let work =
+            |bytes: u64, items: u64| bytes as f64 + items as f64 * engine::ITEM_COST_BYTES as f64;
+        let left = work(total.bytes - bytes, total.count as u64 - done);
+        let predicted = elapsed * left / work(bytes - b, done - n);
+        // Smooth the predicted finish time, so a steady transfer counts down
+        // in real time even when acknowledgements arrive several seconds apart.
+        self.remaining = Some(match (self.remaining, previous) {
+            (Some(old), Some(at)) => {
+                let dt = now.saturating_duration_since(at).as_secs_f64();
+                let countdown = (old - dt).max(0.);
+                countdown + (predicted - countdown) * (1. - (-dt / 3.).exp())
+            }
+            _ => predicted,
+        });
+    }
+
+    fn rates(&self, now: Instant) -> Option<(f64, f64)> {
+        let &(start, b, n) = self.points.front()?;
+        let &(at, bytes, done) = self.points.back()?;
+        let elapsed = at.saturating_duration_since(start).as_secs_f64();
+        if now.saturating_duration_since(at) >= Self::STALE {
+            return Some((0., 0.));
+        }
+        (elapsed >= 1.).then(|| ((bytes - b) as f64 / elapsed, (done - n) as f64 / elapsed))
+    }
+
+    fn seconds_left(&self, now: Instant) -> Option<u64> {
+        let age = now.saturating_duration_since(self.points.back()?.0);
+        if age >= Self::STALE {
+            return None;
+        }
+        Some((self.remaining? - age.as_secs_f64()).ceil().max(1.) as u64)
+    }
 }
 
 fn task_lines(task: &engine::FileTask) -> (String, Option<String>) {
@@ -102,13 +182,22 @@ pub(super) fn fraction(total: Totals, bytes: u64, done: u64) -> f64 {
     current as f64 / sum as f64
 }
 impl Meter {
-    fn sample(&mut self, now: Instant, phase: Phase, n: u64, items: u64, paused: bool) {
+    fn sample(
+        &mut self,
+        now: Instant,
+        phase: Phase,
+        n: u64,
+        items: u64,
+        paused: bool,
+        total: Totals,
+    ) {
         if phase != self.phase {
             self.samples.clear();
             self.item_samples.clear();
             self.phase = phase;
             self.rate = 0.;
             self.item_rate = 0.;
+            self.estimate = TransferEstimate::default();
             self.last = None;
         }
         if paused {
@@ -117,25 +206,35 @@ impl Meter {
         }
         if let Some(at) = self.pause.take() {
             self.idle += now - at;
+            self.estimate = TransferEstimate::default();
+            self.rate = 0.;
+            self.item_rate = 0.;
             self.last = None;
         }
         let (time, prev, prev_items) = *self.last.get_or_insert((now, n, items));
         let delta = (now - time).as_secs_f64();
         if delta >= 0.25 {
+            if phase == Phase::Transferring {
+                self.estimate.record(now, total, n, items);
+            }
             let current = n.saturating_sub(prev) as f64 / delta;
             let cur_items = items.saturating_sub(prev_items) as f64 / delta;
-            self.rate = if self.samples.is_empty() {
-                current
+            // The graph and labels use the same complete transfer intervals.
+            // A stalled transfer still drops to zero when the history expires.
+            (self.rate, self.item_rate) = self.estimate.rates(now).unwrap_or_else(|| {
+                let alpha = if self.samples.is_empty() { 1. } else { 0.4 };
+                (
+                    self.rate + alpha * (current - self.rate),
+                    self.item_rate + alpha * (cur_items - self.item_rate),
+                )
+            });
+            if phase == Phase::Transferring {
+                self.samples.push_back(self.rate);
+                self.item_samples.push_back(self.item_rate);
             } else {
-                0.4 * current + 0.6 * self.rate
-            };
-            self.item_rate = if self.item_samples.is_empty() {
-                cur_items
-            } else {
-                0.4 * cur_items + 0.6 * self.item_rate
-            };
-            self.samples.push_back(current);
-            self.item_samples.push_back(cur_items);
+                self.samples.push_back(current);
+                self.item_samples.push_back(cur_items);
+            }
             if self.samples.len() > 90 {
                 self.samples.pop_front();
                 self.item_samples.pop_front();
@@ -170,7 +269,14 @@ impl Meter {
         let waiting = p.waiting.load(Relaxed);
         let now = Instant::now();
         let issue = p.file_issue();
-        self.sample(now, phase, amount, items_counter, paused || issue.is_some());
+        self.sample(
+            now,
+            phase,
+            amount,
+            items_counter,
+            paused || issue.is_some(),
+            total,
+        );
         if let Some(issue) = issue
             && !p.cancel.load(Relaxed)
         {
@@ -304,23 +410,16 @@ impl Meter {
                             ui.text(tf("{0} 项/秒", &[&format_args!("{:.0}", self.item_rate)]))
                                 .text_color(t.accent)
                                 .text_size(13);
-                        } else if transfer && done > 0 {
-                            ui.text(tf(
-                                "{0} 项/秒",
-                                &[&(format_args!(
-                                    "{:.0}",
-                                    done as f64 / elapsed.as_secs_f64().max(0.01)
-                                ))],
-                            ))
-                            .muted()
-                            .text_size(13);
                         }
                         ui.spacer();
-                        if transfer && total.bytes > amount && self.rate > 1. {
-                            let seconds = (total.bytes - amount) as f64 / self.rate;
+                        if transfer
+                            && (total.bytes > amount || done < total.count as u64)
+                            && !p.cancel.load(Relaxed)
+                            && let Some(seconds) = self.estimate.seconds_left(now)
+                        {
                             ui.text(tf(
                                 "预计剩余 {0}",
-                                &[&(duration(Duration::from_secs(seconds.ceil() as u64)))],
+                                &[&duration(Duration::from_secs(seconds))],
                             ))
                             .muted()
                             .text_size(13);
@@ -569,6 +668,106 @@ fn file_question(ui: &mut Ui<'_>, issue: &engine::FileIssue, done: u64, syncing:
             });
         });
     });
+}
+
+#[test]
+fn batched_progress_counts_down_between_receipts_and_expires_on_stall() {
+    let start = Instant::now();
+    let total = Totals {
+        bytes: 10_000 * 1024,
+        count: 10_000,
+        ..Default::default()
+    };
+    let mut meter = Meter::default();
+    // 200 one-KiB files arrive every two seconds. The intermediate zero
+    // samples must not cause periodic dips in the rate or inflate the ETA.
+    for tick in 0..=80 {
+        let now = start + Duration::from_millis(tick * 250);
+        let done = (tick / 8) * 200;
+        meter.sample(now, Phase::Transferring, done * 1024, done, false, total);
+        if tick >= 16 {
+            assert_eq!(meter.estimate.seconds_left(now), Some(100 - tick / 4));
+            assert_eq!(meter.item_rate, 100.);
+            assert_eq!(meter.rate, 102_400.);
+        }
+    }
+    assert!(meter.samples.iter().rev().take(64).all(|&v| v == 102_400.));
+    let stalled = start + Duration::from_secs(28);
+    assert_eq!(meter.estimate.seconds_left(stalled), None);
+    meter.sample(
+        stalled,
+        Phase::Transferring,
+        2000 * 1024,
+        2000,
+        false,
+        total,
+    );
+    assert_eq!((meter.rate, meter.item_rate), (0., 0.));
+    assert_eq!(meter.samples.back(), Some(&0.));
+    meter.sample(
+        stalled + Duration::from_secs(1),
+        Phase::Transferring,
+        2200 * 1024,
+        2200,
+        false,
+        total,
+    );
+    assert_eq!(meter.estimate.seconds_left(stalled), None);
+}
+
+#[test]
+fn eta_handles_empty_files_pause_and_phase_changes() {
+    let mut meter = Meter::default();
+    let total = Totals {
+        count: 100,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut sample = |seconds, phase, done, paused| {
+        let now = start + Duration::from_secs(seconds);
+        meter.sample(now, phase, 0, done, paused, total);
+        meter.estimate.seconds_left(now)
+    };
+    assert_eq!(sample(0, Phase::Transferring, 0, false), None);
+    assert_eq!(sample(1, Phase::Transferring, 10, false), None);
+    assert_eq!(sample(2, Phase::Transferring, 20, false), Some(8));
+    sample(3, Phase::Transferring, 20, true);
+    assert_eq!(sample(63, Phase::Transferring, 20, false), None);
+    assert_eq!(sample(64, Phase::Transferring, 30, false), None);
+    assert_eq!(sample(65, Phase::Transferring, 40, false), Some(6));
+    assert_eq!(sample(66, Phase::Saving, 40, false), None);
+    assert_eq!(meter.idle, Duration::from_secs(60));
+}
+
+#[test]
+fn eta_weights_per_file_cost_and_adapts_to_new_throughput() {
+    let start = Instant::now();
+    let total = Totals {
+        count: 1000,
+        bytes: 1_000_000,
+        ..Default::default()
+    };
+    let mut estimate = TransferEstimate::default();
+    let mut done = 0;
+    for second in 0..=40 {
+        let now = start + Duration::from_secs(second);
+        done += if second < 10 { 10 } else { 20 };
+        // The per-file cost dominates even with alternating file sizes.
+        let bytes = done * 1000 + if second % 2 == 0 { 5000 } else { 0 };
+        estimate.record(now, total, bytes, done);
+        if second == 8 {
+            assert!(estimate.seconds_left(now).unwrap().abs_diff(91) <= 1);
+        }
+    }
+    let now = start + Duration::from_secs(40);
+    assert!(estimate.seconds_left(now).unwrap().abs_diff(14) <= 1);
+    estimate.record(
+        now + Duration::from_secs(1),
+        total,
+        total.bytes,
+        total.count as u64,
+    );
+    assert_eq!(estimate.seconds_left(now + Duration::from_secs(1)), None);
 }
 
 #[test]

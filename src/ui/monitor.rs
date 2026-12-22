@@ -380,7 +380,7 @@ impl Desktop {
                     }
                     let more_work = wrote && apply && !stop && pending_after.count > 0;
                     if tx
-                        .send(Ok(Outcome::Compared(plan, None, pending_after)))
+                        .send(Ok(Outcome::Results(Some((plan, pending_after)), None)))
                         .is_err()
                         || stop
                     {

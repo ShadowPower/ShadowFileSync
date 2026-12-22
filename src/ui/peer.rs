@@ -22,8 +22,8 @@ pub(super) struct PeerUi {
     show_status: bool,
     preferred_left: bool,
     cached_ip: Option<(Instant, Option<std::net::IpAddr>)>,
-    /// Last sampled serving byte counters for computing live transfer throughput (B/s).
-    rate_sample: Option<(Instant, u64, u64)>,
+    /// Cumulative network counters, independent of disk commit progress.
+    rate_samples: std::collections::VecDeque<(Instant, u64, u64)>,
     send_bps: f64,
     recv_bps: f64,
 }
@@ -42,7 +42,7 @@ impl Default for PeerUi {
             show_status: false,
             preferred_left: false,
             cached_ip: None,
-            rate_sample: None,
+            rate_samples: Default::default(),
             send_bps: 0.0,
             recv_bps: 0.0,
         }
@@ -61,34 +61,30 @@ impl PeerUi {
         ip
     }
 
-    fn update_serving_rate(&mut self, sent: u64, recv: u64) {
-        let now = Instant::now();
-        if let Some((prev_t, prev_s, prev_r)) = self.rate_sample {
-            let dt = now.duration_since(prev_t).as_secs_f64();
-            if dt >= 0.45 {
-                let ds = sent.saturating_sub(prev_s) as f64 / dt;
-                let dr = recv.saturating_sub(prev_r) as f64 / dt;
-                self.send_bps = if ds > 0.0 {
-                    self.send_bps * 0.4 + ds * 0.6
-                } else {
-                    0.0
-                };
-                self.recv_bps = if dr > 0.0 {
-                    self.recv_bps * 0.4 + dr * 0.6
-                } else {
-                    0.0
-                };
-                self.rate_sample = Some((now, sent, recv));
+    fn update_serving_rate(&mut self, now: Instant, sent: u64, recv: u64) {
+        let window = Duration::from_secs(2);
+        if let Some(&(at, s, r)) = self.rate_samples.back() {
+            let age = now.saturating_duration_since(at);
+            if sent < s || recv < r || age > window {
+                self.reset_serving_rate();
+            } else if age < Duration::from_millis(250) {
+                return;
             }
-        } else {
-            self.rate_sample = Some((now, sent, recv));
-            self.send_bps = 0.0;
-            self.recv_bps = 0.0;
+        }
+        self.rate_samples.push_back((now, sent, recv));
+        while self.rate_samples.len() > 2 && now - self.rate_samples[1].0 >= window {
+            self.rate_samples.pop_front();
+        }
+        let (start, s, r) = self.rate_samples[0];
+        let seconds = (now - start).as_secs_f64();
+        if seconds > 0. {
+            self.send_bps = (sent - s) as f64 / seconds;
+            self.recv_bps = (recv - r) as f64 / seconds;
         }
     }
 
     fn reset_serving_rate(&mut self) {
-        self.rate_sample = None;
+        self.rate_samples.clear();
         self.send_bps = 0.0;
         self.recv_bps = 0.0;
     }
@@ -324,8 +320,11 @@ impl Desktop {
                     // 2. Controlled Peer Active Serving Card (被控端状态)
                     let serving_now = self.peer.serving_status();
                     if let Some(st) = serving_now.as_ref() {
-                        self.peer_ui
-                            .update_serving_rate(st.bytes_sent, st.bytes_recv);
+                        self.peer_ui.update_serving_rate(
+                            Instant::now(),
+                            st.bytes_sent,
+                            st.bytes_recv,
+                        );
                         let mut do_disconnect = false;
                         let mut do_tray = false;
                         let mut toggle_ro = None;
@@ -1081,4 +1080,21 @@ impl Desktop {
                 }
             });
     }
+}
+
+#[test]
+fn serving_rates_cover_complete_intervals_and_expire_while_idle() {
+    let mut ui = PeerUi::default();
+    let start = Instant::now();
+    for tick in 0..=48 {
+        let n = (tick.min(40) / 4) * 4096;
+        ui.update_serving_rate(start + Duration::from_millis(250 * tick), n, 2 * n);
+        if (8..=40).contains(&tick) {
+            assert_eq!((ui.send_bps, ui.recv_bps), (4096., 8192.));
+        }
+        assert!(ui.rate_samples.len() <= 9);
+    }
+    assert_eq!((ui.send_bps, ui.recv_bps), (0., 0.));
+    ui.update_serving_rate(start + Duration::from_secs(13), 0, 0);
+    assert_eq!(ui.rate_samples.len(), 1);
 }

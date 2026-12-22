@@ -174,7 +174,7 @@ fn bytes(n: u64) -> String {
 enum Outcome {
     CommandStopped(Result<()>),
     CommandNotice(Option<String>),
-    Compared(Plan, Option<PathBuf>, Totals),
+    Results(Option<(Plan, Totals)>, Option<PathBuf>),
     Restored(Option<PathBuf>),
     RunFinished(RunInfo, Option<PathBuf>),
     Copied(Plan, Result<Totals>, bool),
@@ -208,6 +208,12 @@ struct Work {
     receiver: mpsc::Receiver<Result<Outcome>>,
     start: Instant,
     syncing: bool,
+}
+fn sync_summary(w: &Work, time: f32) -> String {
+    tf(
+        "同步完成   {0} 项   {1} 秒",
+        &[&w.progress.done.load(Relaxed), &format_args!("{:.2}", time)],
+    )
 }
 fn collect_background(tasks: &mut Vec<mpsc::Receiver<Result<String>>>) -> Vec<Result<String>> {
     let mut results = Vec::new();
@@ -539,6 +545,7 @@ impl Desktop {
             None => (None, true),
         };
         let post = self.post();
+        let recompare_after_sync = self.settings.recompare_after_sync;
         let job = self.job().clone();
         let data = self.data.clone();
         let old = if syncing {
@@ -583,7 +590,7 @@ impl Desktop {
             let result = (|| {
                 p.enable_questions();
                 if let Some(plan) = old {
-                    tasks::apply(&plan, &p, false, &tx, &post)?;
+                    return tasks::manual_sync(plan, &p, &tx, &post, recompare_after_sync);
                 }
                 let paths = restore_items
                     .map(|v| engine::versions::Version::restore_batch(&v, &data, &p))
@@ -597,7 +604,7 @@ impl Desktop {
                     restore_summary_path(paths)
                 });
                 let totals = Totals::calculate(&plan.rows);
-                Ok(Outcome::Compared(plan, path, totals))
+                Ok(Outcome::Results(Some((plan, totals)), path))
             })();
             let _ = tx.send(result);
         });
@@ -668,14 +675,50 @@ impl Desktop {
         info.report = report;
         self.changed();
     }
-    fn accept_plan(
+    fn accept_results(
         &mut self,
         w: &Work,
-        plan: Plan,
+        preview: Option<(Plan, Totals)>,
         restored: Option<PathBuf>,
         time: f32,
-        totals: Totals,
     ) -> bool {
+        let Some((plan, totals)) = preview else {
+            self.reset();
+            let errors = w.progress.file_errors.lock_ok().len();
+            let warnings = w.progress.warning_count();
+            let streams = w.progress.omitted_streams.lock_ok();
+            let cleanup = w.progress.cleanup_warnings.lock_ok();
+            let mut status = if let Some(warning) = cleanup.first() {
+                warning.clone()
+            } else if !streams.is_empty() {
+                tf(
+                    "ReFS 未保留 {0} 个备用数据流，包括 {1}",
+                    &[&streams.len(), &streams[0]],
+                )
+            } else {
+                let mut text = sync_summary(w, time);
+                text.push_str(tr("（未重新比较）"));
+                if errors > 0 || warnings > 0 {
+                    text.push_str("   ");
+                    text.push_str(&tf("{0} 项错误，{1} 项警告", &[&errors, &warnings]));
+                }
+                text
+            };
+            if (!cleanup.is_empty() || !streams.is_empty()) && errors > 0 {
+                status.push_str("   ");
+                status.push_str(&tf("{0} 项错误，{1} 项警告", &[&errors, &warnings]));
+            }
+            let result = if errors > 0 || !cleanup.is_empty() || !streams.is_empty() {
+                RunResult::Error
+            } else if warnings > 0 {
+                RunResult::Warning
+            } else {
+                RunResult::Success
+            };
+            drop((streams, cleanup));
+            self.log_results(w, status, result);
+            return false;
+        };
         if !w.live || self.plan.is_none() {
             if !self.settings.disable_history {
                 for pair in plan.job.pairs.iter().take(20).rev() {
@@ -747,10 +790,7 @@ impl Desktop {
         } else if let Some(path) = restored {
             tf("已恢复至 {0}", &[&path_text(&path)])
         } else if w.syncing {
-            tf(
-                "同步完成   {0} 项   {1} 秒",
-                &[&w.progress.done.load(Relaxed), &format_args!("{:.2}", time)],
-            )
+            sync_summary(w, time)
         } else {
             tf(
                 "比较完成   {0} 项   已排除 {1} 项   {2} 秒",
@@ -762,6 +802,22 @@ impl Desktop {
             )
         };
         self.plan = Some(plan);
+        let result = if conflicts
+            || difference
+            || !cleanup.is_empty()
+            || !streams.is_empty()
+            || scan_errors > 0
+        {
+            RunResult::Error
+        } else if unresolved > 0 {
+            RunResult::Warning
+        } else {
+            RunResult::Success
+        };
+        self.log_results(w, status, result);
+        conflicts || difference || recheck_conflicts
+    }
+    fn log_results(&mut self, w: &Work, status: String, result: RunResult) {
         let retries = w.progress.retries.load(Relaxed);
         let details = if w.syncing {
             tf(
@@ -778,21 +834,8 @@ impl Desktop {
         } else {
             status.clone()
         };
-        let result = if conflicts
-            || difference
-            || !cleanup.is_empty()
-            || !streams.is_empty()
-            || scan_errors > 0
-        {
-            RunResult::Error
-        } else if unresolved > 0 {
-            RunResult::Warning
-        } else {
-            RunResult::Success
-        };
         self.log(details, result);
         self.status = status;
-        conflicts || difference || recheck_conflicts
     }
     fn report_manual_result(&mut self, ui: &mut Ui<'_>, p: &Progress, mut message: String) {
         let streams = p.omitted_streams.lock_ok();
@@ -972,14 +1015,14 @@ impl Desktop {
                     };
                     self.log(status, RunResult::Success);
                 }
-                Ok(Outcome::Compared(plan, restored, totals)) => {
+                Ok(Outcome::Results(preview, restored)) => {
                     if restored.is_some() {
                         ui.toast(tr("已恢复历史版本")).success();
                     }
                     let was_sync = w.syncing && !w.live;
                     let had_errors = !w.progress.file_errors.lock_ok().is_empty();
                     let had_warnings = w.progress.warning_count() > 0;
-                    let conflicts = self.accept_plan(&w, plan, restored, time, totals);
+                    let conflicts = self.accept_results(&w, preview, restored, time);
                     let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if w.live && !conflicts {
                         self.work = Some(w);
@@ -1142,8 +1185,8 @@ impl Desktop {
                     }
                     self.work = Some(w);
                 }
-                Ok(Outcome::Compared(plan, restored, totals)) if w.live => {
-                    let stop = self.accept_plan(&w, plan, restored, time, totals);
+                Ok(Outcome::Results(preview, restored)) if w.live => {
+                    let stop = self.accept_results(&w, preview, restored, time);
                     if !stop {
                         self.work = Some(w);
                     } else {
@@ -1151,7 +1194,7 @@ impl Desktop {
                         break;
                     }
                 }
-                Ok(Outcome::Compared(plan, restored, totals)) => {
+                Ok(Outcome::Results(preview, restored)) => {
                     if restored.is_some() {
                         self.pending_toasts
                             .push((tr("已恢复历史版本").into(), false));
@@ -1159,7 +1202,7 @@ impl Desktop {
                     let was_sync = w.syncing;
                     let had_errors = !w.progress.file_errors.lock_ok().is_empty();
                     let had_warnings = w.progress.warning_count() > 0;
-                    let conflicts = self.accept_plan(&w, plan, restored, time, totals);
+                    let conflicts = self.accept_results(&w, preview, restored, time);
                     let scan_errors = self.plan.as_ref().is_some_and(|p| p.scan_errors() > 0);
                     if was_sync {
                         let post_action = std::mem::take(&mut self.sync_post_action);

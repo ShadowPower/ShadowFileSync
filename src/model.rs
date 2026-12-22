@@ -981,6 +981,7 @@ pub struct Settings {
     pub copy_to: CopyPreferences,
     pub default_filter: Option<Masks>,
     pub disable_history: bool,
+    pub recompare_after_sync: bool,
     pub jobs: Vec<StoredJob>,
     pub selected: usize,
     pub dark: bool,
@@ -1000,6 +1001,7 @@ impl Default for Settings {
             copy_to: Default::default(),
             default_filter: None,
             disable_history: false,
+            recompare_after_sync: true,
             task_sort: TaskSort::default(),
             external_apps: Vec::new(),
             default_diff_app: None,
@@ -1258,6 +1260,18 @@ pub struct LogOptions {
     pub folder: String,
     pub format: LogFormat,
     pub keep_days: u32,
+}
+
+#[test]
+fn legacy_settings_recompare_by_default_and_remember_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tasks.json");
+    std::fs::write(&path, "{}").unwrap();
+    let mut settings = Settings::load(&path).unwrap();
+    assert!(settings.recompare_after_sync);
+    settings.recompare_after_sync = false;
+    settings.save(&path).unwrap();
+    assert!(!Settings::load(&path).unwrap().recompare_after_sync);
 }
 
 #[test]
