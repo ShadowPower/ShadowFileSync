@@ -212,6 +212,9 @@ fn run_beacon_loop(
     while !stop.load(Relaxed) {
         let now = Instant::now();
         if now >= next_send {
+            peers
+                .lock_ok()
+                .retain(|_, peer| now.duration_since(peer.last_seen) <= PEER_TTL);
             let snap = adv.lock_ok().clone();
             let bytes = encode_beacon(&snap, false);
             send_beacon(&sock, &bytes);
@@ -298,12 +301,18 @@ fn merge_peer(
     entry.tcp_port = tcp_port;
     entry.capabilities = capabilities;
     entry.last_seen = now;
-    for a in new_addrs {
-        if !entry.addrs.contains(&a) {
-            entry.addrs.push(a);
+    // Prefer current addresses, retaining other interfaces only on the
+    // advertised port. Otherwise a full list never accepts a changed IP.
+    let mut addresses = Vec::with_capacity(12);
+    for addr in new_addrs.into_iter().chain(entry.addrs.iter().copied()) {
+        if addr.port() == tcp_port && !addresses.contains(&addr) {
+            addresses.push(addr);
+            if addresses.len() == 12 {
+                break;
+            }
         }
     }
-    entry.addrs.truncate(12);
+    entry.addrs = addresses;
 }
 
 // --- Lightweight mDNS responder & querier (`_shadowfilesync._tcp.local.`) ---
@@ -586,6 +595,9 @@ fn run_mdns_loop(
     while !stop.load(Relaxed) {
         let now = Instant::now();
         if now >= next_tick {
+            peers
+                .lock_ok()
+                .retain(|_, peer| now.duration_since(peer.last_seen) <= PEER_TTL);
             let _ = sock.send_to(&query, mcast);
             let snap = adv.lock_ok().clone();
             let resp = build_mdns_response(&snap, 10);
@@ -735,6 +747,35 @@ fn local_broadcast_v4() -> Vec<Ipv4Addr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_prefers_new_addresses_and_replaces_obsolete_ports() {
+        let mut map = HashMap::new();
+        let addr = |n, port| SocketAddr::from(([192, 168, 1, n], port));
+        for n in 1..=14 {
+            merge_peer(
+                &mut map,
+                "peer".into(),
+                "name".into(),
+                PeerOs::Other,
+                1234,
+                0,
+                vec![addr(n, 1234)],
+            );
+        }
+        assert_eq!(map["peer"].addrs.len(), 12);
+        assert_eq!(map["peer"].addrs[0], addr(14, 1234));
+        merge_peer(
+            &mut map,
+            "peer".into(),
+            "name".into(),
+            PeerOs::Other,
+            5678,
+            0,
+            vec![addr(15, 5678)],
+        );
+        assert_eq!(map["peer"].addrs, [addr(15, 5678)]);
+    }
 
     #[test]
     fn mdns_response_roundtrip_parses_device_info() {

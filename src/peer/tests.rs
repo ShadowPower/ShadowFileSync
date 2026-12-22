@@ -272,6 +272,34 @@ fn pairing_sas_confirm_reject_and_trusted_auto_reconnect() {
 }
 
 #[test]
+fn directory_pages_are_shared_until_expiry_or_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = SecurityPolicy::to_wire_path(dir.path());
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let list = |path: &str| {
+        env.session
+            .list_dir_cached(path, true, true, false)
+            .unwrap()
+    };
+    let first = list(&path);
+    assert!(Arc::ptr_eq(&first, &list(&first.canonical_path)));
+    fs::write(dir.path().join("new"), "data").unwrap();
+    env.session
+        .expire_idle(Instant::now() + Duration::from_secs(11));
+    let next = list(&path);
+    assert!(first.entries.is_empty());
+    assert_eq!(next.entries.len(), 1);
+    env.session.invalidate_dir_cache(&path);
+    assert!(!Arc::ptr_eq(&next, &list(&next.canonical_path)));
+    env.session.disconnect();
+    assert!(
+        env.session
+            .list_dir_cached(&next.canonical_path, true, true, false)
+            .is_err()
+    );
+}
+
+#[test]
 fn access_scope_read_only_and_data_dir_security() {
     let tmp = tempfile::tempdir().unwrap();
     let allowed = tmp.path().join("allowed");

@@ -158,12 +158,26 @@ pub struct PeerSession {
     pub(super) budget: Arc<Budget>,
     next_stream_id: AtomicU32,
     /// Short-term directory browse cache (10s TTL) for instant Back/Forward & Prefetch.
-    dir_cache: DirCache,
+    dir_cache: Mutex<DirCache>,
     listing: Mutex<()>,
 }
 
 type DirCacheKey = (String, bool, bool);
-type DirCache = Mutex<HashMap<DirCacheKey, (Instant, ListDirResp)>>;
+const LISTING_TTL: Duration = Duration::from_secs(10);
+const LANE_TTL: Duration = Duration::from_secs(25);
+
+#[derive(Default)]
+struct DirCache {
+    generation: u64,
+    pages: HashMap<DirCacheKey, (Instant, Arc<ListDirResp>)>,
+}
+
+impl DirCache {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pages.clear();
+    }
+}
 
 /// Progress notification while waiting for remote peer to confirm pairing.
 #[allow(dead_code)]
@@ -339,7 +353,7 @@ impl PeerSession {
             data_pool: Mutex::new(Vec::new()),
             budget,
             next_stream_id: AtomicU32::new(10),
-            dir_cache: Mutex::new(HashMap::new()),
+            dir_cache: Mutex::default(),
             listing: Mutex::new(()),
         });
 
@@ -349,9 +363,14 @@ impl PeerSession {
         let _ = std::thread::Builder::new()
             .name("peer-ctrl-watch".into())
             .spawn(move || {
+                let mut last_sweep = Instant::now();
                 while let Some(sess) = weak.upgrade() {
                     if !sess.alive.load(Relaxed) {
                         break;
+                    }
+                    if last_sweep.elapsed() >= Duration::from_secs(1) {
+                        last_sweep = Instant::now();
+                        sess.expire_idle(last_sweep);
                     }
                     if let Ok(mut ctrl) = sess.control.try_lock() {
                         if !sess.alive.load(Relaxed) {
@@ -385,6 +404,26 @@ impl PeerSession {
         Ok(session)
     }
 
+    // Checkout is LIFO. Idle lanes at the bottom may never be visited
+    // again, even when the same session is used continuously.
+    pub(super) fn expire_idle(&self, now: Instant) {
+        self.dir_cache
+            .lock_ok()
+            .pages
+            .retain(|_, (at, _)| now.duration_since(*at) < LISTING_TTL);
+        self.data_pool
+            .lock_ok()
+            .retain(|(_, at)| now.duration_since(*at) < LANE_TTL);
+    }
+
+    fn release_idle(&self) {
+        self.dir_cache.lock_ok().clear();
+        let lanes = std::mem::take(&mut *self.data_pool.lock_ok());
+        for (mut lane, _) in lanes {
+            lane.shutdown();
+        }
+    }
+
     fn next_id(&self) -> u32 {
         self.next_stream_id.fetch_add(1, Relaxed)
     }
@@ -397,10 +436,7 @@ impl PeerSession {
         if let Some(raw) = self.control_raw.lock_ok().take() {
             let _ = raw.shutdown(std::net::Shutdown::Both);
         }
-        let mut pool = self.data_pool.lock_ok();
-        for (mut lane, _) in pool.drain(..) {
-            lane.shutdown();
-        }
+        self.release_idle();
     }
 
     /// Execute a request/response RPC on the control stream with default 30s timeout.
@@ -510,6 +546,7 @@ impl PeerSession {
             }
             MsgType::Disconnect => {
                 self.alive.store(false, Relaxed);
+                self.release_idle();
                 bail!("远程设备已主动断开联机");
             }
             _ => Ok(false),
@@ -553,16 +590,13 @@ impl PeerSession {
         if let Some(raw) = self.control_raw.lock_ok().take() {
             let _ = raw.shutdown(std::net::Shutdown::Both);
         }
-        let mut pool = self.data_pool.lock_ok();
-        for (mut lane, _) in pool.drain(..) {
-            lane.shutdown();
-        }
+        self.release_idle();
     }
 
     // --- Remote Directory Browser RPCs ---
 
     pub fn get_roots(&self, first: Option<ListDirReq>) -> Result<GetRootsResp> {
-        let epoch = self.policy_epoch.load(Relaxed);
+        let epoch = self.dir_cache.lock_ok().generation;
         let payload = match &first {
             Some(req) => serde_json::to_vec(req)?,
             _ => Vec::new(),
@@ -583,7 +617,11 @@ impl PeerSession {
             } else {
                 req.path
             };
-            self.cache_listing(epoch, (path, req.include_files, req.include_hidden), &page);
+            self.cache_listing(
+                epoch,
+                (path, req.include_files, req.include_hidden),
+                Arc::new(page),
+            );
         }
         Ok(roots)
     }
@@ -594,7 +632,7 @@ impl PeerSession {
         include_files: bool,
         include_hidden: bool,
         bypass_cache: bool,
-    ) -> Result<ListDirResp> {
+    ) -> Result<Arc<ListDirResp>> {
         let key = (path.to_owned(), include_files, include_hidden);
         // If a click races a prefetch, re-use its result. Other cached
         // directories still open immediately even during a slow request.
@@ -602,7 +640,7 @@ impl PeerSession {
             return Ok(hit);
         }
         let _gate = self.listing.lock_ok();
-        let epoch = self.policy_epoch.load(Relaxed);
+        let epoch = self.dir_cache.lock_ok().generation;
         if !bypass_cache && let Some(hit) = self.cached_listing(&key) {
             return Ok(hit);
         }
@@ -614,25 +652,33 @@ impl PeerSession {
             unlimited: false,
         };
         let resp_frame = self.control_rpc(&Frame::json(MsgType::ListDir, sid, &req)?, false)?;
-        let resp: ListDirResp = resp_frame.decode_json()?;
-        self.cache_listing(epoch, key, &resp);
+        let resp = Arc::new(resp_frame.decode_json()?);
+        self.cache_listing(epoch, key, Arc::clone(&resp));
         Ok(resp)
     }
 
-    fn cached_listing(&self, key: &DirCacheKey) -> Option<ListDirResp> {
+    fn cached_listing(&self, key: &DirCacheKey) -> Option<Arc<ListDirResp>> {
         self.dir_cache
             .lock_ok()
+            .pages
             .get(key)
-            .filter(|(when, _)| when.elapsed() < Duration::from_secs(10))
-            .map(|(_, page)| page.clone())
+            .filter(|(when, _)| when.elapsed() < LISTING_TTL)
+            .map(|(_, page)| Arc::clone(page))
     }
 
-    fn cache_listing(&self, epoch: u64, key: DirCacheKey, resp: &ListDirResp) {
-        let mut cache = self.dir_cache.lock_ok();
-        if self.policy_epoch.load(Relaxed) != epoch {
+    fn cache_listing(&self, epoch: u64, key: DirCacheKey, resp: Arc<ListDirResp>) {
+        let mut state = self.dir_cache.lock_ok();
+        // Invalidation can race a prefetch after its RPC but before decoding.
+        if state.generation != epoch || !self.alive.load(Relaxed) {
             return;
         }
-        cache.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(10));
+        let cache = &mut state.pages;
+        let now = Instant::now();
+        cache.retain(|k, (t, page)| {
+            now.duration_since(*t) < LISTING_TTL
+                && k != &key
+                && !(k.1 == key.1 && k.2 == key.2 && page.canonical_path == resp.canonical_path)
+        });
         // Include aliases in the budget. A directory alone can have 20,000 entries.
         let canonical = (resp.canonical_path.clone(), key.1, key.2);
         let cost = resp.entries.len() * if canonical == key { 1 } else { 2 };
@@ -650,9 +696,9 @@ impl PeerSession {
             }
         }
         if canonical != key {
-            cache.insert(canonical, (Instant::now(), resp.clone()));
+            cache.insert(canonical, (now, Arc::clone(&resp)));
         }
-        cache.insert(key, (Instant::now(), resp.clone()));
+        cache.insert(key, (now, resp));
     }
 
     /// Uncapped, uncached directory listing (used in tests; sync engine streams via non-recursive ScanTree).
@@ -675,7 +721,17 @@ impl PeerSession {
 
     pub fn invalidate_dir_cache(&self, path: &str) {
         let mut cache = self.dir_cache.lock_ok();
-        cache.retain(|(p, _, _), (_, resp)| p != path && resp.canonical_path != path);
+        cache.generation = cache.generation.wrapping_add(1);
+        let canonical = cache
+            .pages
+            .iter()
+            .find(|((p, _, _), _)| p == path)
+            .map(|(_, (_, page))| page.canonical_path.clone());
+        cache.pages.retain(|(p, _, _), (_, page)| {
+            p != path
+                && page.canonical_path != path
+                && canonical.as_ref() != Some(&page.canonical_path)
+        });
     }
 
     pub fn mkdir(&self, parent_path: &str, name: &str) -> Result<MkdirResp> {
@@ -1019,7 +1075,7 @@ impl PeerSession {
             let Some((mut lane, at)) = candidate else {
                 break;
             };
-            if at.elapsed() >= Duration::from_secs(25) {
+            if at.elapsed() >= LANE_TTL {
                 lane.shutdown();
                 continue;
             }
@@ -1064,14 +1120,11 @@ impl PeerSession {
     }
 
     fn checkin_data_lane(&self, mut lane: PeerStream) {
-        if !self.alive.load(Relaxed) {
-            lane.shutdown();
-            return;
-        }
         let mut pool = self.data_pool.lock_ok();
-        if pool.len() < 12 {
+        if self.alive.load(Relaxed) && pool.len() < 12 {
             pool.push((lane, Instant::now()));
         } else {
+            drop(pool);
             lane.shutdown();
         }
     }

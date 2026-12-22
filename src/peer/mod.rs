@@ -57,11 +57,10 @@ pub fn get_active_session(device_id: &str) -> Option<Arc<PeerSession>> {
         .cloned()
 }
 
-pub fn prune_dead_sessions() {
-    ACTIVE_SESSIONS
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, s| s.alive.load(std::sync::atomic::Ordering::Relaxed));
+fn prune_dead_sessions(owned: &mut std::collections::HashSet<String>) {
+    let mut sessions = ACTIVE_SESSIONS.write().unwrap_or_else(|e| e.into_inner());
+    sessions.retain(|_, s| s.alive.load(std::sync::atomic::Ordering::Relaxed));
+    owned.retain(|id| sessions.contains_key(id));
 }
 
 pub fn list_active_sessions() -> Vec<Arc<PeerSession>> {
@@ -659,7 +658,7 @@ impl PeerManager {
         }
 
         // 4. Prune dead sessions directly from the global registry
-        prune_dead_sessions();
+        prune_dead_sessions(&mut self.owned_sessions);
         None
     }
 }

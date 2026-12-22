@@ -587,7 +587,7 @@ pub struct DirEntryItem {
     pub modified_nsec: u32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListDirResp {
     pub canonical_path: String,
     pub parent_path: Option<String>,

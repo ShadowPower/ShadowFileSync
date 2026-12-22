@@ -10,7 +10,8 @@
 use super::peer::{device_icon, pill};
 use super::*;
 use crate::peer::client::PeerSession;
-use crate::peer::protocol::{DirEntryItem, GetRootsResp, ListDirResp, QuickKind};
+use crate::peer::protocol::{GetRootsResp, ListDirResp, QuickKind};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,9 +50,7 @@ pub(super) struct RemoteBrowser {
     seen_policy_epoch: u64,
     current_path: String,
     breadcrumbs: std::sync::OnceLock<Vec<(String, String)>>,
-    parent_path: Option<String>,
-    entries: Vec<DirEntryItem>,
-    truncated: bool,
+    page: Arc<ListDirResp>,
     selected_idx: Option<usize>,
     view: DirectoryView,
     reveal_row: Option<usize>,
@@ -60,8 +59,8 @@ pub(super) struct RemoteBrowser {
     requested_path: Option<String>,
     sort_col: SortColumn,
     sort_desc: bool,
-    back_stack: Vec<String>,
-    forward_stack: Vec<String>,
+    back_stack: VecDeque<String>,
+    forward_stack: VecDeque<String>,
     pending_history: NavHistoryOp,
     filter_query: String,
     editing_path: bool,
@@ -74,7 +73,7 @@ pub(super) struct RemoteBrowser {
     loading: bool,
     error: String,
     roots_rx: Option<mpsc::Receiver<Result<GetRootsResp>>>,
-    list_rx: Option<mpsc::Receiver<(String, Result<ListDirResp>)>>,
+    list_rx: Option<mpsc::Receiver<(String, Result<Arc<ListDirResp>>)>>,
     mkdir_rx: Option<mpsc::Receiver<Result<String>>>,
     last_prefetched: String,
 }
@@ -89,12 +88,10 @@ impl RemoteBrowser {
             .unwrap_or(0);
         self.current_path.clear();
         self.breadcrumbs.take();
-        self.parent_path = None;
-        self.entries = Vec::new();
+        self.page = Arc::default();
         self.view = DirectoryView::default();
         self.reveal_row = None;
         self.requested_path = None;
-        self.truncated = false;
         self.selected_idx = None;
         self.back_stack.clear();
         self.forward_stack.clear();
@@ -220,14 +217,19 @@ impl RemoteBrowser {
 
     fn filtered_indices(&mut self) -> Arc<Vec<usize>> {
         let v = &mut self.view;
-        if v.order.is_empty() && !self.entries.is_empty() {
+        if v.order.is_empty() && !self.page.entries.is_empty() {
             if v.names.is_empty() {
-                v.names = self.entries.iter().map(|e| e.name.to_lowercase()).collect();
+                v.names = self
+                    .page
+                    .entries
+                    .iter()
+                    .map(|e| e.name.to_lowercase())
+                    .collect();
             }
-            v.order = (0..self.entries.len()).collect();
+            v.order = (0..self.page.entries.len()).collect();
             v.order.sort_unstable_by(|&i, &j| {
-                let a = &self.entries[i];
-                let b = &self.entries[j];
+                let a = &self.page.entries[i];
+                let b = &self.page.entries[j];
                 b.is_dir.cmp(&a.is_dir).then_with(|| {
                     let ord = match self.sort_col {
                         SortColumn::Name => std::cmp::Ordering::Equal,
@@ -249,7 +251,7 @@ impl RemoteBrowser {
                 .copied()
                 .filter(|&i| query.is_empty() || v.names[i].contains(&query))
                 .collect();
-            v.directories = visible.partition_point(|&i| self.entries[i].is_dir);
+            v.directories = visible.partition_point(|&i| self.page.entries[i].is_dir);
             v.filtered = Arc::new(visible);
             v.query = Some(self.filter_query.clone());
             self.selected_idx = None;
@@ -331,34 +333,37 @@ impl RemoteBrowser {
                         NavHistoryOp::None => {}
                         NavHistoryOp::Push(prev) => {
                             if prev != resp.canonical_path {
-                                self.back_stack.push(prev);
+                                // Back/Forward only transfer entries between stacks.
+                                // Bound the sum on new navigation in long-lived dialogs.
+                                if self.back_stack.len() >= 512 {
+                                    self.back_stack.pop_front();
+                                }
+                                self.back_stack.push_back(prev);
                                 self.forward_stack.clear();
                             }
                         }
                         NavHistoryOp::Back => {
-                            let _ = self.back_stack.pop();
+                            let _ = self.back_stack.pop_back();
                             if !self.current_path.is_empty()
                                 && self.current_path != resp.canonical_path
                             {
-                                self.forward_stack.push(self.current_path.clone());
+                                self.forward_stack.push_back(self.current_path.clone());
                             }
                         }
                         NavHistoryOp::Forward => {
-                            let _ = self.forward_stack.pop();
+                            let _ = self.forward_stack.pop_back();
                             if !self.current_path.is_empty()
                                 && self.current_path != resp.canonical_path
                             {
-                                self.back_stack.push(self.current_path.clone());
+                                self.back_stack.push_back(self.current_path.clone());
                             }
                         }
                     }
                     self.current_path = resp.canonical_path.clone();
                     self.breadcrumbs.take();
-                    self.path_draft = resp.canonical_path;
-                    self.parent_path = resp.parent_path;
-                    self.entries = resp.entries;
+                    self.path_draft = resp.canonical_path.clone();
+                    self.page = resp;
                     self.view = DirectoryView::default();
-                    self.truncated = resp.truncated;
                     self.selected_idx = None;
                     self.loading = false;
                     self.error.clear();
@@ -705,7 +710,7 @@ impl Desktop {
                         .tooltip(tr("后退"))
                         .disabled(b.back_stack.is_empty() || b.loading)
                         .clicked()
-                        && let Some(prev) = b.back_stack.last().cloned()
+                        && let Some(prev) = b.back_stack.back().cloned()
                     {
                         nav_target = Some((prev, NavHistoryOp::Back, false));
                     }
@@ -718,7 +723,7 @@ impl Desktop {
                         .tooltip(tr("前进"))
                         .disabled(b.forward_stack.is_empty() || b.loading)
                         .clicked()
-                        && let Some(next) = b.forward_stack.last().cloned()
+                        && let Some(next) = b.forward_stack.back().cloned()
                     {
                         nav_target = Some((next, NavHistoryOp::Forward, false));
                     }
@@ -729,9 +734,9 @@ impl Desktop {
                         .icon(I::ArrowUp)
                         .icon_only()
                         .tooltip(tr("上级目录"))
-                        .disabled(b.parent_path.is_none())
+                        .disabled(b.page.parent_path.is_none())
                         .clicked()
-                        && let Some(par) = b.parent_path.clone()
+                        && let Some(par) = b.page.parent_path.clone()
                     {
                         nav_target = Some((par, NavHistoryOp::Push(b.current_path.clone()), false));
                     }
@@ -1023,14 +1028,14 @@ impl Desktop {
                 } else if ui.key_pressed(Key::Enter)
                     && let Some(pos) = b.selected_idx
                     && let Some(&real_idx) = filtered.get(pos)
-                    && let Some(entry) = b.entries.get(real_idx)
+                    && let Some(entry) = b.page.entries.get(real_idx)
                     && entry.is_dir
                 {
                     let child = b.join_child(&entry.name);
                     nav_target = Some((child, NavHistoryOp::Push(b.current_path.clone()), false));
                 } else if ui.key_pressed(Key::Backspace)
                     && b.filter_query.is_empty()
-                    && let Some(par) = b.parent_path.clone()
+                    && let Some(par) = b.page.parent_path.clone()
                 {
                     nav_target = Some((par, NavHistoryOp::Push(b.current_path.clone()), false));
                 }
@@ -1379,7 +1384,7 @@ impl Desktop {
                                 let count = filtered.len();
                                 let list = ui.list(count).row_height(34).fill().show(|ui, i| {
                                     let real_idx = filtered[i];
-                                    let entry = &b.entries[real_idx];
+                                    let entry = &b.page.entries[real_idx];
                                     let selected = b.selected_idx == Some(i);
                                     let row_bg = t.accent.alpha(if selected { 0.16 } else { 0. });
                                     let (_, resp) = ui
@@ -1449,7 +1454,7 @@ impl Desktop {
                                     && b.ready()
                                 {
                                     let real_idx = filtered[vis_i];
-                                    let child_path = b.join_child(&b.entries[real_idx].name);
+                                    let child_path = b.join_child(&b.page.entries[real_idx].name);
                                     if dbl {
                                         nav_target = Some((
                                             child_path,
@@ -1473,7 +1478,7 @@ impl Desktop {
             let selected_sub = b
                 .selected_idx
                 .and_then(|pos| filtered.get(pos))
-                .and_then(|&ri| b.entries.get(ri))
+                .and_then(|&ri| b.page.entries.get(ri))
                 .filter(|e| e.is_dir)
                 .map(|e| b.join_child(&e.name));
             let has_selected_sub = selected_sub.is_some();
@@ -1501,7 +1506,7 @@ impl Desktop {
                             .muted();
                     }
                     ui.spacer();
-                    if b.truncated && b.ready() {
+                    if b.page.truncated && b.ready() {
                         pill(ui, tr("仅显示部分项目"), orange(t));
                     }
                 });
@@ -1629,6 +1634,8 @@ mod tests {
         }
     }
 
+    use crate::peer::protocol::DirEntryItem;
+
     fn entry(name: &str, is_dir: bool, modified_nsec: u32) -> DirEntryItem {
         DirEntryItem {
             name: name.into(),
@@ -1645,11 +1652,14 @@ mod tests {
     #[test]
     fn filtering_never_retargets_a_selection_and_reuses_the_visible_list() {
         let mut b = RemoteBrowser {
-            entries: vec![
-                entry("a.txt", false, 9),
-                entry("Beta", true, 4),
-                entry("alpha", true, 2),
-            ],
+            page: Arc::new(ListDirResp {
+                entries: vec![
+                    entry("a.txt", false, 9),
+                    entry("Beta", true, 4),
+                    entry("alpha", true, 2),
+                ],
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let list = b.filtered_indices();
