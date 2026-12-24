@@ -5,6 +5,12 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      macos_only:
+        description: Build only macOS release assets
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -19,16 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            name: linux
-            targets: aarch64-unknown-linux-gnu
-          - os: windows-latest
-            name: windows
-            targets: aarch64-pc-windows-msvc
-          - os: macos-latest
-            name: macos
-            targets: x86_64-apple-darwin
+        include: ${{ fromJSON(inputs.macos_only && '[{"os":"macos-15-intel","name":"macos","targets":"x86_64-apple-darwin"}]' || '[{"os":"ubuntu-24.04","name":"linux","targets":"aarch64-unknown-linux-gnu"},{"os":"windows-latest","name":"windows","targets":"aarch64-pc-windows-msvc"},{"os":"macos-15-intel","name":"macos","targets":"x86_64-apple-darwin"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -99,11 +96,11 @@ jobs:
             OPENSSL_DIR="$(brew --prefix openssl@3)"
           fi
           OPENSSL_DIR="$OPENSSL_DIR" OPENSSL_STATIC=1 \
-            cargo build --locked --release --target aarch64-apple-darwin
-          bash scripts/package_macos.sh --target aarch64-apple-darwin --skip-build
-
-          cargo build --locked --release --target x86_64-apple-darwin --features vendored-openssl
+            cargo build --locked --release --target x86_64-apple-darwin
           bash scripts/package_macos.sh --target x86_64-apple-darwin --skip-build
+
+          cargo build --locked --release --target aarch64-apple-darwin --features vendored-openssl
+          bash scripts/package_macos.sh --target aarch64-apple-darwin --skip-build
 
       - name: Setup Python on Windows
         if: runner.os == 'Windows'
