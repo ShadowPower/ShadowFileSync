@@ -90,6 +90,7 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
+          rustup target add aarch64-apple-darwin
           OPENSSL_DIR="$(brew --prefix openssl@3 2>/dev/null || true)"
           if [[ -z "$OPENSSL_DIR" || ! -f "$OPENSSL_DIR/lib/libssl.a" ]]; then
             brew install openssl@3
