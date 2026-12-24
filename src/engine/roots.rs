@@ -286,7 +286,10 @@ impl Anchor {
         p: &Progress,
     ) -> Result<(PathBuf, Self)> {
         if remote::is_remote(text)
-            && remote::Address::at(text, at)?.protocol == remote::Protocol::Drive
+            && matches!(
+                remote::Address::at(text, at)?.protocol,
+                remote::Protocol::Drive | remote::Protocol::Peer
+            )
         {
             return Self::sync_endpoint(text, at, p);
         }

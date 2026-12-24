@@ -9,7 +9,7 @@ use super::transport::{self, PeerStream};
 use super::{lz4, stream};
 use crate::engine::Progress;
 use crate::model::{Deletion, Style};
-use crate::safety::{MutexExt, open_read_nofollow};
+use crate::safety::{MutexExt, open_read_with_meta};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -147,10 +147,13 @@ pub struct UploadFile {
 }
 
 impl UploadFile {
-    fn check_source(&self, file: Option<&std::fs::File>) -> Result<std::fs::Metadata> {
-        let meta = match file {
-            Some(file) => file.metadata()?,
-            None => std::fs::symlink_metadata(&self.path)?,
+    fn check_source(
+        &self,
+        opened: Option<(&std::fs::File, std::fs::Metadata)>,
+    ) -> Result<std::fs::Metadata> {
+        let (_handle, meta) = match opened {
+            Some((file, meta)) => (Some(file), meta),
+            None => (None, std::fs::symlink_metadata(&self.path)?),
         };
         if self.staged {
             return Ok(meta);
@@ -160,7 +163,7 @@ impl UploadFile {
         #[cfg(windows)]
         if self.source.file_id != 0 {
             ensure!(
-                crate::engine::source_file_id(&self.path, file).map(|v| v.get())
+                crate::engine::source_file_id(&self.path, _handle).map(|v| v.get())
                     == Some(self.source.file_id),
                 "源文件已被替换，请重新比较：{}",
                 self.path.display()
@@ -466,6 +469,11 @@ impl PeerSession {
         for (mut lane, _) in lanes {
             lane.shutdown();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_counter(&self) -> u32 {
+        self.next_stream_id.load(Relaxed)
     }
 
     fn next_id(&self) -> u32 {
@@ -1324,10 +1332,11 @@ impl PeerSession {
                             let space = buffer.reserve(cost, stopped)?;
                             let record = (|| -> Result<StreamFile> {
                                 let abs = &file.path;
-                                let mut f = open_read_nofollow(abs).with_context(|| {
-                                    format!("读取本地文件失败：{}", abs.display())
-                                })?;
-                                let _meta = file.check_source(Some(&f))?;
+                                let (mut f, meta) =
+                                    open_read_with_meta(abs).with_context(|| {
+                                        format!("读取本地文件失败：{}", abs.display())
+                                    })?;
+                                let _meta = file.check_source(Some((&f, meta)))?;
                                 let mut data = vec![0; file.source.size as usize];
                                 f.read_exact(&mut data)?;
                                 ensure!(
@@ -1829,8 +1838,8 @@ impl PeerSession {
                     })?;
                 (total, hash)
             } else {
-                let mut src = open_read_nofollow(src_path)?;
-                file.check_source(Some(&src))?;
+                let (mut src, meta) = open_read_with_meta(src_path)?;
+                file.check_source(Some((&src, meta)))?;
                 let mut hasher = XxHash3_128::new();
                 let mut start_offset = 0u64;
                 let mut need_reset_offset = false;

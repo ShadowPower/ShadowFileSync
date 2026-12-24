@@ -2328,6 +2328,7 @@ fn peer_lock_preserves_existing_or_replaced_marker_and_blocks_further_writes() {
     assert!(
         env.session
             .batch_mkdir(&BatchMkdirReq {
+                require_absent: false,
                 root_path: wire.clone(),
                 rel_dirs: vec![(0, "must-not-exist".into())],
             })
@@ -3150,6 +3151,7 @@ fn directory_replace_and_symlink_guards_protect_batch_mkdir_validate_and_delete(
     let mk = env
         .session
         .batch_mkdir(&BatchMkdirReq {
+            require_absent: false,
             root_path: wire.clone(),
             rel_dirs: vec![(1, "link_dir".into()), (2, "link_dir/child".into())],
         })
@@ -3344,4 +3346,282 @@ fn repeated_peer_mirrors_preserve_nested_directories_until_copies_succeed() {
         assert_eq!(env.server.state.buffer.used_bytes(), 0);
         assert_eq!(env.session.budget.reserved_bytes(), 0);
     }
+}
+
+#[test]
+fn peer_desktop_deletes() {
+    // Isolate the process-wide frame counters and never use the desktop's trash.
+    const CHILD: &str = "SFS_TEST_DELETE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let data = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "peer::tests::peer_desktop_deletes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_DATA_HOME", data.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    desktop_deletes(Deletion::Permanent);
+    #[cfg(target_os = "linux")]
+    {
+        desktop_deletes(Deletion::Recycle);
+        let trash = std::path::PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap())
+            .join("Trash/files");
+        assert_eq!(fs::read_dir(trash).unwrap().count(), 401);
+    }
+}
+
+fn desktop_deletes(deletion: Deletion) {
+    use super::protocol::{MsgType, traffic};
+    let rtt = std::env::var("SFS_BENCH_RTT_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1000);
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, rtt);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    for mode in ["sync", "reverse", "manual", "mixed"] {
+        let mut job = mirror_pair(&env, &local, &remote);
+        job.protection.deletion = deletion;
+        if mode == "reverse" {
+            job.mode = Mode::Reverse;
+        }
+        if mode == "mixed" {
+            let second = env._tmp.path().join("second");
+            let target = env._tmp.path().join("target");
+            fs::create_dir(&second).unwrap();
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("other"), "extra").unwrap();
+            job.pairs
+                .push(mirror_pair(&env, &second, &target).pairs.remove(0));
+        }
+        let root = if mode == "reverse" { &local } else { &remote };
+        for i in 0..100 {
+            fs::write(root.join(format!("{i:03}")), "extra").unwrap();
+        }
+        let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+        traffic::take();
+        let start = Instant::now();
+        if mode == "manual" {
+            let edits = plan
+                .preview_edits(
+                    &(0..plan.rows.len()).collect::<Vec<_>>(),
+                    &engine::EditRequest {
+                        mode: if job.protection.deletion == Deletion::Recycle {
+                            engine::EditMode::Recycle
+                        } else {
+                            engine::EditMode::Remove
+                        },
+                        sides: [false, true],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let p = Progress::default();
+            plan.apply_edits(&edits, &p).unwrap();
+            assert_eq!(p.done.load(Relaxed), 100);
+        } else {
+            assert_eq!(
+                apply_like_desktop(&plan).remove,
+                if mode == "mixed" { 101 } else { 100 }
+            );
+        }
+        let (_, _, frames) = traffic::take();
+        eprintln!(
+            "delete {deletion:?} {mode}: {:?} {frames:?}",
+            start.elapsed()
+        );
+        let count = |kind| {
+            frames
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map_or(0, |(_, n)| *n)
+        };
+        assert_eq!(count(MsgType::StatPath), 0);
+        assert_eq!(
+            count(MsgType::BatchDelete),
+            match mode {
+                "reverse" => 0,
+                "mixed" => 2,
+                _ => 1,
+            }
+        );
+        for i in 0..100 {
+            assert!(!root.join(format!("{i:03}")).exists());
+        }
+        if mode == "mixed" {
+            assert!(!env._tmp.path().join("target/other").exists());
+        }
+    }
+}
+
+#[test]
+fn manual_peer_deletes_check_the_whole_selection_before_writing() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.compare = Compare::Content;
+    for name in ["a", "b"] {
+        fs::write(local.join(name), b"old").unwrap();
+        fs::write(remote.join(name), b"old").unwrap();
+    }
+    let plan = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    let edits = plan
+        .preview_edits(
+            &[0, 1],
+            &engine::EditRequest {
+                mode: engine::EditMode::Remove,
+                sides: [false, true],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let changed = remote.join("b");
+    let before = fs::metadata(&changed).unwrap().modified().unwrap();
+    fs::write(&changed, b"new").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&changed)
+        .unwrap()
+        .set_modified(before)
+        .unwrap();
+    let p = Progress::default();
+    assert!(plan.apply_edits(&edits, &p).is_err());
+    assert_eq!(p.done.load(Relaxed), 0);
+    assert_eq!(fs::read(remote.join("a")).unwrap(), b"old");
+    assert_eq!(fs::read(changed).unwrap(), b"new");
+}
+
+#[test]
+fn manual_peer_delete_recovers_a_lost_batch_receipt() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir_all(remote.join("folder")).unwrap();
+    for name in ["a", "b"] {
+        fs::write(remote.join("folder").join(name), b"old").unwrap();
+    }
+    let job = mirror_pair(&env, &local, &remote);
+    let plan = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    let folder = plan
+        .rows
+        .iter()
+        .position(|r| r.rel == std::path::Path::new("folder"))
+        .unwrap();
+    let edits = plan
+        .preview_edits(
+            &[folder],
+            &engine::EditRequest {
+                mode: engine::EditMode::Remove,
+                sides: [false, true],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    *env.server.state.drop_frame.lock().unwrap() = Some(super::protocol::MsgType::BatchDeleteResp);
+    let p = Progress::default();
+    plan.apply_edits(&edits, &p).unwrap();
+    assert_eq!(p.done.load(Relaxed), 3);
+    assert!(!remote.join("folder").exists());
+    assert!(env.server.state.drop_frame.lock().unwrap().is_none());
+}
+
+#[test]
+fn peer_bidirectional_new_directories() {
+    let rtt = std::env::var("SFS_BENCH_RTT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1000);
+    let env = TestPeerEnv::with_rtt(AccessScope::FullAccess, false, rtt);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.mode = Mode::TwoWay;
+    for i in 0..60 {
+        let root = if i % 2 == 0 { &local } else { &remote };
+        fs::create_dir_all(root.join(format!("dir{i:02}/nested"))).unwrap();
+    }
+    let plan = engine::compare(job.clone(), &env.client_data, &Progress::default()).unwrap();
+    let before = env.session.stream_counter();
+    let start = Instant::now();
+    assert_eq!(apply_like_desktop(&plan).count, 120);
+    let requests = env.session.stream_counter() - before;
+    eprintln!(
+        "Peer directory creation: {:?}, {requests} requests",
+        start.elapsed()
+    );
+    assert!(requests < 20, "per-directory RPCs: {requests}");
+    for i in 0..60 {
+        for root in [&local, &remote] {
+            assert!(root.join(format!("dir{i:02}/nested")).is_dir());
+        }
+    }
+    let next = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    assert_eq!(engine::Totals::calculate(&next.rows).count, 0);
+}
+
+#[test]
+fn peer_directory_batch_refuses_late_directory_and_stops_before_children() {
+    use super::protocol::BatchMkdirReq;
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir_all(remote.join("late")).unwrap();
+    let mut request = BatchMkdirReq {
+        root_path: SecurityPolicy::to_wire_path(&remote),
+        require_absent: true,
+        rel_dirs: vec![(0, "late".into()), (1, "late/child".into())],
+    };
+    let results = env.session.batch_mkdir(&request).unwrap();
+    assert!(results.iter().all(|r| !r.ok));
+    assert!(!remote.join("late/child").exists());
+    request.require_absent = false;
+    assert!(
+        env.session
+            .batch_mkdir(&request)
+            .unwrap()
+            .iter()
+            .all(|r| r.ok)
+    );
+    assert!(remote.join("late/child").is_dir());
+}
+
+#[test]
+fn manual_peer_delete_pins_retry_contents_on_the_owner() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let local = env._tmp.path().join("local");
+    let remote = env._tmp.path().join("remote");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&remote).unwrap();
+    fs::write(remote.join("file"), vec![9; 3 << 20]).unwrap();
+    let mut job = mirror_pair(&env, &local, &remote);
+    job.retry_count = 1;
+    let plan = engine::compare(job, &env.client_data, &Progress::default()).unwrap();
+    let edits = plan
+        .preview_edits(
+            &[0],
+            &engine::EditRequest {
+                mode: engine::EditMode::Remove,
+                sides: [false, true],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let before = env.session.bytes_recv.load(Relaxed);
+    plan.apply_edits(&edits, &Progress::default()).unwrap();
+    assert!(!remote.join("file").exists());
+    assert_eq!(env.session.bytes_recv.load(Relaxed), before);
 }

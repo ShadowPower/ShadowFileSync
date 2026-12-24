@@ -119,6 +119,24 @@ def mirror(pair):
     assert not (pair.right / "obsolete").exists()
 
 
+def verified_batch(pair):
+    opts = ["--mode", "mirror", "--deletion", "permanent", "--verify",
+            "--left-drive", "ssd", "--right-drive", "ssd", "--lock-directories", "false"]
+    for i in range(32):
+        (pair.left / str(i)).write_bytes(b"new contents" + bytes([i]))
+        (pair.right / str(i)).write_bytes(b"old")
+    (pair.right / "obsolete").write_bytes(b"keep")
+    for call in ("syncfs", "fsync"):
+        pair.run(*opts, fault=(call, "EIO"))
+        assert all((pair.right / str(i)).read_bytes() == b"old" for i in range(32))
+        assert (pair.right / "obsolete").read_bytes() == b"keep"
+        assert not list(pair.right.glob("*.sfs_tmp"))
+    pair.run(*opts)
+    assert not (pair.right / "obsolete").exists()
+    assert all((pair.right / str(i)).read_bytes() == (pair.left / str(i)).read_bytes()
+               for i in range(32))
+
+
 def interrupted(pair):
     opts = ["--mode", "mirror", "--buffered", "--verify", "--buffer-kib", "64"]
     source, dest = pair.left / "large", pair.right / "large"
@@ -195,7 +213,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not __debug__ or sys.platform != "linux" or args.rounds < 1:
         parser.error("Use Linux with assertions enabled and at least one round")
-    for test in (writeback, partial_rename, history_directory, mirror, interrupted):
+    for test in (writeback, partial_rename, history_directory, mirror, verified_batch, interrupted):
         with TemporaryDirectory(prefix="sfs-check-") as scratch:
             test(Pair(Path(scratch), args.bin.resolve()))
             print("Passed", test.__name__)

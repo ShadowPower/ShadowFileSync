@@ -1902,8 +1902,7 @@ fn handle_stream_get(
                             format!("{rel_dir}/{}", item.name)
                         };
                         let full = policy.resolve_rel_nonempty(&root, &rel, false)?;
-                        let f = crate::safety::open_read_nofollow(&full)?;
-                        let meta = f.metadata()?;
+                        let (f, meta) = crate::safety::open_read_with_meta(&full)?;
                         ensure!(meta.is_file(), "来源不是普通文件：{rel}");
                         ensure!(
                             item.expected_file_id == 0
@@ -2324,7 +2323,7 @@ fn handle_get_file(
             return Ok(());
         }
     };
-    let mut file = match crate::safety::open_read_nofollow(&full) {
+    let (mut file, meta) = match crate::safety::open_read_with_meta(&full) {
         Ok(f) => f,
         Err(e) => {
             write_frame(
@@ -2336,7 +2335,6 @@ fn handle_get_file(
         }
     };
     prepare_nocache_before_io(&file);
-    let meta = file.metadata()?;
     if !meta.is_file() {
         write_frame(
             stream,

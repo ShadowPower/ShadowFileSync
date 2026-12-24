@@ -861,6 +861,10 @@ pub struct BatchValidateResp {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatchMkdirReq {
+    // Synchronization creates a directory known to be absent. An implicit
+    // parent, or a request from an older controller, may already exist.
+    #[serde(default)]
+    pub require_absent: bool,
     pub root_path: String,
     pub rel_dirs: Vec<(u32, String)>,
 }

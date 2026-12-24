@@ -5,6 +5,7 @@
 //! - Native remote OS locking (`AcquireLock` / `ReleaseLock`)
 //! - Fast batch operations (preflight, mkdir, small-file streams, large-file delta/resume, move, delete, flush)
 use super::*;
+use crate::model::Deletion;
 use crate::peer::client::{BatchLanes, PeerSession, UploadFile};
 use crate::peer::fs_ops;
 use crate::peer::protocol::*;
@@ -14,6 +15,57 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const SMALL_FILE_THRESHOLD: u64 = 2 * 1024 * 1024; // 2 MiB
+
+// Recycling invokes a system service per file. Keep requests short enough
+// for progress, cancellation and the control connection timeout.
+pub(in crate::engine) fn delete_limit(deletion: Deletion) -> usize {
+    if deletion == Deletion::Recycle {
+        128
+    } else {
+        4096
+    }
+}
+
+pub(in crate::engine) fn delete_item(
+    op_id: u32,
+    rel_path: String,
+    stamp: &Stamp,
+) -> BatchDeleteItem {
+    let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
+    BatchDeleteItem {
+        op_id,
+        rel_path,
+        is_dir: stamp.dir,
+        expected_size: stamp.size,
+        expected_mtime_sec: sec,
+        expected_mtime_nsec: nsec,
+        expected_file_id: stamp.file_id.map_or(0, |v| v.get()),
+        expected_hash: stamp.hash,
+    }
+}
+
+pub(in crate::engine) fn validate_item(
+    op_id: u32,
+    rel: &Path,
+    stamp: Option<&Stamp>,
+) -> Result<ValidateItemReq> {
+    let (sec, nsec) = stamp
+        .map(|s| fs_ops::system_time_to_sec_nsec(s.modified))
+        .unwrap_or((0, 0));
+    Ok(ValidateItemReq {
+        expected_hash: stamp.and_then(|s| s.hash),
+        expected_file_id: stamp.and_then(|s| s.file_id).map_or(0, |v| v.get()),
+        op_id,
+        rel_path: rel_to_wire(rel)?,
+        expect_exists: stamp.is_some(),
+        expect_dir: stamp.is_some_and(|s| s.dir),
+        expect_size: stamp.map_or(0, |s| s.size),
+        expect_mtime_sec: sec,
+        expect_mtime_nsec: nsec,
+        seconds_only: stamp.is_some_and(|s| s.seconds_only),
+        expect_symlink: stamp.is_some_and(|s| s.extra().link.is_some()),
+    })
+}
 
 type ScanDirResult = std::result::Result<Vec<(String, Option<Stamp>)>, String>;
 type ScanTreeMap = HashMap<String, ScanDirResult>;
@@ -396,6 +448,25 @@ impl PeerRemote {
         Ok(out)
     }
 
+    pub(in crate::engine) fn validate_delete_batch(
+        &self,
+        items: Vec<ValidateItemReq>,
+    ) -> Result<()> {
+        let request = BatchValidateReq {
+            root_path: self.root_wire.clone(),
+            items,
+        };
+        let result = self.session()?.batch_validate(&request, false)?;
+        if let Some(m) = result.mismatches.first() {
+            let item = request
+                .items
+                .get(m.op_id as usize)
+                .context("远程校验编号无效")?;
+            bail!("{}：{}", m.reason, item.rel_path);
+        }
+        Ok(())
+    }
+
     pub fn stat(&self, rel: &Path) -> Result<Option<Stamp>> {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
@@ -427,6 +498,7 @@ impl PeerRemote {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
         let outcomes = sess.batch_mkdir(&BatchMkdirReq {
+            require_absent: false,
             root_path: self.root_wire.clone(),
             rel_dirs: vec![(0, rel_wire)],
         })?;
@@ -505,7 +577,6 @@ impl PeerRemote {
             ensure!(!current.dir, "不能将目录作为文件删除");
             &current
         };
-        let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
         let outcomes = sess.batch_delete(&BatchDeleteReq {
             retain: false,
             root_path: self.root_wire.clone(),
@@ -513,16 +584,7 @@ impl PeerRemote {
             version_folder: version_folder.to_owned(),
             version_style,
             timestamp_tag: timestamp_tag.to_owned(),
-            items: vec![BatchDeleteItem {
-                op_id: 0,
-                rel_path: rel_wire,
-                is_dir: stamp.dir,
-                expected_size: stamp.size,
-                expected_mtime_sec: sec,
-                expected_mtime_nsec: nsec,
-                expected_file_id: stamp.file_id.map_or(0, |v| v.get()),
-                expected_hash: stamp.hash,
-            }],
+            items: vec![delete_item(0, rel_wire, stamp)],
         })?;
         if let Some(o) = outcomes.first() {
             ensure!(o.ok, "{}", o.error);

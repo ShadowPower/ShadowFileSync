@@ -131,14 +131,21 @@ pub(super) struct Entries {
 impl Entries {
     const BLOCK: usize = 1024;
 
-    fn insert(&mut self, key: OsString, item: Entry) {
+    fn add_owned(&mut self, key: OsString, item: Entry, side: usize) {
+        use std::collections::hash_map::Entry as Slot;
         let index = self.by_name.len();
+        match self.by_name.entry(key) {
+            Slot::Occupied(slot) => {
+                let existing = *slot.get();
+                return self.merge(existing, item, side);
+            }
+            Slot::Vacant(slot) => slot.insert(index),
+        };
         if index.is_multiple_of(Self::BLOCK) {
             self.blocks
                 .push(Vec::with_capacity(if index == 0 { 0 } else { Self::BLOCK }));
         }
         self.blocks[index / Self::BLOCK].push(item);
-        self.by_name.insert(key, index);
     }
 
     fn merge(&mut self, index: usize, item: Entry, side: usize) {
@@ -206,7 +213,11 @@ impl Entries {
             ambiguous: false,
         };
         single.sides[side] = stamp;
-        if let Some(s) = single.name.to_str() {
+        // The left listing builds the index. Most right-side names already
+        // exist, so probe those with a borrowed key before allocating.
+        if side == 1
+            && let Some(s) = single.name.to_str()
+        {
             let trimmed = trim_canonical(s);
             let mut buf = [0u8; 256];
             if let Some(folded) = fold_ascii_stack(trimmed, &mut buf) {
@@ -214,17 +225,13 @@ impl Entries {
                 if let Some(&index) = self.by_name.get(key_ref) {
                     self.merge(index, single, side);
                 } else {
-                    self.insert(OsString::from(folded), single);
+                    self.add_owned(OsString::from(folded), single, side);
                 }
                 return;
             }
         }
         let key = Self::entry_key(&single.name);
-        if let Some(&index) = self.by_name.get(&key) {
-            self.merge(index, single, side);
-        } else {
-            self.insert(key, single);
-        }
+        self.add_owned(key, single, side);
     }
     pub fn unreadable(&mut self, name: OsString) {
         self.failed.insert(Self::entry_key(&name));

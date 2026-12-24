@@ -636,8 +636,14 @@ impl Row {
         }
     }
     fn content_hash(&self, state: &PairState, side: usize, p: &Progress) -> Result<Digest> {
-        let size = self.sides[side].as_ref().unwrap().size;
+        let stamp = self.sides[side].as_ref().unwrap();
+        let size = stamp.size;
         if let Some(remote) = state.server(side) {
+            if let Some(peer) = &remote.peer
+                && stamp.extra().link.is_none()
+            {
+                return peer.hash_file(self.path(side), stamp, p);
+            }
             return remote.download(self.path(side), &mut std::io::sink(), size, p);
         }
         let path = self.physical(state, side, false);
@@ -2586,7 +2592,19 @@ fn scan(job: Job, data: &Path, progress: &Progress, at: crate::paths::Instant) -
     }
     progress.check()?;
     // Do the initial sort off the UI thread. Filtering preserves this order.
-    rows.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.rel.cmp(&b.rel)));
+    // Path order is component-wise. For a flat listing of normal names,
+    // component order is exactly OsStr order, including non-UTF-8 names.
+    if rows.len() >= 512
+        && rows
+            .iter()
+            .all(|r| r.rel.file_name() == Some(r.rel.as_os_str()))
+    {
+        rows.par_sort_unstable_by(|a, b| {
+            (a.pair, a.rel.as_os_str()).cmp(&(b.pair, b.rel.as_os_str()))
+        });
+    } else {
+        rows.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.rel.cmp(&b.rel)));
+    }
     excluded.par_sort_unstable_by(|a, b| a.pair.cmp(&b.pair).then_with(|| a.path.cmp(&b.path)));
     for target in external_targets.values_mut() {
         // Scans finish in parallel. Stable ordering avoids needless resubscriptions.

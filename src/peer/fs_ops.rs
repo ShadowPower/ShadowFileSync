@@ -4,7 +4,7 @@
 use super::identity::{AccessScope, PeerOs};
 use super::protocol::*;
 use crate::model::{Deletion, LinkMode, Style};
-use crate::safety::{MutexExt, open_read_nofollow};
+use crate::safety::{MutexExt, open_read_nofollow, open_read_with_meta};
 use crate::storage::Medium;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -222,17 +222,25 @@ impl SecurityPolicy {
         // Canonicalize the nearest existing ancestor (or `cur` itself) to prevent case-insensitive
         // data_dir bypass on macOS/Windows and verify scope/forbidden boundaries.
         let (existing_anc, suffix) = split_existing_ancestor(&cur)?;
-        let canon_anc = existing_anc
-            .canonicalize()
-            .unwrap_or_else(|_| existing_anc.clone());
+        // An existing leaf (including a symlink) has already been resolved
+        // here. Avoid resolving it and the configuration directory repeatedly
+        // for the same check. Never cache a resolution across file operations.
+        let canonical = existing_anc.canonicalize();
+        let resolved_leaf = suffix.is_empty() && canonical.is_ok();
+        let canon_anc = canonical.unwrap_or(existing_anc);
         let mut resolved = canon_anc.clone();
         for part in &suffix {
             resolved.push(part);
         }
         self.check_forbidden(&canon_anc, &resolved)?;
-        self.check_forbidden(&cur, &cur)?;
+        if cur.as_os_str() != resolved.as_os_str() {
+            self.check_forbidden(&cur, &cur)?;
+        }
         self.check_scope(&canon_anc, &resolved)?;
-        if allow_leaf_symlink && let Ok(canon) = cur.canonicalize() {
+        if allow_leaf_symlink
+            && !resolved_leaf
+            && let Ok(canon) = cur.canonicalize()
+        {
             self.check_forbidden(&canon, &canon)?;
         }
         Ok(cur)
@@ -1389,8 +1397,7 @@ fn hash_one_file(
 ) -> HashResultItem {
     let work = || -> Result<([u8; 16], Option<[u8; 32]>)> {
         let full = policy.resolve_rel_nonempty(root, &item.rel_path, false)?;
-        let mut f = open_read_nofollow(&full)?;
-        let meta = f.metadata()?;
+        let (mut f, meta) = open_read_with_meta(&full)?;
         let expected = FileExpectation {
             file_id: item.expected_file_id,
             size: item.expected_size,
@@ -1491,8 +1498,8 @@ pub fn read_record(
         file_id: meta_file_id(&meta),
         hash: None,
     };
-    let mut f = open_read_nofollow(&path)?;
-    expected.check_metadata(&f.metadata()?)?;
+    let (mut f, opened) = open_read_with_meta(&path)?;
+    expected.check_metadata(&opened)?;
     let mut result = BinWriter::with_capacity(64);
     result.put_u8(index as u8);
     result.put_varu64(meta.len());
@@ -1547,8 +1554,8 @@ impl FileExpectation {
     fn check_for_archive(&self, path: &Path, retain: bool) -> Result<Option<[u8; 16]>> {
         self.check_metadata(&fs::symlink_metadata(path)?)?;
         if retain || self.hash.is_some() {
-            let mut f = open_read_nofollow(path)?;
-            self.check_metadata(&f.metadata()?)?;
+            let (mut f, opened) = open_read_with_meta(path)?;
+            self.check_metadata(&opened)?;
             let mut hash = XxHash3_128::new();
             let mut buf = vec![0; self.size.clamp(1, 256 * 1024) as usize];
             let mut remaining = self.size;
@@ -1781,8 +1788,8 @@ pub fn batch_validate(
 
 pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<BatchOpOutcome>> {
     policy.require_writable()?;
-    let root = policy.authorize_root(&req.root_path, false)?;
-    if !root.exists() {
+    let root = policy.authorize_root(&req.root_path, req.require_absent)?;
+    if !req.require_absent && !root.exists() {
         fs::create_dir_all(&root)?;
     }
     let mut out = Vec::with_capacity(req.rel_dirs.len());
@@ -1791,7 +1798,17 @@ pub fn batch_mkdir(policy: &SecurityPolicy, req: &BatchMkdirReq) -> Result<Vec<B
         let res = (|| -> Result<()> {
             ensure!(!stopped, "前一个目录创建失败，已停止本批操作");
             let full = policy.resolve_rel_nonempty(&root, rel, false)?;
-            if let Ok(m) = fs::symlink_metadata(&full) {
+            if req.require_absent {
+                // Only implicit parents may be reused. Do not adopt a leaf
+                // that appeared after preflight or follow a replaced leaf.
+                match fs::create_dir(&full) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir_all(full.parent().context("目标缺少父目录")?)?;
+                        fs::create_dir(&full)?;
+                    }
+                    result => result?,
+                }
+            } else if let Ok(m) = fs::symlink_metadata(&full) {
                 ensure!(
                     m.is_dir() && !m.file_type().is_symlink(),
                     "目标已存在且不是目录：{}",
@@ -2648,8 +2665,8 @@ pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVol
 /// Compute fixed-block xxHash3_128 signatures for an existing file (used by receiver before DeltaPatch).
 pub fn compute_delta_signatures(path: &Path, block_size: u32) -> Result<DeltaSigResp> {
     let bs = block_size.clamp(16 * 1024, 1024 * 1024) as usize;
-    let mut f = open_read_nofollow(path)?;
-    let len = f.metadata()?.len();
+    let (mut f, meta) = open_read_with_meta(path)?;
+    let len = meta.len();
     let count = len.div_ceil(bs as u64);
     ensure!(count <= 250_000, "文件过大，改用完整传输");
     let count = count as usize;

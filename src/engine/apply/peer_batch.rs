@@ -9,7 +9,6 @@ use crate::engine::remote::peer::{PeerRemote, SMALL_FILE_THRESHOLD, rel_to_wire}
 use crate::peer::client::{BatchLanes, UploadFile};
 use crate::peer::fs_ops;
 use crate::peer::protocol::*;
-use std::collections::HashMap;
 
 pub(super) fn pair_has_peer(state: &PairState) -> bool {
     state.server(0).is_some_and(|s| s.peer.is_some())
@@ -194,29 +193,16 @@ fn validate_window(
         }
         for side in 0..2 {
             if state.server(side).is_some_and(|s| s.peer.is_some()) {
-                let rel = rel_to_wire(row.path(side))?;
-                let stamp = row.sides[side].as_ref();
-                let (sec, nsec) = stamp
-                    .map(|s| fs_ops::system_time_to_sec_nsec(s.modified))
-                    .unwrap_or((0, 0));
-                remote_reqs[side].push(ValidateItemReq {
-                    // A post-download source check follows a digest-checked read.
-                    expected_hash: if remote_only {
-                        None
-                    } else {
-                        stamp.and_then(|s| s.hash)
-                    },
-                    expected_file_id: stamp.and_then(|s| s.file_id).map_or(0, |v| v.get()),
-                    op_id: idx as u32,
-                    rel_path: rel,
-                    expect_exists: stamp.is_some(),
-                    expect_dir: stamp.is_some_and(|s| s.dir),
-                    expect_size: stamp.map(|s| s.size).unwrap_or(0),
-                    expect_mtime_sec: sec,
-                    expect_mtime_nsec: nsec,
-                    seconds_only: stamp.is_some_and(|s| s.seconds_only),
-                    expect_symlink: stamp.is_some_and(|s| s.extra().link.is_some()),
-                });
+                let mut item = remote::peer::validate_item(
+                    idx as u32,
+                    row.path(side),
+                    row.sides[side].as_ref(),
+                )?;
+                // A post-download source check follows a digest-checked read.
+                if remote_only {
+                    item.expected_hash = None;
+                }
+                remote_reqs[side].push(item);
                 if row.diff == Diff::Moved {
                     // A rename also requires the opposite name to still be absent.
                     remote_reqs[side].push(ValidateItemReq {
@@ -443,6 +429,7 @@ pub(super) fn peer_batch_dirs(plan: &Plan, group: &[Operation<'_>], p: &Progress
             let rel_dirs: Vec<(u32, String)> =
                 chunk.iter().map(|(i, s)| (*i as u32, s.clone())).collect();
             let outcomes = sess.batch_mkdir(&BatchMkdirReq {
+                require_absent: true,
                 root_path: peer.root_wire.clone(),
                 rel_dirs,
             })?;
@@ -1069,140 +1056,171 @@ fn transfer_window(
     Ok(unhandled)
 }
 
-/// Batch remote deletes targeting Peer sides (files + empty dirs, already sorted deepest-first).
-/// Respects `created_parents` and non-empty directory skips identically to local deletes.
-/// Returns a set of handled indices into `deletes`.
-pub(super) fn peer_batch_deletes(
+/// Keep adjacent operations on the same endpoint together without moving
+/// any deletion past a different endpoint, a skipped parent or a link.
+pub(super) fn delete_window(
     plan: &Plan,
     deletes: &[Operation<'_>],
     archives: &Archives,
-    created_parents: &std::collections::HashSet<(usize, usize, String)>,
+    preserved: impl Fn(&Row) -> bool,
+) -> usize {
+    let first = &deletes[0];
+    let pair = first.pair;
+    let t = first.action.target().unwrap();
+    let state = &plan.pairs[pair];
+    let rule = plan.target_protection(pair, t);
+    if !pair_has_peer(state)
+        || state.server(t).is_some_and(|r| r.peer.is_none())
+        || archives.external(first)
+        || (rule.deletion == Deletion::Versions
+            && (!rule.folder.is_empty() || state.server(t).is_none()))
+    {
+        return 0;
+    }
+    let limit = remote::peer::delete_limit(rule.deletion);
+    let local_target = state.server(t).is_none();
+    let mut bytes = 0;
+    deletes
+        .iter()
+        .take(limit)
+        .take_while(|op| {
+            if op.pair != pair
+                || op.action.target() != Some(t)
+                || op.follows_links()
+                || op.entry_stamp(t).extra().link.is_some()
+                || (local_target && (op.sides[1 - t].is_some() || op.diff == Diff::Moved))
+                || preserved(op)
+            {
+                return false;
+            }
+            bytes += op.path(t).as_os_str().len() + op.path(1 - t).as_os_str().len();
+            bytes <= 2 * 1024 * 1024
+        })
+        .count()
+}
+
+/// Source-side absence is checked again after transfers, immediately before
+/// each window. Never use an earlier comparison or a cached directory listing.
+pub(super) fn check_missing_sources(
+    state: &PairState,
+    source: usize,
+    group: &[Operation<'_>],
+    p: &Progress,
+) -> Result<bool> {
+    let Some(peer) = state.server(source).and_then(|s| s.peer.as_ref()) else {
+        return Ok(false);
+    };
+    if group
+        .iter()
+        .any(|r| r.sides[source].is_some() || r.diff == Diff::Moved)
+    {
+        return Ok(false);
+    }
+    p.check()?;
+    let items = group
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| remote::peer::validate_item(idx as u32, op.path(source), None))
+        .collect::<Result<_>>()?;
+    peer.validate_delete_batch(items)?;
+    Ok(true)
+}
+
+/// Return the confirmed prefix. A user-requested retry goes through the
+/// ordinary single-item path with fresh checks on both endpoints.
+pub(super) fn peer_batch_deletes(
+    plan: &Plan,
+    group: &[Operation<'_>],
     totals: &mut Totals,
     p: &Progress,
-) -> Result<std::collections::HashSet<usize>> {
-    let mut handled = std::collections::HashSet::new();
-    // Never reorder independent interactive decisions across different
-    // endpoints. A failed delete stops the ordered batch at that entry.
-    let interactive = plan.job.continue_on_error || p.can_prompt();
-    if deletes.is_empty() {
-        return Ok(handled);
+) -> Result<usize> {
+    let pair = group[0].pair;
+    let t = group[0].action.target().unwrap();
+    let state = &plan.pairs[pair];
+    let server = state.server(t).unwrap();
+    let peer = server.peer.as_ref().unwrap();
+    let rule = plan.target_protection(pair, t);
+    p.check()?;
+    let source = 1 - t;
+    if state.server(source).is_none() && group.len() > 1 {
+        // This window is read-only on the source. Reuse only confirmed
+        // directories, never negative lookups, and verify the original
+        // volume identity again before authorizing the peer to delete.
+        let mut parents = CheckedParents::default();
+        for op in group {
+            parents.record(&state.roots[source], op.path(source), false);
+            Plan::validate_side_with_parents(op, state, source, p, true, Some(&parents))?;
+        }
+        // Recheck every shared component after the checks that reused it.
+        // A late symlink or missing parent cannot prove source absence.
+        let root = &state.roots[source];
+        if let Some(dirs) = parents.by_root.get(root) {
+            for rel in dirs.keys() {
+                p.check()?;
+                ensure!(
+                    metadata(&root.join(rel))?.is_some_and(|m| m.is_dir()),
+                    "来源目录已改变，请重新比较：{}",
+                    rel.display()
+                );
+            }
+        }
+        state.anchors[source].verify_local()?;
+    } else if !check_missing_sources(state, source, group, p)? {
+        for op in group {
+            op.validate_side(state, source, p, true)?;
+        }
     }
-
-    // Group eligible Peer deletes by (pair, target_side)
-    let mut buckets: HashMap<(usize, usize), Vec<(usize, BatchDeleteItem)>> = HashMap::new();
-    for (idx, op) in deletes.iter().enumerate() {
-        let Some(t) = op.action.target() else {
-            continue;
-        };
-        if op.is_dir()
-            && op.sides[1 - t].is_none()
-            && created_parents.contains(&(op.pair, 1 - t, names::key(op.path(t))))
-        {
+    let items = group
+        .iter()
+        .enumerate()
+        .map(|(idx, op)| {
+            Ok(remote::peer::delete_item(
+                idx as u32,
+                rel_to_wire(op.path(t))?,
+                op.entry_stamp(t),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    p.check()?;
+    server.check_writer()?;
+    let _file = p.track(plan.file_task(&group[0]));
+    let outcomes = peer.session()?.batch_delete(&BatchDeleteReq {
+        retain: retain_versions(plan, pair),
+        root_path: peer.root_wire.clone(),
+        deletion: rule.deletion,
+        version_folder: rule.folder.clone(),
+        version_style: rule.style,
+        timestamp_tag: timestamp_tag(plan.at),
+        items,
+    })?;
+    for o in outcomes.iter().filter(|o| o.ok) {
+        let op = &group[o.op_id as usize];
+        if o.skipped {
             totals.count = totals.count.saturating_sub(1);
             totals.remove = totals.remove.saturating_sub(1);
-            handled.insert(idx);
-            continue;
-        }
-        let state = &plan.pairs[op.pair];
-        if state.server(t).and_then(|s| s.peer.as_ref()).is_none() {
-            continue;
-        }
-        if op.follows_links()
-            || archives.external(op)
-            || op.sides[t]
-                .as_ref()
-                .is_some_and(|st| st.extra().link.is_some())
-            || (plan.job.protection_for(op.pair).deletion == Deletion::Versions
-                && !plan.job.protection_for(op.pair).folder.is_empty())
-        {
-            continue;
-        }
-        let stamp = op.entry_stamp(t);
-        let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
-        let item = BatchDeleteItem {
-            expected_file_id: stamp.file_id.map_or(0, |v| v.get()),
-            expected_hash: stamp.hash,
-            op_id: idx as u32,
-            rel_path: rel_to_wire(op.path(t))?,
-            is_dir: stamp.dir,
-            expected_size: stamp.size,
-            expected_mtime_sec: sec,
-            expected_mtime_nsec: nsec,
-        };
-        buckets.entry((op.pair, t)).or_default().push((idx, item));
-    }
-
-    if interactive
-        && (buckets.len() != 1
-            || buckets.values().map(Vec::len).sum::<usize>() + handled.len() != deletes.len())
-    {
-        return Ok(handled);
-    }
-    let tag = timestamp_tag(plan.at);
-    for ((pair_idx, target_side), entries) in buckets {
-        let state = &plan.pairs[pair_idx];
-        let peer = state.server(target_side).unwrap().peer.as_ref().unwrap();
-        state.server(target_side).unwrap().check_writer()?;
-        let sess = peer.session()?;
-        let rule = plan.target_protection(pair_idx, target_side);
-
-        let items: Vec<BatchDeleteItem> = entries.into_iter().map(|(_, it)| it).collect();
-        // OS Recycle Bin calls run sequentially per file on the peer; use smaller chunks so
-        // progress & cancellation stay responsive and single RPCs never time out.
-        let chunk_size = if rule.deletion == Deletion::Recycle {
-            128
         } else {
-            4096
-        };
-        for chunk in path_chunks(&items, chunk_size, |i| i.rel_path.len()) {
-            p.check()?;
-            // Recheck each chunk immediately before sending it. Earlier
-            // recycle-bin operations can take minutes on a busy disk.
-            for item in chunk {
-                deletes[item.op_id as usize].validate_side(state, 1 - target_side, p, true)?;
-            }
-            let outcomes = sess.batch_delete(&BatchDeleteReq {
-                retain: retain_versions(plan, pair_idx),
-                root_path: peer.root_wire.clone(),
-                deletion: rule.deletion,
-                version_folder: rule.folder.clone(),
-                version_style: rule.style,
-                timestamp_tag: tag.clone(),
-                items: chunk.to_vec(),
-            })?;
-            for o in outcomes.iter().filter(|o| o.ok) {
-                let idx = o.op_id as usize;
-                if o.skipped {
-                    totals.count = totals.count.saturating_sub(1);
-                    totals.remove = totals.remove.saturating_sub(1);
-                } else {
-                    deletes[idx].finish(p, None);
-                    record_archive(plan, &deletes[idx], target_side, o, p);
-                }
-                handled.insert(idx);
-            }
-            if let Some(failed) = outcomes.iter().find(|o| !o.ok) {
-                if interactive && !p.decisions.failed.load(Relaxed) {
-                    let failed_op = &deletes[failed.op_id as usize];
-                    plan.validate(failed_op, p, true)?;
-                    let err = anyhow::anyhow!("远程批量删除失败：{}", failed.error);
-                    let retryable = failed_op.is_dir() || rule.deletion == Deletion::Permanent;
-                    if plan.retry_or_skip(
-                        p,
-                        pair_idx,
-                        &failed_op.rel,
-                        "删除或存档",
-                        err,
-                        retryable,
-                    )? {
-                        return Ok(handled);
-                    }
-                }
-                bail!("远程批量删除失败：{}", failed.error);
-            }
+            op.finish(p, None);
+            record_archive(plan, op, t, o, p);
         }
     }
-    Ok(handled)
+    if let Some(idx) = outcomes.iter().position(|o| !o.ok) {
+        let failed = &outcomes[idx];
+        ensure!(
+            outcomes[idx..].iter().all(|o| !o.ok),
+            "远程删除结果顺序异常，已停止操作"
+        );
+        if (plan.job.continue_on_error || p.can_prompt()) && !p.decisions.failed.load(Relaxed) {
+            let op = &group[idx];
+            plan.validate(op, p, true)?;
+            let err = anyhow::anyhow!("远程批量删除失败：{}", failed.error);
+            let retryable = op.is_dir() || rule.deletion == Deletion::Permanent;
+            if plan.retry_or_skip(p, pair, &op.rel, "删除或存档", err, retryable)? {
+                return Ok(idx);
+            }
+        }
+        bail!("远程批量删除失败：{}", failed.error);
+    }
+    Ok(group.len())
 }
 
 /// Flush only Peer volumes that actually received completed or partial writes in this sync.

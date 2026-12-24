@@ -1,6 +1,8 @@
 mod durability;
 mod export;
 mod peer_batch;
+#[cfg(target_os = "linux")]
+mod verified;
 use super::*;
 use crate::model::Deletion;
 use durability::{Commit, FlushFailure};
@@ -303,21 +305,37 @@ impl Staged {
 }
 
 const BATCH_SIZE: usize = 2048;
+const DELETE_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
 const BATCH_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const BATCH_MIN: usize = 16;
 
+#[cfg(target_os = "linux")]
+pub(super) fn verified_batch_limit(limit: usize, open: usize, pairs: usize) -> usize {
+    // Leave room for UI, lock, journal, and unrelated descriptors. Count the
+    // process's existing handles too so a large batch cannot crowd them out.
+    let reserve = (limit / 4).max(16);
+    limit
+        .saturating_sub(open)
+        .saturating_sub(reserve)
+        .saturating_div(2)
+        .saturating_div(pairs.max(1))
+        .min(256)
+}
+
 // The same iterator must be used by the space estimate and publication.
 // Bound both the number of directory entries and the staged logical bytes.
-pub(super) fn batches<T: std::ops::Deref<Target = Row>>(
-    mut rows: &[T],
-) -> impl Iterator<Item = &[T]> {
+pub(super) fn batches<'a, T: std::ops::Deref<Target = Row>>(
+    plan: &Plan,
+    mut rows: &'a [T],
+) -> impl Iterator<Item = &'a [T]> {
+    let limit = plan.batch_limit().max(1);
     std::iter::from_fn(move || {
         if rows.is_empty() {
             return None;
         }
         let mut count = 0;
         let mut bytes = 0;
-        for row in rows.iter().take(BATCH_SIZE) {
+        for row in rows.iter().take(limit) {
             let src = 1 - row.action.target().unwrap();
             let size = row.sides[src].as_ref().unwrap().size;
             if count != 0 && size > BATCH_BYTES - bytes {
@@ -1362,7 +1380,16 @@ impl Plan {
                     r.path(r.action.target().unwrap()).components().count(),
                 )
             } else {
-                (0, r.pair, r.rel.components().count())
+                // Keep parents ahead of descendants. At a given depth,
+                // group independent peer creations by destination so a
+                // two-way sync can batch both uploads and downloads.
+                let depth = r.rel.components().count();
+                let order = if peer_batch::pair_has_peer(&self.pairs[r.pair]) {
+                    depth * 2 + r.action.target().unwrap()
+                } else {
+                    depth
+                };
+                (0, r.pair, order)
             }
         });
         let remaining;
@@ -1839,78 +1866,90 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
-                    if peer_batch::peer_batch_dirs(self, group, p)? {
-                        return Ok(());
-                    }
-                    let checked_sources = peer_batch::check_download_dirs(self, group, p)?;
                     let mut dir_parents = CheckedParents::default();
-                    for row in *group {
-                        if row.completed.get().is_some() {
+                    let peer = self.copy_destination.is_none()
+                        && peer_batch::pair_has_peer(&self.pairs[group[0].pair]);
+                    for run in
+                        group.chunk_by(|a, b| !peer || a.action.target() == b.action.target())
+                    {
+                        if peer_batch::peer_batch_dirs(self, run, p)? {
                             continue;
                         }
-                        let t = row.action.target().unwrap();
-                        let state = &self.pairs[row.pair];
-                        if !row.follows_links() {
-                            for side in 0..2 {
-                                if state.server(side).is_none() {
-                                    dir_parents.record(&state.roots[side], row.path(side), false);
-                                }
+                        let checked_sources = peer_batch::check_download_dirs(self, run, p)?;
+                        for row in run {
+                            if row.completed.get().is_some() {
+                                continue;
                             }
-                        }
-                        let _file = p.track(self.file_task(row));
-                        let created = self.file_step(row, p, |retry| {
-                            let mut first = !retry;
-                            retry::run(&self.job, p, || {
-                                let cache = first.then_some(&dir_parents);
-                                first = false;
-                                if checked_sources
-                                    && cache.is_some()
-                                    && !p.decisions.failed.load(Relaxed)
-                                {
-                                    Self::validate_side_with_parents(
-                                        row, state, t, p, false, cache,
-                                    )?;
-                                } else {
-                                    self.validate_with_parents(row, p, false, cache, [false; 2])?;
-                                }
-                                // copyToAlternateFolderFrom counts a selected directory
-                                // even when it already exists. Do not change its metadata.
-                                if self.copy_destination.is_some()
-                                    && row.sides[t].as_ref().is_some_and(|s| s.dir)
-                                {
-                                    return Ok(());
-                                }
-                                if let Some(remote) = state.server(t) {
-                                    if let Err(error) = remote.check_writer() {
-                                        p.lock_lost.store(true, Relaxed);
-                                        return Err(error);
+                            let t = row.action.target().unwrap();
+                            let state = &self.pairs[row.pair];
+                            if !row.follows_links() {
+                                for side in 0..2 {
+                                    if state.server(side).is_none() {
+                                        dir_parents.record(
+                                            &state.roots[side],
+                                            row.path(side),
+                                            false,
+                                        );
                                     }
-                                    return remote.ensure_dir(row.path(t));
                                 }
-                                let (target, rel) = row.location(&state.roots[t], t, false);
-                                row.ensure_parents(
-                                    self,
-                                    commit.pending,
-                                    target,
-                                    rel,
-                                    cache.filter(|_| !row.follows_links()),
-                                )?;
-                                let path = target.join(rel);
-                                let source = row.physical(state, 1 - t, false);
-                                permissions::directory(
-                                    &source,
-                                    &path,
-                                    self.job.metadata,
-                                    commit.pending,
-                                )
-                                .with_context(|| format!("创建目录失败：{}", path.display()))
-                            })
-                        })?;
-                        if created.is_some() {
-                            if !row.follows_links() && state.server(t).is_none() {
-                                dir_parents.mark_existing(&state.roots[t], row.path(t));
                             }
-                            row.finish(p, None);
+                            let _file = p.track(self.file_task(row));
+                            let created = self.file_step(row, p, |retry| {
+                                let mut first = !retry;
+                                retry::run(&self.job, p, || {
+                                    let cache = first.then_some(&dir_parents);
+                                    first = false;
+                                    if checked_sources
+                                        && cache.is_some()
+                                        && !p.decisions.failed.load(Relaxed)
+                                    {
+                                        Self::validate_side_with_parents(
+                                            row, state, t, p, false, cache,
+                                        )?;
+                                    } else {
+                                        self.validate_with_parents(
+                                            row, p, false, cache, [false; 2],
+                                        )?;
+                                    }
+                                    // copyToAlternateFolderFrom counts a selected directory
+                                    // even when it already exists. Do not change its metadata.
+                                    if self.copy_destination.is_some()
+                                        && row.sides[t].as_ref().is_some_and(|s| s.dir)
+                                    {
+                                        return Ok(());
+                                    }
+                                    if let Some(remote) = state.server(t) {
+                                        if let Err(error) = remote.check_writer() {
+                                            p.lock_lost.store(true, Relaxed);
+                                            return Err(error);
+                                        }
+                                        return remote.ensure_dir(row.path(t));
+                                    }
+                                    let (target, rel) = row.location(&state.roots[t], t, false);
+                                    row.ensure_parents(
+                                        self,
+                                        commit.pending,
+                                        target,
+                                        rel,
+                                        cache.filter(|_| !row.follows_links()),
+                                    )?;
+                                    let path = target.join(rel);
+                                    let source = row.physical(state, 1 - t, false);
+                                    permissions::directory(
+                                        &source,
+                                        &path,
+                                        self.job.metadata,
+                                        commit.pending,
+                                    )
+                                    .with_context(|| format!("创建目录失败：{}", path.display()))
+                                })
+                            })?;
+                            if created.is_some() {
+                                if !row.follows_links() && state.server(t).is_none() {
+                                    dir_parents.mark_existing(&state.roots[t], row.path(t));
+                                }
+                                row.finish(p, None);
+                            }
                         }
                     }
                     Ok(())
@@ -1991,10 +2030,11 @@ impl Plan {
                     let group = {
                         let eligible = group.partition_point(|r| self.can_batch(r));
                         if eligible >= BATCH_MIN
+                            && self.batch_limit() >= BATCH_MIN
                             && (!p.can_prompt()
                                 || group[..eligible].iter().all(|r| r.independent_copy()))
                         {
-                            for chunk in batches(&group[..eligible]) {
+                            for chunk in batches(self, &group[..eligible]) {
                                 self.batch(chunk, commit, p)?;
                             }
                             &group[eligible..]
@@ -2052,34 +2092,54 @@ impl Plan {
                 }
             }
         }
-        let peer_deleted = peer_batch::peer_batch_deletes(
-            self,
-            deletes,
-            archives,
-            &created_parents,
-            &mut totals,
-            p,
-        )?;
-        for (del_idx, row) in deletes.iter().enumerate() {
-            if peer_deleted.contains(&del_idx) {
-                continue;
-            }
-            if row.is_dir()
-                && let Some(t) = row.action.target()
+        let preserved = |row: &Row| {
+            let t = row.action.target().unwrap();
+            row.is_dir()
                 && row.sides[1 - t].is_none()
                 && created_parents.contains(&(row.pair, 1 - t, names::key(row.path(t))))
-            {
+        };
+        let mut rest = deletes;
+        while let Some(first) = rest.first() {
+            if preserved(first) {
                 totals.count -= 1;
                 totals.remove -= 1;
+                rest = &rest[1..];
                 continue;
             }
-            let _file = p.track(self.file_task(row));
-            match self.delete_one(row, archives, writers, p)? {
-                true => row.finish(p, None),
-                false => {
-                    totals.count -= 1;
-                    totals.remove -= 1;
+            let t = first.action.target().unwrap();
+            let state = &self.pairs[first.pair];
+            let count = peer_batch::delete_window(self, rest, archives, preserved);
+            let mut checked = None;
+            let mut local_count = 1;
+            if count > 0 && state.server(t).is_some() {
+                let done = peer_batch::peer_batch_deletes(self, &rest[..count], &mut totals, p)?;
+                rest = &rest[done..];
+                if done == count {
+                    continue;
                 }
+                // Retry only the failed operation, never the confirmed prefix.
+            } else if count > 1
+                && peer_batch::check_missing_sources(state, 1 - t, &rest[..count], p)?
+            {
+                checked = Some(std::time::Instant::now());
+                local_count = count;
+            }
+            for row in &rest[..local_count] {
+                p.check()?;
+                // Do not rely on a whole window after a pause, a slow trash
+                // operation or an interactive decision. Refresh the remainder.
+                if checked.is_some_and(|at| at.elapsed() >= DELETE_RECHECK) {
+                    break;
+                }
+                let _file = p.track(self.file_task(row));
+                match self.delete_one(row, archives, writers, p, checked)? {
+                    true => row.finish(p, None),
+                    false => {
+                        totals.count -= 1;
+                        totals.remove -= 1;
+                    }
+                }
+                rest = &rest[1..];
             }
         }
         // Seal path-based deferred read-only directories under folders about
@@ -2167,6 +2227,7 @@ impl Plan {
         archives: &Archives,
         writers: &dir_lock::Writers,
         p: &Progress,
+        source_absence_checked: Option<std::time::Instant>,
     ) -> Result<bool> {
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
@@ -2174,15 +2235,19 @@ impl Plan {
         let rule = self.target_protection(row.pair, t);
         let external = !stamp.dir && archives.external(row);
         let target = row.physical(state, t, true);
-        self.validate(row, p, true)?;
+        if source_absence_checked.is_some() {
+            row.validate_side(state, t, p, true)?;
+        } else {
+            self.validate(row, p, true)?;
+        }
 
         // Never replay a move to trash or an archive publication. For a
         // separate vault only the final unlink can be repeated.
         let plain =
             !row.follows_links() && (stamp.dir || external || rule.deletion == Deletion::Permanent);
         let digest = || {
-            if let Some(remote) = state.server(t) {
-                remote.download(row.path(t), &mut std::io::sink(), stamp.size, p)
+            if state.server(t).is_some() {
+                row.content_hash(state, t, p)
             } else {
                 fingerprint(&target, p, row.policy(state).buffer)
             }
@@ -2281,6 +2346,13 @@ impl Plan {
         let mut attempt = || {
             if external || !first {
                 recheck(!first)?;
+            } else {
+                // A pause or a long local digest can exhaust the source
+                // window even when this file started immediately.
+                p.check()?;
+                if source_absence_checked.is_some_and(|at| at.elapsed() >= DELETE_RECHECK) {
+                    row.validate_side(state, 1 - t, p, true)?;
+                }
             }
             first = false;
             remove()
@@ -2639,6 +2711,22 @@ impl Plan {
         policy
     }
 
+    fn batch_limit(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if self.job.verify {
+            // Two descriptors per copy, shared across pairs and capped at a
+            // quarter of the process limit to reserve room for unrelated work.
+            // SAFETY: sysconf only reads the process limit.
+            let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+            let available = usize::try_from(limit).unwrap_or(0);
+            let open = std::fs::read_dir("/proc/self/fd")
+                .map(|entries| entries.count())
+                .unwrap_or(available / 2);
+            return verified_batch_limit(available, open, self.pairs.len());
+        }
+        BATCH_SIZE
+    }
+
     pub(super) fn can_batch(&self, row: &Row) -> bool {
         let Some(t) = row.action.target() else {
             return false;
@@ -2647,7 +2735,9 @@ impl Plan {
         cfg!(target_os = "linux")
             && !self.pairs[row.pair].remote()
             && limit > 0
-            && !self.job.verify
+            && (!self.job.verify
+                || (self.job.retry_count == 0
+                    && !self.policy(row.pair).network_volume.contains(&true)))
             && !self.job.continue_on_error
             && !row.follows_links()
             && !row.moves_only()
@@ -2658,51 +2748,57 @@ impl Plan {
     }
 
     // Keep the old targets live until all staged data reaches the filesystem.
-    // Close individual handles to stay below small descriptor limits.
+    // Only read-back batches retain open handles, with a separate size cap.
     #[cfg(target_os = "linux")]
     fn batch(&self, rows: &[Operation<'_>], commit: &Commit<'_>, p: &Progress) -> Result<()> {
         let archives = commit.archives;
         let writers = commit.writers;
-        // An interactive decision can leave a batch waiting indefinitely.
-        // Resolve paths afresh on both sides of that wait.
+        // A user decision can leave the phase waiting indefinitely.
+        // Never reuse a parent cache across that wait.
         let cache = !p.can_prompt();
-        let stage_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
-        let staged: Result<Vec<_>> = rows
-            .par_iter()
-            .map(|row| {
-                let _file = p.track(self.file_task(row));
-                self.file_step(row, p, |retry| {
-                    let t = row.action.target().unwrap();
-                    let state = &self.pairs[row.pair];
-                    let target = &state.roots[t];
-                    let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
-                        self.validate(row, p, retry)?;
-                        row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
-                        return self.prepare(row, false, false, false, 4, p);
-                    };
-                    row.ensure_parents(
-                        self,
-                        commit.pending,
-                        target,
-                        row.path(t),
-                        Some(stage_parents),
-                    )?;
-                    if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true) {
-                        self.validate(row, p, false)?;
-                    }
-                    self.prepare(row, false, false, true, 4, p)
+        let staged = if self.job.verify {
+            self.verified_batch(rows, commit, p)?
+        } else {
+            let stage_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
+            let staged: Result<Vec<_>> = rows
+                .par_iter()
+                .map(|row| {
+                    let _file = p.track(self.file_task(row));
+                    self.file_step(row, p, |retry| {
+                        let t = row.action.target().unwrap();
+                        let state = &self.pairs[row.pair];
+                        let target = &state.roots[t];
+                        let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
+                            self.validate(row, p, retry)?;
+                            row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
+                            return self.prepare(row, false, false, false, 4, p);
+                        };
+                        row.ensure_parents(
+                            self,
+                            commit.pending,
+                            target,
+                            row.path(t),
+                            Some(stage_parents),
+                        )?;
+                        if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true)
+                        {
+                            self.validate(row, p, false)?;
+                        }
+                        self.prepare(row, false, false, true, 4, p)
+                    })
                 })
-            })
-            .collect();
-        let staged = staged?;
-        p.check()?;
-        let mut synced_devs = std::collections::HashSet::new();
-        for tmp in staged.iter().flatten() {
-            if synced_devs.insert(tmp.identity.0) {
-                tmp.verify_object(&fs::symlink_metadata(tmp.path())?)?;
-                commit.sync_dev(tmp.identity.0, tmp.path())?;
+                .collect();
+            let staged = staged?;
+            p.check()?;
+            let mut synced_devs = std::collections::HashSet::new();
+            for tmp in staged.iter().flatten() {
+                if synced_devs.insert(tmp.identity.0) {
+                    tmp.verify_object(&fs::symlink_metadata(tmp.path())?)?;
+                    commit.sync_dev(tmp.identity.0, tmp.path())?;
+                }
             }
-        }
+            staged
+        };
         let commit_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
         rows.par_iter()
             .zip(staged)

@@ -34,6 +34,10 @@ thread_local! {
 }
 
 fn open_input(path: &Path) -> std::io::Result<File> {
+    open_input_with_meta(path).map(|(file, _)| file)
+}
+
+fn open_input_with_meta(path: &Path) -> std::io::Result<(File, Metadata)> {
     let mut opts = File::options();
     opts.read(true);
     #[cfg(windows)]
@@ -46,16 +50,17 @@ fn open_input(path: &Path) -> std::io::Result<File> {
         let file = opts.open(path)?;
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        let meta = file.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "拒绝通过重解析点打开文件",
             ));
         }
-        Ok(file)
+        Ok((file, meta))
     }
     #[cfg(not(windows))]
-    crate::safety::open_nofollow(path, &mut opts)
+    crate::safety::open_nofollow_with_meta(path, &mut opts)
 }
 pub(crate) fn drop_page_cache(file: &File) {
     #[cfg(target_os = "linux")]
@@ -101,8 +106,8 @@ pub(super) fn clear_readonly(path: &Path) {
 }
 
 pub(super) fn fingerprint(path: &Path, p: &Progress, buffer: usize) -> Result<Digest> {
-    let mut input = open_input(path).context(SourceRead)?;
-    let len = input.metadata()?.len();
+    let (mut input, meta) = open_input_with_meta(path).context(SourceRead)?;
+    let len = meta.len();
     Ok(stream(&mut input, None, p, buffer, true, len)?.unwrap())
 }
 
@@ -512,6 +517,9 @@ pub(super) struct Options {
 }
 
 pub(super) struct CopyOutput {
+    // Keep the actual input handle until a batched read-back completes.
+    #[cfg(target_os = "linux")]
+    pub input: File,
     pub meta: Metadata,
     pub omitted: Vec<std::ffi::OsString>,
 }
@@ -536,9 +544,17 @@ pub(super) fn copy_staged(
     verify_source: bool,
     p: &Progress,
 ) -> Result<CopyOutput> {
-    let mut input = open_input(src).context(SourceRead)?;
-    let input_meta = input.metadata().context(SourceRead)?;
+    let (mut input, input_meta) = open_input_with_meta(src).context(SourceRead)?;
     if verify_source {
+        #[cfg(unix)]
+        if let Some(id) = stamp.file_id.or(stamp.extra().preview_id) {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                id.get() == input_meta.ino(),
+                "源文件已被替换，请重新比较：{}",
+                src.display()
+            );
+        }
         ensure!(
             !special(&input_meta) && Stamp::read(&input_meta)?.same(stamp),
             "比较后路径已改变，请重新比较：{}",
@@ -636,7 +652,12 @@ pub(super) fn copy_staged(
         Ok(meta)
     })();
     let meta = finalize?;
-    Ok(CopyOutput { meta, omitted })
+    Ok(CopyOutput {
+        #[cfg(target_os = "linux")]
+        input,
+        meta,
+        omitted,
+    })
 }
 
 fn stream(

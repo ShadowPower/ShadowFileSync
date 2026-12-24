@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-24
+
+### Changed
+- Give the folder path, Browse button and folder options menu a dedicated row in the sync workspace.
+- Batch verified local small-file staging on Linux while keeping source handles open, checking every staged file before publication and adapting batch size to available file descriptors.
+- Reduce Device Link round trips for directory creation and deletion. Reuse opened-file metadata during transfer and hashing, and hash peer files without downloading their contents.
+
+### Fixed
+- Preserve directory creation order and reject peer directories that appeared after comparison.
+- Recheck source and target identities during retry and deletion flows to protect edits made after preview.
+
 ## [0.2.7] - 2026-12-24
 
 ### Changed

@@ -390,12 +390,21 @@ impl Plan {
         let mut parents = HashMap::new();
         let mut renaming = HashSet::new();
         let mut deleting = HashSet::new();
-        for item in &edits.items {
+        let mut checked_until = 0;
+        for (idx, item) in edits.items.iter().enumerate() {
             p.check()?;
             if let Some(check) = &fresh {
                 check.check_visible(&self.rows[item.id])?;
             }
-            self.validate_edit(item, p)?;
+            if idx >= checked_until {
+                let count = self.peer_delete_count(edits.mode, &edits.items[idx..]);
+                if count > 1 {
+                    checked_until = idx + count;
+                    self.check_peer_deletes(&edits.items[idx..checked_until])?;
+                } else {
+                    self.validate_edit(item, p)?;
+                }
+            }
             let path = self.edit_path(item);
             if let Some(name) = &item.name {
                 ensure!(renaming.insert(path), "多个选中项指向同一文件，请分别操作");

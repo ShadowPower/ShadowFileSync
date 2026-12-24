@@ -207,7 +207,7 @@ pub(super) fn check_space(
         {
             continue;
         }
-        for batch in apply::batches(group) {
+        for batch in apply::batches(plan, group) {
             let mut holds = [0u64; 2];
             for row in batch {
                 let t = row.action.target().unwrap();

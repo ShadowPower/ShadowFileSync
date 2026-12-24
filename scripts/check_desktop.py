@@ -67,9 +67,9 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
 
     def drag_header(start, end):
         step = 12 if end > start else -12
-        xdo("mousemove", "--window", window, start, 167, "sleep", .18, "mousedown", 1,
-            "sleep", .18, "mousemove", "--window", window, start + step, 167,
-            "sleep", .15, "mousemove", "--window", window, end, 167,
+        xdo("mousemove", "--window", window, start, 194, "sleep", .18, "mousedown", 1,
+            "sleep", .18, "mousemove", "--window", window, start + step, 194,
+            "sleep", .15, "mousemove", "--window", window, end, 194,
             "sleep", .2, "mouseup", 1)
         sleep(.3)
 
@@ -104,7 +104,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             click(1150, 192)
             await_record("已纳入 1 项")
             # Newly included A sorts ahead of B. F2 must address the right B.
-            click(855, 225)
+            click(855, 252)
             xdo("key", "F2")
             sleep(.4)
             xdo("key", "ctrl+a")
@@ -216,7 +216,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             assert lcols["date_width"] == 166 and rcols["date_width"] == 101
             assert rcols["order"] == ["Date", "Name", "Extension", "Size"]
             assert view["sort"] == 0 and not view["desc"]
-            xdo("mousemove", "--window", window, 513, 167, "click", "--repeat", 2, "--delay", 90, 1)
+            xdo("mousemove", "--window", window, 513, 194, "click", "--repeat", 2, "--delay", 90, 1)
             sleep(.9)
             cols = json.loads(settings.read_bytes())["jobs"][0]["view"]["columns"]
             assert cols[0]["date_width"] == 101 and cols[1] == rcols
@@ -231,7 +231,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             click(660, 324)  # folder a
             xdo("key", "--delay", 160, "Down", "space", "Return")  # also b
             sleep(.5)
-            click(991, 169)  # only visible
+            click(991, 196)  # only visible
             xdo("key", "Escape")
             sleep(.4)
             xdo("key", "F9")  # review the complete plan, then cancel
@@ -239,7 +239,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             xdo("key", "Escape")
             sleep(.4)
             assert not list(there.rglob("file")) and not (there / "root").exists()
-            click(991, 169)
+            click(991, 196)
             click(810, 560)
             await_record("同步完成")
             for name in ["a", "b"]:
@@ -254,7 +254,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             sleep(.45)
             xdo("key", "--delay", 170, "End", "space", "Return")  # root files only
             sleep(.4)
-            click(991, 169)
+            click(991, 196)
             click(810, 560)
             await_record("同步完成")
             assert (there / "root").read_text() == "direct"
@@ -320,8 +320,8 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             sleep(.65)
             xdo("windowfocus", window, "key", "F5")
             await_record("比较完成")
-            click(350, 196)
-            xdo("keydown", "ctrl", "mousemove", "--window", window, 860, 225,
+            click(350, 223)
+            xdo("keydown", "ctrl", "mousemove", "--window", window, 860, 252,
                 "click", 1, "keyup", "ctrl")
             sleep(.3)
             xdo("key", "F2")
@@ -368,8 +368,8 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             await_setting("metadata", {"permissions": True, "xattrs": True})
             xdo("windowfocus", window, "key", "F5")
             await_record("比较完成")
-            click(350, 196)
-            xdo("keydown", "ctrl", "mousemove", "--window", window, 860, 225,
+            click(350, 223)
+            xdo("keydown", "ctrl", "mousemove", "--window", window, 860, 252,
                 "click", 1, "keyup", "ctrl")
             sleep(.3)
             main = open_settings("F10")
@@ -432,7 +432,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
             await_record("比较完成")
             xdo("key", "F9")
             sleep(.4)
-            click(350, 196)  # right-only file in a full-width grid
+            click(350, 223)  # right-only file in a full-width grid
             xdo("key", "ctrl+t")
             sleep(.45)
             click(531, 399)
@@ -544,7 +544,7 @@ with TemporaryDirectory(prefix="sfs-desktop-") as directory:
                          "--name", "ShadowFileSync").splitlines()[-1].decode()
             sleep(.8)
             xdo("windowfocus", window)
-            click(260, 95)
+            click(335, 92)
             click(793, 225)
             click(793, 257)
             click(1186, 188)

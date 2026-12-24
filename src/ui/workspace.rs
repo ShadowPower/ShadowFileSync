@@ -1038,20 +1038,24 @@ impl Desktop {
                             Mode::Reverse => tr("当前向左镜像，点击交换左右路径"),
                             _ => tr("交换左右路径"),
                         };
-                        if ui
-                            .button(tr("交换"))
-                            .icon(swap_icon)
-                            .icon_only()
-                            .outline()
-                            .tooltip(swap_tip)
-                            .clicked()
-                        {
-                            pair.swap_paths();
-                            changed = true;
-                            if directional {
-                                ui.toast(tr("已交换左右路径，请注意同步方向变化"));
-                            }
-                        }
+                        ui.column()
+                            .pt(PATH_HEADER_HEIGHT + PATH_ROW_GAP)
+                            .children(|ui| {
+                                if ui
+                                    .button(tr("交换"))
+                                    .icon(swap_icon)
+                                    .icon_only()
+                                    .outline()
+                                    .tooltip(swap_tip)
+                                    .clicked()
+                                {
+                                    pair.swap_paths();
+                                    changed = true;
+                                    if directional {
+                                        ui.toast(tr("已交换左右路径，请注意同步方向变化"));
+                                    }
+                                }
+                            });
                         let (right, picked_right) = path_box(
                             ui,
                             false,
@@ -1416,6 +1420,9 @@ pub(super) fn open_dir_picker(
     ui.show_file_dialog(key, dialog);
 }
 
+const PATH_HEADER_HEIGHT: i32 = 24;
+const PATH_ROW_GAP: i32 = 3;
+
 #[allow(clippy::too_many_arguments)]
 fn path_box(
     ui: &mut Ui<'_>,
@@ -1476,135 +1483,159 @@ fn path_box(
     } else {
         None
     };
-    let input = ui.row().w_fill().gap(4).items_center().children(|ui| {
-        ui.icon(I::Folder).size(16).text_color(color);
-        if let Some((tag, tint, tip)) = role_pill {
-            let (_, r) = ui
-                .row()
-                .h(20)
-                .px(6)
-                .rounded(4)
-                .items_center()
-                .bg(tint.alpha(0.14))
-                .children_with_response(|ui| {
-                    ui.text(tag).text_size(11).font_medium().text_color(tint);
-                });
-            ui.tooltip(&r, tip);
-        }
-        if let Some((dev_id, init_path)) = &parsed_peer {
-            let online = crate::peer::get_active_session(dev_id).is_some();
-            let name = crate::peer::get_active_session(dev_id)
-                .map(|s| s.device_name.clone())
-                .unwrap_or_else(|| peer_mgr.store_snapshot().display_name(dev_id));
-            let tint = if online { green(t) } else { orange(t) };
-            let badge = if online {
-                name
-            } else {
-                tf("{0}（未联机）", &[&name])
-            };
-            let (_, pill_r) = ui
-                .row()
-                .h(20)
-                .px(6)
-                .rounded(4)
-                .gap(4)
-                .items_center()
-                .bg(tint.alpha(0.14))
-                .hover(|s| s.bg(tint.alpha(0.22)))
-                .children_with_response(|ui| {
-                    if online {
-                        ui.row().size(6, 6).rounded(3).bg(tint);
-                    }
-                    ui.text(&badge)
-                        .text_size(11)
-                        .font_medium()
-                        .text_color(tint)
-                        .truncate();
-                });
-            ui.tooltip(
-                &pill_r,
-                if online {
-                    tr("点击直接浏览该设备当前目录")
+    let input = ui.column().w_fill().gap(PATH_ROW_GAP).children(|ui| {
+        ui.row()
+            .w_fill()
+            .h(PATH_HEADER_HEIGHT)
+            .gap(6)
+            .items_center()
+            .children(|ui| {
+                ui.icon(I::Folder).size(16).text_color(color);
+                if hover {
+                    ui.text(tr("松开以填入路径"))
+                        .font_semibold()
+                        .text_color(color)
+                        .text_size(13);
                 } else {
-                    tr("点击打开设备联机重新连接")
-                },
-            );
-            if pill_r.hovered() {
-                ui.set_cursor(cpui::CursorIcon::Pointer);
-            }
-            if pill_r.clicked() {
-                *open_peer_for = Some((left, Some((dev_id.clone(), init_path.clone()))));
-            }
-        } else if let Some(proto_label) = remote_badge {
-            let (_, pill_r) = ui
-                .row()
-                .h(20)
-                .px(6)
-                .rounded(4)
-                .items_center()
-                .bg(t.accent.alpha(0.12))
-                .hover(|s| s.bg(t.accent.alpha(0.20)))
-                .children_with_response(|ui| {
-                    ui.text(proto_label)
-                        .text_size(11)
-                        .font_medium()
-                        .text_color(t.accent);
-                });
-            ui.tooltip(&pill_r, tr("点击修改远程连接或重新选择目录"));
-            if pill_r.hovered() {
-                ui.set_cursor(cpui::CursorIcon::Pointer);
-            }
-            if pill_r.clicked() {
-                connection.open(ui, left, value);
-            }
-        }
-        let prompt = if hover {
-            tr("松开以填入路径")
-        } else if left {
-            tr("左侧文件夹：输入路径，或拖入")
-        } else {
-            tr("右侧文件夹：输入路径，或拖入")
-        };
-        let input = path_input(ui, value, prompt);
-        if let std::borrow::Cow::Owned(safe) = engine::remote::redact(value) {
-            *value = safe;
-            ui.toast(tr("出于安全考虑已移除路径中的密码，请在「远程」面板中输入"))
-                .danger();
-        }
-        if !value.is_empty() && !input.focused() {
-            let tip = if crate::paths::dynamic(value)
-                && let Some(path) = resolved
-            {
-                format!("{}\n→ {}", path_label(value), path_text(path))
-            } else {
-                path_label(value).into_owned()
-            };
-            ui.tooltip(&input, tip);
-        }
-        changed |= recent_folders(ui, value, history);
-        if !value.is_empty()
-            && !engine::remote::is_remote(value)
-            && icon_btn(ui, I::ExternalLink, "在文件管理器中打开").clicked()
-        {
-            let raw = value.clone();
-            let resolved_owned = resolved.map(Path::to_owned);
-            std::thread::Builder::new()
-                .name("open-folder".into())
-                .spawn(move || {
-                    let path = resolved_owned
-                        .map(Ok)
-                        .unwrap_or_else(|| crate::paths::resolve(&raw, chrono::Local::now()));
-                    if let Ok(path) = path
-                        && path.is_dir()
-                    {
-                        let _ = crate::safety::open_detached_clean(path);
+                    ui.text(side_title).font_medium().text_size(13);
+                }
+                if let Some((tag, tint, tip)) = role_pill {
+                    let (_, r) = ui
+                        .row()
+                        .h(20)
+                        .px(6)
+                        .rounded(4)
+                        .items_center()
+                        .bg(tint.alpha(0.14))
+                        .children_with_response(|ui| {
+                            ui.text(tag).text_size(11).font_medium().text_color(tint);
+                        });
+                    ui.tooltip(&r, tip);
+                }
+                if let Some((dev_id, init_path)) = &parsed_peer {
+                    let online = crate::peer::get_active_session(dev_id).is_some();
+                    let name = crate::peer::get_active_session(dev_id)
+                        .map(|s| s.device_name.clone())
+                        .unwrap_or_else(|| peer_mgr.store_snapshot().display_name(dev_id));
+                    let tint = if online { green(t) } else { orange(t) };
+                    let badge = if online {
+                        name
+                    } else {
+                        tf("{0}（未联机）", &[&name])
+                    };
+                    let (_, pill_r) = ui
+                        .row()
+                        .w_fill()
+                        .h(20)
+                        .px(6)
+                        .rounded(4)
+                        .gap(4)
+                        .items_center()
+                        .bg(tint.alpha(0.14))
+                        .hover(|s| s.bg(tint.alpha(0.22)))
+                        .children_with_response(|ui| {
+                            if online {
+                                ui.row().size(6, 6).rounded(3).bg(tint);
+                            }
+                            ui.text(&badge)
+                                .w_fill()
+                                .text_size(11)
+                                .font_medium()
+                                .text_color(tint)
+                                .truncate();
+                        });
+                    ui.tooltip(
+                        &pill_r,
+                        if online {
+                            tr("点击直接浏览该设备当前目录")
+                        } else {
+                            tr("点击打开设备联机重新连接")
+                        },
+                    );
+                    if pill_r.hovered() {
+                        ui.set_cursor(cpui::CursorIcon::Pointer);
                     }
-                })
-                .ok();
-        }
-        let open_local =
-            |ui: &mut Ui<'_>,
-             pending: &mut std::collections::HashMap<&'static str, (usize, usize)>| {
+                    if pill_r.clicked() {
+                        *open_peer_for = Some((left, Some((dev_id.clone(), init_path.clone()))));
+                    }
+                } else if let Some(proto_label) = remote_badge {
+                    let (_, pill_r) = ui
+                        .row()
+                        .h(20)
+                        .px(6)
+                        .rounded(4)
+                        .items_center()
+                        .bg(t.accent.alpha(0.12))
+                        .hover(|s| s.bg(t.accent.alpha(0.20)))
+                        .children_with_response(|ui| {
+                            ui.text(proto_label)
+                                .text_size(11)
+                                .font_medium()
+                                .text_color(t.accent);
+                        });
+                    ui.tooltip(&pill_r, tr("点击修改远程连接或重新选择目录"));
+                    if pill_r.hovered() {
+                        ui.set_cursor(cpui::CursorIcon::Pointer);
+                    }
+                    if pill_r.clicked() {
+                        connection.open(ui, left, value);
+                    }
+                }
+
+                if parsed_peer.is_none() {
+                    ui.spacer();
+                }
+                changed |= recent_folders(ui, value, history);
+                if !value.is_empty()
+                    && !engine::remote::is_remote(value)
+                    && icon_btn(ui, I::ExternalLink, "在文件管理器中打开").clicked()
+                {
+                    let raw = value.clone();
+                    let resolved_owned = resolved.map(Path::to_owned);
+                    std::thread::Builder::new()
+                        .name("open-folder".into())
+                        .spawn(move || {
+                            let path = resolved_owned.map(Ok).unwrap_or_else(|| {
+                                crate::paths::resolve(&raw, chrono::Local::now())
+                            });
+                            if let Ok(path) = path
+                                && path.is_dir()
+                            {
+                                let _ = crate::safety::open_detached_clean(path);
+                            }
+                        })
+                        .ok();
+                }
+            });
+        ui.row().w_fill().gap(4).items_center().children(|ui| {
+            let prompt = if hover {
+                tr("松开以填入路径")
+            } else if left {
+                tr("左侧文件夹：输入路径，或拖入")
+            } else {
+                tr("右侧文件夹：输入路径，或拖入")
+            };
+            let input = path_input(ui, value, prompt);
+            if let std::borrow::Cow::Owned(safe) = engine::remote::redact(value) {
+                *value = safe;
+                ui.toast(tr("出于安全考虑已移除路径中的密码，请在「远程」面板中输入"))
+                    .danger();
+            }
+            if !value.is_empty() && !input.focused() {
+                let tip = if crate::paths::dynamic(value)
+                    && let Some(path) = resolved
+                {
+                    format!("{}\n→ {}", path_label(value), path_text(path))
+                } else {
+                    path_label(value).into_owned()
+                };
+                ui.tooltip(&input, tip);
+            }
+            let open_local = |ui: &mut Ui<'_>,
+                              pending: &mut std::collections::HashMap<
+                &'static str,
+                (usize, usize),
+            >| {
                 let mut dialog = FileDialog::open_folder().title(tf("选择{0}", &[&side_title]));
                 if let Some(path) = resolved.filter(|path| !engine::remote::is_path(path)) {
                     dialog = dialog.directory(path)
@@ -1616,67 +1647,68 @@ fn path_box(
                 }
                 open_dir_picker(ui, pending, left, target, dialog);
             };
-        if ui
-            .button(tr("浏览"))
-            .icon(I::FolderOpen)
-            .outline()
-            .tooltip(tr("浏览本地文件夹，或打开当前远程/联机目录"))
-            .clicked()
-        {
-            if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
-                *open_peer_for = Some((left, Some((dev_id, remote_path))));
-            } else if engine::remote::is_remote(value) {
-                connection.open(ui, left, value);
-            } else {
-                open_local(ui, pending_dir_pick);
-            }
-        }
-        let source_btn = ui
-            .button(tr("来源"))
-            .icon(I::ChevronDown)
-            .icon_only()
-            .outline()
-            .tooltip(tr("选择其他来源：本地、联机设备、远程服务器或手机"))
-            .response();
-        ui.dropdown_menu(&source_btn).children(|ui| {
             if ui
-                .menu_item(tr("本地文件夹…"))
+                .button(tr("浏览"))
                 .icon(I::FolderOpen)
+                .outline()
+                .tooltip(tr("浏览本地文件夹，或打开当前远程/联机目录"))
                 .clicked()
             {
-                open_local(ui, pending_dir_pick);
+                if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
+                    *open_peer_for = Some((left, Some((dev_id, remote_path))));
+                } else if engine::remote::is_remote(value) {
+                    connection.open(ui, left, value);
+                } else {
+                    open_local(ui, pending_dir_pick);
+                }
             }
-            if ui
-                .menu_item(tr("局域网联机设备…"))
-                .icon(I::Network)
-                .clicked()
-            {
-                *open_peer_for = Some((left, parsed_peer.clone()));
-            }
-            ui.menu_separator();
-            if ui
-                .menu_item(tr("FTP / SFTP 服务器…"))
-                .icon(I::HardDrive)
-                .clicked()
-            {
-                connection.open_protocol(ui, left, value, engine::remote::Protocol::Sftp);
-            }
-            if ui
-                .menu_item(tr("Google Drive 云盘…"))
-                .icon(I::Layers)
-                .clicked()
-            {
-                connection.open_protocol(ui, left, value, engine::remote::Protocol::Drive);
-            }
-            if ui
-                .menu_item(tr("手机 / MTP 设备…"))
-                .icon(I::Laptop)
-                .clicked()
-            {
-                connection.open_protocol(ui, left, value, engine::remote::Protocol::Mtp);
-            }
-        });
-        input
+            let source_btn = ui
+                .button(tr("来源"))
+                .icon(I::ChevronDown)
+                .icon_only()
+                .outline()
+                .tooltip(tr("选择其他来源：本地、联机设备、远程服务器或手机"))
+                .response();
+            ui.dropdown_menu(&source_btn).children(|ui| {
+                if ui
+                    .menu_item(tr("本地文件夹…"))
+                    .icon(I::FolderOpen)
+                    .clicked()
+                {
+                    open_local(ui, pending_dir_pick);
+                }
+                if ui
+                    .menu_item(tr("局域网联机设备…"))
+                    .icon(I::Network)
+                    .clicked()
+                {
+                    *open_peer_for = Some((left, parsed_peer.clone()));
+                }
+                ui.menu_separator();
+                if ui
+                    .menu_item(tr("FTP / SFTP 服务器…"))
+                    .icon(I::HardDrive)
+                    .clicked()
+                {
+                    connection.open_protocol(ui, left, value, engine::remote::Protocol::Sftp);
+                }
+                if ui
+                    .menu_item(tr("Google Drive 云盘…"))
+                    .icon(I::Layers)
+                    .clicked()
+                {
+                    connection.open_protocol(ui, left, value, engine::remote::Protocol::Drive);
+                }
+                if ui
+                    .menu_item(tr("手机 / MTP 设备…"))
+                    .icon(I::Laptop)
+                    .clicked()
+                {
+                    connection.open_protocol(ui, left, value, engine::remote::Protocol::Mtp);
+                }
+            });
+            input
+        })
     });
     (input, changed)
 }

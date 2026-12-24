@@ -1,4 +1,20 @@
 use super::*;
+use crate::model::Deletion;
+use crate::peer::protocol::BatchDeleteReq;
+use remote::peer::{delete_item, rel_to_wire, validate_item};
+
+impl EditMode {
+    fn delete_rule(self) -> crate::model::Protection {
+        crate::model::Protection {
+            deletion: if self == Self::Recycle {
+                Deletion::Recycle
+            } else {
+                Deletion::Permanent
+            },
+            ..Default::default()
+        }
+    }
+}
 
 type Siblings = HashMap<PathBuf, HashMap<String, Option<std::ffi::OsString>>>;
 
@@ -46,10 +62,122 @@ impl Plan {
         Ok(())
     }
 
+    // Keep manual edits in selection order. A directory needs its own
+    // non-empty check and skipped-child protection, even on a peer.
+    pub(super) fn peer_delete_count(&self, mode: EditMode, items: &[EditItem]) -> usize {
+        let first = &items[0];
+        let pair = self.rows[first.id].pair;
+        let side = first.side;
+        if mode == EditMode::Rename
+            || self.pairs[pair]
+                .server(side)
+                .is_none_or(|s| s.peer.is_none())
+        {
+            return 0;
+        }
+        let mut bytes = 0;
+        let mut hash_bytes = 0u64;
+        let limit = remote::peer::delete_limit(mode.delete_rule().deletion);
+        items
+            .iter()
+            .take(limit)
+            .take_while(|item| {
+                let row = &self.rows[item.id];
+                if item.side != side || row.pair != pair || row.follows_links() {
+                    return false;
+                }
+                let stamp = row.entry_stamp(side);
+                bytes += row.path(side).as_os_str().len();
+                if stamp.hash.is_some() {
+                    hash_bytes = hash_bytes.saturating_add(stamp.size);
+                }
+                !stamp.dir
+                    && stamp.extra().link.is_none()
+                    && !stamp.seconds_only
+                    && bytes <= 2 * 1024 * 1024
+                    && hash_bytes <= 128 * 1024 * 1024
+            })
+            .count()
+    }
+
+    pub(super) fn check_peer_deletes(&self, items: &[EditItem]) -> Result<()> {
+        let side = items[0].side;
+        let state = &self.pairs[self.rows[items[0].id].pair];
+        let peer = state.server(side).unwrap().peer.as_ref().unwrap();
+        let checks = items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let row = &self.rows[item.id];
+                validate_item(i as u32, row.path(side), Some(row.entry_stamp(side)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        peer.validate_delete_batch(checks)
+    }
+
+    fn edit_peer_files(
+        &self,
+        mode: EditMode,
+        items: &[EditItem],
+        p: &Progress,
+    ) -> Result<(usize, Option<anyhow::Error>)> {
+        let side = items[0].side;
+        let state = &self.pairs[self.rows[items[0].id].pair];
+        let server = state.server(side).unwrap();
+        let peer = server.peer.as_ref().unwrap();
+        let rule = mode.delete_rule();
+        server.check_rule(&rule)?;
+        let request = BatchDeleteReq {
+            root_path: peer.root_wire.clone(),
+            deletion: rule.deletion,
+            version_folder: String::new(),
+            version_style: rule.style,
+            timestamp_tag: String::new(),
+            retain: false,
+            items: items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let row = &self.rows[item.id];
+                    Ok(delete_item(
+                        i as u32,
+                        rel_to_wire(row.path(side))?,
+                        row.entry_stamp(side),
+                    ))
+                })
+                .collect::<Result<_>>()?,
+        };
+        p.check()?;
+        server.check_writer()?;
+        // The peer revalidates each file immediately before removing it.
+        // A lost reply must never fall back to resending individual deletes.
+        let path = self.edit_path(&items[0]);
+        let _file = p.track(if mode == EditMode::Recycle {
+            FileTask::Recycle(path)
+        } else {
+            FileTask::Delete(path)
+        });
+        let results = peer.session()?.batch_delete(&request)?;
+        let mut completed = 0;
+        let mut error = None;
+        for result in results {
+            ensure!(!result.skipped, "远程文件删除未完成");
+            if result.ok {
+                ensure!(error.is_none(), "远程删除结果顺序异常，已停止操作");
+                completed += 1;
+            } else if error.is_none() {
+                error = Some(anyhow::anyhow!("{}", result.error));
+            }
+        }
+        p.done.fetch_add(completed as u64, Relaxed);
+        Ok((completed, error))
+    }
+
     fn edit_one(
         &self,
         mode: EditMode,
         item: &EditItem,
+        mut batch_error: Option<anyhow::Error>,
         writers: &dir_lock::Writers,
         p: &Progress,
     ) -> Result<bool> {
@@ -190,23 +318,16 @@ impl Plan {
                 return self.rename_entry(item, &path, &target, saved);
             }
             if let Some(server) = server {
-                let rule = crate::model::Protection {
-                    deletion: if mode == EditMode::Recycle {
-                        crate::model::Deletion::Recycle
-                    } else {
-                        crate::model::Deletion::Permanent
-                    },
-                    ..Default::default()
-                };
+                let rule = mode.delete_rule();
                 ensure!(
-                    server.delete(rel, stamp, &rule, self.at, false, p)?,
+                    server.delete(rel, saved, &rule, self.at, false, p)?,
                     "目录已不为空"
                 );
             } else if mode == EditMode::Recycle {
                 if stamp.dir {
                     ensure!(fs::read_dir(&path)?.next().is_none(), "目录已不为空");
                 }
-                trash::delete(&path)?;
+                crate::engine::recycle::file(&path)?;
             } else if stamp.dir {
                 match fs::remove_dir(&path) {
                     #[cfg(windows)]
@@ -233,7 +354,9 @@ impl Plan {
                 attempted = true;
                 perform(&saved)
             };
-            let result = if replayable {
+            let result = if let Some(error) = batch_error.take() {
+                Err(error)
+            } else if replayable {
                 retry::run(&self.job, p, guarded)
             } else {
                 guarded()
@@ -296,8 +419,25 @@ impl Plan {
     ) -> Result<()> {
         let mut protected = HashSet::new();
         let mut skipped = 0;
-        for item in &edits.items {
+        let mut rest = edits.items.as_slice();
+        while !rest.is_empty() {
             p.check()?;
+            // Permanent deletes with automatic retries need a per-file digest
+            // pinned before the first attempt.
+            let mut batch_error = None;
+            if edits.mode != EditMode::Remove || self.job.retry_count == 0 {
+                let count = self.peer_delete_count(edits.mode, rest);
+                if count > 1 {
+                    let (completed, error) = self.edit_peer_files(edits.mode, &rest[..count], p)?;
+                    batch_error = error;
+                    rest = &rest[completed..];
+                    if batch_error.is_none() {
+                        continue;
+                    }
+                }
+            }
+            let item = &rest[0];
+            rest = &rest[1..];
             let row = &self.rows[item.id];
             let side = item.side;
             let rel = row.path(side);
@@ -305,7 +445,7 @@ impl Plan {
                 skipped += 1;
                 continue;
             }
-            if self.edit_one(edits.mode, item, writers, p)? {
+            if self.edit_one(edits.mode, item, batch_error, writers, p)? {
                 p.done.fetch_add(1, Relaxed);
             } else {
                 skipped += 1;

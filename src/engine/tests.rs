@@ -2096,14 +2096,18 @@ fn batches_bound_bytes_and_count_and_respect_storage_and_opt_out() {
     let p = s.plan();
     let rows = vec![&p.rows[0]; 260];
     assert_eq!(
-        apply::batches(&rows).map(<[_]>::len).collect::<Vec<_>>(),
+        apply::batches(&p, &rows)
+            .map(<[_]>::len)
+            .collect::<Vec<_>>(),
         [128, 128, 4]
     );
     fs::write(file, b"").unwrap();
     let p = s.plan();
     let rows = vec![&p.rows[0]; 2049];
     assert_eq!(
-        apply::batches(&rows).map(<[_]>::len).collect::<Vec<_>>(),
+        apply::batches(&p, &rows)
+            .map(<[_]>::len)
+            .collect::<Vec<_>>(),
         [2048, 1]
     );
     s.job.pairs[0].local.io.per_file_flush = true;
@@ -8204,4 +8208,76 @@ fn stale_preview_checks_unchanged_parent_before_mirror_writes() {
         assert_eq!(read(s.r.join("folder/report")), "keep");
         assert!(!s.r.join("incoming").exists());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_batch_size_reserves_descriptors_already_in_use() {
+    assert_eq!(apply::verified_batch_limit(1_048_576, 100, 1), 256);
+    assert_eq!(apply::verified_batch_limit(64, 4, 1), 22);
+    assert_eq!(apply::verified_batch_limit(64, 40, 1), 4);
+    assert_eq!(apply::verified_batch_limit(64, 4, 2), 11);
+    assert_eq!(apply::verified_batch_limit(64, 48, 1), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_local_batches_read_back_all_files_before_mirror_cleanup() {
+    use crate::storage::Medium;
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    s.job.protection.deletion = crate::model::Deletion::Permanent;
+    s.job.verify = true;
+    s.job.pairs[0].local.io.left = Medium::Ssd;
+    s.job.pairs[0].local.io.right = Medium::Ssd;
+    let mut bytes = 0;
+    for i in 0..300 {
+        let content = "a".repeat(i);
+        bytes += content.len() as u64;
+        put(s.l.join(i.to_string()), &content, 5);
+        if i % 2 == 0 {
+            put(s.r.join(i.to_string()), "old", 3);
+        }
+    }
+    put(s.r.join("obsolete"), "original", 2);
+    let plan = s.plan();
+    assert_eq!(plan.rows.iter().filter(|r| plan.can_batch(r)).count(), 300);
+    let progress = Progress::default();
+    let totals = plan.apply(&progress).unwrap();
+    assert_eq!(totals.count, 301);
+    assert_eq!(progress.verified.load(Relaxed), bytes);
+    assert_eq!(progress.bytes.load(Relaxed), bytes);
+    assert!(!s.r.join("obsolete").exists());
+    for i in 0..300 {
+        assert_eq!(read(s.r.join(i.to_string())), "a".repeat(i));
+    }
+    assert_eq!(Totals::calculate(&s.plan().rows).count, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batched_copy_checks_the_open_source_identity_not_just_the_path() {
+    let s = Sandbox::new();
+    let source = s.l.join("item");
+    put(source.clone(), "aaa", 1);
+    let stamp = Stamp::read(&fs::metadata(&source).unwrap()).unwrap();
+    fs::rename(&source, s.l.join("saved")).unwrap();
+    put(source.clone(), "bbb", 1);
+    let plan = s.plan();
+    let mut stage = transfer::stage(&s.r.join("item")).unwrap();
+    let result = transfer::copy_staged(
+        &source,
+        &mut stage,
+        &stamp,
+        plan.policy(0),
+        transfer::Options {
+            verify: false,
+            flush: false,
+            metadata: Default::default(),
+        },
+        true,
+        &Progress::default(),
+    );
+    assert!(result.is_err());
+    assert_eq!(stage.as_file().metadata().unwrap().len(), 0);
 }

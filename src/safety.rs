@@ -25,6 +25,15 @@ impl<T> MutexExt<T> for Mutex<T> {
 
 /// Open a local file without following a trailing symlink where the OS supports it.
 pub fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    open_nofollow_with_meta(path, options).map(|(file, _)| file)
+}
+
+/// Return the metadata used to approve this open. It is only an initial
+/// observation, never a substitute for the checks after reading or writing.
+pub(crate) fn open_nofollow_with_meta(
+    path: &Path,
+    options: &mut OpenOptions,
+) -> io::Result<(File, std::fs::Metadata)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -55,7 +64,11 @@ pub fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File>
             "目标不是普通文件",
         ));
     }
-    Ok(file)
+    Ok((file, meta))
+}
+
+pub(crate) fn open_read_with_meta(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
+    open_nofollow_with_meta(path, File::options().read(true))
 }
 
 pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
