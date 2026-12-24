@@ -420,12 +420,11 @@ impl TaskList {
                 let fg = if current { t.accent } else { t.foreground };
                 let muted = t.muted_foreground;
                 let overdue = meta.overdue(today);
-                let mut trash_hovered = false;
                 let (_, response) = ui
                     .row()
                     .w_fill()
                     .pl(9)
-                    .pr(3)
+                    .pr(6)
                     .h(height - 2)
                     .gap(8)
                     .rounded(4)
@@ -481,22 +480,8 @@ impl TaskList {
                                 });
                             }
                         });
-                        if current {
-                            let trash = ui
-                                .button(tr("删除任务"))
-                                .icon(I::Trash)
-                                .small()
-                                .icon_only()
-                                .ghost()
-                                .tooltip(tr("删除任务"))
-                                .response();
-                            trash_hovered = trash.hovered();
-                            if trash.clicked() {
-                                select = Some(TaskCommand::Delete(i));
-                            }
-                        }
                     });
-                if !trash_hovered && response.hovered() {
+                if response.hovered() {
                     ui.set_cursor(cpui::CursorIcon::Pointer);
                     ui.tooltip(
                         &response,
@@ -506,7 +491,7 @@ impl TaskList {
                         ),
                     );
                 }
-                if !trash_hovered && response.double_clicked() {
+                if response.double_clicked() {
                     select = Some(TaskCommand::Edit(i));
                 } else if response.clicked() && !current {
                     select = Some(TaskCommand::Select(i));

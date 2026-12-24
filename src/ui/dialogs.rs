@@ -55,6 +55,9 @@ impl Desktop {
                 }
             });
         self.confirm_delete(ui);
+        if ui.dialog_dismissed("export-ffs") {
+            self.pending_ffs_job = None;
+        }
         ui.dialog("export-ffs")
             .title(tr("导出到 FreeFileSync"))
             .children(|ui| {
@@ -68,16 +71,49 @@ impl Desktop {
                     ui,
                     tr("将保留比较、同步、过滤与重试等通用设置，仅导出为新文件，不会覆盖原配置。"),
                 );
+                if let Some(job) = &mut self.pending_ffs_job {
+                    ui.collapsible(tr("批处理导出选项（.ffs_batch）"))
+                        .children(|ui| {
+                            let batch = &mut job.batch;
+                            ui.row().w_fill().gap(16).children(|ui| {
+                                ui.switch(&mut batch.minimized, tr("最小化运行"));
+                                ui.switch(&mut batch.auto_close, tr("完成后自动关闭"));
+                            });
+                            ui.row().w_fill().gap(14).children(|ui| {
+                                ui.text(tr("遇错处理")).text_size(13);
+                                ui.radio(
+                                    &mut batch.error_dialog,
+                                    BatchErrorDialog::Cancel,
+                                    tr("直接中止"),
+                                );
+                                ui.radio(
+                                    &mut batch.error_dialog,
+                                    BatchErrorDialog::Show,
+                                    tr("显示错误提示"),
+                                );
+                            });
+                            ui.row().w_fill().gap(14).children(|ui| {
+                                ui.text(tr("批处理完成后动作")).text_size(13);
+                                ui.radio(&mut batch.post_action, PostSyncPower::None, tr("无"));
+                                ui.radio(&mut batch.post_action, PostSyncPower::Sleep, tr("睡眠"));
+                                ui.radio(
+                                    &mut batch.post_action,
+                                    PostSyncPower::Shutdown,
+                                    tr("关机"),
+                                );
+                            });
+                        });
+                }
                 line(ui);
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
                     if ui.button(tr("取消")).outline().clicked() {
+                        self.pending_ffs_job = None;
                         ui.close_dialog("export-ffs");
                     }
                     for (title, ext) in
                         [(tr("界面任务"), "ffs_gui"), (tr("批处理任务"), "ffs_batch")]
                     {
                         if ui.button(title).primary().clicked() {
-                            self.pending_ffs_job = Some(self.job().clone());
                             ui.close_dialog("export-ffs");
                             ui.show_file_dialog(
                                 "save-ffs",
@@ -168,6 +204,7 @@ impl Desktop {
             .children(|ui| {
                 let s = self.results.totals;
                 let t = ui.theme();
+                // 1. Operation overview
                 ui.text(tf(
                     "{0}   共 {1} 组文件夹",
                     &[&self.job().name, &self.job().pairs.len()],
@@ -178,7 +215,7 @@ impl Desktop {
                 ui.row()
                     .w_fill()
                     .bg(t.muted)
-                    .rounded(4)
+                    .rounded(6)
                     .px(12)
                     .py(9)
                     .children(|ui| {
@@ -217,132 +254,148 @@ impl Desktop {
                     ))
                     .w_fill();
                 }
-                if let Some(plan) = &self.plan {
-                    let issues = self.results.plan_warnings.get_or_init(|| plan.warnings());
-                    if !issues.recycle.is_empty() {
-                        ui.list(issues.recycle.len())
-                            .row_height(24)
-                            .h((issues.recycle.len().min(3) * 24) as f32)
-                            .show(|ui, i| {
-                                ui.text(&issues.recycle[i])
-                                    .font_semibold()
-                                    .text_color(t.danger)
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(&issues.recycle[i]);
-                            });
-                    }
-                    let warnings = &issues.differences;
-                    if !warnings.is_empty() {
-                        ui.text(tr("两侧目录差异较大，请先核对路径和方向"))
-                            .w_fill()
-                            .font_semibold()
-                            .text_color(t.danger);
-                        ui.list(warnings.len())
-                            .row_height(24)
-                            .h((warnings.len().min(3) * 24) as f32)
-                            .show(|ui, i| {
-                                ui.text(message_text(&warnings[i]))
-                                    .text_size(13)
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(message_text(&warnings[i]));
-                            });
-                    }
-                }
+
+                // 2. Consolidated high-risk alert box
                 let hidden = self.results.hidden_actions();
-                if hidden > 0 {
-                    ui.text(tf("另有 {0} 项被筛选隐藏，但仍会一并同步", &[&hidden]))
+                let permanent_risk = s.remove + s.replace != 0 && self.job().any_permanent();
+                let imported_hist = self.plan.as_ref().is_some_and(|plan| {
+                    (0..plan.job.pairs.len()).any(|i| plan.imported_history(i))
+                });
+                let has_plan_issues = self.plan.as_ref().is_some_and(|plan| {
+                    let issues = self.results.plan_warnings.get_or_init(|| plan.warnings());
+                    !issues.recycle.is_empty() || !issues.differences.is_empty()
+                });
+                let has_external_writes = self.plan.as_ref().is_some_and(|plan| {
+                    plan.job.allow_external_links
+                        && !self
+                            .results
+                            .external_dirs
+                            .get_or_init(|| {
+                                plan.external_writes()
+                                    .into_iter()
+                                    .map(|path| path_text(path).into_owned())
+                                    .collect()
+                            })
+                            .is_empty()
+                });
+                if permanent_risk
+                    || has_plan_issues
+                    || hidden > 0
+                    || imported_hist
+                    || has_external_writes
+                {
+                    let severe = permanent_risk || has_plan_issues;
+                    let tone = if severe { t.danger } else { orange(t) };
+                    ui.column()
                         .w_fill()
-                        .text_color(orange(t))
-                        .font_medium();
-                }
-                if self
-                    .plan
-                    .as_ref()
-                    .is_some_and(|plan| (0..plan.job.pairs.len()).any(|i| plan.imported_history(i)))
-                {
-                    ui.text(tr(
-                        "本次方向参考了 FreeFileSync 历史记录，请留意删除与覆盖项",
-                    ))
-                    .text_color(orange(t))
-                    .w_fill();
-                }
-                if let Some(plan) = &self.plan
-                    && plan.job.allow_external_links
-                {
-                    let paths = self.results.external_dirs.get_or_init(|| {
-                        plan.external_writes()
-                            .into_iter()
-                            .map(|path| path_text(path).into_owned())
-                            .collect()
-                    });
-                    if !paths.is_empty() {
-                        ui.text(tf("将通过链接写入 {0} 个外部目录", &[&paths.len()]))
-                            .text_color(orange(t))
-                            .font_semibold()
-                            .w_fill();
-                        ui.list(paths.len())
-                            .row_height(24)
-                            .h((paths.len().min(3) * 24) as f32)
-                            .show(|ui, i| {
-                                ui.text(&paths[i])
+                        .p(10)
+                        .gap(5)
+                        .rounded(6)
+                        .bg(tone.alpha(0.08))
+                        .border(1, tone.alpha(0.32))
+                        .children(|ui| {
+                            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                ui.icon(I::Warning).size(15).text_color(tone);
+                                ui.text(tr("执行前请重点核对"))
+                                    .font_semibold()
                                     .text_size(13)
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(&paths[i]);
+                                    .text_color(tone);
                             });
-                    }
+                            if permanent_risk {
+                                ui.text(tr("已启用永久删除，被删除或覆盖的文件无法恢复"))
+                                    .text_color(t.danger)
+                                    .font_semibold()
+                                    .text_size(13)
+                                    .w_fill();
+                            }
+                            if let Some(plan) = &self.plan {
+                                let issues =
+                                    self.results.plan_warnings.get_or_init(|| plan.warnings());
+                                if !issues.recycle.is_empty() {
+                                    ui.list(issues.recycle.len())
+                                        .row_height(22)
+                                        .h((issues.recycle.len().min(3) * 22) as f32)
+                                        .show(|ui, i| {
+                                            ui.text(&issues.recycle[i])
+                                                .font_semibold()
+                                                .text_color(t.danger)
+                                                .text_size(12)
+                                                .w_fill()
+                                                .truncate()
+                                                .tooltip(&issues.recycle[i]);
+                                        });
+                                }
+                                let warnings = &issues.differences;
+                                if !warnings.is_empty() {
+                                    ui.text(tr("两侧目录差异较大，请先核对路径和方向"))
+                                        .w_fill()
+                                        .font_semibold()
+                                        .text_size(13)
+                                        .text_color(t.danger);
+                                    ui.list(warnings.len())
+                                        .row_height(22)
+                                        .h((warnings.len().min(3) * 22) as f32)
+                                        .show(|ui, i| {
+                                            ui.text(message_text(&warnings[i]))
+                                                .text_size(12)
+                                                .w_fill()
+                                                .truncate()
+                                                .tooltip(message_text(&warnings[i]));
+                                        });
+                                }
+                            }
+                            if hidden > 0 {
+                                ui.text(tf("另有 {0} 项被筛选隐藏，但仍会一并同步", &[&hidden]))
+                                    .w_fill()
+                                    .text_color(orange(t))
+                                    .font_medium()
+                                    .text_size(13);
+                            }
+                            if imported_hist {
+                                ui.text(tr(
+                                    "本次方向参考了 FreeFileSync 历史记录，请留意删除与覆盖项",
+                                ))
+                                .text_color(orange(t))
+                                .text_size(12)
+                                .w_fill();
+                            }
+                            if let Some(plan) = &self.plan
+                                && plan.job.allow_external_links
+                            {
+                                let paths = self.results.external_dirs.get_or_init(|| {
+                                    plan.external_writes()
+                                        .into_iter()
+                                        .map(|path| path_text(path).into_owned())
+                                        .collect()
+                                });
+                                if !paths.is_empty() {
+                                    ui.text(tf("将通过链接写入 {0} 个外部目录", &[&paths.len()]))
+                                        .text_color(orange(t))
+                                        .font_semibold()
+                                        .text_size(12)
+                                        .w_fill();
+                                    ui.list(paths.len())
+                                        .row_height(22)
+                                        .h((paths.len().min(3) * 22) as f32)
+                                        .show(|ui, i| {
+                                            ui.text(&paths[i])
+                                                .text_size(12)
+                                                .w_fill()
+                                                .truncate()
+                                                .tooltip(&paths[i]);
+                                        });
+                                }
+                            }
+                        });
                 }
-                if self.job().portable_history && self.job().tracks_history() {
-                    ui.text(tr("同步后将更新两侧的 .ffs_db 双向历史"))
-                        .text_color(orange(t))
-                        .w_fill();
-                }
+
+                // 3. Routine execution details
                 let creating = self
                     .plan
                     .as_ref()
                     .is_some_and(|p| p.new_roots().next().is_some());
-                if self.job().metadata.permissions && (creating || s.count > s.remove + s.moved) {
-                    ui.text(tr("将保留源文件的所有者、用户组与访问权限"))
-                        .text_color(orange(t))
-                        .w_fill();
-                }
-                let post = self.post();
-                if post.enabled {
-                    ui.text(tf("同步后按条件运行 {0}", &[&post.command]))
-                        .text_color(orange(t))
-                        .truncate()
-                        .w_fill()
-                        .tooltip(&post.command);
-                }
-                if post.mail_enabled {
-                    ui.text(tf("按条件发送同步摘要至 {0}", &[&post.recipient]))
-                        .text_color(orange(t))
-                        .w_fill();
-                }
-                if s.moved != 0 {
-                    ui.text(tf("其中 {0} 项仅移动或改名，无需重新传输", &[&s.moved]))
-                        .muted()
-                        .text_size(13);
-                }
-                if s.omitted > 0 {
-                    ui.text(tf("本轮已临时排除 {0} 项", &[&s.omitted]))
-                        .muted()
-                        .text_size(13);
-                }
-                if s.conflicts != 0 {
-                    ui.text(tf("将跳过 {0} 项未解决的冲突", &[&s.conflicts]))
-                        .text_color(orange(t));
-                }
-                if s.remove + s.replace != 0 {
+                if s.remove + s.replace != 0 && !permanent_risk {
                     let job = self.job();
-                    if job.any_permanent() {
-                        ui.text(tr("已启用永久删除，被删除或覆盖的文件无法恢复"))
-                            .text_color(t.danger)
-                            .font_semibold()
-                            .w_fill();
-                    }
                     let summary = (0..job.pairs.len())
                         .map(|i| {
                             tf(
@@ -358,12 +411,20 @@ impl Desktop {
                         })
                         .collect::<Vec<_>>()
                         .join("    ");
-                    ui.text(summary)
-                        .text_size(13)
-                        .muted()
-                        .w_fill()
-                        .truncate()
-                        .tooltip(tr("可在「文件保护」或「本组规则」中调整删除策略"));
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.icon(I::ShieldCheck).size(14).text_color(green(t));
+                        ui.text(summary)
+                            .text_size(12)
+                            .muted()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(tr("可在「文件保护」或「本组规则」中调整删除策略"));
+                    });
+                }
+                if s.conflicts != 0 {
+                    ui.text(tf("将跳过 {0} 项未解决的冲突", &[&s.conflicts]))
+                        .text_color(orange(t))
+                        .text_size(13);
                 }
                 if let Some(plan) = &self.plan
                     && creating
@@ -378,14 +439,15 @@ impl Desktop {
                         .collect::<Vec<_>>();
                     ui.text(tf("将自动创建 {0} 个尚不存在的目录", &[&paths.len()]))
                         .text_color(orange(t))
+                        .text_size(13)
                         .w_fill();
                     ui.scroll()
                         .w_fill()
-                        .h((paths.len().min(3) * 24) as f32)
+                        .h((paths.len().min(3) * 22) as f32)
                         .children(|ui| {
                             for path in &paths {
                                 ui.text(path)
-                                    .text_size(13)
+                                    .text_size(12)
                                     .muted()
                                     .w_fill()
                                     .truncate()
@@ -393,6 +455,88 @@ impl Desktop {
                             }
                         });
                 }
+                let post = self.post();
+                if post.enabled {
+                    ui.text(tf("同步后按条件运行 {0}", &[&post.command]))
+                        .text_color(orange(t))
+                        .text_size(12)
+                        .truncate()
+                        .w_fill()
+                        .tooltip(&post.command);
+                }
+                if post.mail_enabled {
+                    ui.text(tf("按条件发送同步摘要至 {0}", &[&post.recipient]))
+                        .text_color(orange(t))
+                        .text_size(12)
+                        .w_fill();
+                }
+                let has_extra_notes = !self.job().pairs.is_empty()
+                    || s.moved != 0
+                    || s.omitted > 0
+                    || (self.job().portable_history && self.job().tracks_history())
+                    || (self.job().metadata.permissions
+                        && (creating || s.count > s.remove + s.moved));
+                if has_extra_notes {
+                    ui.collapsible(tr("查看涉及路径与附加说明")).children(|ui| {
+                        let pairs = &self.job().pairs;
+                        if !pairs.is_empty() {
+                            ui.column()
+                                .w_fill()
+                                .p(8)
+                                .gap(3)
+                                .rounded(4)
+                                .bg(t.muted)
+                                .children(|ui| {
+                                    for (i, pair) in pairs.iter().take(4).enumerate() {
+                                        let line_text = tf(
+                                            "第 {0} 组：{1}  ↔  {2}",
+                                            &[
+                                                &(i + 1),
+                                                &path_label(&pair.left),
+                                                &path_label(&pair.right),
+                                            ],
+                                        );
+                                        ui.text(&line_text)
+                                            .text_size(12)
+                                            .muted()
+                                            .w_fill()
+                                            .truncate()
+                                            .tooltip(&line_text);
+                                    }
+                                    if pairs.len() > 4 {
+                                        ui.text(tf("… 共 {0} 组文件夹", &[&pairs.len()]))
+                                            .text_size(12)
+                                            .muted();
+                                    }
+                                });
+                        }
+                        if s.moved != 0 {
+                            ui.text(tf("其中 {0} 项仅移动或改名，无需重新传输", &[&s.moved]))
+                                .muted()
+                                .text_size(12);
+                        }
+                        if s.omitted > 0 {
+                            ui.text(tf("本轮已临时排除 {0} 项", &[&s.omitted]))
+                                .muted()
+                                .text_size(12);
+                        }
+                        if self.job().portable_history && self.job().tracks_history() {
+                            ui.text(tr("同步后将更新两侧的 .ffs_db 双向历史"))
+                                .muted()
+                                .text_size(12)
+                                .w_fill();
+                        }
+                        if self.job().metadata.permissions
+                            && (creating || s.count > s.remove + s.moved)
+                        {
+                            ui.text(tr("将保留源文件的所有者、用户组与访问权限"))
+                                .muted()
+                                .text_size(12)
+                                .w_fill();
+                        }
+                    });
+                }
+
                 let can_save_baseline = self.job().tracks_history()
                     && self.plan.as_ref().is_some_and(|p| {
                         *self.results.all_equal.get_or_init(|| {
@@ -410,56 +554,22 @@ impl Desktop {
                     .w_fill();
                 }
                 let disabled = !creating && s.count == 0 && !can_save_baseline;
-                if !self.job().pairs.is_empty() {
-                    let pairs = &self.job().pairs;
-                    ui.column()
-                        .w_fill()
-                        .p(8)
-                        .gap(3)
-                        .rounded(4)
-                        .bg(t.muted)
-                        .children(|ui| {
-                            for (i, pair) in pairs.iter().take(4).enumerate() {
-                                let line_text = tf(
-                                    "第 {0} 组：{1}  ↔  {2}",
-                                    &[&(i + 1), &path_label(&pair.left), &path_label(&pair.right)],
-                                );
-                                ui.text(&line_text)
-                                    .text_size(12)
-                                    .muted()
-                                    .w_fill()
-                                    .truncate()
-                                    .tooltip(&line_text);
-                            }
-                            if pairs.len() > 4 {
-                                ui.text(tf("… 共 {0} 组文件夹", &[&pairs.len()]))
-                                    .text_size(12)
-                                    .muted();
-                            }
-                        });
-                }
-                ui.row().w_fill().gap(10).children(|ui| {
+                line(ui);
+                // 4. One-shot execution options
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.text(tr("完成后动作")).text_size(13).muted();
-                    for (act, label) in [
-                        (crate::model::PostSyncPower::None, tr("无")),
-                        (crate::model::PostSyncPower::Sleep, tr("睡眠")),
-                        (crate::model::PostSyncPower::Shutdown, tr("关机")),
-                        (crate::model::PostSyncPower::Exit, tr("退出")),
-                    ] {
-                        ui.radio(&mut self.sync_post_action, act, label);
-                    }
-                });
-                ui.row().w_fill().gap(16).children(|ui| {
+                    ui.select(
+                        &mut self.sync_post_action,
+                        &[
+                            (crate::model::PostSyncPower::None, tr("无")),
+                            (crate::model::PostSyncPower::Sleep, tr("睡眠")),
+                            (crate::model::PostSyncPower::Shutdown, tr("关机")),
+                            (crate::model::PostSyncPower::Exit, tr("退出")),
+                        ],
+                    )
+                    .w(116);
+                    ui.spacer();
                     ui.checkbox(&mut self.sync_minimize, tr("启动后最小化到托盘"));
-                    if ui
-                        .checkbox(
-                            &mut self.settings.recompare_after_sync,
-                            tr("同步后自动重新比较"),
-                        )
-                        .changed()
-                    {
-                        self.changed();
-                    }
                 });
                 let mut skip_confirm = !self.settings.confirm.sync;
                 if ui

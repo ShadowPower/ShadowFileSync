@@ -76,16 +76,63 @@ impl Editor {
         }
         None
     }
+    fn start_mtp_scan(&mut self) {
+        if self.mtp_scan.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.mtp_scan = Some(rx);
+        self.message = tr("正在扫描 USB MTP 设备…").into();
+        self.failed = false;
+        std::thread::spawn(move || {
+            let _ = tx.send(engine::remote::mtp::list_devices());
+        });
+    }
     pub fn open(&mut self, ui: &mut Ui<'_>, left: bool, raw: &str) {
         let parsed = Address::parse(raw)
             .ok()
             .filter(|a| a.protocol != Protocol::Peer)
             .unwrap_or_default();
+        let is_mtp = parsed.protocol == Protocol::Mtp;
         *self = Self {
             left,
             address: parsed,
             ..Default::default()
         };
+        if is_mtp {
+            self.start_mtp_scan();
+        }
+        ui.open_dialog("remote");
+    }
+    pub fn open_protocol(&mut self, ui: &mut Ui<'_>, left: bool, raw: &str, protocol: Protocol) {
+        let parsed = Address::parse(raw)
+            .ok()
+            .filter(|a| {
+                a.protocol == protocol
+                    || (protocol == Protocol::Sftp
+                        && matches!(a.protocol, Protocol::Ftp | Protocol::Sftp))
+            })
+            .unwrap_or_else(|| {
+                let mut a = Address {
+                    protocol,
+                    port: if protocol == Protocol::Sftp { 22 } else { 21 },
+                    tls: protocol == Protocol::Ftp,
+                    folder: "/".into(),
+                    ..Default::default()
+                };
+                a.user.clear();
+                a.host.clear();
+                a
+            });
+        let is_mtp = parsed.protocol == Protocol::Mtp;
+        *self = Self {
+            left,
+            address: parsed,
+            ..Default::default()
+        };
+        if is_mtp {
+            self.start_mtp_scan();
+        }
         ui.open_dialog("remote");
     }
     pub(super) fn copy_destination(&mut self, ui: &mut Ui<'_>, text: &str) {
@@ -171,7 +218,14 @@ impl Editor {
             match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.password.clear();
-                    self.message = tr("Google 授权成功，可以读取目录。").into();
+                    self.login = None;
+                    if self.browse(true).is_ok() {
+                        self.message = tr("Google 授权成功，正在读取云端位置…").into();
+                        ui.request_repaint_after(Duration::from_millis(60));
+                    } else {
+                        self.message = tr("Google 授权成功，可以读取目录。").into();
+                    }
+                    return;
                 }
                 Ok(Err(err)) => {
                     self.failed = true;
@@ -262,6 +316,9 @@ impl Desktop {
                             group.item(Protocol::Drive, "Google Drive");
                             group.item(Protocol::Mtp, "MTP");
                         });
+                    let mut reload = false;
+                    let mut locations = false;
+                    let mut rescan_mtp = false;
                     if old != a.protocol {
                         let protocol = a.protocol;
                         *a = Address::default();
@@ -273,53 +330,38 @@ impl Desktop {
                         a.folder = "/".into();
                         editor.mtp_devices.clear();
                         editor.clear();
+                        if protocol == Protocol::Mtp {
+                            rescan_mtp = true;
+                        }
                     }
                     let a = &mut editor.address;
                     let drive = a.protocol == Protocol::Drive;
                     let mtp = a.protocol == Protocol::Mtp;
                     if mtp {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text(tr("设备名称")).font_medium();
-                                ui.text_input(&mut a.host)
-                                    .w_fill()
-                                    .placeholder(tr("如 Pixel 8 / 设备型号 / 序列号"));
-                            });
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text(tr("存储位置")).font_medium();
-                                ui.text_input(&mut a.user)
-                                    .w_fill()
-                                    .placeholder(tr("留空默认首个存储"));
-                            });
-                        });
-                        ui.row().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
                             let avail = engine::remote::mtp::is_available();
                             ui.text(engine::remote::mtp::backend_hint())
                                 .text_size(12)
                                 .text_color(if avail { t.muted_foreground } else { orange(t) })
                                 .w_fill();
                             if ui
-                                .button(tr("扫描 USB 设备"))
+                                .button(tr("重新扫描"))
+                                .icon(I::Sync)
                                 .small()
                                 .outline()
                                 .disabled(editor.mtp_scan.is_some())
                                 .clicked()
                             {
-                                let (tx, rx) = mpsc::channel();
-                                editor.mtp_scan = Some(rx);
-                                editor.message = tr("正在扫描 USB MTP 设备…").into();
-                                editor.failed = false;
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(engine::remote::mtp::list_devices());
-                                });
+                                rescan_mtp = true;
                             }
                         });
+                        let a = &mut editor.address;
                         if !editor.mtp_devices.is_empty() {
                             ui.column()
                                 .w_fill()
                                 .p(8)
                                 .gap(6)
-                                .rounded(4)
+                                .rounded(6)
                                 .bg(t.muted)
                                 .children(|ui| {
                                     for dev in &editor.mtp_devices {
@@ -341,6 +383,7 @@ impl Desktop {
                                                     .to_owned();
                                                 a.user.clear();
                                                 a.folder = "/".into();
+                                                reload = true;
                                             }
                                         } else {
                                             for st in &dev.storages {
@@ -365,14 +408,53 @@ impl Desktop {
                                                         .to_owned();
                                                     a.user = st.name.clone();
                                                     a.folder = "/".into();
+                                                    reload = true;
                                                 }
                                             }
                                         }
                                     }
                                 });
                         }
+                        ui.collapsible(tr("手动指定设备与存储")).children(|ui| {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text(tr("设备名称")).font_medium();
+                                    ui.text_input(&mut a.host)
+                                        .w_fill()
+                                        .placeholder(tr("如 Pixel 8 / 设备型号 / 序列号"));
+                                });
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text(tr("存储位置")).font_medium();
+                                    ui.text_input(&mut a.user)
+                                        .w_fill()
+                                        .placeholder(tr("留空默认首个存储"));
+                                });
+                            });
+                        });
                     }
+                    let a = &mut editor.address;
+                    let mut authorize = false;
                     if drive {
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(tr("Google 账号邮箱")).font_medium();
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.text_input(&mut a.user)
+                                    .w_fill()
+                                    .placeholder("user@example.com");
+                                authorize = ui
+                                    .button(tr("浏览器授权"))
+                                    .icon(I::ExternalLink)
+                                    .primary()
+                                    .disabled(editor.login.is_some())
+                                    .clicked();
+                            });
+                        });
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.switch(&mut editor.persist_google, tr("保存到系统凭据库"));
+                            ui.spacer();
+                            ui.text(tr("超时（秒）")).muted().text_size(13);
+                            ui.number_input(&mut a.timeout, 1..=600).w(66);
+                        });
                         if editor.archive.is_none() && !editor.copy_to {
                             ui.switch(&mut a.shortcuts, tr("跟随快捷方式（仅作只读来源）"));
                         }
@@ -381,6 +463,30 @@ impl Desktop {
                                 &mut a.documents,
                                 tr("包含 Google 在线文档（需同账号双侧启用）"),
                             );
+                        }
+                        // Keep the same input (and focus) for the entire credential prompt.
+                        // Switching widgets on the first character drops subsequent keystrokes.
+                        if editor.resume != Resume::None {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(tr("OAuth 访问令牌")).font_medium();
+                                let input = ui
+                                    .text_input(&mut editor.password)
+                                    .password()
+                                    .w_fill()
+                                    .placeholder(tr("仅本次使用，留空请点击上方浏览器授权"))
+                                    .response();
+                                if focus {
+                                    ui.focus(&input);
+                                }
+                            });
+                        } else {
+                            ui.collapsible(tr("高级：手动输入 OAuth 访问令牌"))
+                                .children(|ui| {
+                                    ui.text_input(&mut editor.password)
+                                        .password()
+                                        .w_fill()
+                                        .placeholder(tr("手动输入的令牌仅本次有效"));
+                                });
                         }
                     }
                     if a.protocol == Protocol::Sftp {
@@ -408,27 +514,16 @@ impl Desktop {
                                 ui.number_input(&mut a.port, 1..=65535).w_fill();
                             });
                         });
-                    }
-                    if !mtp {
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text(if drive {
-                                    tr("账号邮箱或邮箱:位置名")
-                                } else {
-                                    tr("用户名")
-                                })
-                                .font_medium();
-                                ui.text_input(&mut a.user).w_fill().placeholder(if drive {
-                                    "user@example.com"
-                                } else {
-                                    tr("用户名")
-                                });
+                                ui.text(tr("用户名")).font_medium();
+                                ui.text_input(&mut a.user)
+                                    .w_fill()
+                                    .placeholder(tr("用户名"));
                             });
                             if a.auth != Auth::Agent {
                                 ui.column().w_fill().gap(6).children(|ui| {
-                                    ui.text(if drive {
-                                        tr("OAuth 访问令牌")
-                                    } else if a.auth == Auth::Key {
+                                    ui.text(if a.auth == Auth::Key {
                                         tr("密钥口令（可留空）")
                                     } else {
                                         tr("密码")
@@ -436,8 +531,6 @@ impl Desktop {
                                     .font_medium();
                                     let placeholder = if a.has_cached_credential() {
                                         tr("已保存凭据，留空沿用")
-                                    } else if drive {
-                                        tr("留空请点击下方浏览器授权")
                                     } else if editor.persist_secret {
                                         tr("将保存到系统凭据库")
                                     } else {
@@ -455,31 +548,12 @@ impl Desktop {
                                 });
                             }
                         });
-                    }
-                    let mut authorize = false;
-                    if drive {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.switch(&mut editor.persist_google, tr("保存到系统凭据库"));
-                            ui.spacer();
-                            authorize = ui
-                                .button(tr("浏览器授权"))
-                                .outline()
-                                .disabled(editor.login.is_some())
-                                .clicked();
-                        });
-                    }
-                    if !drive && !mtp && a.auth != Auth::Agent {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.switch(&mut editor.persist_secret, tr("保存到系统凭据库"));
-                        });
-                    }
-                    if !mtp {
+                        if a.auth != Auth::Agent {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.switch(&mut editor.persist_secret, tr("保存到系统凭据库"));
+                            });
+                        }
                         ui.row().w_fill().gap(5).children(|ui| {
-                            if drive {
-                                ui.text(tr("手动输入的令牌仅本次有效"))
-                                    .muted()
-                                    .text_size(13);
-                            }
                             if a.protocol == Protocol::Ftp {
                                 ui.switch(&mut a.tls, tr("显式 TLS 加密"));
                             }
@@ -495,8 +569,6 @@ impl Desktop {
                             ui.text(tr("超时（秒）")).muted().text_size(13);
                             ui.number_input(&mut a.timeout, 1..=600).w(66);
                         });
-                    }
-                    if !drive && !mtp {
                         ui.text(if a.protocol == Protocol::Sftp {
                             tr("连接时校验 ~/.ssh/known_hosts 主机密钥。")
                         } else if a.tls {
@@ -514,8 +586,6 @@ impl Desktop {
                     }
                     line(ui);
                     ui.text(tr("远程目录")).font_medium();
-                    let mut reload = false;
-                    let mut locations = false;
                     ui.row().w_fill().gap(6).children(|ui| {
                         if drive
                             && ui
@@ -542,7 +612,11 @@ impl Desktop {
                             .placeholder("/")
                             .clearable();
                         if ui
-                            .button(tr("读取目录"))
+                            .button(if drive || mtp {
+                                tr("读取目录")
+                            } else {
+                                tr("连接并读取")
+                            })
                             .outline()
                             .disabled(editor.pending.is_some() || editor.login.is_some())
                             .clicked()
@@ -555,6 +629,9 @@ impl Desktop {
                     }
                     if a.phrase() != before {
                         editor.clear();
+                    }
+                    if rescan_mtp {
+                        editor.start_mtp_scan();
                     }
                     if authorize {
                         editor.clear();
@@ -592,14 +669,22 @@ impl Desktop {
                     if editor.folders.is_empty() {
                         ui.column()
                             .w_fill()
-                            .h((height - 550.).clamp(72., 230.))
+                            .h((height - 550.).clamp(72., 210.))
                             .center()
                             .gap(8)
                             .children(|ui| {
                                 ui.icon(I::FolderOpen)
                                     .size(34)
                                     .text_color(t.muted_foreground);
-                                ui.text(tr("尚未读取目录")).muted().text_size(13);
+                                ui.text(if mtp {
+                                    tr("点击上方手机存储后将自动列出文件夹")
+                                } else if drive {
+                                    tr("完成授权后点击「选择位置」或「读取目录」")
+                                } else {
+                                    tr("填好连接信息后点击「连接并读取」浏览远程文件夹")
+                                })
+                                .muted()
+                                .text_size(13);
                             });
                     } else {
                         ui.list(editor.folders.len())

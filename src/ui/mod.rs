@@ -23,7 +23,9 @@ mod rules;
 mod screens;
 mod settings;
 mod shortcuts;
-use path_display::{error_text, message_text, path_input, path_label, path_text};
+use path_display::{
+    error_text, message_text, path_input, path_label, path_text, short_folder_label,
+};
 use settings::Page;
 use shortcuts::Cmd;
 #[cfg(any(windows, target_os = "macos"))]

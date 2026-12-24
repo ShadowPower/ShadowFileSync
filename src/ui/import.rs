@@ -574,8 +574,8 @@ fn details(ui: &mut Ui<'_>, job: &Job) {
                     Mode::Mirror => tr("向右镜像"),
                     Mode::Reverse => tr("向左镜像"),
                     Mode::Update => tr("向右更新"),
-                    Mode::Custom => tr("自定义差异"),
-                    Mode::Changes => tr("自定义变更"),
+                    Mode::Custom => tr("按文件差异自定义"),
+                    Mode::Changes => tr("按历史变更自定义"),
                 };
                 let compare = match job.compare_for(i) {
                     Compare::Time => tr("时间与大小"),

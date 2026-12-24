@@ -96,6 +96,7 @@ pub(super) struct View {
     pub(super) external_dirs: std::cell::OnceCell<Vec<String>>,
     pub(super) marked: std::collections::HashSet<usize>,
     marked_sides: std::collections::HashMap<usize, usize>,
+    highlighted_sides: std::cell::OnceCell<[bool; 2]>,
     pub(super) builder: rules::Builder,
     pub(super) editor: manual::Editor,
     pub(super) external: external::Dialog,
@@ -134,7 +135,16 @@ impl View {
         }
     }
 
+    fn mark_all_visible(&mut self) {
+        self.highlighted_sides.take();
+        self.marked_sides.clear();
+        self.marked
+            .reserve(self.indices.len().saturating_sub(self.marked.len()));
+        self.marked.extend(&self.indices);
+    }
+
     pub fn clear_marked(&mut self) {
+        self.highlighted_sides.take();
         self.marked.clear();
         self.marked_sides.clear();
         self.anchor = None;
@@ -142,6 +152,7 @@ impl View {
     }
 
     fn mark(&mut self, i: usize, shift: bool, command: bool) {
+        self.highlighted_sides.take();
         let id = self.indices[i];
         if !command {
             self.marked.clear();
@@ -279,6 +290,29 @@ impl View {
         );
     }
 
+    // Ctrl+A can highlight millions of rows. Only inspect them when the selection changes.
+    fn highlighted_sides(&self, plan: &Plan) -> [bool; 2] {
+        *self.highlighted_sides.get_or_init(|| {
+            let mut saw_side = [false; 2];
+            for &id in &self.marked {
+                let Some(row) = plan.rows.get(id) else {
+                    continue;
+                };
+                let preferred = self.marked_sides.get(&id).copied().unwrap_or(self.side);
+                let actual = if row.sides[preferred].is_some() {
+                    preferred
+                } else {
+                    1 - preferred
+                };
+                saw_side[actual] = true;
+                if saw_side == [true, true] {
+                    break;
+                }
+            }
+            saw_side
+        })
+    }
+
     fn toolbar(
         &mut self,
         ui: &mut Ui<'_>,
@@ -290,10 +324,7 @@ impl View {
             self.external_apps(ui, plan);
         }
         if keys && ui.action(Cmd::All) {
-            self.marked_sides.clear();
-            self.marked
-                .reserve(self.indices.len().saturating_sub(self.marked.len()));
-            self.marked.extend(&self.indices);
+            self.mark_all_visible();
         }
         if self.marked.is_empty() {
             return false;
@@ -347,6 +378,15 @@ impl View {
             }
         }
         line(ui);
+        let marked_label = if browse {
+            tf("已高亮 {0} 行", &[&self.marked.len()])
+        } else {
+            match self.highlighted_sides(plan) {
+                [true, false] => tf("已高亮 {0} 行（左侧）", &[&self.marked.len()]),
+                [false, true] => tf("已高亮 {0} 行（右侧）", &[&self.marked.len()]),
+                _ => tf("已高亮 {0} 行（左右混选）", &[&self.marked.len()]),
+            }
+        };
         ui.row()
             .w_fill()
             .px(11)
@@ -354,21 +394,18 @@ impl View {
             .bg(t.accent.alpha(0.055))
             .gap(6)
             .children(|ui| {
-                ui.text(tf("选中 {0} 行", &[&self.marked.len()]))
+                ui.text(marked_label)
                     .text_color(t.accent)
                     .text_size(13)
                     .font_medium();
                 if ui.button(tr("全选可见行")).small().ghost().clicked() {
-                    self.marked_sides.clear();
-                    self.marked
-                        .reserve(self.indices.len().saturating_sub(self.marked.len()));
-                    self.marked.extend(&self.indices);
+                    self.mark_all_visible();
                 }
                 ui.spacer();
-                let tip = Cmd::Selected.hint(ui, "确认所选范围的勾选操作");
+                let tip = Cmd::Selected.hint(ui, "仅同步当前高亮行中的勾选操作");
                 if !browse
                     && ui
-                        .button(tr("同步所选"))
+                        .button(tr("仅同步所选"))
                         .small()
                         .outline()
                         .icon(I::Sync)
@@ -421,10 +458,10 @@ impl View {
                     .response();
                 ui.dropdown_menu(&menu).children(|ui| {
                     for (mode, name) in [
-                        (Selection::Exclude, tr("临时排除所选项")),
-                        (Selection::Include, tr("恢复所选项")),
+                        (Selection::Exclude, tr("本次忽略所选项")),
+                        (Selection::Include, tr("恢复已忽略项")),
                         (Selection::Only, tr("仅保留所选范围")),
-                        (Selection::Extension, tr("排除同组相同扩展名")),
+                        (Selection::Extension, tr("忽略同组相同扩展名")),
                     ] {
                         if ui.menu_item(name).clicked() {
                             filter = Some(mode);
@@ -1095,36 +1132,32 @@ impl Desktop {
                     .w_fill()
                     .px(7)
                     .gap(if compact { 2 } else { 5 })
-                    .h(39)
+                    .h(35)
                     .children(|ui| {
                         let v = &mut self.results;
-                        let toggle_tip = if browse {
-                            tr("显示设置、排除项和导出").into()
+                        if browse {
+                            ui.row().px(6).gap(5).items_center().children(|ui| {
+                                ui.icon(I::FolderOpen).size(15).text_color(t.accent);
+                                ui.text(tr("单侧浏览"))
+                                    .text_size(12)
+                                    .font_medium()
+                                    .text_color(t.accent);
+                            });
                         } else {
-                            Cmd::Toggle.hint(ui, "切换差异与操作视图")
-                        };
-                        let toggle = ui
-                            .button(if browse {
-                                tr("浏览")
-                            } else if v.actions {
-                                tr("操作")
-                            } else {
-                                tr("差异")
-                            })
-                            .icon(if browse {
-                                I::FolderOpen
-                            } else if v.actions {
-                                I::List
-                            } else {
-                                I::SplitView
-                            })
-                            .icon_end(I::ChevronDown)
-                            .small()
-                            .ghost()
-                            .tooltip(toggle_tip)
-                            .response();
-                        ui.dropdown_menu(&toggle).children(|ui| {
-                            if !browse {
+                            let toggle_tip = Cmd::Toggle.hint(ui, "切换差异与操作视图");
+                            let toggle = ui
+                                .button(if v.actions {
+                                    tr("操作")
+                                } else {
+                                    tr("差异")
+                                })
+                                .icon(if v.actions { I::List } else { I::SplitView })
+                                .icon_end(I::ChevronDown)
+                                .small()
+                                .ghost()
+                                .tooltip(toggle_tip)
+                                .response();
+                            ui.dropdown_menu(&toggle).children(|ui| {
                                 for (i, name) in [tr("差异视图"), tr("操作视图")].iter().enumerate()
                                 {
                                     if ui.menu_item(name).checked(v.actions == (i == 1)).clicked()
@@ -1134,49 +1167,8 @@ impl Desktop {
                                         refilter = true;
                                     }
                                 }
-                                ui.menu_separator();
-                            }
-                            if ui
-                                .menu_item(tr("结果显示与搜索设置"))
-                                .icon(I::Settings)
-                                .disabled(self.plan.is_none() || self.work.is_some())
-                                .clicked()
-                            {
-                                ui.open_dialog("view-options");
-                            }
-                            if let Some(plan) = &self.plan
-                                && ui
-                                    .menu_item(tf("已排除的项目（{0}）", &[&plan.excluded.len()]))
-                                    .icon(I::Filter)
-                                    .disabled(self.work.is_some())
-                                    .clicked()
-                            {
-                                self.exclusions = Default::default();
-                                self.exclusions.rebuild(plan);
-                                ui.open_dialog("excluded");
-                            }
-                            if ui
-                                .menu_item(tr("导出比较结果 CSV"))
-                                .icon(I::Download)
-                                .disabled(self.pending_csv.is_some())
-                                .clicked()
-                                && let Some(plan) = &self.plan
-                            {
-                                match plan.prepare_csv() {
-                                    Ok(write) => self.pending_csv = Some(Box::new(write)),
-                                    Err(e) => {
-                                        ui.toast(error_text("导出失败：{0}", &e)).danger();
-                                        return;
-                                    }
-                                }
-                                ui.show_file_dialog(
-                                    "csv",
-                                    FileDialog::save_file()
-                                        .file_name("comparison.csv")
-                                        .filter("CSV", &["csv"]),
-                                );
-                            }
-                        });
+                            });
+                        }
                         ui.row().w(1).h(17).bg(t.border);
                         let labels = if browse {
                             [
@@ -1313,6 +1305,57 @@ impl Desktop {
                         {
                             v.open_overview(ui, plan);
                         }
+                        let tools = ui
+                            .button(tr("视图与导出"))
+                            .icon(I::Settings)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .tooltip(tr("列与显示设置、排除项和导出 CSV"))
+                            .response();
+                        ui.dropdown_menu(&tools).children(|ui| {
+                            if ui
+                                .menu_item(tr("结果显示与搜索设置"))
+                                .icon(I::Settings)
+                                .disabled(self.plan.is_none() || self.work.is_some())
+                                .clicked()
+                            {
+                                ui.open_dialog("view-options");
+                            }
+                            if let Some(plan) = &self.plan
+                                && ui
+                                    .menu_item(tf("已排除的项目（{0}）", &[&plan.excluded.len()]))
+                                    .icon(I::Filter)
+                                    .disabled(self.work.is_some())
+                                    .clicked()
+                            {
+                                self.exclusions = Default::default();
+                                self.exclusions.rebuild(plan);
+                                ui.open_dialog("excluded");
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item(tr("导出比较结果 CSV"))
+                                .icon(I::Download)
+                                .disabled(self.plan.is_none() || self.pending_csv.is_some())
+                                .clicked()
+                                && let Some(plan) = &self.plan
+                            {
+                                match plan.prepare_csv() {
+                                    Ok(write) => self.pending_csv = Some(Box::new(write)),
+                                    Err(e) => {
+                                        ui.toast(error_text("导出失败：{0}", &e)).danger();
+                                        return;
+                                    }
+                                }
+                                ui.show_file_dialog(
+                                    "csv",
+                                    FileDialog::save_file()
+                                        .file_name("comparison.csv")
+                                        .filter("CSV", &["csv"]),
+                                );
+                            }
+                        });
                         let find_next = keys && (ui.action(Cmd::Next) || ui.action(Cmd::Previous));
                         let focus = keys
                             && (ui.action(Cmd::Find) || (find_next && v.query.trim().is_empty()));
@@ -1394,7 +1437,7 @@ impl Desktop {
                                     .text_color(orange(t));
                                 if let Some(plan) = &mut self.plan
                                     && ui
-                                        .button(tr("仅同步可见项"))
+                                        .button(tf("仅同步可见的 {0} 项", &[&v.selected]))
                                         .small()
                                         .outline()
                                         .disabled(self.work.is_some() || v.selected == 0)
@@ -1738,6 +1781,7 @@ impl Desktop {
                         }
                         let had_filter = filter.is_some();
                         if let Some((id, mode)) = filter {
+                            v.highlighted_sides.take();
                             if !v.marked.contains(&id) {
                                 v.clear_marked();
                                 v.marked.insert(id);
@@ -2017,56 +2061,260 @@ impl Desktop {
         let t = ui.theme();
         let task_idx = self.settings.selected;
         let pair_idx = self.pair;
-        let pair = &self.job().pairs[pair_idx];
-        let filled = [&pair.left, &pair.right].map(|path| !path.trim().is_empty());
+        let browse = self.job().browse_only();
+        let missing = self.missing_path();
+        let pair_count = self.job().pairs.len();
+        let mode = self.job().mode_for(pair_idx);
+        let protection = self.job().protection_for(pair_idx).deletion;
+        let left_path = self.job().pairs[pair_idx].left.clone();
+        let right_path = self.job().pairs[pair_idx].right.clone();
+        let filled = [!left_path.trim().is_empty(), !right_path.trim().is_empty()];
+        let ready_to_compare = !browse && missing.is_none();
         let hovering = ui.files_hovering();
         let right = self.drop_right(ui);
-        let mut pick = None;
+        let mut pick: Option<(bool, &'static str)> = None;
         let mut pick_peer: Option<bool> = None;
-        let has_peer = self.peer.has_controller();
-        ui.row().fill().children(|ui| {
-            for (side, ready) in filled.into_iter().enumerate() {
-                let left = side == 0;
-                if !left {
-                    ui.column().w(1).h_fill().bg(t.border);
-                }
-                let color = if left { t.accent } else { green(t) };
-                let target = hovering && left != right;
-                let label = tr(if left {
-                    "选择左侧文件夹"
-                } else {
-                    "选择右侧文件夹"
-                });
-                ui.column()
-                    .fill()
-                    .center()
-                    .gap(9)
-                    .bg(color.alpha(if target { 0.08 } else { 0. }))
-                    .children(|ui| {
-                        ui.icon(if ready { I::Check } else { I::FolderOpen })
-                            .size(30)
-                            .text_color(color);
-                        if target {
-                            ui.text(tr("松开以填入路径")).text_color(color);
-                        } else if !ready {
-                            if ui.button(label).outline().clicked() {
-                                pick = Some((left, label));
-                            }
-                            if has_peer
-                                && ui
-                                    .button(tr("选择联机设备目录"))
-                                    .icon(I::Network)
-                                    .small()
-                                    .ghost()
-                                    .clicked()
+        let mut pick_remote: Option<bool> = None;
+        let mut start_compare = false;
+        let mut jump_pair: Option<usize> = None;
+
+        ui.column().fill().children(|ui| {
+            if ready_to_compare && !hovering {
+                let left_name = short_folder_label(&left_path);
+                let right_name = short_folder_label(&right_path);
+                let (dir_icon, dir_color, mode_name, mode_desc) = match mode {
+                    Mode::TwoWay => (
+                        I::ArrowLeftRight,
+                        t.accent,
+                        tr("双向同步"),
+                        tr("双向同步新增、修改与删除，冲突项将交由你决定。"),
+                    ),
+                    Mode::Mirror => (
+                        I::ArrowRight,
+                        orange(t),
+                        tr("向右镜像"),
+                        tr("将右侧同步为与左侧完全一致，会覆盖差异并删除右侧多余项。"),
+                    ),
+                    Mode::Reverse => (
+                        I::ArrowLeft,
+                        orange(t),
+                        tr("向左镜像"),
+                        tr("将左侧同步为与右侧完全一致，会覆盖差异并删除左侧多余项。"),
+                    ),
+                    Mode::Update => (
+                        I::ArrowRight,
+                        t.accent,
+                        tr("向右更新"),
+                        tr("将左侧新增和修改复制到右侧，保留右侧已有文件，不执行删除。"),
+                    ),
+                    Mode::Custom => (
+                        I::ArrowLeftRight,
+                        t.accent,
+                        tr("按文件差异自定义"),
+                        tr("按自定义差异规则决定每类文件的同步方向。"),
+                    ),
+                    Mode::Changes => (
+                        I::ArrowLeftRight,
+                        t.accent,
+                        tr("按历史变更自定义"),
+                        tr("按上次同步后的新增、修改与删除记录决定同步方向。"),
+                    ),
+                };
+                ui.column().fill().center().p(24).children(|ui| {
+                    ui.column()
+                        .w(540)
+                        .p(24)
+                        .gap(14)
+                        .rounded(10)
+                        .border(1, t.border)
+                        .bg(t.muted.alpha(0.35))
+                        .items_center()
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(14)
+                                .py(10)
+                                .gap(10)
+                                .rounded(6)
+                                .bg(t.background)
+                                .border(1, t.border)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.row().w(214).center().gap(6).children(|ui| {
+                                        ui.icon(I::Folder).size(16).text_color(t.accent);
+                                        ui.text(&left_name)
+                                            .font_semibold()
+                                            .text_size(13)
+                                            .truncate()
+                                            .tooltip(path_label(&left_path));
+                                    });
+                                    ui.icon(dir_icon).size(16).text_color(dir_color);
+                                    ui.row().w(214).center().gap(6).children(|ui| {
+                                        ui.icon(I::Folder).size(16).text_color(green(t));
+                                        ui.text(&right_name)
+                                            .font_semibold()
+                                            .text_size(13)
+                                            .truncate()
+                                            .tooltip(path_label(&right_path));
+                                    });
+                                });
+                            ui.row().gap(8).items_center().children(|ui| {
+                                ui.text(mode_name)
+                                    .font_semibold()
+                                    .text_size(13)
+                                    .text_color(dir_color);
+                                ui.row().w(1).h(12).bg(t.border_strong);
+                                let safe = protection != Deletion::Permanent;
+                                ui.icon(if safe { I::ShieldCheck } else { I::Warning })
+                                    .size(14)
+                                    .text_color(if safe { green(t) } else { t.danger });
+                                ui.text(tr(protection.label()))
+                                    .text_size(13)
+                                    .text_color(if safe { t.muted_foreground } else { t.danger });
+                                if pair_count > 1 {
+                                    ui.row().w(1).h(12).bg(t.border_strong);
+                                    ui.text(tf("共 {0} 组文件夹", &[&pair_count]))
+                                        .text_size(12)
+                                        .muted();
+                                }
+                            });
+                            ui.text(mode_desc).text_size(13).muted();
+                            if ui
+                                .button(Cmd::Compare.button(ui, "开始比较"))
+                                .icon(I::Compare)
+                                .large()
+                                .primary()
+                                .clicked()
                             {
-                                pick_peer = Some(left);
+                                start_compare = true;
                             }
+                            ui.text(tr("比较仅读取文件信息，不会修改或删除任何文件。"))
+                                .text_size(12)
+                                .muted();
+                        });
+                });
+            } else if let Some((miss_idx, miss_left)) = missing
+                && miss_idx != pair_idx
+                && !hovering
+            {
+                ui.column().fill().center().p(24).children(|ui| {
+                    ui.column()
+                        .w(460)
+                        .p(24)
+                        .gap(12)
+                        .rounded(10)
+                        .border(1, orange(t).alpha(0.35))
+                        .bg(orange(t).alpha(0.06))
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(I::Warning).size(28).text_color(orange(t));
+                            ui.text(tf(
+                                "第 {0} 组的{1}侧文件夹尚未选择",
+                                &[
+                                    &(miss_idx + 1),
+                                    &if miss_left { tr("左") } else { tr("右") },
+                                ],
+                            ))
+                            .font_semibold()
+                            .text_size(15);
+                            ui.text(tr("补全全部文件夹对的路径后即可开始比较。"))
+                                .text_size(13)
+                                .muted();
+                            if ui
+                                .button(tf("前往第 {0} 组", &[&(miss_idx + 1)]))
+                                .primary()
+                                .clicked()
+                            {
+                                jump_pair = Some(miss_idx);
+                            }
+                        });
+                });
+            } else {
+                ui.row().fill().children(|ui| {
+                    for (side, ready) in filled.into_iter().enumerate() {
+                        let left = side == 0;
+                        if !left {
+                            ui.column().w(1).h_fill().bg(t.border);
                         }
-                    });
+                        let color = if left { t.accent } else { green(t) };
+                        let target = hovering && left != right;
+                        let label = tr(if left {
+                            "选择左侧文件夹"
+                        } else {
+                            "选择右侧文件夹"
+                        });
+                        let raw = if left { &left_path } else { &right_path };
+                        ui.column()
+                            .fill()
+                            .center()
+                            .gap(10)
+                            .bg(color.alpha(if target { 0.08 } else { 0. }))
+                            .children(|ui| {
+                                ui.icon(if ready { I::Success } else { I::FolderOpen })
+                                    .size(32)
+                                    .text_color(color);
+                                if target {
+                                    ui.text(tr("松开以填入路径"))
+                                        .font_semibold()
+                                        .text_color(color);
+                                } else if ready {
+                                    let shown = path_label(raw);
+                                    ui.text(if left {
+                                        tr("已选择左侧文件夹")
+                                    } else {
+                                        tr("已选择右侧文件夹")
+                                    })
+                                    .font_semibold()
+                                    .text_size(14);
+                                    ui.row().w_fill().px(28).center().children(|ui| {
+                                        ui.text(&shown)
+                                            .text_size(12)
+                                            .muted()
+                                            .w_fill()
+                                            .text_align(Align::Center)
+                                            .truncate()
+                                            .tooltip(&shown);
+                                    });
+                                } else {
+                                    ui.text(tr("拖入文件夹到此处，或选择来源"))
+                                        .text_size(13)
+                                        .muted();
+                                    if ui.button(label).icon(I::FolderOpen).outline().clicked() {
+                                        pick = Some((left, label));
+                                    }
+                                    ui.row().gap(6).children(|ui| {
+                                        if ui
+                                            .button(tr("局域网联机"))
+                                            .icon(I::Network)
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                        {
+                                            pick_peer = Some(left);
+                                        }
+                                        if ui
+                                            .button(tr("远程与手机"))
+                                            .icon(I::HardDrive)
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                        {
+                                            pick_remote = Some(left);
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                });
             }
         });
-        if let Some((left, label)) = pick {
+
+        if start_compare {
+            self.start(false);
+        } else if let Some(idx) = jump_pair {
+            self.pair = idx;
+            self.show_all_pairs = true;
+        } else if let Some((left, label)) = pick {
             workspace::open_dir_picker(
                 ui,
                 &mut self.pending_dir_pick,
@@ -2080,21 +2328,24 @@ impl Desktop {
             } else {
                 self.choose_peer_for_side(ui, left);
             }
+        } else if let Some(left) = pick_remote {
+            let cur = if left { &left_path } else { &right_path };
+            self.connection.open(ui, left, cur);
         }
     }
 }
 
 fn action_width() -> u16 {
     match crate::i18n::current() {
-        crate::i18n::Resolved::En => 96,
-        crate::i18n::Resolved::Ja => 86,
-        _ => 72,
+        crate::i18n::Resolved::En => 108,
+        crate::i18n::Resolved::Ja => 104,
+        _ => 96,
     }
 }
 
 fn action_label(r: &Row) -> &'static str {
     if r.omitted {
-        tr("排除")
+        tr("已忽略")
     } else if r.diff == Diff::Equal {
         tr("相同")
     } else if r.action == Action::Conflict {
@@ -2111,9 +2362,9 @@ fn action_label(r: &Row) -> &'static str {
         }
     } else if r.action.deletes() {
         if r.action == Action::DeleteLeft {
-            tr("删左")
+            tr("删除左侧")
         } else {
-            tr("删右")
+            tr("删除右侧")
         }
     } else if r
         .action
@@ -2319,9 +2570,9 @@ fn show_row(
         }
         if ui
             .menu_item(if r.omitted {
-                batch_label(ui, Cmd::Exclude, "恢复临时排除项", marked_count)
+                batch_label(ui, Cmd::Exclude, "恢复忽略项", marked_count)
             } else {
-                batch_label(ui, Cmd::Exclude, "临时排除", marked_count)
+                batch_label(ui, Cmd::Exclude, "本次忽略", marked_count)
             })
             .icon(I::Filter)
             .clicked()
@@ -2544,7 +2795,7 @@ fn file_cell(
             return;
         };
         let relative = row.path(side);
-        let extension = if (!chosen && layout.icons) || col.extension {
+        let extension = if layout.icons || col.extension {
             if m.dir || m.document_label().is_some() {
                 ""
             } else {
@@ -2559,13 +2810,18 @@ fn file_cell(
         for field in col.visible() {
             match field {
                 FileField::Name => {
-                    ui.row().w_fill().gap(7).children(|ui| {
+                    ui.row().w_fill().gap(7).items_center().children(|ui| {
                         if chosen {
-                            ui.icon(I::Check)
-                                .size(15)
-                                .text_color(t.accent)
-                                .tooltip(tr("所选来源"));
-                        } else if layout.icons {
+                            let (_, bar_r) = ui
+                                .row()
+                                .w(3)
+                                .h(16)
+                                .rounded(2)
+                                .bg(t.accent)
+                                .children_with_response(|_| {});
+                            ui.tooltip(&bar_r, tr("已高亮此侧"));
+                        }
+                        if layout.icons {
                             let (icon, color) =
                                 if m.link_target().is_some() || row.follows_leaf(side) {
                                     (I::ExternalLink, t.accent)
@@ -2790,6 +3046,33 @@ mod tests {
         assert!(view.indices.is_empty());
         assert_eq!(view.totals.count, 2);
         assert!(plan.rows.iter().all(Row::active));
+    }
+
+    #[test]
+    fn highlighted_sides_follow_selection_and_missing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut job = Job::default();
+        for (side, root) in ["left", "right"].iter().enumerate() {
+            let dir = tmp.path().join(root);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join(root), root).unwrap();
+            if side == 0 {
+                job.pairs[0].left = dir.display().to_string();
+            } else {
+                job.pairs[0].right = dir.display().to_string();
+            }
+        }
+        let plan = engine::compare(job, &tmp.path().join("state"), &Progress::default()).unwrap();
+        let mut view = View::default();
+        view.refresh(&plan);
+        view.mark(0, false, false);
+        assert_eq!(view.highlighted_sides(&plan), [true, false]);
+        view.mark_all_visible();
+        assert_eq!(view.highlighted_sides(&plan), [true, true]);
+        view.mark(0, false, true);
+        assert_eq!(view.highlighted_sides(&plan), [false, true]);
+        view.clear_marked();
+        assert_eq!(view.highlighted_sides(&plan), [false, false]);
     }
 
     #[test]

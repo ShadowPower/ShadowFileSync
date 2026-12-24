@@ -23,12 +23,12 @@ const MODES: [(Mode, &str, &str); 6] = [
     ),
     (
         Mode::Custom,
-        "自定义差异",
+        "按文件差异自定义",
         "按文件差异类型自由指定同步方向；来源侧为空时会删除目标项。",
     ),
     (
         Mode::Changes,
-        "自定义变更",
+        "按历史变更自定义",
         "按上次同步后各侧的新增、修改和删除动作，自定义同步规则。",
     ),
 ];
@@ -126,6 +126,19 @@ impl Desktop {
 
     pub(super) fn settings_window(&mut self, ui: &mut Ui<'_>) {
         let prefs = PREFS.iter().any(|p| p.0 == self.tab);
+        if !prefs && !self.draft.pairs.is_empty() && self.pair >= self.draft.pairs.len() {
+            self.pair = self.draft.pairs.len() - 1;
+        }
+        let show_group_tab = !prefs
+            && (self.draft.pairs.len() > 1
+                || self
+                    .draft
+                    .pairs
+                    .first()
+                    .is_some_and(|p| p.local.has_rules()));
+        if !prefs && self.tab == Page::Group && !show_group_tab {
+            self.tab = Page::Comparison;
+        }
         let pages = if prefs { PREFS } else { TASK };
         let t = ui.theme();
         if !prefs {
@@ -181,16 +194,22 @@ impl Desktop {
                         }))
                         .text_size(15)
                         .font_semibold();
-                        if !prefs {
+                        if prefs {
+                            ui.text(tr("全局生效")).muted().text_size(12);
+                        } else {
                             ui.text(&self.draft.name)
-                                .muted()
-                                .text_size(13)
+                                .text_color(t.accent)
+                                .text_size(12)
+                                .font_medium()
                                 .w_fill()
                                 .truncate()
                                 .tooltip(&self.draft.name);
                         }
                     });
                     for &(id, icon, label) in pages {
+                        if id == Page::Group && !show_group_tab {
+                            continue;
+                        }
                         let key = SHORTCUTS
                             .iter()
                             .find(|(_, p)| *p == id)
@@ -258,7 +277,11 @@ impl Desktop {
                         if matches!(
                             self.tab,
                             Page::Comparison | Page::Direction | Page::Filters | Page::Protection
-                        ) && self.draft.pairs[self.pair].local.has_rules()
+                        ) && self
+                            .draft
+                            .pairs
+                            .get(self.pair)
+                            .is_some_and(|p| p.local.has_rules())
                         {
                             ui.text(tr("当前组已设置独立规则，部分选项请在「本组规则」中修改。"))
                                 .text_color(orange(t))
@@ -496,16 +519,29 @@ impl Desktop {
             Page::Logs => {
                 caption(ui, tr("运行记录"));
                 log_options(ui, &mut self.draft.log);
-                post_options(ui, &mut self.task_draft.post);
+                if post_options(ui, &mut self.task_draft.post, &self.settings.smtp) {
+                    if self.has_unsaved_task_settings() {
+                        ui.toast(tr(
+                            "请先点击「应用设置」保存当前任务，再前往偏好设置配置发信服务器",
+                        ))
+                        .warning();
+                    } else {
+                        self.tab = Page::Mail;
+                        ui.set_title(format_args!("{} - ShadowFileSync", tr("偏好设置")));
+                    }
+                }
             }
             Page::Execution => execution(ui, &mut self.draft),
             Page::Direction => synchronization(ui, &mut self.draft),
-            Page::Performance => performance(
-                ui,
-                &mut self.draft,
-                self.pair,
-                self.plan.as_ref().map(|p| p.policy(self.pair)),
-            ),
+            Page::Performance => {
+                pair_selector(ui, &self.draft, &mut self.pair);
+                performance(
+                    ui,
+                    &mut self.draft,
+                    self.pair,
+                    self.plan.as_ref().map(|p| p.policy(self.pair)),
+                );
+            }
             Page::Filters => {
                 if let Some(m) = &mut self.draft.migration
                     && let Some(masks) = &mut m.masks
@@ -522,29 +558,40 @@ impl Desktop {
                     }
                 }
                 filters(ui, &mut self.draft.filters);
-                if self.draft.global_filter().is_none()
-                    && ui
-                        .button(tr("添加全局 FreeFileSync 过滤规则"))
-                        .icon(I::Plus)
-                        .outline()
-                        .clicked()
-                {
-                    self.draft.inherited_filter = Some(Masks {
-                        include: "*".into(),
-                        ..Default::default()
+                if self.draft.global_filter().is_none() {
+                    line(ui);
+                    ui.collapsible(tr("兼容选项")).children(|ui| {
+                        help(
+                            ui,
+                            tr("仅需兼容旧版 FreeFileSync 过滤语法（按 | 分隔与字节大小限制）时再启用。"),
+                        );
+                        if ui
+                            .button(tr("添加全局 FreeFileSync 过滤规则"))
+                            .icon(I::Plus)
+                            .outline()
+                            .clicked()
+                        {
+                            self.draft.inherited_filter = Some(Masks {
+                                include: "*".into(),
+                                ..Default::default()
+                            });
+                        }
                     });
                 }
             }
             Page::Comparison | Page::Appearance | Page::Shortcuts => unreachable!(),
-            Page::Group => local_options(
-                ui,
-                &mut self.draft.pairs[self.pair].local,
-                self.pair,
-                self.draft.compare,
-                self.draft.shift_minutes,
-                &mut self.connection,
-                &mut self.pending_group_archive_pair,
-            ),
+            Page::Group => {
+                pair_selector(ui, &self.draft, &mut self.pair);
+                local_options(
+                    ui,
+                    &mut self.draft.pairs[self.pair].local,
+                    self.pair,
+                    self.draft.compare,
+                    self.draft.shift_minutes,
+                    &mut self.connection,
+                    &mut self.pending_group_archive_pair,
+                );
+            }
         }
     }
     fn settings_actions(&mut self, ui: &mut Ui<'_>) {
@@ -1099,46 +1146,45 @@ fn execution(ui: &mut Ui<'_>, job: &mut Job) {
             tr("单组增删合计达到 10 项且超过半数时暂停自动同步（纯新增除外），避免误删。"),
         );
     }
-    line(ui);
-    title(ui, I::FileOpen, tr("批处理导出选项（.ffs_batch）"));
-    ui.row().w_fill().gap(16).children(|ui| {
-        ui.switch(&mut job.batch.minimized, tr("最小化运行"));
-        ui.switch(&mut job.batch.auto_close, tr("完成后自动关闭"));
-    });
-    ui.row().w_fill().gap(16).children(|ui| {
-        ui.text(tr("遇错处理")).text_size(13);
-        ui.radio(
-            &mut job.batch.error_dialog,
-            crate::model::BatchErrorDialog::Cancel,
-            tr("直接中止"),
-        );
-        ui.radio(
-            &mut job.batch.error_dialog,
-            crate::model::BatchErrorDialog::Show,
-            tr("显示错误提示"),
-        );
-    });
-    ui.row().w_fill().gap(14).children(|ui| {
-        ui.text(tr("批处理完成后动作")).text_size(13);
-        ui.radio(
-            &mut job.batch.post_action,
-            crate::model::PostSyncPower::None,
-            tr("无"),
-        );
-        ui.radio(
-            &mut job.batch.post_action,
-            crate::model::PostSyncPower::Sleep,
-            tr("睡眠"),
-        );
-        ui.radio(
-            &mut job.batch.post_action,
-            crate::model::PostSyncPower::Shutdown,
-            tr("关机"),
-        );
-    });
 }
 
-fn post_options(ui: &mut Ui<'_>, post: &mut PostSync) {
+fn pair_selector(ui: &mut Ui<'_>, job: &Job, pair: &mut usize) {
+    if job.pairs.len() <= 1 {
+        return;
+    }
+    let labels: Vec<(usize, String)> = job
+        .pairs
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let short = |raw: &str| {
+                let s = short_folder_label(raw);
+                if s.is_empty() {
+                    tr("未选择").to_owned()
+                } else {
+                    s
+                }
+            };
+            (
+                idx,
+                tf(
+                    "第 {0} 组：{1}  ↔  {2}",
+                    &[&(idx + 1), &short(&p.left), &short(&p.right)],
+                ),
+            )
+        })
+        .collect();
+    let options: Vec<(usize, &str)> = labels.iter().map(|(i, s)| (*i, s.as_str())).collect();
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.text(tr("当前编辑组")).font_medium().text_size(13);
+        ui.select(pair, &options).w_fill();
+    });
+    line(ui);
+}
+
+fn post_options(ui: &mut Ui<'_>, post: &mut PostSync, smtp: &SmtpConfig) -> bool {
+    let mut open_smtp = false;
+    let t = ui.theme();
     if let Some(path) = ui.file_dialog_result("read-post").and_then(|p| p.first()) {
         match crate::migration::post_sync(path) {
             Ok(value) => *post = value,
@@ -1174,10 +1220,34 @@ fn post_options(ui: &mut Ui<'_>, post: &mut PostSync) {
             ],
         )
         .w_fill();
-        help(
-            ui,
-            tr("可在「偏好设置 → 邮件与确认」中配置发信服务器（也支持 SFS_SMTP_* 环境变量）。"),
-        );
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            // Match the delivery configuration precedence in post_actions.
+            if std::env::var("SFS_SMTP_HOST").is_ok_and(|host| !host.trim().is_empty()) {
+                ui.icon(I::Info).size(14).text_color(t.accent);
+                ui.text(tr("环境变量 SFS_SMTP_HOST 优先于偏好设置"))
+                    .text_size(12)
+                    .muted()
+                    .w_fill()
+                    .truncate();
+            } else if smtp.host.trim().is_empty() {
+                ui.icon(I::Warning).size(14).text_color(orange(t));
+                ui.text(tr("尚未配置发信服务器（也可使用 SFS_SMTP_* 环境变量）"))
+                    .text_size(12)
+                    .text_color(orange(t))
+                    .w_fill()
+                    .truncate();
+            } else {
+                ui.icon(I::Check).size(14).text_color(green(t));
+                ui.text(tf("已配置发信服务器：{0}:{1}", &[&smtp.host, &smtp.port]))
+                    .text_size(12)
+                    .muted()
+                    .w_fill()
+                    .truncate();
+            }
+            if ui.button(tr("配置发信服务器…")).small().outline().clicked() {
+                open_smtp = true;
+            }
+        });
     }
     if post.enabled || !post.command.is_empty() {
         ui.select(
@@ -1196,6 +1266,7 @@ fn post_options(ui: &mut Ui<'_>, post: &mut PostSync) {
             help(ui, tr("手动取消同步时不执行命令"));
         }
     }
+    open_smtp
 }
 
 fn log_options(ui: &mut Ui<'_>, log: &mut LogOptions) {
@@ -1308,7 +1379,7 @@ fn protection(
     let t = ui.theme();
     ui.select(
         &mut rule.deletion,
-        &[Deletion::Versions, Deletion::Recycle, Deletion::Permanent].map(|d| (d, tr(d.label()))),
+        &[Deletion::Recycle, Deletion::Versions, Deletion::Permanent].map(|d| (d, tr(d.label()))),
     )
     .w_fill();
     match rule.deletion {
@@ -1410,7 +1481,7 @@ fn filters(ui: &mut Ui<'_>, f: &mut Filters) {
         ui,
         &mut f.cache_tag,
         tr("CACHEDIR.TAG 标记"),
-        tr("签名有效时跳过两侧对应目录"),
+        tr("自动跳过含标准缓存标记的目录"),
     );
     line(ui);
     caption(ui, tr("其他排除项"));
@@ -1551,8 +1622,8 @@ fn local_options(
                 (Some(Mode::Mirror), tr("向右镜像")),
                 (Some(Mode::Reverse), tr("向左镜像")),
                 (Some(Mode::Update), tr("向右更新")),
-                (Some(Mode::Custom), tr("自定义差异")),
-                (Some(Mode::Changes), tr("自定义变更")),
+                (Some(Mode::Custom), tr("按文件差异自定义")),
+                (Some(Mode::Changes), tr("按历史变更自定义")),
             ],
         )
         .w_fill()

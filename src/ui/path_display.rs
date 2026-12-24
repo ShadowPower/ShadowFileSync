@@ -47,6 +47,54 @@ pub(super) fn path_label(value: &str) -> Cow<'_, str> {
     }
 }
 
+pub(super) fn short_folder_label(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let last_segment = |path: &str| {
+        path.split(['/', '\\'])
+            .rfind(|part| !part.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(trimmed) {
+        let name = crate::peer::get_active_session(&dev_id)
+            .map(|s| s.device_name.clone())
+            .unwrap_or_else(|| crate::peer::identity::short_id(&dev_id));
+        let leaf = last_segment(&remote_path).unwrap_or(remote_path);
+        return format!("[{name}] {leaf}");
+    }
+    if engine::remote::is_remote(trimmed)
+        && let Ok(addr) = engine::remote::Address::parse(trimmed)
+    {
+        let leaf = last_segment(&addr.folder);
+        return match addr.protocol {
+            engine::remote::Protocol::Drive => match leaf {
+                Some(name) => format!("[Drive] {name}"),
+                None if !addr.user.is_empty() => format!("[Drive] {}", addr.user),
+                None => "Google Drive".to_owned(),
+            },
+            engine::remote::Protocol::Mtp if !addr.user.is_empty() => match leaf {
+                Some(name) => format!("[{}] {}/{}", addr.host, addr.user, name),
+                None => format!("[{}] {}", addr.host, addr.user),
+            },
+            _ => match (addr.host.is_empty(), leaf) {
+                (false, Some(name)) => format!("[{}] {name}", addr.host),
+                (false, None) => format!("[{}] /", addr.host),
+                (true, Some(name)) => name,
+                (true, None) => path_label(trimmed).into_owned(),
+            },
+        };
+    }
+    let shown = path_label(trimmed);
+    Path::new(shown.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| shown.into_owned())
+}
+
 pub(super) fn path_text(path: &Path) -> Cow<'_, str> {
     match path.to_string_lossy() {
         Cow::Borrowed(s) => path_label(s),
@@ -233,5 +281,31 @@ mod tests {
             |_| true,
         );
         assert!(value.is_empty());
+    }
+
+    #[test]
+    fn short_folder_label_handles_local_peer_and_remote_paths() {
+        assert_eq!(short_folder_label(""), "");
+        assert_eq!(short_folder_label("/data/work/Photos"), "Photos");
+        assert_eq!(short_folder_label("/"), "/");
+        assert_eq!(
+            short_folder_label("mtp:/Phone/Internal/"),
+            "[Phone] Internal"
+        );
+        assert_eq!(short_folder_label("mtp:/Phone/SD/DCIM"), "[Phone] SD/DCIM");
+        let dev = "41d43b64753c2075aa0680adb2c90961";
+        let peer_sub = crate::peer::format_peer_uri(dev, "/StudioDrive/Photos");
+        assert!(short_folder_label(&peer_sub).ends_with("] Photos"));
+        let peer_root = crate::peer::format_peer_uri(dev, "/");
+        assert!(short_folder_label(&peer_root).ends_with("] /"));
+        assert!(!short_folder_label(&peer_root).contains(dev));
+        assert_eq!(
+            short_folder_label("sftp://alice@nas.local:22/backups/docs"),
+            "[nas.local] docs"
+        );
+        assert_eq!(
+            short_folder_label("sftp://alice@nas.local:22/"),
+            "[nas.local] /"
+        );
     }
 }

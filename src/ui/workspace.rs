@@ -48,7 +48,7 @@ fn nav(ui: &mut Ui<'_>, icon: I, label: &str, active: bool) -> bool {
 }
 impl Desktop {
     pub(super) fn sidebar_width(&self) -> f32 {
-        if self.sidebar { 184. } else { 0. }
+        if self.sidebar { 208. } else { 0. }
     }
 
     pub(super) fn sidebar(&mut self, ui: &mut Ui<'_>) -> bool {
@@ -70,6 +70,19 @@ impl Desktop {
                         ui.spacer();
                         if tasks::sort_menu(ui, &mut self.settings.task_sort) {
                             self.changed();
+                        }
+                        let import_tip = Cmd::Import.hint(ui, "导入任务");
+                        if ui
+                            .button(tr("导入任务"))
+                            .icon(I::FileOpen)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(import_tip)
+                            .disabled(disabled)
+                            .clicked()
+                        {
+                            Self::choose_tasks(ui);
                         }
                         let tip = Cmd::New.hint(ui, "新建任务");
                         if ui
@@ -102,143 +115,80 @@ impl Desktop {
                         }
                     });
                     ui.row().h(1).w_fill().my(5).bg(t.border);
-                    ui.column().w_fill().disabled(disabled).children(|ui| {
-                        let active_peers = crate::peer::list_active_sessions();
-                        let serving_peer = self.peer.serving_status();
-                        let peer_live = !active_peers.is_empty() || serving_peer.is_some();
-                        let (peer_label, peer_tip) = if let Some(sess) = active_peers.first() {
-                            let label = connected_label(&sess.device_name, active_peers.len());
-                            (label.clone(), label)
-                        } else if let Some(st) = serving_peer {
-                            (
-                                tr("被控中").into(),
-                                tf("被控中：{0}", &[&st.controller_name]),
-                            )
-                        } else {
-                            (tr("设备联机").into(), tr("设备联机").into())
-                        };
-                        let peer_active = ui.is_dialog_open("peer") || peer_live;
-                        let peer_clicked = if peer_live {
-                            let reconnecting =
-                                active_peers.iter().any(|s| s.reconnecting.load(Relaxed));
-                            let tint = if reconnecting { orange(t) } else { green(t) };
-                            let (_, r) = ui
-                                .row()
-                                .h(31)
-                                .w_fill()
-                                .px(9)
-                                .rounded(4)
-                                .gap(8)
-                                .items_center()
-                                .bg(tint.alpha(0.13))
-                                .hover(|s| s.bg(tint.alpha(0.19)))
-                                .children_with_response(|ui| {
-                                    ui.icon(I::Network).size(16).text_color(tint);
-                                    ui.text(if reconnecting {
-                                        tr("正在重新连接…")
-                                    } else {
-                                        &peer_label
-                                    })
-                                    .text_size(13)
-                                    .font_medium()
-                                    .text_color(tint)
+                    ui.column()
+                        .w_fill()
+                        .pb(6)
+                        .disabled(disabled)
+                        .children(|ui| {
+                            let active_peers = crate::peer::list_active_sessions();
+                            let serving_peer = self.peer.serving_status();
+                            let peer_live = !active_peers.is_empty() || serving_peer.is_some();
+                            let (peer_label, peer_tip) = if let Some(sess) = active_peers.first() {
+                                let label = connected_label(&sess.device_name, active_peers.len());
+                                (label.clone(), label)
+                            } else if let Some(st) = serving_peer {
+                                (
+                                    tr("被控中").into(),
+                                    tf("被控中：{0}", &[&st.controller_name]),
+                                )
+                            } else {
+                                (tr("设备联机").into(), tr("设备联机").into())
+                            };
+                            let peer_active = ui.is_dialog_open("peer") || peer_live;
+                            let peer_clicked = if peer_live {
+                                let reconnecting =
+                                    active_peers.iter().any(|s| s.reconnecting.load(Relaxed));
+                                let tint = if reconnecting { orange(t) } else { green(t) };
+                                let (_, r) = ui
+                                    .row()
+                                    .h(31)
                                     .w_fill()
-                                    .truncate();
-                                    ui.row().size(7, 7).rounded(4).bg(tint);
-                                });
-                            ui.tooltip(&r, &peer_tip);
-                            if r.hovered() {
-                                ui.set_cursor(cpui::CursorIcon::Pointer);
-                            }
-                            r.clicked()
-                        } else {
-                            nav(ui, I::Network, &peer_label, peer_active)
-                        };
-                        if peer_clicked {
-                            self.open_peer_sheet(ui);
-                        }
-                        if nav(ui, I::FileOpen, tr("导入任务"), false) {
-                            Self::choose_tasks(ui)
-                        }
-                        if self.has_job()
-                            && nav(
-                                ui,
-                                I::Clock,
-                                tr("实时监视"),
-                                self.work.as_ref().is_some_and(|w| w.live),
-                            )
-                        {
-                            self.monitor_apply = false;
-                            self.draft = self.job().clone();
-                            ui.open_dialog("monitor");
-                        }
-                        if nav(ui, I::Zap, tr("命令监视"), false) {
-                            let mut options = if self.has_job() {
-                                self.job().monitor.clone()
-                            } else {
-                                Default::default()
-                            };
-                            if options.directories.is_empty() && self.has_job() {
-                                for pair in &self.job().pairs {
-                                    for p in [&pair.left, &pair.right] {
-                                        if !p.is_empty()
-                                            && !engine::remote::is_remote(p)
-                                            && !options.directories.contains(p)
-                                        {
-                                            options.directories.push(p.clone());
-                                        }
-                                    }
+                                    .px(9)
+                                    .rounded(4)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(tint.alpha(0.13))
+                                    .hover(|s| s.bg(tint.alpha(0.19)))
+                                    .children_with_response(|ui| {
+                                        ui.icon(I::Network).size(16).text_color(tint);
+                                        ui.text(if reconnecting {
+                                            tr("正在重新连接…")
+                                        } else {
+                                            &peer_label
+                                        })
+                                        .text_size(13)
+                                        .font_medium()
+                                        .text_color(tint)
+                                        .w_fill()
+                                        .truncate();
+                                        ui.row().size(7, 7).rounded(4).bg(tint);
+                                    });
+                                ui.tooltip(&r, &peer_tip);
+                                if r.hovered() {
+                                    ui.set_cursor(cpui::CursorIcon::Pointer);
                                 }
-                            }
-                            if options.directories.is_empty() {
-                                options.directories.push(String::new());
-                            }
-                            self.command_watch = monitor::CommandWatch {
-                                options,
-                                ..Default::default()
-                            };
-                            ui.open_dialog("watch-command");
-                        }
-                        if self.has_job() && nav(ui, I::Archive, tr("历史版本"), false) {
-                            self.browse_versions(ui);
-                        }
-                        if nav(ui, I::History, tr("运行日志"), false) {
-                            ui.open_dialog("logs")
-                        }
-                        if nav(ui, I::Gear, tr("偏好设置"), false) {
-                            self.preferences(ui)
-                        }
-                    });
-                    ui.row().w_fill().h(1).mt(5).bg(t.border);
-                    ui.row().w_fill().px(9).h(29).gap(8).children(|ui| {
-                        ui.icon(I::HardDrive).size(15).text_color(dim);
-                        ui.text(tr(
-                            if self.has_job()
-                                && self.job().pairs.iter().any(|pair| {
-                                    engine::remote::is_remote(&pair.left)
-                                        || engine::remote::is_remote(&pair.right)
-                                })
-                            {
-                                "远程同步"
+                                r.clicked()
                             } else {
-                                "本地同步"
-                            },
-                        ))
-                        .text_size(12)
-                        .text_color(dim);
-                        ui.spacer();
-                        let tip = Cmd::Help.hint(ui, "离线帮助");
-                        if ui
-                            .button(tr("帮助"))
-                            .ghost()
-                            .small()
-                            .disabled(self.work.is_some())
-                            .tooltip(tip)
-                            .clicked()
-                        {
-                            ui.open_dialog("guide");
-                        }
-                    });
+                                nav(ui, I::Network, &peer_label, peer_active)
+                            };
+                            if peer_clicked {
+                                self.open_peer_sheet(ui);
+                            }
+                            if !self.has_job() && nav(ui, I::Zap, tr("命令监视"), false) {
+                                self.command_watch = monitor::CommandWatch::default();
+                                self.command_watch.options.directories.push(String::new());
+                                ui.open_dialog("watch-command");
+                            }
+                            if nav(ui, I::History, tr("运行日志"), ui.is_dialog_open("logs")) {
+                                ui.open_dialog("logs")
+                            }
+                            if nav(ui, I::Gear, tr("偏好设置"), false) {
+                                self.preferences(ui)
+                            }
+                            if nav(ui, I::Info, tr("帮助"), ui.is_dialog_open("guide")) {
+                                ui.open_dialog("guide")
+                            }
+                        });
                 });
             });
         searching
@@ -253,8 +203,13 @@ impl Desktop {
             .gap(8)
             .pb(32)
             .children(|ui| {
-                ui.icon(I::Folders).size(32).text_color(t.muted_foreground);
+                ui.icon(I::Folders).size(36).text_color(t.muted_foreground);
                 ui.text(tr("暂无同步任务")).text_size(16).font_semibold();
+                ui.text(tr(
+                    "拖入两个文件夹或配置文件即可开始，也可以新建或导入任务。",
+                ))
+                .text_size(13)
+                .muted();
                 ui.row().gap(8).pt(6).children(|ui| {
                     let tip = Cmd::New.key(ui);
                     if ui
@@ -284,7 +239,7 @@ impl Desktop {
         let t = ui.theme();
         let busy = self.work.is_some();
         ui.row()
-            .h(46)
+            .h(42)
             .px(9)
             .w_fill()
             .gap(6)
@@ -365,7 +320,10 @@ impl Desktop {
                             .clicked()
                         {
                             match crate::migration::export::document(self.job(), false) {
-                                Ok(_) => ui.open_dialog("export-ffs"),
+                                Ok(_) => {
+                                    self.pending_ffs_job = Some(self.job().clone());
+                                    ui.open_dialog("export-ffs");
+                                }
                                 Err(e) => self.fail(ui, format!("{e:#}")),
                             }
                         }
@@ -429,7 +387,31 @@ impl Desktop {
                         w.progress.cancel.store(true, Relaxed)
                     }
                 } else {
-                    let narrow = ui.window_size().0 - self.sidebar_width() < 905.;
+                    let narrow = ui.window_size().0 - self.sidebar_width() < 1040.;
+                    if self.has_job() {
+                        if ui
+                            .button(tr("实时监视"))
+                            .icon(I::Clock)
+                            .ghost()
+                            .when(narrow, |b| b.icon_only())
+                            .tooltip(tr("监听目录变动并自动比较或同步"))
+                            .clicked()
+                        {
+                            self.monitor_apply = false;
+                            self.draft = self.job().clone();
+                            ui.open_dialog("monitor");
+                        }
+                        if ui
+                            .button(tr("历史版本"))
+                            .icon(I::Archive)
+                            .ghost()
+                            .when(narrow, |b| b.icon_only())
+                            .tooltip(tr("查看并恢复已保留的历史版本"))
+                            .clicked()
+                        {
+                            self.browse_versions(ui);
+                        }
+                    }
                     let tip = Cmd::Comparison.hint(ui, "任务设置");
                     if ui
                         .button(tr("任务设置"))
@@ -441,11 +423,15 @@ impl Desktop {
                     {
                         self.options(ui, Page::Comparison)
                     }
+                    separator(ui);
                     let preview = self.plan.is_some();
                     let browse = self.job().browse_only();
                     let missing = self.missing_path();
-                    let compare_tip = if missing.is_some() {
-                        tr("请先补全左右文件夹").to_owned()
+                    let compare_tip = if let Some((idx, left)) = missing {
+                        tf(
+                            "请先选择第 {0} 组的{1}侧文件夹",
+                            &[&(idx + 1), &if left { tr("左") } else { tr("右") }],
+                        )
                     } else {
                         Cmd::Compare.hint(
                             ui,
@@ -468,19 +454,30 @@ impl Desktop {
                     {
                         self.start(false)
                     }
+                    let hidden_actions = self.results.hidden_actions();
+                    let sync_label = if preview && !browse && hidden_actions > 0 {
+                        tf("同步全部 {0} 项", &[&self.results.totals.count])
+                    } else {
+                        Cmd::Sync.button(ui, "同步")
+                    };
                     let sync_tip = if browse {
                         tr("补全另一侧路径后才能同步").to_owned()
                     } else if !preview {
                         Cmd::Compare.hint(ui, "请先比较差异")
+                    } else if hidden_actions > 0 {
+                        tf(
+                            "当前筛选隐藏了 {0} 项已勾选操作，点击将同步全部 {1} 项",
+                            &[&hidden_actions, &self.results.totals.count],
+                        )
                     } else {
                         Cmd::Sync.hint(ui, "查看并确认同步计划")
                     };
                     if ui
-                        .button(Cmd::Sync.button(ui, "同步"))
+                        .button(sync_label)
                         .icon(I::Sync)
                         .large()
-                        .when(preview, |b| b.primary())
-                        .when(!preview, |b| b.outline())
+                        .when(preview && !browse, |b| b.primary())
+                        .when(!preview || browse, |b| b.outline())
                         .disabled(!preview || browse)
                         .tooltip(sync_tip)
                         .clicked()
@@ -683,153 +680,138 @@ impl Desktop {
             ui.window_size().0 - self.sidebar_width() < if count > 1 { 990. } else { 900. };
         ui.column()
             .w_fill()
-            .bg(t.background)
-            .h(109)
-            .overflow_hidden()
+            .bg(t.muted.alpha(0.45))
+            .px(10)
+            .py(6)
+            .gap(5)
             .children(|ui| {
-                ui.row().w_fill().px(12).py(7).gap(8).children(|ui| {
-                    ui.key(i, |ui| {
-                        let resolved =
-                            self.plan
-                                .as_ref()
-                                .and_then(|plan| plan.pairs.get(i))
-                                .map(|p| {
-                                    [0, 1].map(|i| {
-                                        (p.empty_side != Some(i)).then_some(p.roots[i].as_path())
-                                    })
-                                });
-                        let task_idx = self.settings.selected;
-                        let directional = matches!(
-                            self.settings.jobs[task_idx].job.mode_for(i),
-                            Mode::Mirror | Mode::Reverse | Mode::Update
-                        );
-                        let pair = &mut self.settings.jobs[task_idx].job.pairs[i];
-                        let folders = &self.settings.folders.0;
-                        let mut open_peer_for: Option<(bool, Option<(String, String)>)> = None;
-                        let (left, picked_left) = path_box(
-                            ui,
-                            true,
-                            !drop_right,
-                            &mut pair.left,
-                            &folders[0],
-                            resolved.and_then(|r| r[0]),
-                            &mut self.connection,
-                            &self.peer,
-                            &mut open_peer_for,
-                            &mut self.pending_dir_pick,
-                            (task_idx, i),
-                        );
-                        ui.column().pt(27).children(|ui| {
-                            if ui
-                                .button(tr("交换"))
-                                .icon(I::ArrowLeftRight)
-                                .icon_only()
-                                .outline()
-                                .tooltip(tr("交换左右路径"))
-                                .clicked()
-                            {
-                                pair.swap_paths();
-                                changed = true;
-                                if directional {
-                                    ui.toast(tr("已交换左右路径，请注意同步方向变化"));
-                                }
-                            }
-                        });
-                        let (right, picked_right) = path_box(
-                            ui,
-                            false,
-                            drop_right,
-                            &mut pair.right,
-                            &folders[1],
-                            resolved.and_then(|r| r[1]),
-                            &mut self.connection,
-                            &self.peer,
-                            &mut open_peer_for,
-                            &mut self.pending_dir_pick,
-                            (task_idx, i),
-                        );
-                        changed |= picked_left || picked_right || left.changed() || right.changed();
-                        editing = left.focused()
-                            || right.focused()
-                            || left.submitted()
-                            || right.submitted();
-                        if keys && left.submitted() {
-                            ui.focus(&right);
-                        } else if keys && right.submitted() {
-                            if pair.left.trim().is_empty() {
-                                ui.focus(&left);
-                            } else if !pair.right.trim().is_empty() {
-                                compare = true;
-                                ui.clear_focus();
-                            }
-                        }
-                        if let Some((side_left, parsed_peer)) = open_peer_for {
-                            if let Some((dev_id, init_path)) = parsed_peer {
-                                if let Some(sess) = crate::peer::get_active_session(&dev_id) {
-                                    self.open_peer_browser(ui, sess, side_left, Some(init_path));
-                                } else {
-                                    ui.toast(tr("该设备尚未联机，请先在「设备联机」中连接"))
-                                        .warning();
-                                    self.choose_peer_for_side(ui, side_left);
-                                }
-                            } else if let Some(sess) = self.peer.single_controller_session() {
-                                self.open_peer_browser(ui, sess, side_left, None);
-                            } else {
-                                self.choose_peer_for_side(ui, side_left);
-                            }
-                        }
-                    });
-                });
-                line(ui);
                 ui.row()
                     .w_fill()
-                    .h(37)
-                    .px(5)
+                    .h(26)
                     .gap(2)
-                    .bg(t.muted)
+                    .items_center()
                     .children(|ui| {
-                        let compare = match self.job().compare_for(i) {
+                        let cur_compare = self.job().compare_for(i);
+                        let compare_label = match cur_compare {
                             Compare::Time => tr("时间与大小"),
                             Compare::Size => tr("文件大小"),
                             Compare::Content => tr("文件内容"),
                         };
-                        let tip = Cmd::Comparison.hint(ui, "比较设置");
-                        if ui
-                            .button(compare)
-                            .icon(match self.job().compare_for(i) {
+                        let compare_tip = Cmd::Comparison.hint(ui, "快速切换比较方式");
+                        let compare_btn = ui
+                            .button(compare_label)
+                            .icon(match cur_compare {
                                 Compare::Time => I::Clock,
                                 Compare::Content => I::FileText,
                                 Compare::Size => I::FileData,
                             })
+                            .icon_end(I::ChevronDown)
+                            .small()
                             .ghost()
-                            .tooltip(tip)
-                            .clicked()
-                        {
-                            self.options(ui, Page::Comparison)
-                        }
+                            .tooltip(compare_tip)
+                            .response();
+                        ui.dropdown_menu(&compare_btn).children(|ui| {
+                            for (kind, icon, label) in [
+                                (Compare::Time, I::Clock, tr("时间与大小")),
+                                (Compare::Content, I::FileText, tr("文件内容")),
+                                (Compare::Size, I::FileData, tr("仅大小")),
+                            ] {
+                                if ui
+                                    .menu_item(label)
+                                    .icon(icon)
+                                    .checked(cur_compare == kind)
+                                    .clicked()
+                                    && cur_compare != kind
+                                {
+                                    let job = self.edit();
+                                    if job.pairs[i].local.compare.is_some() {
+                                        job.pairs[i].local.compare = Some(kind);
+                                    } else {
+                                        job.compare = kind;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item(Cmd::Comparison.hint(ui, "更多比较设置…"))
+                                .icon(I::Settings)
+                                .clicked()
+                            {
+                                self.options(ui, Page::Comparison);
+                            }
+                        });
                         separator(ui);
-                        let mode = match self.job().mode_for(i) {
+                        let cur_mode = self.job().mode_for(i);
+                        let mode_label = match cur_mode {
                             Mode::TwoWay => tr("双向同步"),
                             Mode::Mirror => tr("向右镜像"),
                             Mode::Reverse => tr("向左镜像"),
                             Mode::Update => tr("向右更新"),
-                            Mode::Custom => tr("自定义差异"),
-                            Mode::Changes => tr("自定义变更"),
+                            Mode::Custom => tr("按文件差异自定义"),
+                            Mode::Changes => tr("按历史变更自定义"),
                         };
-                        let tip = Cmd::Direction.hint(ui, "同步设置");
-                        if ui
-                            .button(mode)
-                            .icon(match self.job().mode_for(i) {
+                        let mode_tip = Cmd::Direction.hint(ui, "快速切换同步方向");
+                        let mode_btn = ui
+                            .button(mode_label)
+                            .icon(match cur_mode {
                                 Mode::Reverse => I::ArrowLeft,
                                 Mode::Update | Mode::Mirror => I::ArrowRight,
                                 _ => I::ArrowLeftRight,
                             })
+                            .icon_end(I::ChevronDown)
+                            .small()
                             .ghost()
-                            .tooltip(tip)
-                            .clicked()
-                        {
-                            self.options(ui, Page::Direction)
-                        }
+                            .tooltip(mode_tip)
+                            .response();
+                        ui.dropdown_menu(&mode_btn).children(|ui| {
+                            for (kind, icon, label) in [
+                                (
+                                    Mode::TwoWay,
+                                    I::ArrowLeftRight,
+                                    tr("双向同步（两侧改动互相同步）"),
+                                ),
+                                (
+                                    Mode::Mirror,
+                                    I::ArrowRight,
+                                    tr("向右镜像（覆盖右侧并删多余项）"),
+                                ),
+                                (
+                                    Mode::Reverse,
+                                    I::ArrowLeft,
+                                    tr("向左镜像（覆盖左侧并删多余项）"),
+                                ),
+                                (
+                                    Mode::Update,
+                                    I::ArrowRight,
+                                    tr("向右更新（仅同步新增和修改）"),
+                                ),
+                            ] {
+                                if ui
+                                    .menu_item(label)
+                                    .icon(icon)
+                                    .checked(cur_mode == kind)
+                                    .clicked()
+                                    && cur_mode != kind
+                                {
+                                    let job = self.edit();
+                                    if job.pairs[i].local.mode.is_some() {
+                                        job.pairs[i].local.mode = Some(kind);
+                                    } else {
+                                        job.mode = kind;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item(Cmd::Direction.hint(ui, "自定义规则与更多设置…"))
+                                .icon(I::Settings)
+                                .clicked()
+                            {
+                                self.options(ui, Page::Direction);
+                            }
+                        });
                         separator(ui);
                         let tip = Cmd::Filters.hint(ui, "缓存、忽略文件和自定义规则");
                         if ui
@@ -841,35 +823,68 @@ impl Desktop {
                                     + self.job().pairs[i].local.extra_masks.len())],
                             ))
                             .icon(I::Filter)
+                            .small()
                             .ghost()
                             .tooltip(tip)
                             .clicked()
                         {
                             self.options(ui, Page::Filters)
                         }
-                        let policy = self.plan.as_ref().map(|p| p.policy(i));
-                        let label = policy
-                            .map(|p| {
-                                tf(
-                                    "{0} {1} 路",
-                                    &[&if p.manual { tr("手动") } else { tr("自动") }, &p.workers],
-                                )
+                        separator(ui);
+                        let cur_del = self.job().protection_for(i).deletion;
+                        let del_btn = ui
+                            .button(tr(cur_del.label()))
+                            .icon(if cur_del == Deletion::Permanent {
+                                I::Warning
+                            } else {
+                                I::ShieldCheck
                             })
-                            .unwrap_or_else(|| tr("性能").to_owned());
-                        if ui
-                            .button(&label)
+                            .icon_end(I::ChevronDown)
+                            .small()
                             .ghost()
-                            .icon(I::Zap)
                             .when(compact, |b| b.icon_only())
-                            .tooltip(
-                                policy
-                                    .map(|p| policy_summary(&p))
-                                    .unwrap_or_else(|| tr("存储介质、并发数与缓冲区").to_owned()),
-                            )
-                            .clicked()
-                        {
-                            self.options(ui, Page::Performance)
-                        }
+                            .tooltip(tr("文件被覆盖或删除时的保护方式"))
+                            .response();
+                        ui.dropdown_menu(&del_btn).children(|ui| {
+                            for (del, icon, label) in [
+                                (Deletion::Recycle, I::Trash, tr(Deletion::Recycle.label())),
+                                (
+                                    Deletion::Versions,
+                                    I::ShieldCheck,
+                                    tr(Deletion::Versions.label()),
+                                ),
+                                (
+                                    Deletion::Permanent,
+                                    I::Warning,
+                                    tr(Deletion::Permanent.label()),
+                                ),
+                            ] {
+                                if ui
+                                    .menu_item(label)
+                                    .icon(icon)
+                                    .checked(cur_del == del)
+                                    .when(del == Deletion::Permanent, |m| m.danger())
+                                    .clicked()
+                                    && cur_del != del
+                                {
+                                    let job = self.edit();
+                                    if let Some(p) = &mut job.pairs[i].local.protection {
+                                        p.deletion = del;
+                                    } else {
+                                        job.protection.deletion = del;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            ui.menu_separator();
+                            if ui
+                                .menu_item(tr("存档目录与保留策略…"))
+                                .icon(I::Settings)
+                                .clicked()
+                            {
+                                self.options(ui, Page::Protection);
+                            }
+                        });
                         ui.spacer();
                         if (count > 1 || self.job().pairs[i].local.has_rules())
                             && icon_btn(ui, I::Settings, "本组设置").clicked()
@@ -936,12 +951,7 @@ impl Desktop {
                                 ui.menu_separator();
                                 for (idx, pair) in self.job().pairs.iter().enumerate() {
                                     let name = |p: &str| {
-                                        let text = Path::new(p)
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .filter(|n| !n.is_empty())
-                                            .unwrap_or_else(|| path_label(p).into_owned());
-                                        text.chars().take(22).collect::<String>()
+                                        short_folder_label(p).chars().take(24).collect::<String>()
                                     };
                                     if ui
                                         .menu_item(format!(
@@ -970,6 +980,7 @@ impl Desktop {
                             } else {
                                 "添加文件夹对"
                             }))
+                            .small()
                             .ghost()
                             .icon(I::Plus)
                             .when(compact && count > 1, |b| {
@@ -978,14 +989,120 @@ impl Desktop {
                             .clicked()
                         {
                             self.edit().pairs.push(Pair::default());
+                            self.show_all_pairs = true;
                             changed = true;
                             i = self.job().pairs.len() - 1;
                         }
                     });
+
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.key(i, |ui| {
+                        let resolved =
+                            self.plan
+                                .as_ref()
+                                .and_then(|plan| plan.pairs.get(i))
+                                .map(|p| {
+                                    [0, 1].map(|i| {
+                                        (p.empty_side != Some(i)).then_some(p.roots[i].as_path())
+                                    })
+                                });
+                        let task_idx = self.settings.selected;
+                        let active_mode = self.settings.jobs[task_idx].job.mode_for(i);
+                        let directional =
+                            matches!(active_mode, Mode::Mirror | Mode::Reverse | Mode::Update);
+                        let pair = &mut self.settings.jobs[task_idx].job.pairs[i];
+                        let folders = &self.settings.folders.0;
+                        let mut open_peer_for: Option<(bool, Option<(String, String)>)> = None;
+                        let (left, picked_left) = path_box(
+                            ui,
+                            true,
+                            active_mode,
+                            !drop_right,
+                            &mut pair.left,
+                            &folders[0],
+                            resolved.and_then(|r| r[0]),
+                            &mut self.connection,
+                            &self.peer,
+                            &mut open_peer_for,
+                            &mut self.pending_dir_pick,
+                            (task_idx, i),
+                        );
+                        let swap_icon = match active_mode {
+                            Mode::Mirror | Mode::Update => I::ArrowRight,
+                            Mode::Reverse => I::ArrowLeft,
+                            _ => I::ArrowLeftRight,
+                        };
+                        let swap_tip = match active_mode {
+                            Mode::Mirror => tr("当前向右镜像，点击交换左右路径"),
+                            Mode::Update => tr("当前向右更新，点击交换左右路径"),
+                            Mode::Reverse => tr("当前向左镜像，点击交换左右路径"),
+                            _ => tr("交换左右路径"),
+                        };
+                        if ui
+                            .button(tr("交换"))
+                            .icon(swap_icon)
+                            .icon_only()
+                            .outline()
+                            .tooltip(swap_tip)
+                            .clicked()
+                        {
+                            pair.swap_paths();
+                            changed = true;
+                            if directional {
+                                ui.toast(tr("已交换左右路径，请注意同步方向变化"));
+                            }
+                        }
+                        let (right, picked_right) = path_box(
+                            ui,
+                            false,
+                            active_mode,
+                            drop_right,
+                            &mut pair.right,
+                            &folders[1],
+                            resolved.and_then(|r| r[1]),
+                            &mut self.connection,
+                            &self.peer,
+                            &mut open_peer_for,
+                            &mut self.pending_dir_pick,
+                            (task_idx, i),
+                        );
+                        changed |= picked_left || picked_right || left.changed() || right.changed();
+                        editing = left.focused()
+                            || right.focused()
+                            || left.submitted()
+                            || right.submitted();
+                        if keys && left.submitted() {
+                            ui.focus(&right);
+                        } else if keys && right.submitted() {
+                            if pair.left.trim().is_empty() {
+                                ui.focus(&left);
+                            } else if !pair.right.trim().is_empty() {
+                                compare = true;
+                                ui.clear_focus();
+                            }
+                        }
+                        if let Some((side_left, parsed_peer)) = open_peer_for {
+                            if let Some((dev_id, init_path)) = parsed_peer {
+                                if let Some(sess) = crate::peer::get_active_session(&dev_id) {
+                                    self.open_peer_browser(ui, sess, side_left, Some(init_path));
+                                } else {
+                                    ui.toast(tr("该设备尚未联机，请先在「设备联机」中连接"))
+                                        .warning();
+                                    self.choose_peer_for_side(ui, side_left);
+                                }
+                            } else if let Some(sess) = self.peer.single_controller_session() {
+                                self.open_peer_browser(ui, sess, side_left, None);
+                            } else {
+                                self.choose_peer_for_side(ui, side_left);
+                            }
+                        }
+                    });
+                });
             });
         line(ui);
         let list_height = self.pair_list_height();
         if list_height > 0. {
+            let browse = self.job().browse_only();
             let mut open_group_rules = None;
             let mut remove_idx = None;
             let mut swap_idx = None;
@@ -1026,6 +1143,14 @@ impl Desktop {
                                     .text_size(12)
                                     .font_semibold()
                                     .text_color(if active { t.accent } else { t.muted_foreground });
+                                if !browse
+                                    && (pair.left.trim().is_empty() || pair.right.trim().is_empty())
+                                {
+                                    ui.icon(I::Warning)
+                                        .size(13)
+                                        .text_color(orange(t))
+                                        .tooltip(tr("此组路径未补全"));
+                                }
                                 let left = path_label(&pair.left);
                                 ui.text(if left.is_empty() {
                                     tr("（未选左侧）")
@@ -1295,6 +1420,7 @@ pub(super) fn open_dir_picker(
 fn path_box(
     ui: &mut Ui<'_>,
     left: bool,
+    mode: Mode,
     drop_target: bool,
     value: &mut String,
     history: &[String],
@@ -1309,180 +1435,248 @@ fn path_box(
     let t = ui.theme();
     let hover = drop_target && ui.files_hovering();
     let color = if left { t.accent } else { green(t) };
-    let label = if left {
+    let side_title = if left {
         tr("左侧文件夹")
     } else {
         tr("右侧文件夹")
     };
+    let role_pill: Option<(&'static str, Color, &'static str)> = match (left, mode) {
+        (true, Mode::Mirror | Mode::Update) => Some((tr("源"), t.accent, tr("源目录"))),
+        (false, Mode::Mirror) => Some((
+            tr("删多余"),
+            orange(t),
+            tr("镜像目标：会覆盖差异文件，并删除此侧多余项目"),
+        )),
+        (false, Mode::Update) => Some((tr("目标"), green(t), tr("目标目录，保留多余项"))),
+        (true, Mode::Reverse) => Some((
+            tr("删多余"),
+            orange(t),
+            tr("镜像目标：会覆盖差异文件，并删除此侧多余项目"),
+        )),
+        (false, Mode::Reverse) => Some((tr("源"), green(t), tr("源目录"))),
+        _ => None,
+    };
     let parsed_peer = crate::peer::parse_peer_uri(value);
-    let input = ui.column().w_fill().gap(3).children(|ui| {
-        ui.row()
-            .w_fill()
-            .items_center()
-            .gap(6)
-            .h(24)
-            .children(|ui| {
-                ui.icon(I::Folder).size(16).text_color(color);
-                if hover {
-                    ui.text(tr("松开以填入路径"))
-                        .font_semibold()
-                        .text_color(color)
-                        .text_size(14);
-                } else {
-                    ui.text(label).font_medium().text_size(13);
-                }
-                if let Some((dev_id, init_path)) = &parsed_peer {
-                    let online = crate::peer::get_active_session(dev_id).is_some();
-                    let name = crate::peer::get_active_session(dev_id)
-                        .map(|s| s.device_name.clone())
-                        .unwrap_or_else(|| peer_mgr.store_snapshot().display_name(dev_id));
-                    if online {
-                        let (_, pill_r) = ui
-                            .row()
-                            .h(20)
-                            .px(7)
-                            .rounded(4)
-                            .gap(5)
-                            .items_center()
-                            .bg(green(t).alpha(0.14))
-                            .hover(|s| s.bg(green(t).alpha(0.22)))
-                            .children_with_response(|ui| {
-                                ui.row().size(6, 6).rounded(3).bg(green(t));
-                                ui.text(&name)
-                                    .text_size(11)
-                                    .font_medium()
-                                    .text_color(green(t))
-                                    .truncate();
-                            });
-                        ui.tooltip(&pill_r, tr("点击直接浏览该设备当前目录"));
-                        if pill_r.hovered() {
-                            ui.set_cursor(cpui::CursorIcon::Pointer);
-                        }
-                        if pill_r.clicked() {
-                            *open_peer_for =
-                                Some((left, Some((dev_id.clone(), init_path.clone()))));
-                        }
+    let remote_badge = if parsed_peer.is_none() && engine::remote::is_remote(value) {
+        engine::remote::Address::parse(value)
+            .ok()
+            .map(|a| match a.protocol {
+                engine::remote::Protocol::Ftp => {
+                    if a.tls {
+                        "FTPS"
                     } else {
-                        let badge = tf("{0}（未联机）", &[&name]);
-                        ui.row()
-                            .h(20)
-                            .px(7)
-                            .rounded(4)
-                            .items_center()
-                            .bg(orange(t).alpha(0.14))
-                            .children(|ui| {
-                                ui.text(&badge)
-                                    .text_size(11)
-                                    .font_medium()
-                                    .text_color(orange(t))
-                                    .truncate();
-                            });
+                        "FTP"
                     }
-                    ui.spacer();
-                } else if crate::paths::dynamic(value)
-                    && let Some(path) = resolved
-                {
-                    ui.text(path_text(path))
-                        .text_size(12)
-                        .w_fill()
-                        .muted()
-                        .truncate()
-                        .tooltip(path_text(path));
-                } else {
-                    ui.spacer();
                 }
-                let has_peer = parsed_peer.as_ref().map_or_else(
-                    || peer_mgr.has_controller(),
-                    |(id, _)| crate::peer::get_active_session(id).is_some(),
-                );
-                if ui
-                    .button(if has_peer {
-                        tr("联机目录")
-                    } else {
-                        tr("联机")
-                    })
-                    .icon(I::Network)
-                    .small()
-                    .ghost()
-                    .tooltip(if has_peer {
-                        tr("直接浏览已联机设备的远程目录")
-                    } else {
-                        tr("与局域网内另一台设备配对联机")
-                    })
-                    .clicked()
-                {
-                    *open_peer_for = Some((left, parsed_peer.clone()));
-                }
-                if ui
-                    .button(tr("远程"))
-                    .small()
-                    .ghost()
-                    .tooltip(tr("连接 FTP、SFTP、Google Drive 或 MTP 设备"))
-                    .clicked()
-                {
-                    connection.open(ui, left, value);
-                }
-                changed |= recent_folders(ui, value, history);
-                if !value.is_empty()
-                    && !engine::remote::is_remote(value)
-                    && icon_btn(ui, I::ExternalLink, "在文件管理器中打开").clicked()
-                {
-                    let raw = value.clone();
-                    let resolved_owned = resolved.map(Path::to_owned);
-                    std::thread::Builder::new()
-                        .name("open-folder".into())
-                        .spawn(move || {
-                            let path = resolved_owned.map(Ok).unwrap_or_else(|| {
-                                crate::paths::resolve(&raw, chrono::Local::now())
-                            });
-                            if let Ok(path) = path
-                                && path.is_dir()
-                            {
-                                let _ = crate::safety::open_detached_clean(path);
-                            }
-                        })
-                        .ok();
-                }
-            });
-        ui.row().w_fill().gap(8).children(|ui| {
-            let prompt = if hover {
-                tr("松开以填入路径")
+                engine::remote::Protocol::Sftp => "SFTP",
+                engine::remote::Protocol::Drive => "Drive",
+                engine::remote::Protocol::Mtp => "MTP",
+                engine::remote::Protocol::Peer => "Peer",
+            })
+    } else {
+        None
+    };
+    let input = ui.row().w_fill().gap(4).items_center().children(|ui| {
+        ui.icon(I::Folder).size(16).text_color(color);
+        if let Some((tag, tint, tip)) = role_pill {
+            let (_, r) = ui
+                .row()
+                .h(20)
+                .px(6)
+                .rounded(4)
+                .items_center()
+                .bg(tint.alpha(0.14))
+                .children_with_response(|ui| {
+                    ui.text(tag).text_size(11).font_medium().text_color(tint);
+                });
+            ui.tooltip(&r, tip);
+        }
+        if let Some((dev_id, init_path)) = &parsed_peer {
+            let online = crate::peer::get_active_session(dev_id).is_some();
+            let name = crate::peer::get_active_session(dev_id)
+                .map(|s| s.device_name.clone())
+                .unwrap_or_else(|| peer_mgr.store_snapshot().display_name(dev_id));
+            let tint = if online { green(t) } else { orange(t) };
+            let badge = if online {
+                name
             } else {
-                tr("输入路径，或拖入文件夹")
+                tf("{0}（未联机）", &[&name])
             };
-            let input = path_input(ui, value, prompt);
-            if let std::borrow::Cow::Owned(safe) = engine::remote::redact(value) {
-                *value = safe;
-                ui.toast(tr("出于安全考虑已移除路径中的密码，请在「远程」面板中输入"))
-                    .danger();
+            let (_, pill_r) = ui
+                .row()
+                .h(20)
+                .px(6)
+                .rounded(4)
+                .gap(4)
+                .items_center()
+                .bg(tint.alpha(0.14))
+                .hover(|s| s.bg(tint.alpha(0.22)))
+                .children_with_response(|ui| {
+                    if online {
+                        ui.row().size(6, 6).rounded(3).bg(tint);
+                    }
+                    ui.text(&badge)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(tint)
+                        .truncate();
+                });
+            ui.tooltip(
+                &pill_r,
+                if online {
+                    tr("点击直接浏览该设备当前目录")
+                } else {
+                    tr("点击打开设备联机重新连接")
+                },
+            );
+            if pill_r.hovered() {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
             }
-            if !value.is_empty() && !input.focused() {
-                ui.tooltip(&input, path_label(value));
+            if pill_r.clicked() {
+                *open_peer_for = Some((left, Some((dev_id.clone(), init_path.clone()))));
             }
-            if ui
-                .button(tr("浏览"))
-                .icon(I::FolderOpen)
-                .outline()
-                .clicked()
+        } else if let Some(proto_label) = remote_badge {
+            let (_, pill_r) = ui
+                .row()
+                .h(20)
+                .px(6)
+                .rounded(4)
+                .items_center()
+                .bg(t.accent.alpha(0.12))
+                .hover(|s| s.bg(t.accent.alpha(0.20)))
+                .children_with_response(|ui| {
+                    ui.text(proto_label)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(t.accent);
+                });
+            ui.tooltip(&pill_r, tr("点击修改远程连接或重新选择目录"));
+            if pill_r.hovered() {
+                ui.set_cursor(cpui::CursorIcon::Pointer);
+            }
+            if pill_r.clicked() {
+                connection.open(ui, left, value);
+            }
+        }
+        let prompt = if hover {
+            tr("松开以填入路径")
+        } else if left {
+            tr("左侧文件夹：输入路径，或拖入")
+        } else {
+            tr("右侧文件夹：输入路径，或拖入")
+        };
+        let input = path_input(ui, value, prompt);
+        if let std::borrow::Cow::Owned(safe) = engine::remote::redact(value) {
+            *value = safe;
+            ui.toast(tr("出于安全考虑已移除路径中的密码，请在「远程」面板中输入"))
+                .danger();
+        }
+        if !value.is_empty() && !input.focused() {
+            let tip = if crate::paths::dynamic(value)
+                && let Some(path) = resolved
             {
-                if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
-                    *open_peer_for = Some((left, Some((dev_id, remote_path))));
-                    return input;
-                }
-                if engine::remote::is_remote(value) {
-                    connection.open(ui, left, value);
-                    return input;
-                }
-                let mut dialog = FileDialog::open_folder().title(tf("选择{0}", &[&label]));
-                if let Some(path) = resolved {
+                format!("{}\n→ {}", path_label(value), path_text(path))
+            } else {
+                path_label(value).into_owned()
+            };
+            ui.tooltip(&input, tip);
+        }
+        changed |= recent_folders(ui, value, history);
+        if !value.is_empty()
+            && !engine::remote::is_remote(value)
+            && icon_btn(ui, I::ExternalLink, "在文件管理器中打开").clicked()
+        {
+            let raw = value.clone();
+            let resolved_owned = resolved.map(Path::to_owned);
+            std::thread::Builder::new()
+                .name("open-folder".into())
+                .spawn(move || {
+                    let path = resolved_owned
+                        .map(Ok)
+                        .unwrap_or_else(|| crate::paths::resolve(&raw, chrono::Local::now()));
+                    if let Ok(path) = path
+                        && path.is_dir()
+                    {
+                        let _ = crate::safety::open_detached_clean(path);
+                    }
+                })
+                .ok();
+        }
+        let open_local =
+            |ui: &mut Ui<'_>,
+             pending: &mut std::collections::HashMap<&'static str, (usize, usize)>| {
+                let mut dialog = FileDialog::open_folder().title(tf("选择{0}", &[&side_title]));
+                if let Some(path) = resolved.filter(|path| !engine::remote::is_path(path)) {
                     dialog = dialog.directory(path)
-                } else if !value.is_empty() && !crate::paths::dynamic(value) {
+                } else if !value.is_empty()
+                    && !crate::paths::dynamic(value)
+                    && !engine::remote::is_remote(value)
+                {
                     dialog = dialog.directory(&*value)
                 }
-                open_dir_picker(ui, pending_dir_pick, left, target, dialog);
+                open_dir_picker(ui, pending, left, target, dialog);
+            };
+        if ui
+            .button(tr("浏览"))
+            .icon(I::FolderOpen)
+            .outline()
+            .tooltip(tr("浏览本地文件夹，或打开当前远程/联机目录"))
+            .clicked()
+        {
+            if let Some((dev_id, remote_path)) = crate::peer::parse_peer_uri(value) {
+                *open_peer_for = Some((left, Some((dev_id, remote_path))));
+            } else if engine::remote::is_remote(value) {
+                connection.open(ui, left, value);
+            } else {
+                open_local(ui, pending_dir_pick);
             }
-            input
-        })
+        }
+        let source_btn = ui
+            .button(tr("来源"))
+            .icon(I::ChevronDown)
+            .icon_only()
+            .outline()
+            .tooltip(tr("选择其他来源：本地、联机设备、远程服务器或手机"))
+            .response();
+        ui.dropdown_menu(&source_btn).children(|ui| {
+            if ui
+                .menu_item(tr("本地文件夹…"))
+                .icon(I::FolderOpen)
+                .clicked()
+            {
+                open_local(ui, pending_dir_pick);
+            }
+            if ui
+                .menu_item(tr("局域网联机设备…"))
+                .icon(I::Network)
+                .clicked()
+            {
+                *open_peer_for = Some((left, parsed_peer.clone()));
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item(tr("FTP / SFTP 服务器…"))
+                .icon(I::HardDrive)
+                .clicked()
+            {
+                connection.open_protocol(ui, left, value, engine::remote::Protocol::Sftp);
+            }
+            if ui
+                .menu_item(tr("Google Drive 云盘…"))
+                .icon(I::Layers)
+                .clicked()
+            {
+                connection.open_protocol(ui, left, value, engine::remote::Protocol::Drive);
+            }
+            if ui
+                .menu_item(tr("手机 / MTP 设备…"))
+                .icon(I::Laptop)
+                .clicked()
+            {
+                connection.open_protocol(ui, left, value, engine::remote::Protocol::Mtp);
+            }
+        });
+        input
     });
     (input, changed)
 }

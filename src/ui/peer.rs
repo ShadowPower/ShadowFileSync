@@ -12,11 +12,11 @@ const SAS_PALETTE: [u32; 8] = [
 
 pub(super) struct PeerUi {
     was_open: bool,
+    tab: u8,
     name_draft: String,
     manual_addr: String,
     pair_remember: bool,
     pair_read_only: bool,
-    show_trusted: bool,
     editing_name: bool,
     focus_name: bool,
     show_status: bool,
@@ -32,11 +32,11 @@ impl Default for PeerUi {
     fn default() -> Self {
         Self {
             was_open: false,
+            tab: 0,
             name_draft: String::new(),
             manual_addr: String::new(),
             pair_remember: true,
             pair_read_only: false,
-            show_trusted: false,
             editing_name: false,
             focus_name: false,
             show_status: false,
@@ -153,6 +153,7 @@ fn os_label(os: PeerOs) -> &'static str {
 
 impl Desktop {
     pub(super) fn open_peer_sheet(&mut self, ui: &mut Ui<'_>) {
+        self.peer_ui.tab = 0;
         self.peer_ui.preferred_left = false;
         self.peer_ui.show_status = true;
         self.peer.enter_peer_view();
@@ -277,9 +278,16 @@ impl Desktop {
                                 } else {
                                     tr("可读写")
                                 };
-                                ui.text(tf("本机访问权限  {0}（{1}）", &[&scope, &access]))
-                                    .font_medium()
-                                    .text_size(13);
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    ui.text(tf("本机访问权限  {0}（{1}）", &[&scope, &access]))
+                                        .font_medium()
+                                        .text_size(13)
+                                        .w_fill()
+                                        .truncate();
+                                    if ui.button(tr("调整访问范围")).small().ghost().clicked() {
+                                        self.peer_ui.tab = 1;
+                                    }
+                                });
                                 ui.row().w_fill().items_center().gap(14).children(|ui| {
                                     ui.checkbox(
                                         &mut self.peer_ui.pair_remember,
@@ -441,6 +449,121 @@ impl Desktop {
                         self.peer_ui.reset_serving_rate();
                     }
 
+                    // Split connection flow from local access permissions & trusted devices.
+                    let perm_label = if store_snap.trusted.is_empty() {
+                        tr("访问权限与信任").to_owned()
+                    } else {
+                        tf("访问权限与信任（{0}）", &[&store_snap.trusted.len()])
+                    };
+                    ui.segmented(&mut self.peer_ui.tab)
+                        .w_fill()
+                        .aria_label(tr("设备联机分页"))
+                        .children(|g| {
+                            g.item(0, tr("连接设备")).icon(I::Network);
+                            g.item(1, perm_label).icon(I::ShieldCheck);
+                        });
+
+                    if self.peer_ui.tab == 1 {
+                        self.peer_permissions(ui, &store_snap);
+
+                        let discovered = self.peer.discovered_peers();
+                        let mut connect_trusted_id: Option<String> = None;
+                        let mut forget_id: Option<String> = None;
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            ui.text(tr("已信任设备")).font_semibold().text_size(14);
+                            ui.spacer();
+                            if !store_snap.trusted.is_empty() {
+                                ui.text(tf("共 {0} 台", &[&store_snap.trusted.len()]))
+                                    .text_size(12)
+                                    .muted();
+                            }
+                        });
+                        if store_snap.trusted.is_empty() {
+                            ui.row()
+                                .w_fill()
+                                .p(14)
+                                .rounded(8)
+                                .bg(t.muted)
+                                .center()
+                                .children(|ui| {
+                                    ui.text(tr("暂无已信任设备，首次配对时勾选「信任此设备」即可保存。"))
+                                        .text_size(12)
+                                        .muted();
+                                });
+                        } else {
+                            let mut trusted_list: Vec<_> =
+                                store_snap.trusted.values().cloned().collect();
+                            trusted_list.sort_by(|a, b| {
+                                a.name
+                                    .to_lowercase()
+                                    .cmp(&b.name.to_lowercase())
+                                    .then_with(|| a.device_id.cmp(&b.device_id))
+                            });
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                for tp in trusted_list {
+                                    let is_nearby = crate::peer::get_active_session(&tp.device_id)
+                                        .is_some()
+                                        || discovered.iter().any(|d| d.device_id == tp.device_id);
+                                    ui.row()
+                                        .w_fill()
+                                        .px(12)
+                                        .py(8)
+                                        .rounded(6)
+                                        .bg(t.muted)
+                                        .border(1, t.border)
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.text(&tp.name)
+                                                .w_fill()
+                                                .truncate()
+                                                .tooltip(&tp.name)
+                                                .font_medium()
+                                                .text_size(13);
+                                            if is_nearby {
+                                                pill(ui, tr("在线"), green(t));
+                                            }
+                                            ui.text(
+                                                tp.last_addrs
+                                                    .first()
+                                                    .cloned()
+                                                    .unwrap_or_else(|| short_id(&tp.device_id)),
+                                            )
+                                            .text_size(12)
+                                            .muted()
+                                            .w_fill()
+                                            .truncate();
+                                            if crate::peer::get_active_session(&tp.device_id)
+                                                .is_none()
+                                                && (is_nearby || !tp.last_addrs.is_empty())
+                                                && ui
+                                                    .button(tr("直连"))
+                                                    .small()
+                                                    .outline()
+                                                    .disabled(self.peer.outgoing_connect.is_some())
+                                                    .clicked()
+                                            {
+                                                connect_trusted_id = Some(tp.device_id.clone());
+                                            }
+                                            if icon_btn(ui, I::Trash, "移除信任").clicked() {
+                                                forget_id = Some(tp.device_id.clone());
+                                            }
+                                        });
+                                }
+                            });
+                        }
+                        if let Some(id) = connect_trusted_id {
+                            self.peer_ui.tab = 0;
+                            if let Err(e) = self.peer.connect_trusted(&id) {
+                                self.peer.last_error = format!("{e:#}");
+                            }
+                        }
+                        if let Some(id) = forget_id {
+                            self.peer.forget_trusted(&id);
+                        }
+                        return;
+                    }
+
                     // 3. Active Controller Session Cards (主控端已连 — render all connected peers!)
                     let active_sessions = crate::peer::list_active_sessions();
                     let has_active_controller = !active_sessions.is_empty();
@@ -558,11 +681,11 @@ impl Desktop {
                                     });
                                     sas_badge(ui, &ps.sas);
                                     ui.text(tr(
-                                    "请在对方设备的联机界面核对上述 6 位代码并点击「允许连接」。",
-                                ))
-                                .text_size(12)
-                                .muted()
-                                .w_fill();
+                                        "请在对方设备的联机界面核对上述 6 位代码并点击「允许连接」。",
+                                    ))
+                                    .text_size(12)
+                                    .muted()
+                                    .w_fill();
                                 } else {
                                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                                         ui.icon(I::Sync).size(16).text_color(t.accent);
@@ -605,7 +728,7 @@ impl Desktop {
                     }
 
                     self.local_peer_card(ui, &store_snap);
-                    // 6. Discovered Nearby LAN Devices (hide large empty placeholder while already connected/serving)
+                    // 6. Discovered Nearby LAN Devices
                     let mut discovered = self.peer.discovered_peers();
                     discovered.retain(|p| crate::peer::get_active_session(&p.device_id).is_none());
                     let mut connect_peer = None;
@@ -650,7 +773,7 @@ impl Desktop {
                                         device_icon(ui, I::Laptop, green(t), 40);
                                     });
                                     ui.text(tr("连接另一台设备")).font_semibold().text_size(14);
-                                    ui.text(tr("在同一局域网的另一台设备上打开「设备联机」"))
+                                    ui.text(tr("在同一局域网的另一台设备上打开「设备联机」并保持面板打开"))
                                         .text_size(12)
                                         .muted();
                                 });
@@ -722,98 +845,7 @@ impl Desktop {
                         self.peer.connect_discovered(&p);
                     }
 
-                    // 7. Trusted Devices (Quick Pinned Direct Reconnect / Forget)
-                    if !store_snap.trusted.is_empty() {
-                        let mut connect_trusted_id: Option<String> = None;
-                        let mut forget_id: Option<String> = None;
-                        ui.row().w_fill().items_center().gap(6).children(|ui| {
-                            if ui
-                                .button(tf("已信任设备（{0}）", &[&store_snap.trusted.len()]))
-                                .icon(if self.peer_ui.show_trusted {
-                                    I::ChevronDown
-                                } else {
-                                    I::ChevronRight
-                                })
-                                .ghost()
-                                .small()
-                                .clicked()
-                            {
-                                self.peer_ui.show_trusted = !self.peer_ui.show_trusted;
-                            }
-                        });
-                        if self.peer_ui.show_trusted {
-                            let mut trusted_list: Vec<_> =
-                                store_snap.trusted.values().cloned().collect();
-                            trusted_list.sort_by(|a, b| {
-                                a.name
-                                    .to_lowercase()
-                                    .cmp(&b.name.to_lowercase())
-                                    .then_with(|| a.device_id.cmp(&b.device_id))
-                            });
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                for tp in trusted_list {
-                                    let is_nearby = crate::peer::get_active_session(&tp.device_id)
-                                        .is_some()
-                                        || discovered.iter().any(|d| d.device_id == tp.device_id);
-                                    ui.row()
-                                        .w_fill()
-                                        .px(12)
-                                        .py(8)
-                                        .rounded(6)
-                                        .bg(t.muted)
-                                        .border(1, t.border)
-                                        .items_center()
-                                        .gap(8)
-                                        .children(|ui| {
-                                            ui.text(&tp.name)
-                                                .w_fill()
-                                                .truncate()
-                                                .tooltip(&tp.name)
-                                                .font_medium()
-                                                .text_size(13);
-                                            if is_nearby {
-                                                pill(ui, tr("在线"), green(t));
-                                            }
-                                            ui.text(
-                                                tp.last_addrs
-                                                    .first()
-                                                    .cloned()
-                                                    .unwrap_or_else(|| short_id(&tp.device_id)),
-                                            )
-                                            .text_size(12)
-                                            .muted()
-                                            .w_fill()
-                                            .truncate();
-                                            if crate::peer::get_active_session(&tp.device_id)
-                                                .is_none()
-                                                && (is_nearby || !tp.last_addrs.is_empty())
-                                                && ui
-                                                    .button(tr("直连"))
-                                                    .small()
-                                                    .outline()
-                                                    .disabled(self.peer.outgoing_connect.is_some())
-                                                    .clicked()
-                                            {
-                                                connect_trusted_id = Some(tp.device_id.clone());
-                                            }
-                                            if icon_btn(ui, I::Trash, "移除信任").clicked() {
-                                                forget_id = Some(tp.device_id.clone());
-                                            }
-                                        });
-                                }
-                            });
-                        }
-                        if let Some(id) = connect_trusted_id
-                            && let Err(e) = self.peer.connect_trusted(&id)
-                        {
-                            self.peer.last_error = format!("{e:#}");
-                        }
-                        if let Some(id) = forget_id {
-                            self.peer.forget_trusted(&id);
-                        }
-                    }
-
-                    // 8. Cross-Subnet / Tailscale / ZeroTier Direct IP Connect
+                    // 7. Cross-Subnet / Tailscale / ZeroTier Direct IP Connect
                     line(ui);
                     ui.row().w_fill().items_center().gap(9).children(|ui| {
                         ui.text(tr("通过地址连接")).font_semibold().text_size(14);
@@ -847,8 +879,6 @@ impl Desktop {
                             }
                         }
                     });
-                    self.peer_permissions(ui, &store_snap);
-                    self.peer_transfer_settings(ui, false);
                 });
             if std::mem::take(&mut self.peer_ui.show_status)
                 || connecting != self.peer.outgoing_connect.is_some()
@@ -977,10 +1007,12 @@ impl Desktop {
                         pill(ui, tr("可读写"), green(t));
                     }
                 });
-                ui.text(tr("以下设置仅在其他设备访问本机时生效。"))
-                    .muted()
-                    .text_size(12)
-                    .w_fill();
+                ui.text(tr(
+                    "以下设置仅在其他设备访问本机时生效。默认允许已联机设备直接读写本机目录，如需限制可切换为只读或指定文件夹。",
+                ))
+                .muted()
+                .text_size(12)
+                .w_fill();
                 let mut auto_trust = store_snap.auto_accept_trusted;
                 let mut read_only = store_snap.read_only;
                 let mut restricted =
