@@ -6,6 +6,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Existing release tag to build (optional)
+        required: false
+        type: string
       macos_only:
         description: Build only macOS release assets
         required: false
@@ -25,11 +29,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.macos_only && '[{"os":"macos-15-intel","name":"macos","targets":"x86_64-apple-darwin"}]' || '[{"os":"ubuntu-24.04","name":"linux","targets":"aarch64-unknown-linux-gnu"},{"os":"windows-latest","name":"windows","targets":"aarch64-pc-windows-msvc"},{"os":"macos-15-intel","name":"macos","targets":"x86_64-apple-darwin"}]') }}
+        include: ${{ fromJSON(inputs.macos_only && '[{"os":"macos-15-intel","name":"macos","targets":"aarch64-apple-darwin"}]' || '[{"os":"ubuntu-24.04","name":"linux","targets":"aarch64-unknown-linux-gnu"},{"os":"windows-latest","name":"windows","targets":"aarch64-pc-windows-msvc"},{"os":"macos-15-intel","name":"macos","targets":"aarch64-apple-darwin"}]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -90,7 +97,6 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
-          rustup target add aarch64-apple-darwin
           OPENSSL_DIR="$(brew --prefix openssl@3 2>/dev/null || true)"
           if [[ -z "$OPENSSL_DIR" || ! -f "$OPENSSL_DIR/lib/libssl.a" ]]; then
             brew install openssl@3
