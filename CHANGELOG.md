@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-24
+
+### Changed
+- Choose local folders, linked devices, FTP/SFTP servers, Google Drive or MTP storage from the menu beside Browse. Change comparison, sync direction and file protection from the folder bar.
+- Review the sync direction and protection before comparing. Results show which side is highlighted and how many checked operations a filter hides. The confirmation dialog groups warnings and keeps post-sync commands and mail recipients visible.
+- Open real-time monitoring and version history from the task toolbar. Device Link separates connection controls from permissions and trusted devices.
+- Choose a folder pair directly in the performance and pair settings. Set FreeFileSync batch options in the export dialog. The option to compare again after syncing is under **Preferences → Data & History**.
+
+### Fixed
+- Cancelling a batch export leaves the original task and comparison preview intact. Manual Google Drive token entry keeps focus while typing.
+- Single-folder browsing no longer flags intentionally empty sides as missing. MTP folder labels distinguish storage locations on the same device.
+- Large selections no longer require checking every highlighted row on each redraw.
+
 ## [0.2.6] - 2026-12-22
 
 ### Fixed
