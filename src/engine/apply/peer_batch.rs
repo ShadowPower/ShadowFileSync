@@ -893,7 +893,7 @@ fn transfer_window(
                     let op = &group[*idx as usize];
                     if let Some(par) = op.path(target_side).parent()
                         && !par.as_os_str().is_empty()
-                        && created_dirs.insert(par.to_owned())
+                        && created_dirs.insert(par)
                     {
                         check_parents(target_root, op.path(target_side), true)?;
                     }
@@ -921,7 +921,7 @@ fn transfer_window(
                             );
                             let dst = target_root.join(op.path(target_side));
                             let parent = dst.parent().context("目标缺少父目录")?;
-                            Ok(Some((fs_ops::stream_tempfile(parent)?, dst)))
+                            Ok(Some((StageFile::in_dir(parent)?, dst)))
                         },
                         |files| {
                             if active.is_none()
@@ -944,44 +944,27 @@ fn transfer_window(
                                     op.validate_side(state, target_side, p, true)?;
 
                                     p.check()?;
-                                    let mut persisted_file: Option<fs::File> = None;
-                                    let mut tmp_opt = Some(tmp);
+                                    if op.sides[target_side].is_some() {
+                                        tmp.check()?;
+                                    }
+                                    // Record the checked stage, never a later
+                                    // edit made just after the rename.
+                                    let modified = tmp.metadata().modified()?;
+                                    #[cfg(windows)]
+                                    let fid = file_id::handle(tmp.file());
+                                    #[cfg(not(windows))]
+                                    let fid = file_id::metadata(tmp.metadata());
                                     plan.publish(op, commit.archives, p, &dst, |overwrite| {
-                                        let t = tmp_opt.take().context("临时文件缺失")?;
                                         if overwrite {
                                             fs_ops::clear_readonly_windows(&dst);
-                                            persisted_file =
-                                                Some(t.persist(&dst).map_err(|e| {
-                                                    anyhow::anyhow!(
-                                                        "提交本地小文件失败 {}：{}",
-                                                        dst.display(),
-                                                        e.error
-                                                    )
-                                                })?);
-                                        } else {
-                                            persisted_file =
-                                                Some(t.persist_noclobber(&dst).map_err(|e| {
-                                                    anyhow::anyhow!(
-                                                        "提交本地小文件失败（目标已存在）{}：{}",
-                                                        dst.display(),
-                                                        e.error
-                                                    )
-                                                })?);
                                         }
+                                        tmp.persist(&dst, overwrite)?;
                                         Ok(())
                                     })?;
                                     op.partial.store(true, Relaxed);
-                                    let persisted =
-                                        persisted_file.context("提交本地小文件未返回句柄")?;
-                                    let meta = persisted.metadata()?;
-                                    let modified = meta.modified()?;
-                                    #[cfg(windows)]
-                                    let fid = file_id::handle(&persisted);
-                                    #[cfg(not(windows))]
-                                    let fid = file_id::metadata(&meta);
-                                    p.bytes.fetch_add(pf.data.len() as u64, Relaxed);
+                                    p.bytes.fetch_add(pf.data().len() as u64, Relaxed);
                                     if plan.job.verify {
-                                        p.verified.fetch_add(pf.data.len() as u64, Relaxed);
+                                        p.verified.fetch_add(pf.data().len() as u64, Relaxed);
                                     }
                                     op.finish(
                                         p,
@@ -1040,7 +1023,7 @@ fn transfer_window(
                         let _file = p.track(plan.file_task(op));
                         op.validate_side(state, target_side, p, false)?;
                         check_parents(&state.roots[target_side], op.path(target_side), true)?;
-                        let tmp = plan.prepare(op, true, false, false, total, p)?;
+                        let tmp = plan.prepare(op, true, false, total, p)?;
                         tx.send((idx, tmp))
                             .map_err(|_| anyhow::anyhow!("下载提交队列已关闭"))
                     });

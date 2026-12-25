@@ -348,12 +348,12 @@ impl PeerRemote {
             p,
             &|files| {
                 for (_space, f) in files {
-                    let digest: [u8; 32] = Sha256::digest(&f.data).into();
+                    let digest: [u8; 32] = Sha256::digest(f.data()).into();
                     ensure!(
                         digest == hashes[f.op_id as usize],
                         "远程忽略文件已改变，请重新比较"
                     );
-                    received.lock_ok().push((digest, f.data));
+                    received.lock_ok().push((digest, f.data().to_vec()));
                 }
                 Ok(())
             },
@@ -860,17 +860,20 @@ fn local_rule_matches(root: &Path, rel: &Path, size: u64, digest: [u8; 32]) -> R
 }
 
 pub(crate) fn rel_to_wire(rel: &Path) -> Result<String> {
-    let mut parts = Vec::new();
+    let mut wire = String::with_capacity(rel.as_os_str().len());
     for c in rel.components() {
         match c {
             std::path::Component::Normal(s) => {
-                parts.push(s.to_str().context("路径包含非 UTF-8 字符")?);
+                if !wire.is_empty() {
+                    wire.push('/');
+                }
+                wire.push_str(s.to_str().context("路径包含非 UTF-8 字符")?);
             }
             std::path::Component::CurDir => {}
             _ => bail!("非法相对路径：{}", rel.display()),
         }
     }
-    Ok(parts.join("/"))
+    Ok(wire)
 }
 
 fn join_wire(root: &str, rel: &str) -> String {
@@ -884,7 +887,7 @@ fn join_wire(root: &str, rel: &str) -> String {
 }
 
 fn scan_entry_to_stamp(e: &ScanEntry) -> Option<Stamp> {
-    if e.flags & SCAN_FLAG_SPECIAL != 0 {
+    if e.flags & (SCAN_FLAG_SPECIAL | SCAN_FLAG_EXCLUDED) != 0 {
         return None;
     }
     let modified = fs_ops::sec_nsec_to_system_time(e.mtime_sec, e.mtime_nsec);

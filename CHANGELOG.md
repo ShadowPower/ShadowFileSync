@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Reduce repeated directory checks and allocation during folder scans and local small-file copies.
+- Device Link reads small files directly into transfer records, reuses hashing buffers and groups consecutive matching blocks in large-file updates. The wire format is unchanged.
+
+### Fixed
+- Device Link checks that a staged file still matches the open writer before publishing it. Cleanup leaves a replacement at the temporary path alone.
+- Stop comparison if Device Link omits the requested directory or sends an invalid path component. Detect file length changes during hashing and delta uploads.
+- Recheck local file identity when validating content before a destructive operation.
+
 ## [0.2.8] - 2026-12-24
 
 ### Changed

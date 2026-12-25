@@ -1184,7 +1184,7 @@ impl<'a> BinReader<'a> {
         String::from_utf8(b.to_vec()).context("无效 UTF-8 字符串")
     }
     pub fn get_bytes(&mut self) -> Result<&'a [u8]> {
-        let len = self.get_varu64()? as usize;
+        let len = usize::try_from(self.get_varu64()?)?;
         ensure!(
             self.pos
                 .checked_add(len)
@@ -1268,13 +1268,17 @@ pub fn encode_scan_chunk(batches: &[ScanDirBatch]) -> Vec<u8> {
 
 pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
     let mut r = BinReader::new(bytes);
-    let count = r.get_varu64()? as usize;
+    let count = usize::try_from(r.get_varu64()?)?;
     ensure!(count <= 250_000, "ScanChunk 目录数超限");
     let mut out = Vec::with_capacity(count.min(r.remaining().min(4096)));
     for _ in 0..count {
         let dir_id = u32::try_from(r.get_varu64()?)?;
         let parent_dir_id = u32::try_from(r.get_varu64()?)?;
         let rel_path = r.get_str()?;
+        ensure!(
+            rel_path.is_empty() || rel_path.split('/').all(crate::engine::remote::valid_name),
+            "联机目录相对路径无效"
+        );
         let count = r.get_varu64()?;
         ensure!(count <= 8, "忽略文件数量无效");
         let mut rules = Vec::with_capacity(count as usize);
@@ -1287,12 +1291,19 @@ pub fn decode_scan_chunk(bytes: &[u8]) -> Result<Vec<ScanDirBatch>> {
             );
             rules.push((name, r.get_fixed::<32>()?));
         }
-        let n = r.get_varu64()? as usize;
+        let n = usize::try_from(r.get_varu64()?)?;
         ensure!(n <= 1_000_000, "ScanChunk 条目数超限");
         let mut entries = Vec::with_capacity(n.min(r.remaining().min(4096)));
         for _ in 0..n {
             let name = r.get_str()?;
             let flags = r.get_u8()?;
+            // Only a directory-level error may omit the leaf name. Never
+            // let a listing supply a path in place of a single child.
+            ensure!(
+                (name.is_empty() && flags == SCAN_FLAG_SCAN_ERROR)
+                    || crate::engine::remote::valid_name(&name),
+                "联机扫描文件名无效"
+            );
             let size = r.get_varu64()?;
             let mtime_sec = r.get_vari64()?;
             let mtime_nsec = u32::try_from(r.get_varu64()?)?;
@@ -1364,7 +1375,7 @@ pub fn encode_hash_chunk(items: &[HashResultItem]) -> Vec<u8> {
 
 pub fn decode_hash_chunk(bytes: &[u8]) -> Result<Vec<HashResultItem>> {
     let mut r = BinReader::new(bytes);
-    let n = r.get_varu64()? as usize;
+    let n = usize::try_from(r.get_varu64()?)?;
     ensure!(n <= 100_000, "HashChunk 条目数超限");
     let mut out = Vec::with_capacity(n.min(r.remaining().min(4096)));
     for _ in 0..n {
@@ -1412,44 +1423,73 @@ pub struct StreamFile {
     pub mtime_nsec: u32,
     pub mode: u32,
     pub xxh3_128: [u8; 16],
-    pub data: Vec<u8>,
+    payload: Vec<u8>,
+    data_start: usize,
 }
 
-pub fn encode_stream_file(f: &StreamFile) -> Vec<u8> {
-    let mut w = BinWriter::with_capacity(64 + f.name.len() + f.data.len());
-    w.put_u32(f.op_id);
-    w.put_varu64(f.dir_id as u64);
-    w.put_str(&f.name);
-    w.put_vari64(f.mtime_sec);
-    w.put_varu64(f.mtime_nsec as u64);
-    w.put_varu64(f.mode as u64);
-    w.put_fixed(&f.xxh3_128);
-    w.put_bytes(&f.data);
-    w.into_inner()
+impl StreamFile {
+    pub fn data(&self) -> &[u8] {
+        &self.payload[self.data_start..]
+    }
 }
 
-pub fn decode_stream_file(bytes: &[u8]) -> Result<StreamFile> {
-    let mut r = BinReader::new(bytes);
-    let file = StreamFile {
-        op_id: r.get_u32()?,
-        dir_id: u32::try_from(r.get_varu64()?)?,
-        name: r.get_str()?,
-        mtime_sec: r.get_vari64()?,
-        mtime_nsec: u32::try_from(r.get_varu64()?)?,
-        mode: u32::try_from(r.get_varu64()?)?,
-        xxh3_128: r.get_fixed::<16>()?,
-        data: r.get_bytes()?.to_vec(),
-    };
-    ensure!(
-        !matches!(file.name.as_str(), "" | "." | "..") && !file.name.contains(['/', '\\']),
-        "联机文件名无效"
-    );
-    ensure!(file.mtime_nsec < 1_000_000_000, "远程修改时间无效");
-    ensure!(
-        r.remaining() == 0 && file.data.len() <= 2 << 20,
-        "联机小文件记录无效"
-    );
-    Ok(file)
+// Read directly into the v1 record kept for transmission and replay.
+// The fixed-width digest can be filled in after the final byte is read.
+pub fn encode_stream_file(
+    input: &mut impl Read,
+    op_id: u32,
+    dir_id: u32,
+    name: &str,
+    modified: (i64, u32),
+    mode: u32,
+    size: u64,
+) -> Result<(Vec<u8>, [u8; 16])> {
+    ensure!(size <= 2 << 20, "联机小文件超过大小限制");
+    let mut w = BinWriter::with_capacity(64 + name.len() + size as usize);
+    w.put_u32(op_id);
+    w.put_varu64(dir_id as u64);
+    w.put_str(name);
+    w.put_vari64(modified.0);
+    w.put_varu64(modified.1 as u64);
+    w.put_varu64(mode as u64);
+    let digest_start = w.0.len();
+    w.put_fixed(&[0; 16]);
+    w.put_varu64(size);
+    let mut payload = w.into_inner();
+    let data_start = payload.len();
+    payload.resize(data_start + size as usize, 0);
+    input.read_exact(&mut payload[data_start..])?;
+    ensure!(input.read(&mut [0])? == 0, "读取时文件长度改变：{name}");
+    let digest = twox_hash::XxHash3_128::oneshot(&payload[data_start..]).to_le_bytes();
+    payload[digest_start..digest_start + 16].copy_from_slice(&digest);
+    Ok((payload, digest))
+}
+
+pub fn decode_stream_file(payload: Vec<u8>) -> Result<StreamFile> {
+    let mut r = BinReader::new(&payload);
+    let op_id = r.get_u32()?;
+    let dir_id = u32::try_from(r.get_varu64()?)?;
+    let name = r.get_str()?;
+    let mtime_sec = r.get_vari64()?;
+    let mtime_nsec = u32::try_from(r.get_varu64()?)?;
+    let mode = u32::try_from(r.get_varu64()?)?;
+    let xxh3_128 = r.get_fixed::<16>()?;
+    let size = r.get_bytes()?.len();
+    ensure!(crate::engine::remote::valid_name(&name), "联机文件名无效");
+    ensure!(mtime_nsec < 1_000_000_000, "远程修改时间无效");
+    ensure!(r.remaining() == 0 && size <= 2 << 20, "联机小文件记录无效");
+    // A validated record ends with exactly the declared file bytes.
+    Ok(StreamFile {
+        op_id,
+        dir_id,
+        name,
+        mtime_sec,
+        mtime_nsec,
+        mode,
+        xxh3_128,
+        data_start: payload.len() - size,
+        payload,
+    })
 }
 
 pub fn encode_batch_ack(items: &[BatchOpOutcome]) -> Vec<u8> {
@@ -1499,7 +1539,7 @@ fn put_outcome(w: &mut BinWriter, it: &BatchOpOutcome) {
 
 pub fn decode_batch_ack(bytes: &[u8]) -> Result<Vec<BatchOpOutcome>> {
     let mut r = BinReader::new(bytes);
-    let n = r.get_varu64()? as usize;
+    let n = usize::try_from(r.get_varu64()?)?;
     ensure!(n <= 100_000, "FileAck 条目数超限");
     let mut out = Vec::with_capacity(n.min(r.remaining().min(4096)));
     for _ in 0..n {
@@ -1581,7 +1621,7 @@ pub fn decode_delta_sig(bytes: &[u8]) -> Result<DeltaSigResp> {
     let mut r = BinReader::new(bytes);
     let file_size = r.get_varu64()?;
     let block_size = r.get_u32()?;
-    let n = r.get_varu64()? as usize;
+    let n = usize::try_from(r.get_varu64()?)?;
     ensure!(
         (16 * 1024..=1024 * 1024).contains(&block_size)
             && n <= 250_000
@@ -1603,15 +1643,22 @@ pub fn decode_delta_sig(bytes: &[u8]) -> Result<DeltaSigResp> {
 // --- Delta Patch Ops (for large-file incremental updates) ---
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DeltaOp {
+pub enum DeltaOp<'a> {
     /// Copy `len` bytes from the existing destination file starting at `offset`.
     CopyOld { offset: u64, len: u32 },
     /// Write literal new bytes.
-    Literal(Vec<u8>),
+    Literal(std::borrow::Cow<'a, [u8]>),
 }
 
-pub fn encode_delta_ops(ops: &[DeltaOp]) -> Vec<u8> {
-    let mut w = BinWriter::with_capacity(ops.len() * 16 + 8);
+pub fn encode_delta_ops(ops: &[DeltaOp<'_>]) -> Vec<u8> {
+    let literals: usize = ops
+        .iter()
+        .map(|op| match op {
+            DeltaOp::CopyOld { .. } => 0,
+            DeltaOp::Literal(data) => data.len(),
+        })
+        .sum();
+    let mut w = BinWriter::with_capacity(literals + ops.len() * 16 + 8);
     w.put_varu64(ops.len() as u64);
     for op in ops {
         match op {
@@ -1629,25 +1676,25 @@ pub fn encode_delta_ops(ops: &[DeltaOp]) -> Vec<u8> {
     w.into_inner()
 }
 
-pub fn decode_delta_ops(bytes: &[u8]) -> Result<Vec<DeltaOp>> {
+pub fn decode_delta_ops(bytes: &[u8]) -> Result<Vec<DeltaOp<'_>>> {
     let mut r = BinReader::new(bytes);
-    let n = r.get_varu64()? as usize;
+    let n = usize::try_from(r.get_varu64()?)?;
     ensure!(n <= 100_000, "DeltaOp 数量超限");
     let mut out = Vec::with_capacity(n.min(r.remaining().min(4096)));
     for _ in 0..n {
         match r.get_u8()? {
             0 => {
                 let offset = r.get_varu64()?;
-                let len = r.get_varu64()? as u32;
+                let len = u32::try_from(r.get_varu64()?)?;
                 out.push(DeltaOp::CopyOld { offset, len });
             }
             1 => {
-                let data = r.get_bytes()?.to_vec();
-                out.push(DeltaOp::Literal(data));
+                out.push(DeltaOp::Literal(r.get_bytes()?.into()));
             }
             tag => bail!("未知 DeltaOp 类型：{tag}"),
         }
     }
+    ensure!(r.remaining() == 0, "差分补丁包含多余数据");
     Ok(out)
 }
 
@@ -1758,26 +1805,36 @@ mod tests {
         }];
         let enc = encode_scan_chunk(&batches);
         assert_eq!(decode_scan_chunk(&enc).unwrap(), batches);
+        for invalid in ["", ".", "..", "a/b", "dir\\leaf", "/abs"] {
+            let mut bad = batches.clone();
+            bad[0].entries[0].name = invalid.to_owned();
+            assert!(decode_scan_chunk(&encode_scan_chunk(&bad)).is_err());
+        }
+        let mut bad = batches.clone();
+        bad[0].rel_path = "../sub".into();
+        assert!(decode_scan_chunk(&encode_scan_chunk(&bad)).is_err());
+        let mut failed = batches;
+        failed[0].entries[0].name.clear();
+        failed[0].entries[0].flags = SCAN_FLAG_SCAN_ERROR;
+        assert!(decode_scan_chunk(&encode_scan_chunk(&failed)).is_ok());
 
-        let single = StreamFile {
-            op_id: 7,
-            dir_id: 2,
-            name: "a.bin".into(),
-            mtime_sec: 1700000123,
-            mtime_nsec: 999,
-            mode: 0o644,
-            xxh3_128: [5; 16],
-            data: vec![1, 2, 3, 4],
+        let encode = |name: &str| {
+            encode_stream_file(
+                &mut &[1u8, 2, 3, 4][..],
+                7,
+                2,
+                name,
+                (1700000123, 999),
+                0o644,
+                4,
+            )
+            .unwrap()
+            .0
         };
-        let encoded = encode_stream_file(&single);
-        assert_eq!(decode_stream_file(&encoded).unwrap(), single);
-        assert!(decode_stream_file(&[encoded.as_slice(), &encoded].concat()).is_err());
+        let encoded = encode("a.bin");
+        assert!(decode_stream_file([encoded.as_slice(), &encoded].concat()).is_err());
         for name in ["", ".", "..", "dir/file", "dir\\file"] {
-            let invalid = StreamFile {
-                name: name.into(),
-                ..single.clone()
-            };
-            assert!(decode_stream_file(&encode_stream_file(&invalid)).is_err());
+            assert!(decode_stream_file(encode(name)).is_err());
         }
 
         let ops = vec![
@@ -1785,8 +1842,61 @@ mod tests {
                 offset: 65536,
                 len: 65536,
             },
-            DeltaOp::Literal(b"changed bytes".to_vec()),
+            DeltaOp::Literal(b"changed bytes".as_slice().into()),
         ];
-        assert_eq!(decode_delta_ops(&encode_delta_ops(&ops)).unwrap(), ops);
+        let mut wire = encode_delta_ops(&ops);
+        let decoded = decode_delta_ops(&wire).unwrap();
+        assert_eq!(decoded, ops);
+        assert!(matches!(
+            decoded[1],
+            DeltaOp::Literal(std::borrow::Cow::Borrowed(_))
+        ));
+        wire.push(0);
+        assert!(decode_delta_ops(&wire).is_err());
+        let mut invalid = BinWriter::with_capacity(16);
+        invalid.put_varu64(1);
+        invalid.put_u8(0);
+        invalid.put_varu64(0);
+        invalid.put_varu64(1 << 32);
+        assert!(decode_delta_ops(&invalid.0).is_err());
+    }
+}
+
+#[test]
+fn small_file_wire_layout_and_exact_read_boundaries() {
+    for size in [0, 1, 127, 128, 16383, 16384, 2 << 20] {
+        let data: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+        let encode = |len| {
+            encode_stream_file(
+                &mut data.as_slice(),
+                7,
+                256,
+                "目录.bin",
+                (-17, 999_999_999),
+                0o644,
+                len,
+            )
+        };
+        let (encoded, hash) = encode(size).unwrap();
+        assert_eq!(hash, twox_hash::XxHash3_128::oneshot(&data).to_le_bytes());
+        let mut legacy = BinWriter::with_capacity(64);
+        legacy.put_u32(7);
+        legacy.put_varu64(256);
+        legacy.put_str("目录.bin");
+        legacy.put_vari64(-17);
+        legacy.put_varu64(999_999_999);
+        legacy.put_varu64(0o644);
+        legacy.put_fixed(&hash);
+        legacy.put_bytes(&data);
+        assert_eq!(encoded, legacy.into_inner());
+        let ptr = encoded.as_ptr();
+        let decoded = decode_stream_file(encoded).unwrap();
+        assert_eq!(decoded.payload.as_ptr(), ptr);
+        assert_eq!(decoded.data(), data);
+        assert_eq!(decoded.xxh3_128, hash);
+        assert!(encode(size + 1).is_err());
+        if size > 0 {
+            assert!(encode(size - 1).is_err());
+        }
     }
 }

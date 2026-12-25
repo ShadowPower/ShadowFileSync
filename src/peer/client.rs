@@ -888,12 +888,27 @@ impl PeerSession {
         progress: &Progress,
         mut on_chunk: impl FnMut(&mut T, Vec<ScanDirBatch>) -> Result<()>,
     ) -> Result<T> {
-        self.receive_chunks(
+        // An empty directory still sends a batch. An empty response is
+        // incomplete and cannot authorize mirror deletions. Keep this bit
+        // in the per-attempt accumulator so reconnects reset it too.
+        let (out, listed) = self.receive_chunks(
             Frame::json(MsgType::ScanTree, self.next_id(), req)?,
             MsgType::ScanChunk,
             progress,
-            |out, bytes| on_chunk(out, decode_scan_chunk(bytes)?),
-        )
+            |(out, listed): &mut (T, bool), bytes| {
+                let batches = decode_scan_chunk(bytes)?;
+                for batch in &batches {
+                    if batch.rel_path == req.sub_path {
+                        *listed = true;
+                    } else {
+                        ensure!(!req.non_recursive, "联机目录清单路径不匹配");
+                    }
+                }
+                on_chunk(out, batches)
+            },
+        )?;
+        ensure!(listed, "未收到请求的联机目录清单");
+        Ok(out)
     }
 
     pub fn batch_hash(
@@ -1283,9 +1298,9 @@ impl PeerSession {
             |slice, count| -> Result<()> {
                 let mut reservation = self.budget.reserve(count, progress)?;
                 // Build deduplicated directory table for this lane
-                let mut dir_index: HashMap<String, u32> = HashMap::new();
+                let mut dir_index = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
-                dir_index.insert(String::new(), 0);
+                dir_index.insert("", 0);
 
                 let mut mapped = Vec::with_capacity(slice.len());
                 let mut expected = HashMap::new();
@@ -1295,7 +1310,7 @@ impl PeerSession {
                     }
                     let (dir_str, name) =
                         file.rel.rsplit_once('/').unwrap_or(("", file.rel.as_str()));
-                    let dir_id = *dir_index.entry(dir_str.to_owned()).or_insert_with(|| {
+                    let dir_id = *dir_index.entry(dir_str).or_insert_with(|| {
                         dirs.push(dir_str.to_owned());
                         (dirs.len() - 1) as u32
                     });
@@ -1330,46 +1345,34 @@ impl PeerSession {
                             let cost = usize::try_from(file.source.size)? + name.len() + 64;
                             let prefetch = ahead.prefetch(cost, stopped)?;
                             let space = buffer.reserve(cost, stopped)?;
-                            let record = (|| -> Result<StreamFile> {
-                                let abs = &file.path;
-                                let (mut f, meta) =
-                                    open_read_with_meta(abs).with_context(|| {
-                                        format!("读取本地文件失败：{}", abs.display())
-                                    })?;
-                                let _meta = file.check_source(Some((&f, meta)))?;
-                                let mut data = vec![0; file.source.size as usize];
-                                f.read_exact(&mut data)?;
-                                ensure!(
-                                    f.read(&mut [0])? == 0,
-                                    "上传期间文件变大：{}",
-                                    abs.display()
-                                );
-                                let digest = XxHash3_128::oneshot(&data).to_le_bytes();
-                                file.source.check_digest(digest)?;
-                                file.check_source(None)?;
-                                #[cfg(unix)]
-                                let mode = {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    _meta.permissions().mode()
-                                };
-                                #[cfg(not(unix))]
-                                let mode = 0u32;
-                                Ok(StreamFile {
-                                    op_id: file.op_id,
-                                    dir_id: *dir_id,
-                                    name: (*name).to_owned(),
-                                    mtime_sec: file.source.mtime_sec,
-                                    mtime_nsec: file.source.mtime_nsec,
-                                    mode,
-                                    xxh3_128: digest,
-                                    data,
-                                })
-                            })()?;
+                            let abs = &file.path;
+                            let (mut f, meta) = open_read_with_meta(abs)
+                                .with_context(|| format!("读取本地文件失败：{}", abs.display()))?;
+                            let _meta = file.check_source(Some((&f, meta)))?;
+                            #[cfg(unix)]
+                            let mode = {
+                                use std::os::unix::fs::PermissionsExt;
+                                _meta.permissions().mode()
+                            };
+                            #[cfg(not(unix))]
+                            let mode = 0u32;
+                            let (payload, digest) = encode_stream_file(
+                                &mut f,
+                                file.op_id,
+                                *dir_id,
+                                name,
+                                (file.source.mtime_sec, file.source.mtime_nsec),
+                                mode,
+                                file.source.size,
+                            )?;
+                            file.source.check_digest(digest)?;
+                            file.check_source(None)?;
+                            drop(f);
                             let frame = Frame {
                                 msg_type: MsgType::SmallFile,
                                 flags: 0,
                                 stream_id: sid,
-                                payload: encode_stream_file(&record),
+                                payload,
                             };
                             if tx.send((prefetch, (space, Arc::new(frame)))).is_err() {
                                 break;
@@ -1568,9 +1571,9 @@ impl PeerSession {
             |f| f.1.len(),
             |slice, count| -> Result<()> {
                 let mut reservation = self.budget.reserve(count, progress)?;
-                let mut dir_index: HashMap<String, u32> = HashMap::new();
+                let mut dir_index = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
-                dir_index.insert(String::new(), 0);
+                dir_index.insert("", 0);
                 let mut items = Vec::with_capacity(slice.len());
                 for (op_id, rel, expected_size, expected_file_id) in slice {
                     let (dir_str, name) = match rel.rsplit_once('/') {
@@ -1582,7 +1585,7 @@ impl PeerSession {
                     } else {
                         let id = dirs.len() as u32;
                         dirs.push(dir_str.to_owned());
-                        dir_index.insert(dir_str.to_owned(), id);
+                        dir_index.insert(dir_str, id);
                         id
                     };
                     items.push(StreamGetItem {
@@ -1657,17 +1660,17 @@ impl PeerSession {
                                 break;
                             }
                             let space = space.context("缺少联机数据缓冲区空间")?;
-                            let file = decode_stream_file(&frame.payload)?;
+                            let file = decode_stream_file(frame.payload)?;
                             let item = items.get(received).context("下载流文件过多")?;
                             ensure!(
                                 file.op_id == item.op_id
                                     && file.name == item.name
                                     && file.dir_id == item.dir_id
-                                    && file.data.len() as u64 == item.expected_size,
+                                    && file.data().len() as u64 == item.expected_size,
                                 "下载文件与请求不符"
                             );
                             received += 1;
-                            self.bytes_recv.fetch_add(file.data.len() as u64, Relaxed);
+                            self.bytes_recv.fetch_add(file.data().len() as u64, Relaxed);
                             tx.send((space, file))
                                 .map_err(|_| anyhow::anyhow!("小文件写入队列已关闭"))?;
                         }
@@ -1722,15 +1725,13 @@ impl PeerSession {
                 mtime_nsec,
                 ..
             } = file.source;
-            file.check_source(None)?;
+            let _initial = file.check_source(None)?;
             let mut lane = self.checkout_data_lane(LaneKind::LargeFile)?;
 
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::symlink_metadata(src_path)
-                    .map(|m| m.permissions().mode())
-                    .unwrap_or(0o644)
+                _initial.permissions().mode()
             };
             #[cfg(not(unix))]
             let mode = 0u32;
@@ -1814,10 +1815,12 @@ impl PeerSession {
             // The encoded length of a delta is unknown until the last block.
             let upper_bound = if delta_sig.is_some() { u64::MAX } else { size };
             let mut window = SendWindow::new(sid, reservation.bytes as u32, upper_bound)?;
+            let (mut src, meta) = open_read_with_meta(src_path)?;
+            file.check_source(Some((&src, meta)))?;
             let (total_size, xxh3_128) = if let Some(sig) = delta_sig {
-                let mut use_lz4 = !lz4::is_precompressed_name(rel_path);
+                let use_lz4 = !lz4::is_precompressed_name(rel_path);
                 let (total, hash, _matched) =
-                    fs_ops::build_delta_ops(src_path, &sig, &progress.cancel, |ops| {
+                    fs_ops::build_delta_ops(&mut src, size, &sig, &progress.cancel, |ops| {
                         let payload = encode_delta_ops(&ops);
                         let wire_len = payload.len() as u64;
                         if let Some(n) = reservation.grow() {
@@ -1833,13 +1836,10 @@ impl PeerSession {
                             })
                             .sum();
                         report(logical);
-                        use_lz4 = !lz4::is_precompressed_name(rel_path);
                         Ok(())
                     })?;
                 (total, hash)
             } else {
-                let (mut src, meta) = open_read_with_meta(src_path)?;
-                file.check_source(Some((&src, meta)))?;
                 let mut hasher = XxHash3_128::new();
                 let mut start_offset = 0u64;
                 let mut need_reset_offset = false;
@@ -1861,7 +1861,7 @@ impl PeerSession {
                             let mut rem = resp.resume_offset;
                             while rem > 0 {
                                 progress.check()?;
-                                let take = (rem as usize).min(buf.len());
+                                let take = rem.min(buf.len() as u64) as usize;
                                 src.read_exact(&mut buf[..take])?;
                                 hasher.write(&buf[..take]);
                                 rem -= take as u64;
@@ -1885,7 +1885,7 @@ impl PeerSession {
 
                 while remaining > 0 {
                     ensure!(!progress.cancel.load(Relaxed), "操作已取消");
-                    let want = (remaining as usize).min(buf.len());
+                    let want = remaining.min(buf.len() as u64) as usize;
                     let mut filled = 0usize;
                     while filled < want {
                         let n = src.read(&mut buf[filled..want])?;
@@ -1929,6 +1929,7 @@ impl PeerSession {
                 (total, hasher.finish_128().to_le_bytes())
             };
 
+            drop(src);
             progress.check()?;
             ensure!(total_size == size, "上传期间文件大小改变");
             file.source.check_digest(xxh3_128)?;
@@ -2002,7 +2003,10 @@ impl PeerSession {
                 // Clean server-side refusal (e.g. file absent or < 16 MiB): lane stays synchronized!
                 return Ok(None);
             }
-            ensure!(resp.msg_type == MsgType::DeltaSigResp, "差分签名收到意外帧");
+            ensure!(
+                resp.msg_type == MsgType::DeltaSigResp && resp.stream_id == sid,
+                "差分签名收到意外帧"
+            );
             Ok(Some(decode_delta_sig(&resp.payload)?))
         })();
         let _ = lane.set_read_timeout(Some(Duration::from_secs(60)));

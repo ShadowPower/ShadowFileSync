@@ -376,7 +376,7 @@ impl Rules {
         let both_identical = layer.both_identical();
         let mut visit = None;
         for (i, rel) in paths.into_iter().enumerate() {
-            if i == 1 && paths[0] == rel {
+            if i == 1 && (std::ptr::eq(paths[0], rel) || paths[0] == rel) {
                 break;
             }
             if internal(rel) {
@@ -427,6 +427,13 @@ impl Rules {
     }
 
     pub fn limit_reason(&self, sides: &[Option<Stamp>; 2]) -> Option<String> {
+        if self.imported.is_empty()
+            && self.filters.days == 0
+            && self.filters.min_kb == 0
+            && self.filters.max_kb == 0
+        {
+            return None;
+        }
         // One side must satisfy all imported limits. A native limit
         // protects the pair when either side fails it.
         if !self.imported.is_empty()

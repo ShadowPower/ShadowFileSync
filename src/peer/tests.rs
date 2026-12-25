@@ -2995,15 +2995,11 @@ fn stalled_upload_lane_is_superseded_immediately_on_retry_without_republishing()
         timestamp_tag: String::new(),
         dirs: vec![String::new()],
     };
-    let make_file = |op_id: u32, name: &str, data: &[u8]| StreamFile {
-        op_id,
-        dir_id: 0,
-        name: name.into(),
-        mtime_sec: 1_700_000_000,
-        mtime_nsec: 0,
-        mode: 0o644,
-        xxh3_128: twox_hash::XxHash3_128::oneshot(data).to_le_bytes(),
-        data: data.to_vec(),
+    let make_file = |op_id: u32, name: &str, mut data: &[u8]| {
+        let len = data.len() as u64;
+        encode_stream_file(&mut data, op_id, 0, name, (1_700_000_000, 0), 0o644, len)
+            .unwrap()
+            .0
     };
     let f1 = make_file(1, "first.txt", b"first-data");
     let f2 = make_file(2, "second.txt", b"second-data");
@@ -3016,15 +3012,7 @@ fn stalled_upload_lane_is_superseded_immediately_on_retry_without_republishing()
         true,
     )
     .unwrap();
-    write_payload(
-        &mut lane1,
-        MsgType::SmallFile,
-        0,
-        sid,
-        &encode_stream_file(&f1),
-        true,
-    )
-    .unwrap();
+    write_payload(&mut lane1, MsgType::SmallFile, 0, sid, &f1, true).unwrap();
     let ack1 = read_frame(&mut lane1).unwrap();
     assert!(decode_file_ack(&ack1.payload).unwrap().ok);
     assert_eq!(fs::read(remote.join("first.txt")).unwrap(), b"first-data");
@@ -3040,24 +3028,8 @@ fn stalled_upload_lane_is_superseded_immediately_on_retry_without_republishing()
         true,
     )
     .unwrap();
-    write_payload(
-        &mut lane2,
-        MsgType::SmallFile,
-        0,
-        sid,
-        &encode_stream_file(&f1),
-        true,
-    )
-    .unwrap();
-    write_payload(
-        &mut lane2,
-        MsgType::SmallFile,
-        0,
-        sid,
-        &encode_stream_file(&f2),
-        true,
-    )
-    .unwrap();
+    write_payload(&mut lane2, MsgType::SmallFile, 0, sid, &f1, true).unwrap();
+    write_payload(&mut lane2, MsgType::SmallFile, 0, sid, &f2, true).unwrap();
     write_payload(&mut lane2, MsgType::SmallFile, FLAG_EOS, sid, &[], false).unwrap();
 
     let r1 = decode_file_ack(&read_frame(&mut lane2).unwrap().payload).unwrap();
@@ -3237,7 +3209,11 @@ fn directory_replace_and_symlink_guards_protect_batch_mkdir_validate_and_delete(
 
 #[test]
 fn stream_stages_next_file_while_first_commit_is_blocked_and_cleans_up_on_failure() {
-    use super::{fs_ops, protocol::StreamFile, stream::Buffer};
+    use super::{
+        fs_ops,
+        protocol::{decode_stream_file, encode_stream_file},
+        stream::Buffer,
+    };
     let root = tempfile::tempdir().unwrap();
     let buffer = Buffer::new(4096);
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -3247,16 +3223,20 @@ fn stream_stages_next_file_while_first_commit_is_blocked_and_cleans_up_on_failur
         let space = buffer.reserve(data.len(), &false.into()).unwrap();
         tx.send((
             space,
-            StreamFile {
-                op_id,
-                dir_id: 0,
-                name: op_id.to_string(),
-                mtime_sec: 1_700_000_000,
-                mtime_nsec: 0,
-                mode: 0o600,
-                xxh3_128: twox_hash::XxHash3_128::oneshot(&data).to_le_bytes(),
-                data,
-            },
+            decode_stream_file(
+                encode_stream_file(
+                    &mut data.as_slice(),
+                    op_id,
+                    0,
+                    &op_id.to_string(),
+                    (1_700_000_000, 0),
+                    0o600,
+                    data.len() as u64,
+                )
+                .unwrap()
+                .0,
+            )
+            .unwrap(),
         ))
         .unwrap();
     };
@@ -3265,7 +3245,7 @@ fn stream_stages_next_file_while_first_commit_is_blocked_and_cleans_up_on_failur
     let error = fs_ops::stage_stream(
         rx,
         |file| {
-            let tmp = fs_ops::stream_tempfile(root.path())?;
+            let tmp = crate::engine::StageFile::in_dir(root.path())?;
             if file.op_id == 2 {
                 second = Some(tmp.path().to_owned());
             }

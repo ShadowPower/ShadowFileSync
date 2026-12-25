@@ -228,7 +228,7 @@ impl Default for Address {
 fn clean(text: &str) -> bool {
     !text.chars().any(char::is_control)
 }
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && clean(name)
         && !name.contains(['/', '\\'])

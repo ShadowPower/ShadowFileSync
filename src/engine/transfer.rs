@@ -83,7 +83,7 @@ pub(crate) fn drop_page_cache(file: &File) {
     clippy::permissions_set_readonly_false,
     reason = "Windows-only DOS read-only attribute, never Unix permissions"
 )]
-pub(super) fn clear_readonly(path: &Path) {
+pub(crate) fn clear_readonly(path: &Path) {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
@@ -109,6 +109,86 @@ pub(super) fn fingerprint(path: &Path, p: &Progress, buffer: usize) -> Result<Di
     let (mut input, meta) = open_input_with_meta(path).context(SourceRead)?;
     let len = meta.len();
     Ok(stream(&mut input, None, p, buffer, true, len)?.unwrap())
+}
+
+// The opened file and its directory entry must still match the object
+// inspected by preflight. In particular a long hash can span a user pause.
+pub(super) fn fingerprint_checked(
+    path: &Path,
+    before: &Metadata,
+    p: &Progress,
+    buffer: usize,
+) -> Result<Digest> {
+    let (mut file, opened) = open_input_with_meta(path).context(SourceRead)?;
+    let unchanged = |m: &Metadata| -> Result<()> {
+        let same = m.is_file()
+            && !special(m)
+            && m.len() == before.len()
+            && m.modified()? == before.modified()?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            same && (m.dev(), m.ino()) == (before.dev(), before.ino())
+        };
+        ensure!(same, "校验期间文件已改变：{}", path.display());
+        Ok(())
+    };
+    unchanged(&opened)?;
+    let hash = stream(&mut file, None, p, buffer, true, before.len())?.unwrap();
+    unchanged(&fs::symlink_metadata(path)?)?;
+    #[cfg(windows)]
+    ensure!(
+        same_file::Handle::from_file(file)? == same_file::Handle::from_path(path)?,
+        "校验期间文件已被替换：{}",
+        path.display()
+    );
+    Ok(hash)
+}
+
+// Peer comparison, retention and read-back use the same bounded scratch
+// buffer. Read exactly the advertised size, even if a writer keeps appending.
+pub(crate) fn peer_hash(
+    file: &mut File,
+    size: u64,
+    dual: bool,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<(Digest, Option<[u8; 32]>)> {
+    use sha2::{Digest as _, Sha256};
+    const BLOCK: usize = 256 * 1024;
+    progress(0)?;
+    SCRATCH.with_borrow_mut(|scratch| {
+        let capacity = size.min(BLOCK as u64) as usize;
+        if scratch.len() < capacity {
+            scratch.resize(capacity, 0);
+        }
+        let result = if size <= BLOCK as u64 {
+            let bytes = &mut scratch[..capacity];
+            file.read_exact(bytes)?;
+            progress(size)?;
+            (digest(bytes), dual.then(|| Sha256::digest(bytes).into()))
+        } else {
+            let mut xxh = XxHash3_128::new();
+            let mut sha = dual.then(Sha256::new);
+            let mut remaining = size;
+            while remaining > 0 {
+                let n = remaining.min(BLOCK as u64) as usize;
+                let bytes = &mut scratch[..n];
+                file.read_exact(bytes)?;
+                xxh.write(bytes);
+                if let Some(sha) = &mut sha {
+                    sha.update(bytes);
+                }
+                remaining -= n as u64;
+                progress(n as u64)?;
+            }
+            (
+                xxh.finish_128().to_le_bytes(),
+                sha.map(|s| s.finalize().into()),
+            )
+        };
+        ensure!(file.read(&mut [0])? == 0, "哈希读取期间文件已改变");
+        Ok(result)
+    })
 }
 
 // Use the length observed during enumeration. stream checks both premature
@@ -234,6 +314,24 @@ fn exact_streams<A: Read + Send + ?Sized, B: Read + Send + ?Sized>(
     }
     let result = (|| -> Result<[Digest; 2]> {
         let (l, r) = scratch[..2 * block].split_at_mut(block);
+        if !parallel && size <= block as u64 {
+            p.check()?;
+            let (l, r) = (&mut l[..size as usize], &mut r[..size as usize]);
+            a.read_exact(l)?;
+            b.read_exact(r)?;
+            p.read.fetch_add(2 * size, Relaxed);
+            ensure!(
+                a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0,
+                "逐字节比较时文件长度改变"
+            );
+            let first = digest(l);
+            if l == r {
+                return Ok([first; 2]);
+            }
+            let second = digest(r);
+            ensure!(first != second, "内容不同但摘要相同，已停止比较");
+            return Ok([first, second]);
+        }
         let mut left = XxHash3_128::new();
         let mut right = None;
         let mut remaining = size;
@@ -427,7 +525,7 @@ impl Drop for StageDir {
 
 // Prior to Staged::capture the writer handle is still open. Only clean
 // its original directory entry on a read error, cancellation or disk fault.
-pub(super) struct StageFile(Option<tempfile::NamedTempFile>);
+pub(crate) struct StageFile(Option<tempfile::NamedTempFile>);
 
 impl std::ops::Deref for StageFile {
     type Target = tempfile::NamedTempFile;
@@ -449,16 +547,53 @@ impl Write for StageFile {
     }
 }
 impl StageFile {
+    pub(crate) fn in_dir(dir: &Path) -> Result<Self> {
+        create_stage(dir).map(|file| Self(Some(file)))
+    }
+
+    // Keep the writer open for resumable peer transfers. A failed rename
+    // returns ownership to this guard, including its identity-aware cleanup.
+    pub(crate) fn persist_checked(
+        mut self,
+        dst: &Path,
+        replace: bool,
+        sealed: &Metadata,
+    ) -> Result<File> {
+        self.check_sealed(sealed)?;
+        let file = self.0.take().unwrap();
+        let result = if replace {
+            file.persist(dst)
+        } else {
+            file.persist_noclobber(dst)
+        };
+        result.map_err(|error| {
+            self.0 = Some(error.file);
+            error.error.into()
+        })
+    }
+
+    pub(crate) fn check_sealed(&self, sealed: &Metadata) -> Result<()> {
+        let named = self.check_identity(sealed)?;
+        ensure!(
+            named.len() == sealed.len() && named.modified()? == sealed.modified()?,
+            "暂存文件发生变化，请重新比较"
+        );
+        Ok(())
+    }
+
     pub(super) fn into_inner(mut self) -> tempfile::NamedTempFile {
         self.0.take().unwrap()
     }
     pub(super) fn verify_name(&self) -> Result<()> {
+        self.check_identity(&self.as_file().metadata()?).map(|_| ())
+    }
+
+    fn check_identity(&self, original: &Metadata) -> Result<Metadata> {
         let meta = fs::symlink_metadata(self.path())?;
         ensure!(meta.is_file() && !special(&meta), "暂存路径类型已改变");
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let original = self.as_file().metadata()?;
             ensure!(
                 (original.dev(), original.ino()) == (meta.dev(), meta.ino()),
                 "暂存文件已被替换"
@@ -470,7 +605,9 @@ impl StageFile {
                 == same_file::Handle::from_path(self.path())?,
             "暂存文件已被替换"
         );
-        Ok(())
+        #[cfg(not(unix))]
+        let _ = original;
+        Ok(meta)
     }
 }
 impl Drop for StageFile {
@@ -487,11 +624,10 @@ impl Drop for StageFile {
 }
 
 pub(super) fn stage(target: &Path) -> Result<StageFile> {
-    create_stage(target).map(|file| StageFile(Some(file)))
+    StageFile::in_dir(target.parent().context("缺少目标目录")?)
 }
 
-fn create_stage(target: &Path) -> Result<tempfile::NamedTempFile> {
-    let dir = target.parent().context("缺少目标目录")?;
+fn create_stage(dir: &Path) -> Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".shadow-").suffix(".sfs_tmp");
     #[cfg(windows)]
@@ -727,6 +863,73 @@ fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_block_comparison_rejects_short_and_trailing_bytes_on_either_side() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = Policy::for_roots(dir.path(), dir.path(), &Default::default());
+        let p = Progress::default();
+        let compare =
+            |mut a: &[u8], mut b: &[u8], size| exact_streams(&mut a, &mut b, size, policy, &p);
+        assert_eq!(compare(b"", b"", 0).unwrap(), [digest(b""); 2]);
+        assert_eq!(
+            compare(b"ab", b"ac", 2).unwrap(),
+            [digest(b"ab"), digest(b"ac")]
+        );
+        for changed in [b"a".as_slice(), b"abc"] {
+            assert!(compare(changed, b"ab", 2).is_err());
+            assert!(compare(b"ab", changed, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn peer_hash_reuses_scratch_and_rejects_incomplete_input() {
+        use sha2::{Digest as _, Sha256};
+        let mut f = tempfile::tempfile().unwrap();
+        for len in [262145, 0, 262144, 17, 524288] {
+            let bytes: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            f.set_len(0).unwrap();
+            f.rewind().unwrap();
+            f.write_all(&bytes).unwrap();
+            for dual in [false, true] {
+                f.rewind().unwrap();
+                let mut read = 0;
+                let result = peer_hash(&mut f, len, dual, |n| {
+                    read += n;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(read, len);
+                assert_eq!(
+                    result,
+                    (digest(&bytes), dual.then(|| Sha256::digest(&bytes).into()))
+                );
+            }
+            f.rewind().unwrap();
+            assert!(peer_hash(&mut f, len + 1, true, |_| Ok(())).is_err());
+            if len > 0 {
+                f.rewind().unwrap();
+                assert!(peer_hash(&mut f, len - 1, false, |_| Ok(())).is_err());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_digest_rejects_replaced_entry_with_identical_bytes_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target");
+        fs::write(&path, b"same").unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        fs::rename(&path, dir.path().join("original")).unwrap();
+        fs::write(&path, b"same").unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        assert!(fingerprint_checked(&path, &before, &Progress::default(), 8192).is_err());
+    }
+
     #[test]
     fn scan_hash_rejects_length_changes_before_open() {
         let mut file = tempfile::NamedTempFile::new().unwrap();

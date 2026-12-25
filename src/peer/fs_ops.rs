@@ -3,8 +3,9 @@
 //! block-level delta signatures/patching, remote trash/versioning, and volume flush.
 use super::identity::{AccessScope, PeerOs};
 use super::protocol::*;
+use crate::engine::{StageFile, peer_hash};
 use crate::model::{Deletion, LinkMode, Style};
-use crate::safety::{MutexExt, open_read_nofollow, open_read_with_meta};
+use crate::safety::{MutexExt, open_read_with_meta};
 use crate::storage::Medium;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -100,7 +101,7 @@ impl SecurityPolicy {
             "路径不能包含上级目录跳转（..）"
         );
         let abs = std::path::absolute(&path)?;
-        let (existing_anc, suffix) = split_existing_ancestor(&abs)?;
+        let (existing_anc, suffix, _) = split_existing_ancestor(&abs)?;
         if must_exist {
             ensure!(suffix.is_empty(), "远程目录不存在：{}", abs.display());
         }
@@ -190,7 +191,8 @@ impl SecurityPolicy {
             ensure!(allow_empty, "远程相对路径不能为空");
             return Ok(root.to_owned());
         }
-        let mut cur = root.to_owned();
+        let mut cur = PathBuf::with_capacity(root.as_os_str().len() + 1 + rel_wire.len());
+        cur.push(root);
         let mut parts = rel_wire.split('/').peekable();
         while let Some(part) = parts.next() {
             ensure!(
@@ -202,41 +204,45 @@ impl SecurityPolicy {
                 "非法的相对路径段：{part}"
             );
             cur.push(part);
-            let is_last = parts.peek().is_none();
-            if let Ok(meta) = fs::symlink_metadata(&cur) {
-                if !is_last {
-                    ensure!(
-                        meta.is_dir() && !meta.file_type().is_symlink(),
-                        "中间路径不是真实目录（拒绝符号链接穿越）：{}",
-                        cur.display()
-                    );
-                } else if !allow_leaf_symlink {
-                    ensure!(
-                        !meta.file_type().is_symlink(),
-                        "目标路径是符号链接：{}",
-                        cur.display()
-                    );
+            if parts.peek().is_none() {
+                break;
+            }
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => ensure!(
+                    meta.is_dir() && !meta.file_type().is_symlink(),
+                    "中间路径不是真实目录（拒绝符号链接穿越）：{}",
+                    cur.display()
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("无法访问路径：{}", cur.display()));
                 }
             }
         }
-        // Canonicalize the nearest existing ancestor (or `cur` itself) to prevent case-insensitive
-        // data_dir bypass on macOS/Windows and verify scope/forbidden boundaries.
-        let (existing_anc, suffix) = split_existing_ancestor(&cur)?;
-        // An existing leaf (including a symlink) has already been resolved
-        // here. Avoid resolving it and the configuration directory repeatedly
-        // for the same check. Never cache a resolution across file operations.
+        // Use the same no-follow lookup for the leaf and for locating the
+        // nearest existing ancestor. Never cache it across operations.
+        let (existing_anc, meta) = existing_ancestor(&cur)?;
+        let leaf_exists = existing_anc.as_os_str() == cur.as_os_str();
+        ensure!(
+            (leaf_exists && allow_leaf_symlink) || !meta.file_type().is_symlink(),
+            "目标路径是符号链接：{}",
+            existing_anc.display()
+        );
         let canonical = existing_anc.canonicalize();
-        let resolved_leaf = suffix.is_empty() && canonical.is_ok();
-        let canon_anc = canonical.unwrap_or(existing_anc);
-        let mut resolved = canon_anc.clone();
-        for part in &suffix {
-            resolved.push(part);
-        }
-        self.check_forbidden(&canon_anc, &resolved)?;
+        let resolved_leaf = leaf_exists && canonical.is_ok();
+        let canon_anc = canonical.as_deref().unwrap_or(existing_anc);
+        let extended;
+        let resolved = if leaf_exists {
+            canon_anc
+        } else {
+            extended = canon_anc.join(cur.strip_prefix(existing_anc)?);
+            &extended
+        };
+        self.check_forbidden(canon_anc, resolved)?;
         if cur.as_os_str() != resolved.as_os_str() {
             self.check_forbidden(&cur, &cur)?;
         }
-        self.check_scope(&canon_anc, &resolved)?;
+        self.check_scope(canon_anc, resolved)?;
         if allow_leaf_symlink
             && !resolved_leaf
             && let Ok(canon) = cur.canonicalize()
@@ -283,15 +289,7 @@ pub(crate) fn path_starts_with_os(path: &Path, prefix: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn clear_readonly_windows(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
-    }
-}
+pub(crate) use crate::engine::clear_readonly as clear_readonly_windows;
 
 #[cfg(not(windows))]
 pub(crate) fn clear_readonly_windows(_path: &Path) {}
@@ -316,24 +314,27 @@ fn is_same_fs_object(a: &Path, b: &Path) -> bool {
     }
 }
 
-pub fn split_existing_ancestor(abs: &Path) -> Result<(PathBuf, Vec<String>)> {
-    let mut cur = abs.to_owned();
-    let mut suffix = Vec::new();
-    loop {
-        match fs::symlink_metadata(&cur) {
-            Ok(_) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some(Component::Normal(part)) = cur.components().next_back() else {
-                    bail!("找不到有效的上级目录：{}", abs.display());
-                };
-                suffix.push(part.to_string_lossy().into_owned());
-                ensure!(cur.pop(), "找不到有效的卷：{}", abs.display());
-            }
+pub fn existing_ancestor(abs: &Path) -> Result<(&Path, Metadata)> {
+    for cur in abs.ancestors() {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => return Ok((cur, meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("无法访问路径：{}", cur.display())),
         }
     }
-    suffix.reverse();
-    Ok((cur, suffix))
+    bail!("找不到有效的上级目录：{}", abs.display())
+}
+
+fn split_existing_ancestor(abs: &Path) -> Result<(&Path, Vec<String>, Metadata)> {
+    let (ancestor, meta) = existing_ancestor(abs)?;
+    let mut suffix = Vec::new();
+    for part in abs.strip_prefix(ancestor)?.components() {
+        let Component::Normal(name) = part else {
+            bail!("无效的路径段：{}", abs.display());
+        };
+        suffix.push(name.to_string_lossy().into_owned());
+    }
+    Ok((ancestor, suffix, meta))
 }
 
 // --- OS Quick Locations & Volumes ---
@@ -804,9 +805,8 @@ pub fn create_directory(policy: &SecurityPolicy, req: &MkdirReq) -> Result<Mkdir
 
 pub fn probe_root(policy: &SecurityPolicy, req: &ProbeRootReq) -> Result<ProbeRootResp> {
     let resolved = policy.authorize_root(&req.path, false)?;
-    let (existing_anc, missing_suffix) = split_existing_ancestor(&resolved)?;
+    let (existing_anc, missing_suffix, meta) = split_existing_ancestor(&resolved)?;
     let exists = missing_suffix.is_empty();
-    let meta = fs::symlink_metadata(&existing_anc)?;
     let is_dir = exists && meta.is_dir();
     #[cfg(unix)]
     let ancestor_id = {
@@ -815,13 +815,13 @@ pub fn probe_root(policy: &SecurityPolicy, req: &ProbeRootReq) -> Result<ProbeRo
     };
     #[cfg(not(unix))]
     let ancestor_id = None;
-    let medium = crate::storage::probe_medium(&existing_anc);
-    let (_, free_bytes) = disk_space(&existing_anc);
-    let case_sensitive = detect_case_sensitive(&existing_anc);
+    let medium = crate::storage::probe_medium(existing_anc);
+    let (_, free_bytes) = disk_space(existing_anc);
+    let case_sensitive = detect_case_sensitive(existing_anc);
     Ok(ProbeRootResp {
         exists,
         is_dir,
-        existing_ancestor: SecurityPolicy::to_wire_path(&existing_anc),
+        existing_ancestor: SecurityPolicy::to_wire_path(existing_anc),
         ancestor_id,
         missing_suffix,
         os: PeerOs::current(),
@@ -1047,7 +1047,7 @@ fn walk_dir_task<'scope>(
         return;
     }
 
-    let rd = match fs::read_dir(&abs_dir) {
+    let mut rd = match fs::read_dir(&abs_dir) {
         Ok(rd) => rd,
         Err(e) => {
             // Emit a directory-level error entry instead of crashing the whole tree
@@ -1077,9 +1077,18 @@ fn walk_dir_task<'scope>(
 
     // Keep wide directories bounded. Never drop a failed readdir or an
     // unrepresentable name: a partial mirror source could authorize deletions.
-    let mut rd = rd.peekable();
-    while rd.peek().is_some() {
-        let mut window = Vec::with_capacity(64);
+    // The directory itself was already checked. Only its immediate
+    // children can now match the protected configuration directory.
+    #[cfg(target_os = "linux")]
+    let data_name = (data_canon.parent() == Some(abs_dir.as_path()))
+        .then(|| data_canon.file_name())
+        .flatten();
+    let mut window = Vec::new();
+    let mut meta_list = Vec::new();
+    loop {
+        if cancel.load(Relaxed) {
+            return;
+        }
         for entry in rd.by_ref().take(1024) {
             match entry {
                 Ok(entry) => window.push(entry),
@@ -1090,21 +1099,29 @@ fn walk_dir_task<'scope>(
                 }
             }
         }
-        let stat = |e: fs::DirEntry| {
-            let m = fs::symlink_metadata(e.path());
-            (e, m)
+        if window.is_empty() {
+            break;
+        }
+        let stat = |e: &fs::DirEntry| {
+            #[cfg(unix)]
+            {
+                e.metadata()
+            }
+            #[cfg(not(unix))]
+            {
+                fs::symlink_metadata(e.path())
+            }
         };
-        let meta_list: Vec<_> = if window.len() > 512 {
-            window.into_par_iter().map(stat).collect()
+        if window.len() > 512 {
+            window.par_iter().map(stat).collect_into_vec(&mut meta_list);
         } else {
-            window.into_iter().map(stat).collect()
-        };
-        for (entry, meta_res) in meta_list {
+            meta_list.extend(window.iter().map(stat));
+        }
+        for (entry, meta_res) in window.drain(..).zip(meta_list.drain(..)) {
             if cancel.load(Relaxed) {
                 return;
             }
-            let name_os = entry.file_name();
-            let Some(name) = name_os.to_str() else {
+            let Ok(name) = entry.file_name().into_string() else {
                 let _ = tx.send(Err(anyhow::anyhow!(
                     "远程文件名无法用 UTF-8 表示：{}",
                     entry.path().display()
@@ -1117,11 +1134,14 @@ fn walk_dir_task<'scope>(
             {
                 continue;
             }
-            let full = entry.path();
-            if path_starts_with_os(&full, data_canon) {
+            #[cfg(target_os = "linux")]
+            let protected = data_name.is_some_and(|n| n == name.as_str());
+            #[cfg(not(target_os = "linux"))]
+            let protected = path_starts_with_os(&entry.path(), data_canon);
+            if protected {
                 // Protect a matching entry on the opposite side too.
                 entries.push(ScanEntry {
-                    name: name.to_owned(),
+                    name,
                     flags: SCAN_FLAG_SPECIAL,
                     size: 0,
                     mtime_sec: 0,
@@ -1135,7 +1155,7 @@ fn walk_dir_task<'scope>(
             match meta_res {
                 Err(e) => {
                     entries.push(ScanEntry {
-                        name: name.to_owned(),
+                        name,
                         flags: SCAN_FLAG_SCAN_ERROR,
                         size: 0,
                         mtime_sec: 0,
@@ -1150,7 +1170,7 @@ fn walk_dir_task<'scope>(
                     let Ok(modified) = meta.modified() else {
                         let _ = tx.send(Err(anyhow::anyhow!(
                             "无法读取远程修改时间：{}",
-                            full.display()
+                            entry.path().display()
                         )));
                         return;
                     };
@@ -1162,7 +1182,7 @@ fn walk_dir_task<'scope>(
                         #[cfg(not(windows))]
                         let flags = SCAN_FLAG_SYMLINK;
                         let link_target = if link_mode == LinkMode::Direct {
-                            fs::read_link(&full)
+                            fs::read_link(entry.path())
                                 .ok()
                                 .and_then(|t| t.to_str().map(str::to_owned))
                         } else {
@@ -1176,7 +1196,7 @@ fn walk_dir_task<'scope>(
                             }
                         }
                         entries.push(ScanEntry {
-                            name: name.to_owned(),
+                            name,
                             flags,
                             size: 0,
                             mtime_sec,
@@ -1186,9 +1206,17 @@ fn walk_dir_task<'scope>(
                             reason: None,
                         });
                     } else if ft.is_dir() {
-                        let child_id = next_id.fetch_add(1, Relaxed);
+                        if !non_recursive && !name.eq_ignore_ascii_case(".shadowfilesync") {
+                            let child_id = next_id.fetch_add(1, Relaxed);
+                            let child_rel = if rel_path.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{rel_path}/{name}")
+                            };
+                            subdirs.push((child_id, entry.path(), child_rel));
+                        }
                         entries.push(ScanEntry {
-                            name: name.to_owned(),
+                            name,
                             flags: SCAN_FLAG_DIR,
                             size: 0,
                             mtime_sec,
@@ -1197,18 +1225,9 @@ fn walk_dir_task<'scope>(
                             link_target: None,
                             reason: None,
                         });
-                        // Skip descending into pruned system/build directories (the dir entry itself is
-                        // still reported so Scanner::walk() records the exact Excluded reason locally!).
-                        if !non_recursive && !name.eq_ignore_ascii_case(".shadowfilesync") {
-                            let child_rel = if rel_path.is_empty() {
-                                name.to_owned()
-                            } else {
-                                format!("{rel_path}/{name}")
-                            };
-                            subdirs.push((child_id, full, child_rel));
-                        }
                     } else if ft.is_file() {
-                        if !non_recursive && let Some(limit) = filter.read_limit(name, meta.len()) {
+                        if !non_recursive && let Some(limit) = filter.read_limit(&name, meta.len())
+                        {
                             // Only read regular files through the same authorized path as a
                             // normal download. An unreadable file is handled by the scanner
                             // if the directory is actually visited on the controller.
@@ -1219,7 +1238,7 @@ fn walk_dir_task<'scope>(
                                     format!("{rel_path}/{name}")
                                 };
                                 let path = policy.resolve_rel_nonempty(root, &rel, false)?;
-                                let mut f = open_read_nofollow(&path)?;
+                                let (mut f, opened) = open_read_with_meta(&path)?;
                                 let expected = FileExpectation {
                                     size: meta.len(),
                                     mtime_sec,
@@ -1227,19 +1246,19 @@ fn walk_dir_task<'scope>(
                                     file_id: meta_file_id(&meta),
                                     hash: None,
                                 };
-                                expected.check_metadata(&f.metadata()?)?;
+                                expected.check_metadata(&opened)?;
                                 let mut bytes = vec![0; limit];
                                 f.read_exact(&mut bytes)?;
                                 expected.check_metadata(&fs::symlink_metadata(path)?)?;
                                 Ok(bytes)
                             };
                             if let Ok(bytes) = read() {
-                                filter.add(Path::new(&rel_path), name, &bytes);
+                                filter.add(Path::new(&rel_path), &name, &bytes);
                                 rules.push((name.to_owned(), Sha256::digest(&bytes).into()));
                             }
                         }
                         entries.push(ScanEntry {
-                            name: name.to_owned(),
+                            name,
                             flags: 0,
                             size: meta.len(),
                             mtime_sec,
@@ -1250,7 +1269,7 @@ fn walk_dir_task<'scope>(
                         });
                     } else {
                         entries.push(ScanEntry {
-                            name: name.to_owned(),
+                            name,
                             flags: SCAN_FLAG_SPECIAL,
                             size: 0,
                             mtime_sec,
@@ -1262,7 +1281,6 @@ fn walk_dir_task<'scope>(
                     }
                 }
             }
-
             // Flush wide directories in 2,048-entry chunks for EVERY entry kind (including symlinks
             // and stat errors) so a single huge directory never exceeds the 32 MiB uncompressed frame cap.
             if entries.len() >= 2048
@@ -1406,33 +1424,13 @@ fn hash_one_file(
             hash: None,
         };
         expected.check_metadata(&meta)?;
-        let mut xxh = XxHash3_128::new();
-        let mut sha = dual_hash.then(Sha256::new);
-        let mut buf = vec![0u8; item.expected_size.clamp(1, 256 * 1024) as usize];
-        let mut read_total = 0u64;
-        loop {
+        let result = peer_hash(&mut f, item.expected_size, dual_hash, |_| {
             ensure!(!cancel.load(Relaxed), "操作已取消");
-            let n = f.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            xxh.write(&buf[..n]);
-            if let Some(s) = &mut sha {
-                s.update(&buf[..n]);
-            }
-            read_total += n as u64;
-        }
-        ensure!(read_total == item.expected_size, "哈希读取期间文件已改变");
+            Ok(())
+        })?;
         expected.check_metadata(&f.metadata()?)?;
         expected.check_metadata(&fs::symlink_metadata(&full)?)?;
-        let xxh_out = xxh.finish_128().to_le_bytes();
-        let sha_out = sha.map(|s| {
-            let d = s.finalize();
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&d);
-            arr
-        });
-        Ok((xxh_out, sha_out))
+        Ok(result)
     };
     match work() {
         Ok((xxh3_128, sha256)) => HashResultItem {
@@ -1509,7 +1507,7 @@ pub fn read_record(
     let inline = req.capture && remaining <= INLINE_RECORD;
     while remaining > 0 {
         ensure!(!cancel.load(Relaxed), "会话已取消");
-        let n = buf.len().min(remaining as usize);
+        let n = remaining.min(buf.len() as u64) as usize;
         f.read_exact(&mut buf[..n])?;
         hash.write(&buf[..n]);
         if inline {
@@ -1556,16 +1554,7 @@ impl FileExpectation {
         if retain || self.hash.is_some() {
             let (mut f, opened) = open_read_with_meta(path)?;
             self.check_metadata(&opened)?;
-            let mut hash = XxHash3_128::new();
-            let mut buf = vec![0; self.size.clamp(1, 256 * 1024) as usize];
-            let mut remaining = self.size;
-            while remaining != 0 {
-                let n = remaining.min(buf.len() as u64) as usize;
-                f.read_exact(&mut buf[..n])?;
-                hash.write(&buf[..n]);
-                remaining -= n as u64;
-            }
-            let digest = hash.finish_128().to_le_bytes();
+            let (digest, _) = peer_hash(&mut f, self.size, false, |_| Ok(()))?;
             self.check_digest(digest)?;
             self.check_metadata(&fs::symlink_metadata(path)?)?;
             return Ok(retain.then_some(digest));
@@ -2319,28 +2308,46 @@ pub fn verify_file_stage(
     cancel: &AtomicBool,
 ) -> Result<()> {
     file.rewind()?;
-    let mut hasher = XxHash3_128::new();
-    let mut buf = vec![0; size.clamp(1, 256 * 1024) as usize];
-    let mut remaining = size;
-    while remaining > 0 {
+    let (stored, _) = peer_hash(file, size, false, |_| {
         ensure!(!cancel.load(Relaxed), "会话已取消");
-        let n = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..n])?;
-        hasher.write(&buf[..n]);
-        remaining -= n as u64;
-    }
-    ensure!(
-        file.read(&mut [0])? == 0 && hasher.finish_128().to_le_bytes() == digest,
-        "远程文件写入后校验失败"
-    );
+        Ok(())
+    })?;
+    ensure!(stored == digest, "远程文件写入后校验失败");
     Ok(())
 }
 
-pub fn stream_tempfile(parent: &Path) -> Result<tempfile::NamedTempFile> {
-    Ok(tempfile::Builder::new()
-        .prefix(".shadow-")
-        .suffix(".sfs_tmp")
-        .tempfile_in(parent)?)
+// Snapshot the completed writer before queueing it. Check the name again
+// at publication, even if the read-back verified the original handle.
+pub struct PeerStage {
+    tmp: StageFile,
+    meta: Metadata,
+}
+
+impl PeerStage {
+    pub fn seal(tmp: StageFile, size: u64) -> Result<Self> {
+        let meta = tmp.as_file().metadata()?;
+        ensure!(meta.len() == size, "联机暂存文件长度不一致");
+        Ok(Self { tmp, meta })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.tmp.check_sealed(&self.meta)
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        &self.meta
+    }
+
+    #[cfg(windows)]
+    pub fn file(&self) -> &File {
+        self.tmp.as_file()
+    }
+
+    pub fn persist(self, dst: &Path, replace: bool) -> Result<File> {
+        self.tmp
+            .persist_checked(dst, replace, &self.meta)
+            .with_context(|| format!("提交文件失败：{}", dst.display()))
+    }
 }
 
 /// Temporary handles are a separate resource from the transfer buffer. Keep
@@ -2365,14 +2372,14 @@ pub struct StagedFile<T> {
     _space: super::stream::Space,
     pub file: StreamFile,
     // A replay already has a commit receipt and needs no disk work.
-    stage: Result<Option<(tempfile::NamedTempFile, T)>>,
+    stage: Result<Option<(PeerStage, T)>>,
 }
 
 /// A writer per lane writes each record as soon as it arrives. The consumer
 /// can flush and publish earlier files while this writer stages the next.
 pub fn stage_stream<T: Send>(
     input: super::client::IncomingFiles,
-    mut create: impl FnMut(&StreamFile) -> Result<Option<(tempfile::NamedTempFile, T)>> + Send,
+    mut create: impl FnMut(&StreamFile) -> Result<Option<(StageFile, T)>> + Send,
     mut commit: impl FnMut(Vec<StagedFile<T>>) -> Result<()>,
 ) -> Result<()> {
     let handles = stage_handle_budget();
@@ -2394,17 +2401,20 @@ pub fn stage_stream<T: Send>(
                             return Ok(None);
                         };
                         ensure!(
-                            XxHash3_128::oneshot(&file.data).to_le_bytes() == file.xxh3_128,
+                            XxHash3_128::oneshot(file.data()).to_le_bytes() == file.xxh3_128,
                             "小文件数据校验不匹配：{}",
                             file.name
                         );
-                        tmp.write_all(&file.data)?;
+                        tmp.write_all(file.data())?;
                         tmp.as_file().set_modified(sec_nsec_to_system_time(
                             file.mtime_sec,
                             file.mtime_nsec,
                         ))?;
                         apply_unix_mode(tmp.as_file(), file.mode)?;
-                        Ok(Some((tmp, target)))
+                        Ok(Some((
+                            PeerStage::seal(tmp, file.data().len() as u64)?,
+                            target,
+                        )))
                     })();
                     if tx
                         .send(StagedFile {
@@ -2444,7 +2454,7 @@ pub fn publish_ready<T: Send, R: Send>(
     files: Vec<StagedFile<T>>,
     verify: bool,
     flush_before_publish: bool,
-    publish: impl Fn(&StreamFile, tempfile::NamedTempFile, T) -> Result<R> + Sync,
+    publish: impl Fn(&StreamFile, PeerStage, T) -> Result<R> + Sync,
 ) -> Vec<(u32, Result<R>)> {
     #[cfg(target_os = "linux")]
     let flushed = (|| -> Result<()> {
@@ -2452,10 +2462,10 @@ pub fn publish_ready<T: Send, R: Send>(
         if verify || flush_before_publish {
             let mut volumes = std::collections::HashSet::new();
             for entry in &files {
-                if let Ok(Some((tmp, _))) = &entry.stage
-                    && volumes.insert(tmp.as_file().metadata()?.dev())
+                if let Ok(Some((stage, _))) = &entry.stage
+                    && volumes.insert(stage.meta.dev())
                 {
-                    rustix::fs::syncfs(tmp.as_file())?;
+                    rustix::fs::syncfs(stage.tmp.as_file())?;
                 }
             }
         }
@@ -2463,7 +2473,7 @@ pub fn publish_ready<T: Send, R: Send>(
     })();
     let finish = |entry: StagedFile<T>| {
         let file = &entry.file;
-        let (mut tmp, target) = match entry.stage {
+        let (mut stage, target) = match entry.stage {
             Ok(Some(stage)) => stage,
             Ok(None) => return None,
             Err(e) => return Some((file.op_id, Err(e))),
@@ -2474,11 +2484,11 @@ pub fn publish_ready<T: Send, R: Send>(
                 bail!("落盘失败，未提交文件：{e:#}");
             }
             #[cfg(not(target_os = "linux"))]
-            tmp.as_file().sync_all()?;
+            stage.tmp.as_file().sync_all()?;
             if verify {
-                verify_stream_stage(tmp.as_file_mut(), &file.data)?;
+                verify_stream_stage(stage.tmp.as_file_mut(), file.data())?;
             }
-            publish(file, tmp, target)
+            publish(file, stage, target)
         })();
         Some((file.op_id, outcome))
     };
@@ -2498,7 +2508,7 @@ pub fn prepare_upload(
     root: &Path,
     file: &StreamFile,
     init: &StreamPutInitReq,
-) -> Result<(tempfile::NamedTempFile, String)> {
+) -> Result<(StageFile, String)> {
     policy.require_writable()?;
     let dir = init
         .dirs
@@ -2511,7 +2521,7 @@ pub fn prepare_upload(
     };
     let target = policy.resolve_rel_nonempty(root, &rel, false)?;
     let parent = target.parent().context("目标缺少父目录")?;
-    Ok((stream_tempfile(parent)?, rel))
+    Ok((StageFile::in_dir(parent)?, rel))
 }
 
 /// Durability and the destination precondition are checked before removing
@@ -2521,7 +2531,7 @@ pub fn publish_stage(
     policy: &SecurityPolicy,
     root: &Path,
     rel: &str,
-    tmp: tempfile::NamedTempFile,
+    tmp: PeerStage,
     replace: bool,
     expected: Option<&FileExpectation>,
     deletion: Deletion,
@@ -2538,9 +2548,11 @@ pub fn publish_stage(
     );
     // Capture metadata on the staged handle. After successful publication
     // a failed cleanup must never trigger a second transfer.
-    let meta = tmp.as_file().metadata()?;
-    let (sec, nsec) = system_time_to_sec_nsec(meta.modified()?);
-    let file_id = meta_file_id(&meta);
+    let (sec, nsec) = system_time_to_sec_nsec(tmp.meta.modified()?);
+    let file_id = meta_file_id(&tmp.meta);
+    if replace {
+        tmp.check()?;
+    }
     if let Some(expected) = expected
         && deletion == Deletion::Versions
         && version_folder.is_empty()
@@ -2555,8 +2567,7 @@ pub fn publish_stage(
             retain,
             cancel,
             |dst| {
-                tmp.persist_noclobber(dst)
-                    .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
+                tmp.persist(dst, false)?;
                 Ok(())
             },
         )?;
@@ -2575,10 +2586,10 @@ pub fn publish_stage(
         // no-clobber rollback guarantee as the staged publication below.
         #[cfg(target_os = "linux")]
         if let Some(old) = crate::engine::recycle::home::put(&target)? {
-            if let Err(error) = tmp.persist_noclobber(&target) {
+            if let Err(error) = tmp.persist(&target, false) {
                 old.rollback(&target)
-                    .with_context(|| format!("提交失败，回滚原件失败：{}", error.error))?;
-                bail!("提交文件失败 {rel}：{}", error.error);
+                    .with_context(|| format!("提交失败，回滚原件失败：{error:#}"))?;
+                return Err(error);
             }
             return Ok((sec, nsec, file_id, outcome));
         }
@@ -2591,8 +2602,7 @@ pub fn publish_stage(
             .join(target.file_name().context("目标缺少文件名")?);
         let dir = dir.keep();
         let result = move_and_commit(&target, &backup, |dst| {
-            tmp.persist_noclobber(dst)
-                .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
+            tmp.persist(dst, false)?;
             Ok(())
         });
         if result.is_ok()
@@ -2619,12 +2629,7 @@ pub fn publish_stage(
             timestamp_tag,
         )?;
     }
-    if overwrite {
-        tmp.persist(&target)
-    } else {
-        tmp.persist_noclobber(&target)
-    }
-    .map_err(|e| anyhow::anyhow!("提交文件失败 {rel}：{}", e.error))?;
+    tmp.persist(&target, overwrite)?;
     Ok((sec, nsec, file_id, outcome))
 }
 
@@ -2672,21 +2677,14 @@ pub fn compute_delta_signatures(path: &Path, block_size: u32) -> Result<DeltaSig
     let count = count as usize;
     let mut hashes = Vec::with_capacity(count);
     let mut buf = vec![0u8; bs];
-    loop {
-        let mut filled = 0usize;
-        while filled < bs {
-            let n = f.read(&mut buf[filled..])?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        if filled == 0 {
-            break;
-        }
-        ensure!(hashes.len() < count, "差分读取期间文件变大");
-        hashes.push(XxHash3_128::oneshot(&buf[..filled]).to_le_bytes());
+    let mut remaining = len;
+    while remaining != 0 {
+        let n = remaining.min(bs as u64) as usize;
+        f.read_exact(&mut buf[..n])?;
+        hashes.push(XxHash3_128::oneshot(&buf[..n]).to_le_bytes());
+        remaining -= n as u64;
     }
+    ensure!(f.read(&mut [0])? == 0, "差分读取期间文件变大");
     Ok(DeltaSigResp {
         file_size: len,
         block_size: bs as u32,
@@ -2694,13 +2692,14 @@ pub fn compute_delta_signatures(path: &Path, block_size: u32) -> Result<DeltaSig
     })
 }
 
-/// Build delta patch operations comparing local `src_path` against receiver's `sig` table.
-/// Returns `(ops, total_size, full_xxh3_128, matched_bytes)`.
+/// Compare the already checked source handle against the receiver's block table.
+/// Returns `(total_size, full_xxh3_128, matched_bytes)`.
 pub fn build_delta_ops(
-    src_path: &Path,
+    f: &mut File,
+    size: u64,
     sig: &DeltaSigResp,
     cancel: &AtomicBool,
-    mut emit: impl FnMut(Vec<DeltaOp>) -> Result<()>,
+    mut emit: impl FnMut(Vec<DeltaOp<'static>>) -> Result<()>,
 ) -> Result<(u64, [u8; 16], u64)> {
     let bs = sig.block_size as usize;
     let mut index: HashMap<[u8; 16], u64> = HashMap::with_capacity(sig.block_hashes.len());
@@ -2708,7 +2707,6 @@ pub fn build_delta_ops(
         index.entry(*h).or_insert((i as u64) * (bs as u64));
     }
 
-    let mut f = open_read_nofollow(src_path)?;
     let mut buf = vec![0u8; bs];
     let mut full_hash = XxHash3_128::new();
     let mut total_size = 0u64;
@@ -2716,25 +2714,26 @@ pub fn build_delta_ops(
     let mut ops = Vec::new();
     let mut pending_lit_bytes = 0usize;
 
-    loop {
+    while total_size < size {
         ensure!(!cancel.load(Relaxed), "操作已取消");
-        let mut filled = 0usize;
-        while filled < bs {
-            let n = f.read(&mut buf[filled..])?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        if filled == 0 {
-            break;
-        }
+        let filled = (size - total_size).min(bs as u64) as usize;
+        f.read_exact(&mut buf[..filled])?;
         let block = &buf[..filled];
         full_hash.write(block);
         total_size += filled as u64;
 
         let bh = XxHash3_128::oneshot(block).to_le_bytes();
-        if let Some(&old_offset) = index.get(&bh)
+        // Prefer the same offset for repeated blocks (e.g. zero-filled
+        // disk images). Sequential runs then need just one seek and op.
+        let position = total_size - filled as u64;
+        let matched = if position < sig.file_size
+            && sig.block_hashes.get((position / bs as u64) as usize) == Some(&bh)
+        {
+            Some(position)
+        } else {
+            index.get(&bh).copied()
+        };
+        if let Some(old_offset) = matched
             && old_offset + (filled as u64) <= sig.file_size
         {
             matched_bytes += filled as u64;
@@ -2752,7 +2751,7 @@ pub fn build_delta_ops(
             }
         } else {
             pending_lit_bytes += filled;
-            ops.push(DeltaOp::Literal(block.to_vec()));
+            ops.push(DeltaOp::Literal(block.to_vec().into()));
         }
 
         // Bound a coalesced copy too: a huge identical file otherwise leaves
@@ -2766,6 +2765,7 @@ pub fn build_delta_ops(
         }
     }
 
+    ensure!(f.read(&mut [0])? == 0, "差分上传期间文件变大");
     if !ops.is_empty() {
         emit(ops)?;
     }
@@ -2782,20 +2782,24 @@ pub fn build_delta_ops(
 pub fn apply_delta_ops(
     old_file: &mut File,
     dst_file: &mut File,
-    ops: &[DeltaOp],
+    ops: &[DeltaOp<'_>],
     hasher: &mut XxHash3_128,
     written: &mut u64,
     max_size: u64,
+    copy_buf: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut copy_buf = vec![0u8; 256 * 1024];
     for op in ops {
         match op {
             DeltaOp::CopyOld { offset, len } => {
-                let next_written = written
-                    .checked_add(*len as u64)
-                    .filter(|&w| w <= max_size)
-                    .context("差分补丁复制长度超过目标文件大小上限")?;
-                let _ = next_written;
+                ensure!(
+                    written
+                        .checked_add(*len as u64)
+                        .is_some_and(|w| w <= max_size),
+                    "差分补丁复制长度超过目标文件大小上限"
+                );
+                if copy_buf.is_empty() {
+                    copy_buf.resize(256 * 1024, 0);
+                }
                 old_file.seek(SeekFrom::Start(*offset))?;
                 let mut rem = *len as usize;
                 while rem > 0 {
@@ -2878,6 +2882,55 @@ pub fn meta_file_id(meta: &Metadata) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_stage_never_publishes_or_cleans_up_a_substituted_name() {
+        for publish in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            fs::write(&target, b"original").unwrap();
+            let mut writer = StageFile::in_dir(dir.path()).unwrap();
+            writer.write_all(b"good").unwrap();
+            let stage = PeerStage::seal(writer, 4).unwrap();
+            stage.check().unwrap();
+            let path = stage.tmp.path().to_owned();
+            fs::rename(&path, dir.path().join("moved")).unwrap();
+            fs::write(&path, b"edit").unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(stage.meta.modified().unwrap())
+                .unwrap();
+            if publish {
+                assert!(stage.persist(&target, true).is_err());
+            } else {
+                drop(stage);
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"edit");
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn peer_stage_rejects_truncation_and_new_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let mut writer = StageFile::in_dir(dir.path()).unwrap();
+        writer.write_all(b"good").unwrap();
+        let stage = PeerStage::seal(writer, 4).unwrap();
+        stage.tmp.as_file().set_len(2).unwrap();
+        assert!(stage.persist(&target, false).is_err());
+        assert!(!target.exists());
+
+        let writer = StageFile::in_dir(dir.path()).unwrap();
+        let path = writer.path().to_owned();
+        let stage = PeerStage::seal(writer, 0).unwrap();
+        fs::write(&target, b"new").unwrap();
+        assert!(stage.persist(&target, false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!path.exists());
+    }
 
     #[test]
     fn failed_publication_restores_both_destination_and_previous_version() {
@@ -2976,14 +3029,75 @@ mod tests {
                 .is_err()
         );
         assert!(restricted.require_writable().is_err());
+        let allowed = allowed.canonicalize().unwrap();
+        assert_eq!(
+            restricted
+                .resolve_rel(&allowed, "new/nested/file", false)
+                .unwrap(),
+            allowed.join("new/nested/file")
+        );
+        assert!(
+            restricted
+                .resolve_rel(&allowed, "new/sync.ffs_lock", false)
+                .is_err()
+        );
+        let (ancestor, suffix, meta) = split_existing_ancestor(&allowed.join("new/nested/file"))
+            .map(|(ancestor, suffix, meta)| (ancestor.to_owned(), suffix, meta))
+            .unwrap();
+        assert_eq!(ancestor, allowed);
+        assert_eq!(suffix, ["new", "nested", "file"]);
+        assert!(meta.is_dir());
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&secret, allowed.join("escape")).unwrap();
+            assert!(restricted.resolve_rel(&allowed, "escape", true).is_err());
+            assert!(full_policy.resolve_rel(&allowed, "escape", false).is_err());
+            assert!(full_policy.resolve_rel(&allowed, "escape", true).is_ok());
             assert!(
                 restricted
                     .resolve_rel(&allowed, "escape/file.txt", false)
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_delta_blocks_coalesce_in_source_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("disk");
+        let size = DELTA_BLOCK_SIZE * 16;
+        File::create(&src).unwrap().set_len(size.into()).unwrap();
+        let sig = compute_delta_signatures(&src, DELTA_BLOCK_SIZE).unwrap();
+        let mut operations = Vec::new();
+        build_delta_ops(
+            &mut File::open(&src).unwrap(),
+            size.into(),
+            &sig,
+            &AtomicBool::new(false),
+            |ops| {
+                operations.extend(ops);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            operations,
+            [DeltaOp::CopyOld {
+                offset: 0,
+                len: size
+            }]
+        );
+        for declared in [size - 1, size + 1] {
+            assert!(
+                build_delta_ops(
+                    &mut File::open(&src).unwrap(),
+                    declared.into(),
+                    &sig,
+                    &AtomicBool::new(false),
+                    |_| Ok(()),
+                )
+                .is_err()
             );
         }
     }
@@ -3012,12 +3126,17 @@ mod tests {
         let sig = compute_delta_signatures(&old_path, DELTA_BLOCK_SIZE).unwrap();
         let cancel = AtomicBool::new(false);
         let mut all_ops = Vec::new();
-        let (total_size, expected_hash, matched) =
-            build_delta_ops(&new_path, &sig, &cancel, |ops| {
+        let (total_size, expected_hash, matched) = build_delta_ops(
+            &mut File::open(&new_path).unwrap(),
+            new_data.len() as u64,
+            &sig,
+            &cancel,
+            |ops| {
                 all_ops.extend(ops);
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(total_size, new_data.len() as u64);
         assert!(matched >= 15 * 128 * 1024);
 
@@ -3032,6 +3151,7 @@ mod tests {
             &mut hasher,
             &mut written,
             total_size,
+            &mut Vec::new(),
         )
         .unwrap();
         assert_eq!(written, total_size);

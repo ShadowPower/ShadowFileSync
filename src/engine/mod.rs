@@ -46,7 +46,9 @@ mod selection;
 pub use selection::{Selection, SelectionBackup};
 mod timestamp;
 mod transfer;
-pub(crate) use transfer::drop_page_cache;
+#[cfg(windows)]
+pub(crate) use transfer::clear_readonly;
+pub(crate) use transfer::{StageFile, drop_page_cache, peer_hash};
 pub mod versions;
 pub mod watch;
 use crate::storage::{Policy, Workers};
@@ -1657,9 +1659,10 @@ impl Scanner<'_> {
             reason
         };
         let mut local_scanned = 0u64;
+        let different_parents = rel[0] != rel[1];
         'items: for item in entries.items() {
             self.progress.check()?;
-            let right = (rel[0] != rel[1] || item.right.is_some())
+            let right = (different_parents || item.right.is_some())
                 .then(|| rel[1].join(item.right.as_ref().unwrap_or(&item.name)));
             let sub = if rel[0].as_os_str().is_empty() {
                 PathBuf::from(item.name)
@@ -1927,7 +1930,11 @@ impl Scanner<'_> {
         }
         let peer_content = self.peer_content_mode();
         let compare_content = self.job.compare_for(self.pair) == Compare::Content;
-        rows.par_iter_mut().try_for_each(|row| -> Result<()> {
+        // Metadata-only classification does no file I/O. Let parallel
+        // directory traversal handle small folders without per-row tasks.
+        let grain = if compare_content { 1 } else { 128 };
+        let work = rows.par_iter_mut().with_min_len(grain);
+        work.try_for_each(|row| -> Result<()> {
             self.progress.check()?;
             if row.diff == Diff::Ambiguous {
                 row.suggested = Action::Conflict;
@@ -2084,6 +2091,7 @@ impl Scanner<'_> {
                         },
                         self.progress,
                     )?;
+                    out.reserve(resp.len());
                     for item in resp {
                         let idx = item.item_id as usize;
                         if item.ok {
@@ -2097,42 +2105,25 @@ impl Scanner<'_> {
                 let pairs: Vec<(usize, SideHashEntry)> = candidates
                     .par_iter()
                     .filter_map(|&idx| {
-                        rows[idx].sides[side].as_ref()?;
+                        let stamp = rows[idx].sides[side].as_ref()?;
                         let res = (|| -> SideHashEntry {
                             if dual
                                 && self.state.server(side).is_none()
                                 && !rows[idx].follows_links()
                             {
-                                use sha2::{Digest as _, Sha256};
                                 let path = rows[idx].physical(self.state, side, false);
-                                let expected_size =
-                                    rows[idx].sides[side].as_ref().map(|s| s.size).unwrap_or(0);
                                 let mut f = read_nofollow(&path)?;
-                                let mut xxh = twox_hash::XxHash3_128::new();
-                                let mut sha = Sha256::new();
-                                let mut buf =
-                                    vec![0u8; expected_size.clamp(1, 256 * 1024) as usize];
-                                let mut read_total = 0u64;
-                                loop {
-                                    self.progress.check()?;
-                                    let n = f.read(&mut buf)?;
-                                    if n == 0 {
-                                        break;
+                                let result = peer_hash(&mut f, stamp.size, true, |n| {
+                                    if n > 0 {
+                                        self.progress.read.fetch_add(n, Relaxed);
                                     }
-                                    xxh.write(&buf[..n]);
-                                    sha.update(&buf[..n]);
-                                    read_total += n as u64;
-                                    self.progress.read.fetch_add(n as u64, Relaxed);
-                                }
-                                ensure!(
-                                    read_total == expected_size,
-                                    "本地文件大小在内容校验期间发生变化：{}",
-                                    path.display()
-                                );
+                                    self.progress.check()
+                                })
+                                .with_context(|| {
+                                    format!("本地文件内容校验失败：{}", path.display())
+                                })?;
                                 rows[idx].validate_side(self.state, side, self.progress, false)?;
-                                let mut sarr = [0u8; 32];
-                                sarr.copy_from_slice(&sha.finalize());
-                                Ok((xxh.finish_128().to_le_bytes(), Some(sarr)))
+                                Ok(result)
                             } else {
                                 let d = rows[idx].content_hash(self.state, side, self.progress)?;
                                 Ok((d, None))
@@ -2141,6 +2132,7 @@ impl Scanner<'_> {
                         Some((idx, res))
                     })
                     .collect();
+                out.reserve(pairs.len());
                 for (idx, r) in pairs {
                     out.insert(idx, r);
                 }

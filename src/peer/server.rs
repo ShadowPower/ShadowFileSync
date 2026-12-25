@@ -153,7 +153,7 @@ impl ActiveController {
 }
 
 struct StagedResume {
-    temp: tempfile::NamedTempFile,
+    temp: crate::engine::StageFile,
     target_path: PathBuf,
     created: Instant,
     size: u64,
@@ -1272,8 +1272,8 @@ fn dispatch_control_rpc(
             let res = (|| -> Result<u64> {
                 policy.require_writable()?;
                 let root = policy.authorize_root(&req.root_path, false)?;
-                let (anc, _) = fs_ops::split_existing_ancestor(&root)?;
-                let lock = HeldPeerLock::acquire(&anc)?;
+                let (anc, _) = fs_ops::existing_ancestor(&root)?;
+                let lock = HeldPeerLock::acquire(anc)?;
                 let id = *next_lock_id;
                 *next_lock_id += 1;
                 ctrl.held_locks.lock_ok().insert(id, lock);
@@ -1708,8 +1708,10 @@ fn handle_stream_put(
                     return Ok(());
                 }
                 let space = state.buffer.reserve(frame.payload.len(), stopped)?;
-                let file = decode_stream_file(&frame.payload)?;
-                state.bytes_recv.fetch_add(file.data.len() as u64, Relaxed);
+                let file = decode_stream_file(frame.payload)?;
+                state
+                    .bytes_recv
+                    .fetch_add(file.data().len() as u64, Relaxed);
                 // Bound journal storage independently of payload and file count.
                 metadata += 128 + file.name.len();
                 ensure!(metadata <= MAX_STREAM_METADATA, "联机文件元数据过大");
@@ -1890,7 +1892,7 @@ fn handle_stream_get(
                     let space = state
                         .buffer
                         .prefetch(item.expected_size as usize + item.name.len() + 64, stopped)?;
-                    let file = (|| -> Result<StreamFile> {
+                    let payload = (|| -> Result<Vec<u8>> {
                         let rel_dir = init
                             .dirs
                             .get(item.dir_id as usize)
@@ -1913,17 +1915,6 @@ fn handle_stream_get(
                             meta.len() == item.expected_size,
                             "文件大小在读取时发生变化：{rel}"
                         );
-                        let mut data = vec![0; item.expected_size as usize];
-                        (&f).read_exact(&mut data)?;
-                        let after = f.metadata()?;
-                        ensure!(
-                            after.len() == item.expected_size
-                                && after.modified()? == meta.modified()?,
-                            "文件大小在读取时发生变化：{rel}"
-                        );
-                        let digest = XxHash3_128::oneshot(&data).to_le_bytes();
-                        let (mtime_sec, mtime_nsec) =
-                            fs_ops::system_time_to_sec_nsec(meta.modified()?);
                         #[cfg(unix)]
                         let mode = {
                             use std::os::unix::fs::PermissionsExt;
@@ -1931,18 +1922,25 @@ fn handle_stream_get(
                         };
                         #[cfg(not(unix))]
                         let mode = 0u32;
-                        Ok(StreamFile {
-                            op_id: item.op_id,
-                            dir_id: item.dir_id,
-                            name: item.name.clone(),
-                            mtime_sec,
-                            mtime_nsec,
+                        let modified = fs_ops::system_time_to_sec_nsec(meta.modified()?);
+                        let (payload, _) = encode_stream_file(
+                            &mut &f,
+                            item.op_id,
+                            item.dir_id,
+                            &item.name,
+                            modified,
                             mode,
-                            xxh3_128: digest,
-                            data,
-                        })
+                            item.expected_size,
+                        )?;
+                        let after = f.metadata()?;
+                        ensure!(
+                            after.len() == item.expected_size
+                                && after.modified()? == meta.modified()?,
+                            "文件大小在读取时发生变化：{rel}"
+                        );
+                        Ok(payload)
                     })()?;
-                    Ok((space, file))
+                    Ok((space, payload, item))
                 })();
                 let failed = result.is_err();
                 if tx.send(result).is_err() || failed {
@@ -1954,7 +1952,7 @@ fn handle_stream_get(
         |rx| {
             let mut output = stream::BufferedOutput::new(stream);
             for result in &rx {
-                let (_space, file) = match result {
+                let (_space, payload, item) = match result {
                     Ok(value) => value,
                     Err(e) => {
                         write_frame(
@@ -1969,13 +1967,13 @@ fn handle_stream_get(
                     &mut output,
                     MsgType::SmallFile,
                     0,
-                    &encode_stream_file(&file),
-                    !lz4::is_precompressed_name(&file.name),
+                    &payload,
+                    !lz4::is_precompressed_name(&item.name),
                 )?;
                 if rx.is_empty() {
                     output.flush()?;
                 }
-                state.bytes_sent.fetch_add(file.data.len() as u64, Relaxed);
+                state.bytes_sent.fetch_add(item.expected_size, Relaxed);
                 state.items_processed.fetch_add(1, Relaxed);
             }
             flow.send(&mut output, MsgType::SmallFile, FLAG_EOS, &[], false)?;
@@ -2084,14 +2082,7 @@ fn handle_put_file(
         )
     } else {
         let parent = target.parent().context("目标缺少父目录")?;
-        (
-            tempfile::Builder::new()
-                .prefix(".shadow-")
-                .suffix(".sfs_tmp")
-                .tempfile_in(parent)?,
-            0,
-            None,
-        )
+        (crate::engine::StageFile::in_dir(parent)?, 0, None)
     };
 
     if !init.fresh {
@@ -2121,7 +2112,7 @@ fn handle_put_file(
         let mut buf = vec![0u8; 256 * 1024];
         let mut rem = resume_offset;
         while rem > 0 {
-            let take = (rem as usize).min(buf.len());
+            let take = rem.min(buf.len() as u64) as usize;
             ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
             dst_file.read_exact(&mut buf[..take])?;
             hasher.write(&buf[..take]);
@@ -2131,6 +2122,7 @@ fn handle_put_file(
     }
 
     let mut old_file_for_delta: Option<File> = None;
+    let mut delta_buffer = Vec::new();
 
     let receive_result: Result<PutFileFinishReq> = (|| {
         loop {
@@ -2176,6 +2168,7 @@ fn handle_put_file(
                         &mut hasher,
                         &mut written,
                         init.size,
+                        &mut delta_buffer,
                     )?;
                 }
                 MsgType::PutFileFinish => {
@@ -2246,7 +2239,7 @@ fn handle_put_file(
             &cur_policy,
             &root,
             &init.rel_path,
-            temp,
+            fs_ops::PeerStage::seal(temp, written)?,
             init.replace_existing,
             init.expected.as_ref(),
             init.deletion,
@@ -2413,7 +2406,7 @@ fn handle_get_file(
 
     while remaining > 0 {
         ensure!(!ctrl.cancel.load(Relaxed), "会话已取消");
-        let want = (remaining as usize).min(buf.len());
+        let want = remaining.min(buf.len() as u64) as usize;
         let mut filled = 0usize;
         while filled < want {
             let n = file.read(&mut buf[filled..want])?;

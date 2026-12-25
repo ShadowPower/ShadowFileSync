@@ -58,10 +58,9 @@ with TemporaryDirectory(prefix="sfs-watch-") as directory:
             expect(child, '"syncResult":"success"')
             assert (right / "file").read_text() == "after reconnect"
             (left / "new").write_text("after resubscription")
-            end = monotonic() + 8
-            while not (right / "new").exists():
-                assert child.poll() is None and monotonic() < end
-                sleep(.1)
+            # A published file can be visible before the writer completes
+            # its final flush and lock check. Disconnect between sync passes.
+            expect(child, '"syncResult":"success"')
             assert (right / "new").read_text() == "after resubscription"
             right.rename(unplugged)
             expect(child, "等待原目录")

@@ -23,6 +23,18 @@ On Linux, run `python3 scripts/check_reliability.py` after the release build. It
 
 Additional remote and desktop regression scripts are available in `scripts/`.
 
+## Performance checks
+
+Keep a copy of the previous release binary for comparison. The scan benchmark alternates both builds after a warmup, checks item counts and verifies copies with SHA-256 outside the timed interval. Use `--disk` to place the temporary trees on the filesystem being measured.
+
+```sh
+python3 scripts/compare_scan.py /path/to/baseline target/release/shadowfilesync --disk /tmp --rounds 9
+SFS_BENCH_DIRS=40 SFS_BENCH_RANDOM=1 SFS_BENCH_CONTENT=1 cargo test --release --locked --bin shadowfilesync peer_desktop_small_files_bidirectional -- --nocapture
+SFS_BENCH_FILES=1500 SFS_BENCH_BYTES=65536 cargo test --release --locked --bin shadowfilesync peer_desktop_versioned_overwrites -- --nocapture
+```
+
+The Device Link tests run on loopback. Set `SFS_BENCH_RTT_MS=15` on the last command to simulate a longer round trip.
+
 ## License
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in ShadowFileSync shall be dual-licensed under `MIT OR Apache-2.0`, without any additional terms or conditions.

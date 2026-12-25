@@ -480,13 +480,24 @@ impl CheckedParents {
 
     fn prepare_rows<T: std::ops::Deref<Target = Row>>(pairs: &[PairState], rows: &[T]) -> Self {
         let mut cache = Self::default();
+        let mut last = [None; 2];
         for row in rows {
             let state = &pairs[row.pair];
-            for side in 0..2 {
-                if state.server(side).is_some() || row.follows_links() {
+            if row.follows_links() {
+                continue;
+            }
+            for (side, previous) in last.iter_mut().enumerate() {
+                if state.server(side).is_some() {
                     continue;
                 }
-                cache.record(&state.roots[side], row.path(side), true);
+                // Consecutive siblings need only one walk of their shared
+                // prefix. A failed lookup still falls back to check_parents.
+                let path = row.path(side);
+                let key = (row.pair, path.parent().map(Path::as_os_str));
+                if *previous != Some(key) {
+                    cache.record(&state.roots[side], path, true);
+                    *previous = Some(key);
+                }
                 if row.diff == Diff::Moved {
                     cache.record(&state.roots[side], row.path(1 - side), true);
                 }
@@ -615,7 +626,7 @@ fn validate_with_parents(
                 );
                 now.hash = Some(match now.link_target() {
                     Some(target) => transfer::digest(target.as_bytes()),
-                    None => fingerprint(&path, progress, buffer)?,
+                    None => transfer::fingerprint_checked(&path, &m, progress, buffer)?,
                 });
                 ensure!(
                     now.hash == stamp.hash,
@@ -2671,8 +2682,7 @@ impl Plan {
                 },
             );
         }
-        let Some(tmp) =
-            self.file_step(row, p, |retry| self.prepare(row, true, retry, false, 4, p))?
+        let Some(tmp) = self.file_step(row, p, |retry| self.prepare(row, true, retry, 4, p))?
         else {
             return Ok(());
         };
@@ -2771,7 +2781,7 @@ impl Plan {
                         let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
                             self.validate(row, p, retry)?;
                             row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
-                            return self.prepare(row, false, false, false, 4, p);
+                            return self.prepare(row, false, false, 4, p);
                         };
                         row.ensure_parents(
                             self,
@@ -2784,7 +2794,7 @@ impl Plan {
                         {
                             self.validate(row, p, false)?;
                         }
-                        self.prepare(row, false, false, true, 4, p)
+                        self.prepare(row, false, false, 4, p)
                     })
                 })
                 .collect();
@@ -2854,7 +2864,6 @@ impl Plan {
         row: &Row,
         flush: bool,
         retry: bool,
-        verify_source: bool,
         lanes: usize,
         p: &Progress,
     ) -> Result<Staged> {
@@ -2906,6 +2915,9 @@ impl Plan {
                     p.bytes.fetch_add(stamp.size, Relaxed);
                     return Staged::capture_copy(tmp, stamp.modified);
                 }
+                // Check the handle we actually copy, including non-batched
+                // files. A Windows snapshot can have a separate identity.
+                let verify_source = cfg!(unix) && !row.follows_links();
                 let copied =
                     transfer::copy_staged(src, &mut tmp, stamp, policy, options, verify_source, p)
                         .with_context(|| format!("暂存失败：{}", dst.display()))?;
