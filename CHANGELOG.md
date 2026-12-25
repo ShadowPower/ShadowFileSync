@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-25
+
 ### Changed
 - Reduce repeated directory checks and allocation during folder scans and local small-file copies.
 - Device Link reads small files directly into transfer records, reuses hashing buffers and groups consecutive matching blocks in large-file updates. The wire format is unchanged.
