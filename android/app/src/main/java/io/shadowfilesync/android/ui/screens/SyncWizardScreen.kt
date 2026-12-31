@@ -46,6 +46,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
@@ -120,6 +121,7 @@ import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -141,6 +143,7 @@ import io.shadowfilesync.android.nativebridge.SyncMode
 import io.shadowfilesync.android.nativebridge.SyncOptionsConfig
 import io.shadowfilesync.android.nativebridge.SyncVersionStyle
 import io.shadowfilesync.android.ui.components.DeviceAvatar
+import io.shadowfilesync.android.ui.components.DirectionStatusPill
 import io.shadowfilesync.android.ui.components.FormatUtils
 import io.shadowfilesync.android.ui.components.KeepScreenOnBadge
 import io.shadowfilesync.android.ui.components.SasCodeVisual
@@ -828,6 +831,12 @@ fun SyncWizardOverlay(
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val leftName = if (wizard.isLocal) "左侧" else "手机"
         val rightName = if (wizard.isLocal) "右侧" else "对方"
+        val leftLeaf = remember(wizard.leftDir, leftName) {
+            File(wizard.leftDir).name.ifBlank { FormatUtils.formatDisplayPath(wizard.leftDir).ifBlank { leftName } }
+        }
+        val rightLeaf = remember(wizard.rightDir, rightName) {
+            File(wizard.rightDir).name.ifBlank { FormatUtils.formatDisplayPath(wizard.rightDir).ifBlank { rightName } }
+        }
         val leaf = item.relPath.substringAfterLast('/')
         val parent = item.relPath.substringBeforeLast('/', "")
         val colors = LocalSfsColors.current
@@ -878,7 +887,7 @@ fun SyncWizardOverlay(
                         icon = Icons.Rounded.CreateNewFolder,
                         tint = colors.infoFg,
                         title = "在${rightName}新建此文件夹",
-                        subtitle = "保持两侧目录结构一致",
+                        subtitle = "目标目录：$rightLeaf",
                         selected = item.action == "mkdir-remote",
                         onClick = {
                             onOverrideItem(item.relPath, "mkdir-remote")
@@ -891,7 +900,7 @@ fun SyncWizardOverlay(
                         icon = Icons.Rounded.CreateNewFolder,
                         tint = colors.infoFg,
                         title = "在${leftName}新建此文件夹",
-                        subtitle = "保持两侧目录结构一致",
+                        subtitle = "目标目录：$leftLeaf",
                         selected = item.action == "mkdir-local",
                         onClick = {
                             onOverrideItem(item.relPath, "mkdir-local")
@@ -904,7 +913,7 @@ fun SyncWizardOverlay(
                         icon = Icons.Rounded.ArrowUpward,
                         tint = MaterialTheme.colorScheme.primary,
                         title = "使用${leftName}覆盖${rightName}",
-                        subtitle = "${leftName}大小 ${FormatUtils.formatBytes(item.localSize)}",
+                        subtitle = "从「$leftLeaf」复制到「$rightLeaf」  ${FormatUtils.formatBytes(item.localSize)}",
                         selected = item.action == "upload",
                         onClick = {
                             onOverrideItem(item.relPath, "upload")
@@ -917,7 +926,7 @@ fun SyncWizardOverlay(
                         icon = Icons.Rounded.ArrowDownward,
                         tint = colors.successFg,
                         title = "使用${rightName}覆盖${leftName}",
-                        subtitle = "${rightName}大小 ${FormatUtils.formatBytes(item.remoteSize)}",
+                        subtitle = "从「$rightLeaf」复制到「$leftLeaf」  ${FormatUtils.formatBytes(item.remoteSize)}",
                         selected = item.action == "download",
                         onClick = {
                             onOverrideItem(item.relPath, "download")
@@ -930,7 +939,7 @@ fun SyncWizardOverlay(
                         icon = Icons.Rounded.DeleteOutline,
                         tint = colors.dangerFg,
                         title = "删除${leftName}此项",
-                        subtitle = if (item.isDir) "删除空文件夹" else FormatUtils.formatBytes(item.localSize),
+                        subtitle = "位于「$leftLeaf」  ${if (item.isDir) "空文件夹" else FormatUtils.formatBytes(item.localSize)}",
                         selected = item.action == "delete-local",
                         onClick = {
                             onOverrideItem(item.relPath, "delete-local")
@@ -943,7 +952,7 @@ fun SyncWizardOverlay(
                         icon = Icons.Rounded.DeleteOutline,
                         tint = colors.dangerFg,
                         title = "删除${rightName}此项",
-                        subtitle = if (item.isDir) "删除空文件夹" else FormatUtils.formatBytes(item.remoteSize),
+                        subtitle = "位于「$rightLeaf」  ${if (item.isDir) "空文件夹" else FormatUtils.formatBytes(item.remoteSize)}",
                         selected = item.action == "delete-remote",
                         onClick = {
                             onOverrideItem(item.relPath, "delete-remote")
@@ -1706,33 +1715,33 @@ private fun WizardRulesBody(
         }
 
         if (family != PrimaryModeFamily.TWO_WAY) {
-            val dirLabel = if (leftToRight) {
-                if (wizard.isLocal) "左侧文件夹 → 右侧文件夹" else "手机 → 对方设备"
-            } else {
-                if (wizard.isLocal) "右侧文件夹 → 左侧文件夹" else "对方设备 → 手机"
-            }
+            val colors = LocalSfsColors.current
+            val leftPath = FormatUtils.formatDisplayPath(wizard.leftDir)
+            val rightPath = FormatUtils.formatDisplayPath(wizard.rightDir)
+            val leftLeaf = File(wizard.leftDir).name.ifBlank { leftPath.ifBlank { "左侧文件夹" } }
+            val rightLeaf = File(wizard.rightDir).name.ifBlank { rightPath.ifBlank { "右侧文件夹" } }
+            val leftSideTag = if (wizard.isLocal) "左侧" else "本机"
+            val rightSideTag = if (wizard.isLocal) "右侧" else wizard.peerDeviceName.ifBlank { "对方设备" }
+
+            val sourceLeaf = if (leftToRight) leftLeaf else rightLeaf
+            val sourcePath = if (leftToRight) leftPath else rightPath
+            val sourceTag = if (leftToRight) leftSideTag else rightSideTag
+            val targetLeaf = if (leftToRight) rightLeaf else leftLeaf
+            val targetPath = if (leftToRight) rightPath else leftPath
+            val targetTag = if (leftToRight) rightSideTag else leftSideTag
+
             SfsCard(contentPadding = PaddingValues(16.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = "同步方向",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = dirLabel,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        Text(
+                            text = "同步方向",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                         FilledTonalButton(
                             enabled = !peerReadOnly,
                             onClick = {
@@ -1746,16 +1755,73 @@ private fun WizardRulesBody(
                                 onUpdateOptions { it.copy(mode = next) }
                             },
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
                         ) {
+                            Icon(
+                                Icons.Rounded.SwapVert,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
                             Text("切换方向", maxLines = 1, softWrap = false)
                         }
                     }
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            DirectionEndpointRow(
+                                roleText = "来源",
+                                roleBg = MaterialTheme.colorScheme.primaryContainer,
+                                roleFg = MaterialTheme.colorScheme.primary,
+                                folderName = sourceLeaf,
+                                sideTag = sourceTag,
+                                displayPath = sourcePath,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier.width(42.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.ArrowDownward,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                                HorizontalDivider(
+                                    modifier = Modifier.weight(1f),
+                                    thickness = 0.75.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                )
+                            }
+                            DirectionEndpointRow(
+                                roleText = "目标",
+                                roleBg = colors.successBg,
+                                roleFg = colors.successFg,
+                                folderName = targetLeaf,
+                                sideTag = targetTag,
+                                displayPath = targetPath,
+                            )
+                        }
+                    }
+
                     if (peerReadOnly) {
                         Text(
-                            text = "对方「${wizard.peerDeviceName.ifBlank { "远程设备" }}」已开启只读模式，请在对方设备上关闭只读后再切换到「手机 → 对方」。",
+                            text = "对方「${wizard.peerDeviceName.ifBlank { "远程设备" }}」已开启只读模式，请在对方设备上关闭只读后再将「$rightLeaf」设为同步目标。",
                             style = MaterialTheme.typography.bodySmall,
-                            color = LocalSfsColors.current.warningFg,
+                            color = colors.warningFg,
                         )
                     }
                 }
@@ -1801,6 +1867,87 @@ private fun WizardRulesBody(
                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                     contentDescription = "打开高级设置",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectionEndpointRow(
+    roleText: String,
+    roleBg: Color,
+    roleFg: Color,
+    folderName: String,
+    sideTag: String,
+    displayPath: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = roleBg,
+            modifier = Modifier.width(42.dp),
+        ) {
+            Box(
+                modifier = Modifier.padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = roleText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                    ),
+                    fontWeight = FontWeight.SemiBold,
+                    color = roleFg,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = folderName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Text(
+                        text = sideTag,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (displayPath.isNotEmpty()) {
+                Text(
+                    text = displayPath,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -2198,6 +2345,7 @@ private fun WizardPreviewBody(
         val skipPainter = rememberVectorPainter(Icons.Rounded.Block)
         val samePainter = rememberVectorPainter(Icons.Rounded.CheckCircle)
         val folderPainter = rememberVectorPainter(Icons.Rounded.Folder)
+        val arrowForwardPainter = rememberVectorPainter(Icons.AutoMirrored.Rounded.ArrowForward)
         val bodyMediumStyle = MaterialTheme.typography.bodyMedium
         val subTextStyle = MaterialTheme.typography.labelSmall.tabular()
         val surfaceColor = MaterialTheme.colorScheme.surface
@@ -2357,6 +2505,7 @@ private fun WizardPreviewBody(
                     ModernPreviewFileRow(
                         item = item,
                         iconPainter = painter,
+                        arrowForwardPainter = arrowForwardPainter,
                         isLocal = wizard.isLocal,
                         surfaceColor = surfaceColor,
                         primaryColor = primaryColor,
@@ -2413,6 +2562,7 @@ private fun PreviewFilterPill(
 private fun ModernPreviewFileRow(
     item: SyncActionItem,
     iconPainter: Painter,
+    arrowForwardPainter: Painter,
     isLocal: Boolean,
     surfaceColor: Color,
     primaryColor: Color,
@@ -2534,11 +2684,29 @@ private fun ModernPreviewFileRow(
                 }
             }
 
-            StatusPill(
-                text = tag,
-                containerColor = bg,
-                contentColor = tint,
-            )
+            if (isLocal && item.action == "upload") {
+                DirectionStatusPill(
+                    fromText = "左",
+                    toText = "右",
+                    arrowPainter = arrowForwardPainter,
+                    containerColor = bg,
+                    contentColor = tint,
+                )
+            } else if (isLocal && item.action == "download") {
+                DirectionStatusPill(
+                    fromText = "右",
+                    toText = "左",
+                    arrowPainter = arrowForwardPainter,
+                    containerColor = bg,
+                    contentColor = tint,
+                )
+            } else {
+                StatusPill(
+                    text = tag,
+                    containerColor = bg,
+                    contentColor = tint,
+                )
+            }
         }
         HorizontalDivider(
             modifier = Modifier.padding(start = 54.dp),

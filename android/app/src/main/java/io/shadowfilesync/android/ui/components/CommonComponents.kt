@@ -41,8 +41,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -312,11 +314,59 @@ fun StatusPill(
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelSmall.tabular(),
+                style = MaterialTheme.typography.labelSmall.tabular().copy(
+                    platformStyle = PlatformTextStyle(includeFontPadding = false),
+                ),
                 color = contentColor,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+fun DirectionStatusPill(
+    fromText: String,
+    toText: String,
+    arrowPainter: Painter,
+    containerColor: Color,
+    contentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val pillTextStyle = MaterialTheme.typography.labelSmall.tabular().copy(
+        platformStyle = PlatformTextStyle(includeFontPadding = false),
+    )
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(999.dp),
+        color = containerColor,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = fromText,
+                style = pillTextStyle,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Icon(
+                painter = arrowPainter,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(11.dp),
+            )
+            Text(
+                text = toText,
+                style = pillTextStyle,
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
             )
         }
     }
