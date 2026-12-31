@@ -3,7 +3,7 @@
 //! closing it stops them immediately unless actively serving a connected controller.
 use super::*;
 use crate::peer::discovery::primary_lan_ip;
-use crate::peer::identity::{AccessScope, PeerOs, PeerStore, SasCode, short_id};
+use crate::peer::identity::{AccessScope, DeviceForm, PeerOs, PeerStore, SasCode, short_id};
 use crate::peer::server::UserPairReply;
 
 const SAS_PALETTE: [u32; 8] = [
@@ -147,8 +147,68 @@ fn scope_label(scope: &AccessScope) -> String {
     }
 }
 
+pub(super) fn translate_peer_activity(raw: &str) -> String {
+    match raw {
+        "已连接，等待主控端操作" => tr("已连接，等待主控端操作").to_owned(),
+        "正在扫描远程目录" => tr("正在扫描远程目录").to_owned(),
+        "扫描完成，等待主控端操作" => tr("扫描完成，等待主控端操作").to_owned(),
+        "摘要校验完成，等待主控端操作" => tr("摘要校验完成，等待主控端操作").to_owned(),
+        "正在刷盘确认数据持久化" => tr("正在刷盘确认数据持久化").to_owned(),
+        "同步完成，等待主控端操作" => tr("同步完成，等待主控端操作").to_owned(),
+        "正在高速接收文件" => tr("正在高速接收文件").to_owned(),
+        _ => {
+            if let Some(n) = raw
+                .strip_prefix("正在校验 ")
+                .and_then(|s| s.strip_suffix(" 个文件内容摘要"))
+            {
+                tf("正在校验 {0} 个文件内容摘要", &[&n])
+            } else if let Some(n) = raw
+                .strip_prefix("正在预检 ")
+                .and_then(|s| s.strip_suffix(" 个远程条目"))
+            {
+                tf("正在预检 {0} 个远程条目", &[&n])
+            } else if let Some(n) = raw
+                .strip_prefix("正在批量创建 ")
+                .and_then(|s| s.strip_suffix(" 个目录"))
+            {
+                tf("正在批量创建 {0} 个目录", &[&n])
+            } else if let Some(n) = raw
+                .strip_prefix("正在批量移动 ")
+                .and_then(|s| s.strip_suffix(" 项"))
+            {
+                tf("正在批量移动 {0} 项", &[&n])
+            } else if let Some(n) = raw
+                .strip_prefix("正在批量清理 ")
+                .and_then(|s| s.strip_suffix(" 项"))
+            {
+                tf("正在批量清理 {0} 项", &[&n])
+            } else if let Some(rel) = raw.strip_prefix("正在接收大文件 ") {
+                tf("正在接收大文件 {0}", &[&rel])
+            } else if let Some(n) = raw
+                .strip_prefix("正在发送 ")
+                .and_then(|s| s.strip_suffix(" 个文件"))
+            {
+                tf("正在发送 {0} 个文件", &[&n])
+            } else if let Some(name) = raw.strip_prefix("正在发送 ") {
+                tf("正在发送 {0}", &[&name])
+            } else {
+                raw.to_owned()
+            }
+        }
+    }
+}
+
 fn os_label(os: PeerOs) -> &'static str {
     os.label()
+}
+
+pub(super) fn peer_device_icon(os: PeerOs, form: DeviceForm) -> I {
+    match form {
+        DeviceForm::Tablet => I::Tablet,
+        DeviceForm::Phone => I::Smartphone,
+        _ if os.is_mobile() => I::Smartphone,
+        _ => I::Laptop,
+    }
 }
 
 impl Desktop {
@@ -369,7 +429,7 @@ impl Desktop {
                                     .muted();
                                 });
                                 ui.row().w_fill().items_center().gap(10).children(|ui| {
-                                    ui.text(&st.current_activity)
+                                    ui.text(translate_peer_activity(&st.current_activity))
                                         .text_size(13)
                                         .text_color(green(t))
                                         .w_fill()
@@ -514,6 +574,12 @@ impl Desktop {
                                         .items_center()
                                         .gap(8)
                                         .children(|ui| {
+                                            device_icon(
+                                                ui,
+                                                peer_device_icon(tp.os, tp.form),
+                                                if is_nearby { green(t) } else { t.accent },
+                                                30,
+                                            );
                                             ui.text(&tp.name)
                                                 .w_fill()
                                                 .truncate()
@@ -523,16 +589,21 @@ impl Desktop {
                                             if is_nearby {
                                                 pill(ui, tr("在线"), green(t));
                                             }
-                                            ui.text(
-                                                tp.last_addrs
-                                                    .first()
-                                                    .cloned()
-                                                    .unwrap_or_else(|| short_id(&tp.device_id)),
-                                            )
-                                            .text_size(12)
-                                            .muted()
-                                            .w_fill()
-                                            .truncate();
+                                            let addr_or_id = tp
+                                                .last_addrs
+                                                .first()
+                                                .cloned()
+                                                .unwrap_or_else(|| short_id(&tp.device_id));
+                                            let detail = if tp.os != PeerOs::Other {
+                                                format!("{} · {addr_or_id}", os_label(tp.os))
+                                            } else {
+                                                addr_or_id
+                                            };
+                                            ui.text(detail)
+                                                .text_size(12)
+                                                .muted()
+                                                .w_fill()
+                                                .truncate();
                                             if crate::peer::get_active_session(&tp.device_id)
                                                 .is_none()
                                                 && (is_nearby || !tp.last_addrs.is_empty())
@@ -545,7 +616,16 @@ impl Desktop {
                                             {
                                                 connect_trusted_id = Some(tp.device_id.clone());
                                             }
-                                            if icon_btn(ui, I::Trash, "移除信任").clicked() {
+                                            if ui
+                                                .button(tr("移除信任"))
+                                                .small()
+                                                .ghost()
+                                                .icon(I::Trash)
+                                                .icon_only()
+                                                .tooltip(tr("移除信任"))
+                                                .disabled(self.work.is_some())
+                                                .clicked()
+                                            {
                                                 forget_id = Some(tp.device_id.clone());
                                             }
                                         });
@@ -559,7 +639,12 @@ impl Desktop {
                             }
                         }
                         if let Some(id) = forget_id {
+                            let was_active =
+                                crate::peer::get_active_session(&id).is_some();
                             self.peer.forget_trusted(&id);
+                            if was_active {
+                                self.peer.enter_peer_view();
+                            }
                         }
                         return;
                     }
@@ -569,6 +654,8 @@ impl Desktop {
                     let has_active_controller = !active_sessions.is_empty();
                     let is_connected_or_serving = has_active_controller || serving_now.is_some();
                     let mut disconnect_id: Option<String> = None;
+                    let mut remove_id: Option<String> = None;
+                    let mut repair_target: Option<(String, String, std::net::SocketAddr)> = None;
                     let busy_work = self.work.is_some();
                     for sess in active_sessions {
                         let ro = sess.read_only.load(Relaxed);
@@ -586,7 +673,7 @@ impl Desktop {
                                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                                     device_icon(
                                         ui,
-                                        I::Laptop,
+                                        peer_device_icon(sess.os, sess.form),
                                         if recovering { orange(t) } else { green(t) },
                                         42,
                                     );
@@ -640,15 +727,49 @@ impl Desktop {
                                     {
                                         open_browser_for = Some((sess.clone(), false));
                                     }
+                                });
+                                ui.row().w_fill().items_center().gap(6).children(|ui| {
                                     ui.spacer();
-                                    if ui.button(tr("断开")).ghost().disabled(busy_work).clicked()
+                                    if ui
+                                        .button(tr("重新配对"))
+                                        .small()
+                                        .ghost()
+                                        .disabled(busy_work || self.peer.outgoing_connect.is_some())
+                                        .clicked()
+                                    {
+                                        repair_target = Some((
+                                            sess.device_id.clone(),
+                                            sess.device_name.clone(),
+                                            sess.remote_addr,
+                                        ));
+                                    }
+                                    if ui
+                                        .button(tr("移除信任"))
+                                        .small()
+                                        .ghost()
+                                        .disabled(busy_work)
+                                        .clicked()
+                                    {
+                                        remove_id = Some(sess.device_id.clone());
+                                    }
+                                    if ui
+                                        .button(tr("断开"))
+                                        .small()
+                                        .ghost()
+                                        .disabled(busy_work)
+                                        .clicked()
                                     {
                                         disconnect_id = Some(sess.device_id.clone());
                                     }
                                 });
                             });
                     }
-                    if let Some(id) = disconnect_id {
+                    if let Some((id, name, addr)) = repair_target {
+                        self.peer.repair_peer(&id, name, addr);
+                    } else if let Some(id) = remove_id {
+                        self.peer.forget_trusted(&id);
+                        self.peer.enter_peer_view();
+                    } else if let Some(id) = disconnect_id {
                         self.peer.disconnect_controller(&id);
                         self.peer.enter_peer_view();
                     }
@@ -680,9 +801,11 @@ impl Desktop {
                                         }
                                     });
                                     sas_badge(ui, &ps.sas);
-                                    ui.text(tr(
-                                        "请在对方设备的联机界面核对上述 6 位代码并点击「允许连接」。",
-                                    ))
+                                    ui.text(if ps.re_pair {
+                                        tr("对方需要重新确认本次联机（可能关闭了自动连接或已移除本机信任）。请核对上述 6 位代码并在对方设备上点击「允许连接」。")
+                                    } else {
+                                        tr("请在对方设备的联机界面核对上述 6 位代码并点击「允许连接」。")
+                                    })
                                     .text_size(12)
                                     .muted()
                                     .w_fill();
@@ -796,7 +919,12 @@ impl Desktop {
                                         .items_center()
                                         .gap(10)
                                         .children(|ui| {
-                                            device_icon(ui, I::Laptop, t.accent, 38);
+                                            device_icon(
+                                                ui,
+                                                peer_device_icon(p.os, p.form),
+                                                t.accent,
+                                                38,
+                                            );
                                             ui.column().w_fill().gap(2).children(|ui| {
                                                 ui.row().w_fill().items_center().gap(6).children(
                                                     |ui| {

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "icons"]
+members = [".", "icons", "crates/sfs-protocol", "crates/sfs-peer", "crates/sfs-android-jni"]
 resolver = "3"
 
 [package]
@@ -18,6 +18,8 @@ categories = ["command-line-utilities", "filesystem"]
 vendored-openssl = ["ssh2/vendored-openssl"]
 
 [dependencies]
+sfs-protocol = { path = "crates/sfs-protocol", features = ["clap"] }
+sfs-peer = { path = "crates/sfs-peer" }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
@@ -83,6 +85,9 @@ windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_WNet", "W
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.24", default-features = false }
+
+[dev-dependencies]
+sfs-protocol = { path = "crates/sfs-protocol", features = ["traffic-stats"] }
 
 [profile.release]
 # Intra-crate ThinLTO (default) gives full -O3 speed and a compact binary without cross-crate LTO compile/cache overhead.

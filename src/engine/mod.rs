@@ -29,9 +29,7 @@ pub(crate) mod remote;
 pub use manual::{EditMode, EditRequest, Edits};
 mod masks;
 mod moves;
-pub(crate) use moves::rename as rename_noreplace;
 mod names;
-pub(crate) use names::canonical as canonical_name;
 mod native;
 mod parallel;
 mod permissions;
@@ -48,7 +46,7 @@ mod timestamp;
 mod transfer;
 #[cfg(windows)]
 pub(crate) use transfer::clear_readonly;
-pub(crate) use transfer::{StageFile, drop_page_cache, peer_hash};
+pub(crate) use transfer::peer_hash;
 pub mod versions;
 pub mod watch;
 use crate::storage::{Policy, Workers};
@@ -267,6 +265,9 @@ struct StampExtra {
     drive_revision: Option<DriveRevision>,
     link: Option<links::Link>,
     archived_utc: Option<i64>,
+    // Exact wire (sec, nsec) preserved when host `SystemTime` loses sub-100ns precision
+    // (e.g. Windows controller talking to Linux/macOS/Android nanosecond filesystems).
+    raw_mtime: Option<(i64, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,19 +300,25 @@ struct StoredStamp {
     // retention, avoiding timezone-naive local wall-clock ordering bugs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived_utc: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw_mtime: Option<(i64, u32)>,
 }
 
 impl From<StoredStamp> for Stamp {
     fn from(s: StoredStamp) -> Self {
-        let extra = (s.drive_revision.is_some() || s.link.is_some() || s.archived_utc.is_some())
-            .then(|| {
-                Box::new(StampExtra {
-                    preview_id: None,
-                    drive_revision: s.drive_revision,
-                    link: s.link,
-                    archived_utc: s.archived_utc,
-                })
-            });
+        let extra = (s.drive_revision.is_some()
+            || s.link.is_some()
+            || s.archived_utc.is_some()
+            || s.raw_mtime.is_some())
+        .then(|| {
+            Box::new(StampExtra {
+                preview_id: None,
+                drive_revision: s.drive_revision,
+                link: s.link,
+                archived_utc: s.archived_utc,
+                raw_mtime: s.raw_mtime,
+            })
+        });
         Self {
             document: s.document,
             dir: s.dir,
@@ -342,6 +349,7 @@ impl From<Stamp> for StoredStamp {
             foreign_link: s.foreign_link,
             compared_content: s.compared_content,
             archived_utc: extra.archived_utc,
+            raw_mtime: extra.raw_mtime,
         }
     }
 }
@@ -353,10 +361,23 @@ impl Stamp {
             drive_revision: None,
             link: None,
             archived_utc: None,
+            raw_mtime: None,
         })
     }
     fn extra_mut(&mut self) -> &mut StampExtra {
         self.extra.get_or_insert_with(Default::default)
+    }
+    pub(in crate::engine) fn wire_mtime(&self) -> (i64, u32) {
+        self.extra()
+            .raw_mtime
+            .unwrap_or_else(|| crate::peer::fs_ops::system_time_to_sec_nsec(self.modified))
+    }
+    pub(in crate::engine) fn set_wire_mtime(&mut self, sec: i64, nsec: u32) {
+        if crate::peer::fs_ops::system_time_to_sec_nsec(self.modified) != (sec, nsec) {
+            self.extra_mut().raw_mtime = Some((sec, nsec));
+        } else if let Some(extra) = self.extra.as_mut() {
+            extra.raw_mtime = None;
+        }
     }
     pub fn document_label(&self) -> Option<&'static str> {
         Some(match self.document? {
@@ -436,7 +457,7 @@ impl Stamp {
         if self.seconds_only || other.seconds_only {
             timestamp::seconds(self.modified) == timestamp::seconds(other.modified)
         } else {
-            self.modified == other.modified
+            self.modified == other.modified && self.extra().raw_mtime == other.extra().raw_mtime
         }
     }
     fn same(&self, other: &Self) -> bool {
@@ -1281,6 +1302,78 @@ impl Scanner<'_> {
             }
         }
 
+        // Warm the local OS dentry/inode cache concurrently while a remote Peer ScanTree runs
+        // over the network, respecting exclude rules & CACHEDIR.TAG and exiting immediately as
+        // soon as `done` or cancellation/lock-loss flips so it never adds latency.
+        fn warm_local_dentry_cache(
+            root: &Path,
+            data_dir: &Path,
+            rules: &filter::Rules,
+            done: &std::sync::atomic::AtomicBool,
+            progress: &Progress,
+        ) {
+            struct WarmCtx<'s> {
+                data_dir: &'s Path,
+                data_canon: PathBuf,
+                rules: &'s filter::Rules,
+                done: &'s std::sync::atomic::AtomicBool,
+                progress: &'s Progress,
+            }
+            let ctx = WarmCtx {
+                data_dir,
+                data_canon: fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
+                rules,
+                done,
+                progress,
+            };
+            fn walk<'s>(
+                scope: &rayon::Scope<'s>,
+                dir: PathBuf,
+                rel: PathBuf,
+                ctx: &'s WarmCtx<'s>,
+            ) {
+                if ctx.done.load(std::sync::atomic::Ordering::Acquire) || ctx.progress.stopping() {
+                    return;
+                }
+                if ctx.rules.check_tags && filter::has_valid_cache_tag(&dir) {
+                    return;
+                }
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    return;
+                };
+                for entry in rd.flatten() {
+                    if ctx.done.load(std::sync::atomic::Ordering::Acquire)
+                        || ctx.progress.stopping()
+                    {
+                        return;
+                    }
+                    let name = entry.file_name();
+                    if name.eq_ignore_ascii_case(".shadowfilesync") {
+                        continue;
+                    }
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    if !meta.file_type().is_symlink() && !special(&meta) && meta.is_dir() {
+                        let sub = entry.path();
+                        if sub == ctx.data_dir || sub == ctx.data_canon {
+                            continue;
+                        }
+                        let sub_rel = if rel.as_os_str().is_empty() {
+                            PathBuf::from(&name)
+                        } else {
+                            rel.join(&name)
+                        };
+                        if ctx.rules.excludes_dir(&sub_rel) {
+                            continue;
+                        }
+                        scope.spawn(move |s| walk(s, sub, sub_rel, ctx));
+                    }
+                }
+            }
+            rayon::scope(|s| walk(s, root.to_path_buf(), PathBuf::new(), &ctx));
+        }
+
         let root = Folder {
             exists: [self.state.exists(0), self.state.exists(1)],
             ..Default::default()
@@ -1298,16 +1391,69 @@ impl Scanner<'_> {
             }
         }
         let _peer_guard = PeerScanGuard(self.state);
-        for side in 0..2 {
-            if self.state.exists(side)
-                && let Some(peer) = self.state.server(side).and_then(|s| s.peer.as_ref())
-            {
-                peer.prefetch_scan_tree(
-                    &self.job.filters,
-                    self.job.links_for(self.pair),
-                    self.progress,
-                )?;
+        let peer0 = self
+            .state
+            .exists(0)
+            .then(|| self.state.server(0).and_then(|s| s.peer.as_ref()))
+            .flatten();
+        let peer1 = self
+            .state
+            .exists(1)
+            .then(|| self.state.server(1).and_then(|s| s.peer.as_ref()))
+            .flatten();
+        let link_mode = self.job.links_for(self.pair);
+        match (peer0, peer1) {
+            (Some(p0), Some(p1)) => {
+                // Peer <-> Peer: run both remote ScanTrees concurrently!
+                let (r0, r1) = rayon::join(
+                    || p0.prefetch_scan_tree(&self.job.filters, link_mode, self.progress),
+                    || p1.prefetch_scan_tree(&self.job.filters, link_mode, self.progress),
+                );
+                r0?;
+                r1?;
             }
+            (Some(peer), None) | (None, Some(peer)) => {
+                let local_side = usize::from(peer0.is_some());
+                let local_root = self.state.exists(local_side).then_some(
+                    self.state.roots[local_side].as_path(),
+                );
+                if let Some(lroot) = local_root
+                    && self.subset.is_none()
+                    && self.state.server(local_side).is_none()
+                    && !self.state.policy.network_volume[local_side]
+                    && matches!(
+                        [self.state.policy.left, self.state.policy.right][local_side],
+                        crate::storage::Medium::Ssd
+                            | crate::storage::Medium::Nvme
+                            | crate::storage::Medium::Ram
+                    )
+                {
+                    // Local <-> Peer: warm OS dentry/inode cache on the local side concurrently
+                    // with the remote ScanTree, stopping immediately as soon as remote finishes!
+                    let done = std::sync::atomic::AtomicBool::new(false);
+                    let (remote_res, ()) = rayon::join(
+                        || {
+                            let r =
+                                peer.prefetch_scan_tree(&self.job.filters, link_mode, self.progress);
+                            done.store(true, std::sync::atomic::Ordering::Release);
+                            r
+                        },
+                        || {
+                            warm_local_dentry_cache(
+                                lroot,
+                                self.data,
+                                self.rules,
+                                &done,
+                                self.progress,
+                            )
+                        },
+                    );
+                    remote_res?;
+                } else {
+                    peer.prefetch_scan_tree(&self.job.filters, link_mode, self.progress)?;
+                }
+            }
+            (None, None) => {}
         }
         rayon::scope(|s| {
             spawn_folder(
@@ -1416,6 +1562,23 @@ impl Scanner<'_> {
          -> Result<()> {
             let path = &dirs[i];
             if let Some(remote) = self.state.server(i) {
+                if let Some(peer) = &remote.peer {
+                    for item in peer.list_scan_items_cached_or_rpc(rel[i], self.progress)? {
+                        match item {
+                            remote::peer::PeerScanItem::Entry(name, stamp) => {
+                                if !tag_only || name == filter::CACHE_TAG {
+                                    on_item(name.into(), stamp);
+                                }
+                            }
+                            remote::peer::PeerScanItem::Error(name, reason) => {
+                                if !tag_only || name == filter::CACHE_TAG {
+                                    on_bad(name.into(), std::io::Error::other(reason).into());
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
                 for (name, stamp) in remote.list_for_scan(rel[i], self.progress)? {
                     if !tag_only || name == filter::CACHE_TAG {
                         on_item(name.into(), stamp);
@@ -1605,6 +1768,7 @@ impl Scanner<'_> {
         // metadata or a Windows file ID from the previous enumeration.
         for (i, name, error) in unreadable {
             let sub = rel[0].join(&name);
+            let side_sub = rel[i].join(&name);
             let path = dirs[i].join(&name);
             let mut first = Some(error);
             let marker = self.rules.check_tags && name == filter::CACHE_TAG;
@@ -1617,7 +1781,17 @@ impl Scanner<'_> {
                 if let Some(e) = first.take() {
                     return Err(e).with_context(|| path.display().to_string());
                 }
-                self.local_stamp(&path, &fs::symlink_metadata(&path)?, mode)
+                if let Some(remote) = self.state.server(i) {
+                    match remote.stat(&side_sub)? {
+                        Some(st) if mode == LinkMode::Exclude && st.extra().link.is_some() => {
+                            Ok(None)
+                        }
+                        Some(st) => Ok(Some(st)),
+                        None => Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+                    }
+                } else {
+                    self.local_stamp(&path, &fs::symlink_metadata(&path)?, mode)
+                }
             })?;
             match stamp {
                 Some(s) => entries.add(name, i, s),
@@ -2070,7 +2244,7 @@ impl Scanner<'_> {
                 let mut req_items = Vec::new();
                 for &idx in candidates {
                     if let Some(st) = &rows[idx].sides[side] {
-                        let (sec, nsec) = crate::peer::fs_ops::system_time_to_sec_nsec(st.modified);
+                        let (sec, nsec) = st.wire_mtime();
                         req_items.push(crate::peer::protocol::HashItemReq {
                             item_id: u32::try_from(idx)?,
                             rel_path: remote::peer::rel_to_wire(rows[idx].path(side))?,
@@ -2096,6 +2270,8 @@ impl Scanner<'_> {
                         let idx = item.item_id as usize;
                         if item.ok {
                             out.insert(idx, Ok((item.xxh3_128, item.sha256)));
+                        } else if let Some(io_msg) = item.error.strip_prefix("ERR_IO:") {
+                            out.insert(idx, Err(std::io::Error::other(io_msg.trim()).into()));
                         } else {
                             out.insert(idx, Err(anyhow::anyhow!("{}", item.error)));
                         }
@@ -2151,71 +2327,71 @@ impl Scanner<'_> {
             let row = &mut rows[idx];
             let l = left_map.remove(&idx);
             let r = right_map.remove(&idx);
-            let mut failed_reason: Option<String> = None;
-            if let Some(res) = &l {
-                match res {
-                    Ok((h, _)) => {
-                        if let Some(st) = &mut row.sides[0] {
-                            st.hash = Some(*h);
-                        }
+            let first_err = match (l, r) {
+                (Some(Err(e)), _) => Some(e.context(format!("读取左侧文件失败 {}", row.rel.display()))),
+                (_, Some(Err(e))) => Some(e.context(format!("读取右侧文件失败 {}", row.rel.display()))),
+                (l_ok, r_ok) => {
+                    if let Some(Ok((lh, _))) = &l_ok
+                        && let Some(st) = &mut row.sides[0]
+                    {
+                        st.hash = Some(*lh);
                     }
-                    Err(e) => {
-                        if !self.job.continue_on_error {
-                            return Err(anyhow::anyhow!(
-                                "读取左侧文件失败 {}：{e:#}",
-                                row.rel.display()
-                            ));
-                        }
-                        failed_reason = Some(format!("读取左侧文件失败：{e:#}"));
+                    if let Some(Ok((rh, _))) = &r_ok
+                        && let Some(st) = &mut row.sides[1]
+                    {
+                        st.hash = Some(*rh);
                     }
+                    if dual
+                        && let (Some(Ok((lh, Some(ls)))), Some(Ok((rh, Some(rs))))) = (&l_ok, &r_ok)
+                        && lh == rh
+                    {
+                        ensure!(ls == rs, "内容不同但摘要相同，已停止比较");
+                    }
+                    None
                 }
-            }
-            if let Some(res) = &r {
-                match res {
-                    Ok((h, _)) => {
-                        if let Some(st) = &mut row.sides[1] {
-                            st.hash = Some(*h);
-                        }
+            };
+            if let Some(err) = first_err {
+                let mut first = Some(err);
+                let comparable = matches!(&row.sides, [Some(l), Some(r)] if l.size == r.size);
+                let policy = row.policy(self.state);
+                let compute = |side| row.content_hash(self.state, side, self.progress);
+                let Some(hashes) = self.read_step(&row.rel, "读取文件", || {
+                    if let Some(e) = first.take() {
+                        return Err(e);
                     }
-                    Err(e) => {
-                        if !self.job.continue_on_error {
-                            return Err(anyhow::anyhow!(
-                                "读取右侧文件失败 {}：{e:#}",
-                                row.rel.display()
-                            ));
+                    let hashes = if self.job.exact_content && comparable {
+                        transfer::exact_row([row, row], self.state, policy, self.progress)?
+                            .map(Some)
+                    } else if let [Some(l), Some(r)] = &row.sides
+                        && policy.parallel_reads(l.size.min(r.size))
+                    {
+                        let (left, right) = rayon::join(|| compute(0), || compute(1));
+                        [Some(left?), Some(right?)]
+                    } else {
+                        let mut values = [None; 2];
+                        for (side, item) in row.sides.iter().enumerate() {
+                            if item.is_some() {
+                                values[side] = Some(compute(side)?);
+                            }
                         }
-                        if failed_reason.is_none() {
-                            failed_reason = Some(format!("读取右侧文件失败：{e:#}"));
-                        }
-                    }
-                }
-            }
-            if dual
-                && let (Some(Ok((lh, Some(ls)))), Some(Ok((rh, Some(rs))))) = (&l, &r)
-                && lh == rh
-            {
-                ensure!(ls == rs, "内容不同但摘要相同，已停止比较");
-            }
-            if let Some(reason) = failed_reason {
-                self.progress
-                    .file_errors
-                    .lock_ok()
-                    .insert((self.pair, row.rel.clone()), reason.clone());
-                self.excluded.lock_ok().push(Excluded {
-                    pair: self.pair,
-                    path: row.rel.clone(),
-                    can_include: false,
-                    scan_error: true,
-                    descended: false,
-                    reason: reason.into(),
-                });
-                row.omitted = true;
-                row.diff = match row.sides {
-                    [Some(_), None] => Diff::OnlyLeft,
-                    [None, Some(_)] => Diff::OnlyRight,
-                    _ => row.diff,
+                        values
+                    };
+                    Ok(hashes)
+                })?
+                else {
+                    row.omitted = true;
+                    row.diff = match row.sides {
+                        [Some(_), None] => Diff::OnlyLeft,
+                        [None, Some(_)] => Diff::OnlyRight,
+                        _ => row.diff,
+                    };
+                    continue;
                 };
-                continue;
+                for (side, hash) in row.sides.iter_mut().zip(hashes) {
+                    if let Some(stamp) = side {
+                        stamp.hash = hash;
+                    }
+                }
             }
             let before = self.index.previous(self.state, row)?;
             row.suggest(self.job, self.state, before, self.latest);

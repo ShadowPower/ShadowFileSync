@@ -357,7 +357,7 @@ impl Lease {
 
     pub fn hold(server: Arc<Remote>, p: &Progress) -> Result<Self> {
         if let Some(peer) = &server.peer {
-            peer.acquire_lock()?;
+            peer.acquire_lock(Arc::clone(&p.lock_lost))?;
             return Ok(Self {
                 server,
                 _held: dir_lock::Held::new(p),

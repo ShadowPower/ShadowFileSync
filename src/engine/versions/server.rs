@@ -308,7 +308,7 @@ impl remote::Remote {
             };
             for (index, (path, item)) in window.iter().enumerate() {
                 let stamp = &item.file;
-                let (sec, nsec) = crate::peer::fs_ops::system_time_to_sec_nsec(stamp.modified);
+                let (sec, nsec) = stamp.wire_mtime();
                 req.items.push(ValidateItemReq {
                     op_id: index as u32,
                     rel_path: remote::peer::rel_to_wire(path)?,

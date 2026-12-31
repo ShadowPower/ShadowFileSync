@@ -49,7 +49,21 @@ impl Drop for Staged {
 #[derive(Debug)]
 struct Published {
     modified: SystemTime,
+    raw_mtime: Option<(i64, u32)>,
     file_id: FileId,
+}
+
+impl Published {
+    fn from_peer(sec: i64, nsec: u32, file_id: FileId) -> Self {
+        let modified = crate::peer::fs_ops::sec_nsec_to_system_time(sec, nsec);
+        let raw_mtime = (crate::peer::fs_ops::system_time_to_sec_nsec(modified) != (sec, nsec))
+            .then_some((sec, nsec));
+        Self {
+            modified,
+            raw_mtime,
+            file_id,
+        }
+    }
 }
 impl Staged {
     fn path(&self) -> &Path {
@@ -118,6 +132,7 @@ impl Staged {
     fn published(&self) -> Published {
         Published {
             modified: self.time,
+            raw_mtime: None,
             #[cfg(unix)]
             file_id: std::num::NonZeroU64::new(self.identity.1),
             #[cfg(windows)]
@@ -1293,6 +1308,7 @@ impl Plan {
                     // Keep the rest of a large peer tree on the batched preflight.
                     let mut special = Vec::new();
                     let mut group = *group;
+                    let mut peer_fallback = Vec::new();
                     if peer_batch::pair_has_peer(&self.pairs[group[0].pair]) {
                         let mut ordinary = Vec::new();
                         if group.iter().any(|r| r.follows_links()) {
@@ -1301,12 +1317,16 @@ impl Plan {
                         }
                         let batch = if special.is_empty() { group } else { &ordinary };
                         let names = combine_names && special.is_empty();
-                        if peer_batch::peer_preflight(self, batch, p, names)? {
-                            names_checked.store(names, Relaxed);
-                            if special.is_empty() {
+                        if let Some(mismatched) =
+                            peer_batch::peer_preflight(self, batch, p, names)?
+                        {
+                            names_checked.store(names && mismatched.is_empty(), Relaxed);
+                            if special.is_empty() && mismatched.is_empty() {
                                 return Ok(());
                             }
-                            group = &special;
+                            peer_fallback.extend(mismatched.into_iter().map(|i| batch[i]));
+                            peer_fallback.extend(special.iter().copied());
+                            group = &peer_fallback;
                         }
                     }
                     let parents = CheckedParents::prepare_rows(&self.pairs, group);
@@ -1676,10 +1696,16 @@ impl Plan {
             };
             if let Some(output) = published {
                 both[t].modified = output.modified;
+                if let Some((sec, nsec)) = output.raw_mtime {
+                    both[t].set_wire_mtime(sec, nsec);
+                } else if let Some(extra) = both[t].extra.as_mut() {
+                    extra.raw_mtime = None;
+                }
                 both[t].file_id = output.file_id;
-                both[t].seconds_only = pair
-                    .server(t)
-                    .is_some_and(|s| s.address.protocol != remote::Protocol::Peer);
+                both[t].seconds_only = both[t].document.is_none()
+                    && pair
+                        .server(t)
+                        .is_some_and(|s| s.peer.as_ref().is_none_or(|p| p.coarse_mtime()));
             }
             if !missing_dirs.is_empty() {
                 let dest = if op.diff == Diff::Moved {
@@ -1886,81 +1912,111 @@ impl Plan {
                         if peer_batch::peer_batch_dirs(self, run, p)? {
                             continue;
                         }
-                        let checked_sources = peer_batch::check_download_dirs(self, run, p)?;
-                        for row in run {
-                            if row.completed.get().is_some() {
-                                continue;
-                            }
-                            let t = row.action.target().unwrap();
-                            let state = &self.pairs[row.pair];
-                            if !row.follows_links() {
-                                for side in 0..2 {
-                                    if state.server(side).is_none() {
-                                        dir_parents.record(
-                                            &state.roots[side],
-                                            row.path(side),
-                                            false,
-                                        );
-                                    }
+                        let mut rem = run;
+                        let mut allow_batch = true;
+                        while !rem.is_empty() {
+                            let window = &rem[..rem.len().min(1024)];
+                            let mut checked_at = if allow_batch {
+                                let ok = peer_batch::check_download_dirs(self, window, p)?;
+                                if !ok {
+                                    allow_batch = false;
                                 }
-                            }
-                            let _file = p.track(self.file_task(row));
-                            let created = self.file_step(row, p, |retry| {
-                                let mut first = !retry;
-                                retry::run(&self.job, p, || {
-                                    let cache = first.then_some(&dir_parents);
-                                    first = false;
-                                    if checked_sources
-                                        && cache.is_some()
-                                        && !p.decisions.failed.load(Relaxed)
-                                    {
-                                        Self::validate_side_with_parents(
-                                            row, state, t, p, false, cache,
-                                        )?;
-                                    } else {
-                                        self.validate_with_parents(
-                                            row, p, false, cache, [false; 2],
-                                        )?;
-                                    }
-                                    // copyToAlternateFolderFrom counts a selected directory
-                                    // even when it already exists. Do not change its metadata.
-                                    if self.copy_destination.is_some()
-                                        && row.sides[t].as_ref().is_some_and(|s| s.dir)
-                                    {
-                                        return Ok(());
-                                    }
-                                    if let Some(remote) = state.server(t) {
-                                        if let Err(error) = remote.check_writer() {
-                                            p.lock_lost.store(true, Relaxed);
-                                            return Err(error);
+                                ok.then(std::time::Instant::now)
+                            } else {
+                                None
+                            };
+                            let failed_before = p.decisions.failed.load(Relaxed);
+                            let mut advanced = 0usize;
+                            for row in window {
+                                if advanced > 0
+                                    && allow_batch
+                                    && checked_at.is_some_and(|at| at.elapsed() >= DELETE_RECHECK)
+                                    && p.decisions.failed.load(Relaxed) == failed_before
+                                {
+                                    // Refresh the remaining window in 1 BatchValidate RTT instead
+                                    // of degrading to O(N) sequential StatPath calls!
+                                    break;
+                                }
+                                advanced += 1;
+                                if row.completed.get().is_some() {
+                                    continue;
+                                }
+                                let t = row.action.target().unwrap();
+                                let state = &self.pairs[row.pair];
+                                if !row.follows_links() {
+                                    for side in 0..2 {
+                                        if state.server(side).is_none() {
+                                            dir_parents.record(
+                                                &state.roots[side],
+                                                row.path(side),
+                                                false,
+                                            );
                                         }
-                                        return remote.ensure_dir(row.path(t));
                                     }
-                                    let (target, rel) = row.location(&state.roots[t], t, false);
-                                    row.ensure_parents(
-                                        self,
-                                        commit.pending,
-                                        target,
-                                        rel,
-                                        cache.filter(|_| !row.follows_links()),
-                                    )?;
-                                    let path = target.join(rel);
-                                    let source = row.physical(state, 1 - t, false);
-                                    permissions::directory(
-                                        &source,
-                                        &path,
-                                        self.job.metadata,
-                                        commit.pending,
-                                    )
-                                    .with_context(|| format!("创建目录失败：{}", path.display()))
-                                })
-                            })?;
-                            if created.is_some() {
-                                if !row.follows_links() && state.server(t).is_none() {
-                                    dir_parents.mark_existing(&state.roots[t], row.path(t));
                                 }
-                                row.finish(p, None);
+                                let _file = p.track(self.file_task(row));
+                                let created = self.file_step(row, p, |retry| {
+                                    if retry {
+                                        checked_at = None;
+                                    }
+                                    let mut first = !retry;
+                                    retry::run(&self.job, p, || {
+                                        let cache = first.then_some(&dir_parents);
+                                        first = false;
+                                        let reuse_source = checked_at
+                                            .is_some_and(|at| at.elapsed() < DELETE_RECHECK)
+                                            && p.decisions.failed.load(Relaxed) == failed_before;
+                                        if reuse_source && cache.is_some() {
+                                            Self::validate_side_with_parents(
+                                                row, state, t, p, false, cache,
+                                            )?;
+                                        } else {
+                                            checked_at = None;
+                                            self.validate_with_parents(
+                                                row, p, false, cache, [false; 2],
+                                            )?;
+                                        }
+                                        // copyToAlternateFolderFrom counts a selected directory
+                                        // even when it already exists. Do not change its metadata.
+                                        if self.copy_destination.is_some()
+                                            && row.sides[t].as_ref().is_some_and(|s| s.dir)
+                                        {
+                                            return Ok(());
+                                        }
+                                        if let Some(remote) = state.server(t) {
+                                            if let Err(error) = remote.check_writer() {
+                                                p.lock_lost.store(true, Relaxed);
+                                                return Err(error);
+                                            }
+                                            return remote.ensure_dir(row.path(t));
+                                        }
+                                        let (target, rel) = row.location(&state.roots[t], t, false);
+                                        row.ensure_parents(
+                                            self,
+                                            commit.pending,
+                                            target,
+                                            rel,
+                                            cache.filter(|_| !row.follows_links()),
+                                        )?;
+                                        let path = target.join(rel);
+                                        let source = row.physical(state, 1 - t, false);
+                                        permissions::directory(
+                                            &source,
+                                            &path,
+                                            self.job.metadata,
+                                            commit.pending,
+                                        )
+                                        .with_context(|| format!("创建目录失败：{}", path.display()))
+                                    })
+                                })?;
+                                if created.is_some() {
+                                    if !row.follows_links() && state.server(t).is_none() {
+                                        dir_parents.mark_existing(&state.roots[t], row.path(t));
+                                    }
+                                    row.finish(p, None);
+                                }
                             }
+                            rem = &rem[advanced..];
                         }
                     }
                     Ok(())
@@ -2123,7 +2179,14 @@ impl Plan {
             let mut checked = None;
             let mut local_count = 1;
             if count > 0 && state.server(t).is_some() {
-                let done = peer_batch::peer_batch_deletes(self, &rest[..count], &mut totals, p)?;
+                let done = peer_batch::peer_batch_deletes(
+                    self,
+                    &rest[..count],
+                    archives,
+                    writers,
+                    &mut totals,
+                    p,
+                )?;
                 rest = &rest[done..];
                 if done == count {
                     continue;
@@ -2220,11 +2283,16 @@ impl Plan {
         }
         p.check()?;
         let t = row.action.target().unwrap();
-        if let Some(server) = self.pairs[row.pair].server(t) {
-            server.check_writer()?;
+        if let Some(server) = self.pairs[row.pair].server(t)
+            && let Err(e) = server.check_writer()
+        {
+            p.lock_lost.store(true, Relaxed);
+            return Err(e);
         }
-        writers.verify()?;
-        archives.verify()?;
+        if let Err(e) = writers.verify().and_then(|()| archives.verify()) {
+            p.lock_lost.store(true, Relaxed);
+            return Err(e);
+        }
         if let Err(changed) = self.validate(row, p, true) {
             return Err(error).context(format!("无法确认提交后的文件状态：{changed:#}"));
         }
@@ -2561,6 +2629,7 @@ impl Plan {
                 .published_link_time(&dst, &saved)?
                 .map(|modified| Published {
                     modified,
+                    raw_mtime: None,
                     file_id: saved.file_id,
                 });
             row.finish(p, published);
@@ -2604,6 +2673,7 @@ impl Plan {
                     p,
                     Some(Published {
                         modified: saved.modified,
+                        raw_mtime: saved.extra().raw_mtime,
                         file_id: saved.file_id,
                     }),
                 );
@@ -2678,6 +2748,7 @@ impl Plan {
                 p,
                 Published {
                     modified: time,
+                    raw_mtime: None,
                     file_id: None,
                 },
             );
@@ -2867,6 +2938,18 @@ impl Plan {
         lanes: usize,
         p: &Progress,
     ) -> Result<Staged> {
+        self.prepare_with_progress(row, flush, retry, lanes, p, None)
+    }
+
+    fn prepare_with_progress(
+        &self,
+        row: &Row,
+        flush: bool,
+        retry: bool,
+        lanes: usize,
+        p: &Progress,
+        peer_prog: Option<&dyn sfs_peer::host::TransferProgress>,
+    ) -> Result<Staged> {
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
         let dst = row.physical(state, t, false);
@@ -2877,6 +2960,9 @@ impl Plan {
             || [policy.left, policy.right][t] == crate::storage::Medium::Network;
         let mut first = !retry;
         retry::run(&self.job, p, || {
+            if let Some(pp) = peer_prog {
+                pp.check()?;
+            }
             if !first {
                 self.validate(row, p, true)?;
             }
@@ -2890,7 +2976,13 @@ impl Plan {
                 };
                 if let Some(remote) = state.server(1 - t) {
                     let hash = if let Some(peer) = &remote.peer {
-                        peer.download_checked(row.path(1 - t), tmp.as_file_mut(), stamp, lanes, p)?
+                        peer.download_checked(
+                            row.path(1 - t),
+                            tmp.as_file_mut(),
+                            stamp,
+                            lanes,
+                            peer_prog.unwrap_or(p),
+                        )?
                     } else {
                         remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?
                     };

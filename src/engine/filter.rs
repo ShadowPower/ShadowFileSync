@@ -26,6 +26,21 @@ use super::{Excluded, Scanner, Stamp, masks::Imported, names::Entries};
 pub(super) const CACHE_TAG: &str = "CACHEDIR.TAG";
 const CACHE_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
+pub(super) fn has_valid_cache_tag(dir: &Path) -> bool {
+    let path = dir.join(CACHE_TAG);
+    let Ok(mut file) = super::read_nofollow(&path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || super::special(&meta) || meta.len() < CACHE_SIGNATURE.len() as u64 {
+        return false;
+    }
+    let mut header = [0; CACHE_SIGNATURE.len()];
+    file.read_exact(&mut header).is_ok() && &header == CACHE_SIGNATURE
+}
+
 impl Scanner<'_> {
     pub(super) fn skip_cache_dir(
         &self,
@@ -344,6 +359,23 @@ impl Rules {
                 both_identical,
             }))))
         }
+    }
+
+    pub(super) fn excludes_dir(&self, rel: &Path) -> bool {
+        if internal(rel) {
+            return true;
+        }
+        if !self.imported.is_empty() {
+            let norm = super::masks::normalize(rel);
+            if self
+                .imported
+                .iter()
+                .any(|rule| rule.excluded_normalized(&norm, true))
+            {
+                return true;
+            }
+        }
+        self.exclude.matched(rel, true).is_ignore()
     }
 
     pub fn allows_dir(&self, rel: &Path) -> bool {

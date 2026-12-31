@@ -67,10 +67,6 @@ pub(crate) fn open_nofollow_with_meta(
     Ok((file, meta))
 }
 
-pub(crate) fn open_read_with_meta(path: &Path) -> io::Result<(File, std::fs::Metadata)> {
-    open_nofollow_with_meta(path, File::options().read(true))
-}
-
 pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);

@@ -551,36 +551,6 @@ impl StageFile {
         create_stage(dir).map(|file| Self(Some(file)))
     }
 
-    // Keep the writer open for resumable peer transfers. A failed rename
-    // returns ownership to this guard, including its identity-aware cleanup.
-    pub(crate) fn persist_checked(
-        mut self,
-        dst: &Path,
-        replace: bool,
-        sealed: &Metadata,
-    ) -> Result<File> {
-        self.check_sealed(sealed)?;
-        let file = self.0.take().unwrap();
-        let result = if replace {
-            file.persist(dst)
-        } else {
-            file.persist_noclobber(dst)
-        };
-        result.map_err(|error| {
-            self.0 = Some(error.file);
-            error.error.into()
-        })
-    }
-
-    pub(crate) fn check_sealed(&self, sealed: &Metadata) -> Result<()> {
-        let named = self.check_identity(sealed)?;
-        ensure!(
-            named.len() == sealed.len() && named.modified()? == sealed.modified()?,
-            "暂存文件发生变化，请重新比较"
-        );
-        Ok(())
-    }
-
     pub(super) fn into_inner(mut self) -> tempfile::NamedTempFile {
         self.0.take().unwrap()
     }

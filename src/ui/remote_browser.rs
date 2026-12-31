@@ -7,7 +7,7 @@
 //! - Virtualized directory list with folders-first + grayed-out reference files,
 //!   single-click highlight + background Prefetch, double-click / Enter navigation,
 //!   Backspace up, Up/Down arrow navigation, and 10s directory cache
-use super::peer::{device_icon, pill};
+use super::peer::{device_icon, peer_device_icon, pill};
 use super::*;
 use crate::peer::client::PeerSession;
 use crate::peer::protocol::{GetRootsResp, ListDirResp, QuickKind};
@@ -72,6 +72,7 @@ pub(super) struct RemoteBrowser {
     new_folder_name: String,
     loading: bool,
     error: String,
+    fallback_initial: bool,
     roots_rx: Option<mpsc::Receiver<Result<GetRootsResp>>>,
     list_rx: Option<mpsc::Receiver<(String, Result<Arc<ListDirResp>>)>>,
     mkdir_rx: Option<mpsc::Receiver<Result<String>>>,
@@ -104,13 +105,14 @@ impl RemoteBrowser {
         self.new_folder_name.clear();
         self.loading = false;
         self.error.clear();
+        self.fallback_initial = false;
         self.roots_rx = None;
         self.list_rx = None;
         self.mkdir_rx = None;
         self.last_prefetched.clear();
     }
 
-    fn request_roots(&mut self, initial_path: Option<String>) {
+    fn request_roots(&mut self, initial_path: Option<String>, fallback_initial: bool) {
         let Some(sess) = self.session.clone() else {
             return;
         };
@@ -122,6 +124,7 @@ impl RemoteBrowser {
             unlimited: false,
         };
         self.requested_path = initial_path;
+        self.fallback_initial = fallback_initial;
         self.roots_rx = Some(rx);
         self.loading = true;
         std::thread::Builder::new()
@@ -287,7 +290,7 @@ impl RemoteBrowser {
                     Some(self.current_path.clone())
                 };
                 self.reset_nav();
-                self.request_roots(cur);
+                self.request_roots(cur, true);
             }
         }
 
@@ -332,7 +335,7 @@ impl RemoteBrowser {
                     match std::mem::take(&mut self.pending_history) {
                         NavHistoryOp::None => {}
                         NavHistoryOp::Push(prev) => {
-                            if prev != resp.canonical_path {
+                            if !prev.is_empty() && prev != resp.canonical_path {
                                 // Back/Forward only transfer entries between stacks.
                                 // Bound the sum on new navigation in long-lived dialogs.
                                 if self.back_stack.len() >= 512 {
@@ -360,6 +363,7 @@ impl RemoteBrowser {
                         }
                     }
                     self.current_path = resp.canonical_path.clone();
+                    self.fallback_initial = false;
                     self.breadcrumbs.take();
                     self.path_draft = resp.canonical_path.clone();
                     self.page = resp;
@@ -372,11 +376,25 @@ impl RemoteBrowser {
                 Ok((failed_path, Err(e))) => {
                     self.pending_history = NavHistoryOp::None;
                     self.list_rx = None;
-                    // Never silently substitute another folder after a failed navigation.
-                    self.path_draft = failed_path.clone();
-                    self.requested_path = Some(failed_path);
-                    self.error = format!("{e:#}");
-                    self.loading = false;
+                    // Auto-recover ONCE when an auto-populated `recent_dirs[0]` or a live
+                    // `policy_epoch` hot-switch points to a deleted or newly restricted path;
+                    // never substitute another folder for an explicit user-navigated path.
+                    if self.fallback_initial
+                        && let Some(default_path) = self
+                            .roots
+                            .as_ref()
+                            .map(|r| r.default_path.clone())
+                            .filter(|d| !d.is_empty() && *d != failed_path)
+                    {
+                        self.fallback_initial = false;
+                        self.navigate_with_op(default_path, NavHistoryOp::None, false);
+                    } else {
+                        self.fallback_initial = false;
+                        self.path_draft = failed_path.clone();
+                        self.requested_path = Some(failed_path);
+                        self.error = format!("{e:#}");
+                        self.loading = false;
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = tr("远程操作已中断，请重试").into();
@@ -449,6 +467,11 @@ fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
     segs
 }
 
+fn norm_wire_root(p: &str) -> &str {
+    let t = p.trim_end_matches('/');
+    if t.is_empty() { "/" } else { t }
+}
+
 /// Restricted shares have no navigable ancestors above the shared root.
 fn shared_segments<'a>(
     segs: &'a [(String, String)],
@@ -457,7 +480,12 @@ fn shared_segments<'a>(
     if let Some(roots) = roots.filter(|r| r.restricted) {
         let start = segs
             .iter()
-            .position(|(_, path)| roots.quick.iter().any(|q| q.path == *path))
+            .position(|(_, path)| {
+                roots
+                    .quick
+                    .iter()
+                    .any(|q| norm_wire_root(&q.path) == norm_wire_root(path))
+            })
             .unwrap_or(segs.len().saturating_sub(1));
         &segs[start..]
     } else {
@@ -471,8 +499,8 @@ fn quick_icon(kind: QuickKind) -> I {
         QuickKind::Desktop => I::SplitView,
         QuickKind::Documents => I::FileText,
         QuickKind::Downloads => I::Download,
-        QuickKind::Pictures => I::FileImage,
-        QuickKind::Root => I::Folder,
+        QuickKind::Pictures | QuickKind::Camera => I::FileImage,
+        QuickKind::Videos | QuickKind::Music | QuickKind::Root => I::Folder,
     }
 }
 
@@ -543,8 +571,9 @@ impl Desktop {
         self.peer_browser.reset_nav();
         self.peer_browser.destination = (self.settings.selected, self.pair);
         self.peer_browser.left = left;
+        let is_fallback = initial_path.is_none() && fallback_recent.is_some();
         self.peer_browser
-            .request_roots(initial_path.or(fallback_recent));
+            .request_roots(initial_path.or(fallback_recent), is_fallback);
         ui.open_dialog("peer-browser");
     }
 
@@ -621,7 +650,7 @@ impl Desktop {
                 .items_center()
                 .gap(10)
                 .children(|ui| {
-                    device_icon(ui, I::Laptop, t.accent, 36);
+                    device_icon(ui, peer_device_icon(sess.os, sess.form), t.accent, 36);
                     ui.column().w_fill().gap(2).children(|ui| {
                         ui.text(&dev_name)
                             .font_semibold()
@@ -744,7 +773,7 @@ impl Desktop {
                     if refresh && b.current_path.is_empty() {
                         b.error.clear();
                         let initial = b.requested_path.take();
-                        b.request_roots(initial);
+                        b.request_roots(initial, false);
                     } else if refresh {
                         sess.invalidate_dir_cache(&b.current_path);
                         b.last_prefetched.clear();
@@ -994,7 +1023,7 @@ impl Desktop {
                                     .as_ref()
                                     .is_some_and(|r| r.restricted && r.quick.is_empty())
                             {
-                                b.request_roots(next);
+                                b.request_roots(next, false);
                             } else {
                                 b.navigate_to(
                                     next.unwrap_or_else(|| b.current_path.clone()),
@@ -1072,28 +1101,40 @@ impl Desktop {
                                 if !roots.quick.is_empty()
                                     && (!roots.restricted || roots.volumes.is_empty())
                                 {
-                                    section_hdr(ui, tr("常用位置"));
-                                    for q in &roots.quick {
-                                        let active = b.current_path == q.path;
-                                        if sidebar_item(
-                                            ui,
-                                            quick_icon(q.kind),
-                                            match q.kind {
-                                                QuickKind::Home => tr("主目录"),
-                                                QuickKind::Desktop => tr("桌面"),
-                                                QuickKind::Downloads => tr("下载"),
-                                                QuickKind::Documents => tr("文档目录"),
-                                                QuickKind::Pictures => tr("图片"),
-                                                QuickKind::Root => &q.label,
-                                            },
-                                            active,
-                                            Some(&q.path),
-                                        ) {
-                                            nav_target = Some((
-                                                q.path.clone(),
-                                                NavHistoryOp::Push(b.current_path.clone()),
-                                                false,
-                                            ));
+                                    let visible_quick: Vec<_> = roots
+                                        .quick
+                                        .iter()
+                                        .filter(|q| {
+                                            !roots.volumes.iter().any(|v| v.path == q.path)
+                                        })
+                                        .collect();
+                                    if !visible_quick.is_empty() {
+                                        section_hdr(ui, tr("常用位置"));
+                                        for q in visible_quick {
+                                            let active = b.current_path == q.path;
+                                            if sidebar_item(
+                                                ui,
+                                                quick_icon(q.kind),
+                                                match q.kind {
+                                                    QuickKind::Home => tr("主目录"),
+                                                    QuickKind::Desktop => tr("桌面"),
+                                                    QuickKind::Downloads => tr("下载"),
+                                                    QuickKind::Documents => tr("文档目录"),
+                                                    QuickKind::Pictures => tr("图片"),
+                                                    QuickKind::Camera => tr("相机"),
+                                                    QuickKind::Videos => tr("视频"),
+                                                    QuickKind::Music => tr("音乐"),
+                                                    QuickKind::Root => &q.label,
+                                                },
+                                                active,
+                                                Some(&q.path),
+                                            ) {
+                                                nav_target = Some((
+                                                    q.path.clone(),
+                                                    NavHistoryOp::Push(b.current_path.clone()),
+                                                    false,
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -1357,6 +1398,15 @@ impl Desktop {
                                             NavHistoryOp::None,
                                             true,
                                         ));
+                                    } else if b.current_path.is_empty()
+                                        && let Some(default_path) = b
+                                            .roots
+                                            .as_ref()
+                                            .map(|r| r.default_path.clone())
+                                            .filter(|d| !d.is_empty())
+                                        && ui.button(tr("前往默认目录")).outline().clicked()
+                                    {
+                                        nav_target = Some((default_path, NavHistoryOp::None, true));
                                     }
                                 });
                             } else if filtered.is_empty() {

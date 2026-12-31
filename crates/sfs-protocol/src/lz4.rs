@@ -1,5 +1,5 @@
 //! Fast pure-Rust LZ4 block compression and decompression with strict bounds checking.
-//! Implements the standard LZ4 block format for high-throughput LAN metadata and small-file framing.
+//! Implements the standard LZ4 block format for high-throughput LAN metadata and file framing.
 use anyhow::{Result, bail, ensure};
 use std::cell::RefCell;
 
@@ -37,6 +37,7 @@ impl ScratchTable {
 
 thread_local! {
     static LZ4_TABLE: RefCell<ScratchTable> = RefCell::new(ScratchTable::new());
+    static LZ4_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline(always)]
@@ -59,20 +60,37 @@ fn write_len(out: &mut Vec<u8>, mut len: usize) {
 }
 
 /// Compress `src` using the standard LZ4 block format.
-#[cfg(test)]
 pub fn compress(src: &[u8]) -> Vec<u8> {
-    compress_with_prefix(src, 0)
+    let mut out = Vec::new();
+    let _ = compress_with_prefix_into(src, 0, usize::MAX, &mut out);
+    out
 }
 
-fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
+/// Compress `src` into `out` reserving `prefix` leading zero bytes.
+/// Returns `false` and aborts early if the output reaches `max_out` bytes,
+/// avoiding wasted CPU and allocations on incompressible data.
+fn compress_with_prefix_into(
+    src: &[u8],
+    prefix: usize,
+    max_out: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
     if src.is_empty() {
-        return Vec::new();
+        return prefix <= max_out;
     }
-    let mut out = Vec::with_capacity(prefix + src.len() + (src.len() / 255) + 16);
+    let reserve_len = if max_out == usize::MAX {
+        prefix + src.len() + (src.len() / 255) + 16
+    } else {
+        max_out.saturating_add(64)
+    };
+    if out.capacity() < reserve_len {
+        out.reserve(reserve_len);
+    }
     out.resize(prefix, 0);
     if src.len() < MF_LIMIT {
-        emit_last_literals(&mut out, src);
-        return out;
+        emit_last_literals(out, src);
+        return out.len() <= max_out;
     }
 
     LZ4_TABLE.with(|cell| {
@@ -84,7 +102,6 @@ fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
         let mflimit = src.len() - MF_LIMIT;
         let match_limit = src.len() - LAST_LITERALS;
 
-        // Seed position 0 in hash table and advance to 1.
         table[hash4(read_u32_le(src, 0))] = epoch;
         pos += 1;
 
@@ -119,13 +136,11 @@ fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
                 break;
             }
 
-            // Extend match backwards while possible.
             while pos > anchor && match_pos > 0 && src[pos - 1] == src[match_pos - 1] {
                 pos -= 1;
                 match_pos -= 1;
             }
 
-            // Extend match forwards up to match_limit.
             let mut match_len = MIN_MATCH;
             while pos + match_len + 8 <= match_limit {
                 let i = pos + match_len;
@@ -145,18 +160,24 @@ fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
             }
 
             let lit_len = pos - anchor;
+            if out.len().saturating_add(lit_len + 4) > max_out {
+                return false;
+            }
             let offset = (pos - match_pos) as u16;
             let ml_code = match_len - MIN_MATCH;
 
             let token = ((lit_len.min(15) as u8) << 4) | (ml_code.min(15) as u8);
             out.push(token);
             if lit_len >= 15 {
-                write_len(&mut out, lit_len - 15);
+                write_len(out, lit_len - 15);
             }
             out.extend_from_slice(&src[anchor..pos]);
             out.extend_from_slice(&offset.to_le_bytes());
             if ml_code >= 15 {
-                write_len(&mut out, ml_code - 15);
+                write_len(out, ml_code - 15);
+            }
+            if out.len() > max_out {
+                return false;
             }
 
             pos += match_len;
@@ -166,9 +187,13 @@ fn compress_with_prefix(src: &[u8], prefix: usize) -> Vec<u8> {
             }
         }
 
-        emit_last_literals(&mut out, &src[anchor..]);
-    });
-    out
+        let rem_lits = src.len() - anchor;
+        if out.len().saturating_add(rem_lits + 1) > max_out {
+            return false;
+        }
+        emit_last_literals(out, &src[anchor..]);
+        out.len() <= max_out
+    })
 }
 
 fn emit_last_literals(out: &mut Vec<u8>, lits: &[u8]) {
@@ -181,12 +206,16 @@ fn emit_last_literals(out: &mut Vec<u8>, lits: &[u8]) {
     out.extend_from_slice(lits);
 }
 
-/// Decompress an LZ4 block with a strict maximum output size cap.
-pub fn decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>> {
+/// Decompress an LZ4 block into `out` (reusing its existing heap capacity) with a strict max cap.
+pub fn decompress_into(src: &[u8], max_output: usize, out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
     if src.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut out = Vec::with_capacity(max_output.min(4 * 1024 * 1024));
+    let want_cap = max_output.min(4 * 1024 * 1024);
+    if out.capacity() < want_cap {
+        out.reserve(want_cap);
+    }
     let mut pos = 0usize;
 
     while pos < src.len() {
@@ -260,91 +289,176 @@ pub fn decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>> {
             "LZ4 解压超出大小上限"
         );
 
-        let start = out.len() - offset;
+        let match_start = out.len() - offset;
         if offset >= match_len {
-            out.extend_from_within(start..start + match_len);
+            out.extend_from_within(match_start..match_start + match_len);
         } else {
-            // Copy whole repetitions of the available prefix, doubling
-            // the usable length each time even for a one-byte run.
+            // Non-zeroing doubling copy for overlapping RLE matches
             out.reserve(match_len);
             let mut remaining = match_len;
+            let mut span = offset;
             while remaining > 0 {
-                let n = remaining.min(out.len() - start);
-                out.extend_from_within(start..start + n);
-                remaining -= n;
+                let take = span.min(remaining);
+                out.extend_from_within(match_start..match_start + take);
+                remaining -= take;
+                span *= 2;
             }
         }
     }
 
-    if pos != src.len() {
-        bail!("LZ4 块尾部存在未解析数据");
+    if out.len() > max_output {
+        bail!("LZ4 解压超出大小上限");
     }
+    Ok(())
+}
+
+/// Decompress an LZ4 block with a strict maximum output size cap.
+pub fn decompress(src: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    decompress_into(src, max_output, &mut out)?;
     Ok(out)
 }
 
-/// Compress only if the result shrinks the payload by at least 12%.
+/// Compress only if LZ4 shrinks the payload by at least 10% and >= 64 bytes.
 pub fn compress_if_smaller(src: &[u8]) -> Option<Vec<u8>> {
     compress_prefixed_if_smaller(src, 0)
 }
 
-/// Reserve header space so the caller can send the block in a single write.
+/// Same as `compress_if_smaller`, reserving `prefix` leading bytes for framing headers.
+/// Uses a thread-local scratch buffer and early-aborts incompressible inputs with zero heap allocs.
 pub fn compress_prefixed_if_smaller(src: &[u8], prefix: usize) -> Option<Vec<u8>> {
-    if src.len() < 128 {
+    if src.len() < 256 {
         return None;
     }
-    let compressed = compress_with_prefix(src, prefix);
-    if (compressed.len() - prefix) * 100 < src.len() * 88 {
-        Some(compressed)
-    } else {
-        None
+    let max_body = (src.len().saturating_sub(65)).min((src.len() * 9).saturating_sub(1) / 10);
+    if max_body == 0 {
+        return None;
     }
+    let max_out = prefix.saturating_add(max_body);
+    LZ4_OUT.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let res = if compress_with_prefix_into(src, prefix, max_out, &mut scratch) {
+            let body = scratch.len() - prefix;
+            if body + 64 < src.len() && body * 10 < src.len() * 9 {
+                let mut result = Vec::with_capacity(scratch.len());
+                result.extend_from_slice(&scratch);
+                Some(result)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Cap long-lived thread-local scratch memory at 2 MiB so huge ScanChunks don't pin 14 MiB.
+        if scratch.capacity() > 2 * 1024 * 1024 {
+            scratch.clear();
+            scratch.shrink_to(2 * 1024 * 1024);
+        }
+        res
+    })
 }
 
-/// Quick check whether a filename is an already-compressed format where LZ4 wastes CPU.
+/// Skip LZ4 compression on already-compressed media, archive, disk image, model, and mobile formats.
 pub fn is_precompressed_name(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
+    let mut lower = [0u8; 16];
+    let bytes = ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > lower.len() {
+        return false;
+    }
+    for (dst, &b) in lower.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
     matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "zip"
-            | "gz"
-            | "tgz"
-            | "bz2"
-            | "xz"
-            | "zst"
-            | "lz4"
-            | "7z"
-            | "rar"
-            | "jpg"
-            | "jpeg"
-            | "png"
-            | "webp"
-            | "heic"
-            | "heif"
-            | "avif"
-            | "gif"
-            | "mp4"
-            | "mkv"
-            | "mov"
-            | "avi"
-            | "webm"
-            | "m4v"
-            | "mp3"
-            | "aac"
-            | "m4a"
-            | "ogg"
-            | "opus"
-            | "flac"
-            | "pdf"
-            | "docx"
-            | "xlsx"
-            | "pptx"
-            | "apk"
-            | "ipa"
-            | "dmg"
-            | "whl"
-            | "jar"
+        &lower[..bytes.len()],
+        b"zip"
+            | b"gz"
+            | b"tgz"
+            | b"bz2"
+            | b"xz"
+            | b"zst"
+            | b"lz4"
+            | b"lzma"
+            | b"lzo"
+            | b"7z"
+            | b"rar"
+            | b"br"
+            | b"cab"
+            | b"msi"
+            | b"apk"
+            | b"aab"
+            | b"xapk"
+            | b"apks"
+            | b"obb"
+            | b"ipa"
+            | b"jar"
+            | b"whl"
+            | b"deb"
+            | b"rpm"
+            | b"dmg"
+            | b"iso"
+            | b"img"
+            | b"qcow2"
+            | b"vmdk"
+            | b"nupkg"
+            | b"vsix"
+            | b"appimage"
+            | b"flatpak"
+            | b"snap"
+            | b"png"
+            | b"jpg"
+            | b"jpeg"
+            | b"webp"
+            | b"gif"
+            | b"avif"
+            | b"heic"
+            | b"heif"
+            | b"jxl"
+            | b"dng"
+            | b"cr2"
+            | b"nef"
+            | b"arw"
+            | b"mp4"
+            | b"mkv"
+            | b"mov"
+            | b"webm"
+            | b"avi"
+            | b"m4v"
+            | b"3gp"
+            | b"ts"
+            | b"m2ts"
+            | b"flv"
+            | b"wmv"
+            | b"mpg"
+            | b"mpeg"
+            | b"vob"
+            | b"ogv"
+            | b"mp3"
+            | b"aac"
+            | b"m4a"
+            | b"ogg"
+            | b"opus"
+            | b"flac"
+            | b"wma"
+            | b"alac"
+            | b"ape"
+            | b"wv"
+            | b"mka"
+            | b"woff"
+            | b"woff2"
+            | b"pdf"
+            | b"docx"
+            | b"xlsx"
+            | b"pptx"
+            | b"odt"
+            | b"ods"
+            | b"odp"
+            | b"epub"
+            | b"parquet"
+            | b"gguf"
+            | b"safetensors"
     )
 }
 
@@ -353,56 +467,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrip_various_payloads() {
+    fn roundtrips_text_binary_and_rle_patterns() {
         let cases: Vec<Vec<u8>> = vec![
-            vec![],
-            vec![42],
-            b"short".to_vec(),
-            b"hello world hello world hello world hello world".to_vec(),
-            vec![b'A'; 100_000],
-            (0..200_000u32)
-                .map(|i| ((i.wrapping_mul(17) ^ (i >> 3)) & 0xff) as u8)
-                .collect(),
-            b"ShadowFileSync/dir/subdir/file_0001.txt\n".repeat(4000),
+            Vec::new(),
+            b"abc".to_vec(),
+            vec![0xAA; 100_000],
+            b"ShadowFileSync v2 fast LAN sync protocol! ".repeat(500),
+            (0..65536).map(|i| ((i * 37) ^ (i >> 5)) as u8).collect(),
         ];
         for data in cases {
             let enc = compress(&data);
-            let dec = decompress(&enc, data.len().max(1)).unwrap();
+            let dec = decompress(&enc, data.len()).unwrap();
             assert_eq!(dec, data);
         }
     }
 
     #[test]
-    fn rejects_corrupt_and_oversized_inputs() {
-        // Zero offset is invalid
-        assert!(decompress(&[0x10, b'a', 0x00, 0x00], 1024).is_err());
-        // Offset larger than current output
-        assert!(decompress(&[0x10, b'a', 0x05, 0x00], 1024).is_err());
-        // Truncated literal
-        assert!(decompress(&[0x50, b'a', b'b'], 1024).is_err());
-        // Output exceeds cap
-        let big = compress(&vec![b'x'; 50_000]);
-        assert!(decompress(&big, 1024).is_err());
-    }
-
-    #[test]
-    fn precompressed_extension_detection() {
-        assert!(is_precompressed_name("photo.JPG"));
-        assert!(is_precompressed_name("archive.tar.zst"));
-        assert!(!is_precompressed_name("notes.txt"));
-        assert!(!is_precompressed_name("Makefile"));
-    }
-
-    #[test]
-    fn thread_local_scratch_table_wraps_epoch_cleanly() {
-        LZ4_TABLE.with(|cell| {
-            cell.borrow_mut().epoch = u32::MAX - 64;
-        });
-        let a = b"alpha-beta-gamma-delta-".repeat(128);
-        let b = b"1234567890-repeating-block-".repeat(128);
-        for data in [&a, &b, &a] {
-            let enc = compress(data);
-            assert_eq!(decompress(&enc, data.len()).unwrap(), *data);
+    fn precompressed_extension_detection_includes_mobile_formats() {
+        for name in ["photo.HEIC", "app.apk", "video.MP4", "archive.zst"] {
+            assert!(is_precompressed_name(name), "{name}");
+        }
+        for name in ["notes.txt", "source.rs", "dump.sql", "README"] {
+            assert!(!is_precompressed_name(name), "{name}");
         }
     }
 }

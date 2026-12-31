@@ -127,6 +127,7 @@ fn eq_ignoring_file_id(a: &Stamp, b: &Stamp) -> bool {
         && *dir == b.dir
         && *size == b.size
         && *modified == b.modified
+        && a.extra().raw_mtime == b.extra().raw_mtime
         && *hash == b.hash
         && a.extra().link == b.extra().link
         && *seconds_only == b.seconds_only
@@ -167,5 +168,32 @@ impl Row {
             self.suggested = Action::Conflict;
             self.choose(Action::Conflict);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn same_time_and_stored_stamp_distinguish_raw_mtime() {
+        let base_t = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700);
+        let mut a = Stamp::local(false, 42, base_t, None);
+        a.set_wire_mtime(1_700_000_000, 123_456_701);
+
+        let mut b = Stamp::local(false, 42, base_t, None);
+        b.set_wire_mtime(1_700_000_000, 123_456_789);
+
+        let mut a_clone = Stamp::local(false, 42, base_t, None);
+        a_clone.set_wire_mtime(1_700_000_000, 123_456_701);
+
+        assert!(!a.same_time(&b));
+        assert!(!same_stored_stamp(&a, &b));
+        assert!(!eq_ignoring_file_id(&a, &b));
+
+        assert!(a.same_time(&a_clone));
+        assert!(same_stored_stamp(&a, &a_clone));
+        assert_eq!(a.wire_mtime(), (1_700_000_000, 123_456_701));
     }
 }

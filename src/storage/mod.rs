@@ -135,29 +135,8 @@ fn shared_volume_keys_ignore_account_mount_suffix_and_unicode_spelling() {
     assert!(finder_share_key("//user@/Team").is_none());
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Medium {
-    #[default]
-    Auto,
-    Hdd,
-    Ssd,
-    Nvme,
-    Network,
-    Ram,
-}
-impl Medium {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "未识别",
-            Self::Hdd => "HDD",
-            Self::Ssd => "SSD",
-            Self::Nvme => "NVMe",
-            Self::Network => "网络",
-            Self::Ram => "内存盘",
-        }
-    }
-}
+pub use sfs_protocol::types::Medium;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Relation {

@@ -12,6 +12,14 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Platform-tuned default/bounds for in-flight transfer buffer memory (MiB).
+pub const MIN_BUFFER_MIB: u32 = 4;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const DEFAULT_BUFFER_MIB: u32 = 48;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const DEFAULT_BUFFER_MIB: u32 = 256;
+pub const MAX_BUFFER_MIB: u32 = 1024;
+
 /// Operating system identifier advertised during discovery and handshake.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,12 +27,22 @@ pub enum PeerOs {
     Linux,
     MacOs,
     Windows,
+    Android,
+    Ios,
     #[default]
     Other,
 }
 
 impl PeerOs {
     pub fn current() -> Self {
+        #[cfg(target_os = "android")]
+        {
+            Self::Android
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Self::Ios
+        }
         #[cfg(target_os = "linux")]
         {
             Self::Linux
@@ -37,9 +55,26 @@ impl PeerOs {
         {
             Self::Windows
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            windows
+        )))]
         {
             Self::Other
+        }
+    }
+
+    pub fn from_wire_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "linux" => Self::Linux,
+            "macos" => Self::MacOs,
+            "windows" => Self::Windows,
+            "android" => Self::Android,
+            "ios" => Self::Ios,
+            _ => Self::Other,
         }
     }
 
@@ -48,7 +83,55 @@ impl PeerOs {
             Self::Linux => "Linux",
             Self::MacOs => "macOS",
             Self::Windows => "Windows",
+            Self::Android => "Android",
+            Self::Ios => "iOS",
             Self::Other => "Unknown",
+        }
+    }
+
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Android | Self::Ios)
+    }
+}
+
+/// Device form factor advertised alongside OS for adaptive UI icons and scheduling hints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceForm {
+    #[default]
+    Desktop,
+    Phone,
+    Tablet,
+    Other,
+}
+
+impl DeviceForm {
+    pub fn current() -> Self {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Self::Phone
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            Self::Desktop
+        }
+    }
+
+    pub fn from_wire_str(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "desktop" => Self::Desktop,
+            "phone" => Self::Phone,
+            "tablet" => Self::Tablet,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Phone => "phone",
+            Self::Tablet => "tablet",
+            Self::Other => "other",
         }
     }
 }
@@ -65,7 +148,7 @@ pub enum AccessScope {
 }
 
 /// Visual + numeric Short Authentication String (SAS) derived from TLS 1.3 exporter + both public keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SasCode {
     /// 6-digit code formatted as "123 456".
     pub digits: String,
@@ -132,7 +215,6 @@ impl LocalIdentity {
     }
 
     /// Create an ephemeral identity in memory (useful for tests).
-    #[cfg(test)]
     pub fn generate_ephemeral() -> Result<Self> {
         let rng = SystemRandom::new();
         let doc = Ed25519KeyPair::generate_pkcs8(&rng)
@@ -177,8 +259,9 @@ fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
     }
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -385,6 +468,7 @@ pub struct TrustedPeer {
     pub pubkey_b64: String,
     pub name: String,
     pub os: PeerOs,
+    pub form: DeviceForm,
     pub last_addrs: Vec<String>,
     pub pinned_dirs: Vec<String>,
     pub recent_dirs: Vec<String>,
@@ -398,6 +482,7 @@ impl Default for TrustedPeer {
             pubkey_b64: String::new(),
             name: String::new(),
             os: PeerOs::Other,
+            form: DeviceForm::Desktop,
             last_addrs: Vec::new(),
             pinned_dirs: Vec::new(),
             recent_dirs: Vec::new(),
@@ -430,8 +515,12 @@ impl Default for PeerStore {
             .to_string_lossy()
             .trim()
             .to_owned();
-        let device_name = if host.is_empty() {
-            "ShadowFileSync".to_owned()
+        let device_name = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+            if PeerOs::current() == PeerOs::Android {
+                "Android 设备".to_owned()
+            } else {
+                "ShadowFileSync".to_owned()
+            }
         } else {
             host
         };
@@ -439,7 +528,7 @@ impl Default for PeerStore {
             device_name,
             access_scope: AccessScope::FullAccess,
             read_only: false,
-            buffer_mib: super::flow::DEFAULT_MIB,
+            buffer_mib: DEFAULT_BUFFER_MIB,
             auto_accept_trusted: true,
             trusted: HashMap::new(),
         }
@@ -457,9 +546,7 @@ impl PeerStore {
             return Self::default();
         };
         let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
-        store.buffer_mib = store
-            .buffer_mib
-            .clamp(super::flow::MIN_MIB, super::flow::MAX_MIB);
+        store.buffer_mib = store.buffer_mib.clamp(MIN_BUFFER_MIB, MAX_BUFFER_MIB);
         store
     }
 
@@ -492,6 +579,18 @@ impl PeerStore {
         os: PeerOs,
         addr: Option<String>,
     ) {
+        self.trust_peer_with_form(device_id, pubkey, name, os, DeviceForm::Desktop, addr);
+    }
+
+    pub fn trust_peer_with_form(
+        &mut self,
+        device_id: String,
+        pubkey: &[u8; 32],
+        name: String,
+        os: PeerOs,
+        form: DeviceForm,
+        addr: Option<String>,
+    ) {
         let entry = self
             .trusted
             .entry(device_id.clone())
@@ -504,6 +603,11 @@ impl PeerStore {
             entry.name = name;
         }
         entry.os = os;
+        entry.form = if os.is_mobile() && form == DeviceForm::Desktop {
+            DeviceForm::Phone
+        } else {
+            form
+        };
         entry.last_seen_utc = chrono::Utc::now().timestamp();
         if let Some(a) = addr {
             entry.last_addrs.retain(|x| x != &a);
@@ -553,7 +657,6 @@ mod tests {
         assert_eq!(extracted, id.pubkey);
         assert_eq!(device_id_from_pubkey(&extracted), id.device_id);
 
-        // Tampering with signature must fail verification
         let mut bad = id.cert_der().as_ref().to_vec();
         let last = bad.len() - 1;
         bad[last] ^= 0x01;
@@ -572,21 +675,19 @@ mod tests {
         store.trust_peer(
             id1.device_id.clone(),
             &id1.pubkey,
-            "MyLaptop".into(),
-            PeerOs::MacOs,
+            "MyPhone".into(),
+            PeerOs::Android,
             Some("192.168.1.5:47621".into()),
         );
-        store.record_recent_dir(&id1.device_id, "/Users/alice/Projects");
-        assert!(store.toggle_pinned_dir(&id1.device_id, "/Users/alice/Projects"));
+        store.record_recent_dir(&id1.device_id, "/storage/emulated/0/DCIM");
+        assert!(store.toggle_pinned_dir(&id1.device_id, "/storage/emulated/0/DCIM"));
         store.save(dir.path()).unwrap();
 
         let loaded = PeerStore::load(dir.path());
         assert!(loaded.is_trusted(&id1.device_id, &id1.pubkey));
-        assert_eq!(loaded.display_name(&id1.device_id), "MyLaptop");
-        assert_eq!(
-            loaded.trusted[&id1.device_id].pinned_dirs,
-            vec!["/Users/alice/Projects"]
-        );
+        assert_eq!(loaded.display_name(&id1.device_id), "MyPhone");
+        assert_eq!(loaded.trusted[&id1.device_id].os, PeerOs::Android);
+        assert_eq!(loaded.trusted[&id1.device_id].form, DeviceForm::Phone);
     }
 
     #[test]

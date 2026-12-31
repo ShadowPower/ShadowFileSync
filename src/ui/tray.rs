@@ -83,7 +83,7 @@ impl Desktop {
             tip: format!(
                 "ShadowFileSync - {}\n{}",
                 tf("被控中：{0}", &[&st.controller_name]),
-                st.current_activity
+                peer::translate_peer_activity(&st.current_activity)
             ),
             paused: false,
             percent: None,

@@ -134,6 +134,7 @@ impl Plan {
             version_style: rule.style,
             timestamp_tag: String::new(),
             retain: false,
+            continue_on_error: false,
             items: items
                 .iter()
                 .enumerate()

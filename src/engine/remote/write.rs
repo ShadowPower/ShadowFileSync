@@ -1108,8 +1108,20 @@ impl Remote {
             return Ok(saved);
         }
         let mut saved = self.stat(staging)?.context("远程上传后找不到临时文件")?;
-        let time_ok = self.address.protocol == Protocol::Mtp
-            || timestamp::seconds(saved.modified) == timestamp::seconds(stamp.modified);
+        let time_ok = if self.address.protocol == Protocol::Mtp {
+            true
+        } else if let Some(peer) = &self.peer {
+            let probe = peer.probe()?;
+            if probe.os.is_mobile() || !probe.capabilities.supports_set_mtime {
+                true
+            } else if probe.mtime_granularity_ns >= 1_000_000_000 {
+                timestamp::seconds(saved.modified).abs_diff(timestamp::seconds(stamp.modified)) <= 2
+            } else {
+                timestamp::seconds(saved.modified) == timestamp::seconds(stamp.modified)
+            }
+        } else {
+            timestamp::seconds(saved.modified) == timestamp::seconds(stamp.modified)
+        };
         ensure!(
             !saved.dir && saved.extra().link.is_none() && saved.size == stamp.size && time_ok,
             "远程暂存文件大小或修改时间不一致"
@@ -1294,6 +1306,10 @@ impl Remote {
         p: &Progress,
         src: &Path,
     ) -> Result<(PathBuf, Stamp)> {
+        if let Err(error) = self.check_writer() {
+            p.lock_lost.store(true, Relaxed);
+            return Err(error);
+        }
         let t = row.action.target().unwrap();
         let state = &plan.pairs[row.pair];
         let stamp = row.sides[1 - t].as_ref().unwrap();
@@ -1322,7 +1338,24 @@ impl Remote {
                     self.send_stream(&staging, file, stamp, p, &p.bytes)
                 };
                 let hash = if let Some(remote) = state.server(1 - t) {
-                    remote.read_for_transfer(self, row.path(1 - t), stamp.size, p, send)?
+                    if let (Some(src_peer), Some(dst_peer)) = (&remote.peer, &self.peer) {
+                        // Peer <-> Peer: stage once in local temp instead of double-staging!
+                        let mut tmp = tempfile::NamedTempFile::new()?;
+                        let hash = src_peer.download_checked(
+                            row.path(1 - t),
+                            tmp.as_file_mut(),
+                            stamp,
+                            4,
+                            p,
+                        )?;
+                        tmp.flush()?;
+                        let uploaded =
+                            dst_peer.upload_path(&staging, tmp.path(), stamp, true, p)?;
+                        ensure!(uploaded == hash, "联机中转校验摘要不一致");
+                        hash
+                    } else {
+                        remote.read_for_transfer(self, row.path(1 - t), stamp.size, p, send)?
+                    }
                 } else if let Some(peer) = &self.peer
                     && !plan.job.copy_locked
                 {

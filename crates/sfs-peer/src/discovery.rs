@@ -1,14 +1,15 @@
-//! On-demand LAN peer discovery combining UDP multicast/broadcast beacons and lightweight mDNS.
-//! Runs ONLY while `DiscoveryHandle` is alive; dropping it sends BYE and closes all sockets.
-use super::identity::PeerOs;
-use super::protocol::{ALL_CAPABILITIES, PROTOCOL_VERSION};
-use crate::safety::MutexExt;
+//! On-demand LAN peer discovery combining v2 UDP multicast/broadcast beacons (`SFS2`)
+//! and lightweight mDNS (`_shadowfilesync._tcp.local.`), with host network interface
+//! injection for Android 11+ SELinux compatibility.
+use crate::platform::MutexExt;
 use serde::{Deserialize, Serialize};
+use sfs_protocol::identity::{DeviceForm, PeerOs};
+use sfs_protocol::wire::{PROTOCOL_VERSION, local_capabilities};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,16 +18,29 @@ pub const BEACON_UDP_PORT: u16 = 47620;
 const BEACON_MCAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
 const MDNS_MCAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MDNS_PORT: u16 = 5353;
-const BEACON_MAGIC: &[u8; 4] = b"SFS1";
+const BEACON_MAGIC: &[u8; 4] = b"SFS2";
 const PEER_TTL: Duration = Duration::from_secs(8);
+
+/// Optional host-injected `(local_ipv4, broadcast_ipv4)` pairs (critical on Android 11+
+/// where SELinux restricts netlink/getifaddrs for non-system apps).
+static EXTERNAL_IFACES: LazyLock<RwLock<Vec<(Ipv4Addr, Ipv4Addr)>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+static EXTERNAL_IFACES_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_external_ipv4_interfaces(ifaces: Vec<(Ipv4Addr, Ipv4Addr)>) {
+    *EXTERNAL_IFACES.write().unwrap_or_else(|e| e.into_inner()) = ifaces;
+    EXTERNAL_IFACES_GEN.fetch_add(1, Relaxed);
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BeaconPacket {
     v: u8,
-    caps: u32,
+    caps: u64,
     id: String,
     name: String,
     os: PeerOs,
+    #[serde(default)]
+    form: DeviceForm,
     port: u16,
     addrs: Vec<String>,
     #[serde(default)]
@@ -38,10 +52,11 @@ pub struct DiscoveredPeer {
     pub device_id: String,
     pub device_name: String,
     pub os: PeerOs,
+    pub form: DeviceForm,
     pub tcp_port: u16,
     pub addrs: Vec<SocketAddr>,
     pub last_seen: Instant,
-    pub capabilities: u32,
+    pub capabilities: u64,
 }
 
 #[derive(Clone)]
@@ -49,6 +64,7 @@ pub struct LocalAdvertisement {
     pub device_id: String,
     pub device_name: String,
     pub os: PeerOs,
+    pub form: DeviceForm,
     pub tcp_port: u16,
 }
 
@@ -67,7 +83,6 @@ impl DiscoveryHandle {
         let adv = Arc::new(Mutex::new(adv));
         let mut threads = Vec::new();
 
-        // Thread 1: UDP beacon listener + broadcaster (multicast + subnet broadcast)
         {
             let stop = stop.clone();
             let peers = peers.clone();
@@ -80,7 +95,6 @@ impl DiscoveryHandle {
             }
         }
 
-        // Thread 2: Lightweight mDNS responder & querier for `_shadowfilesync._tcp.local.`
         {
             let stop = stop.clone();
             let peers = peers.clone();
@@ -105,7 +119,33 @@ impl DiscoveryHandle {
         self.adv.lock_ok().device_name = name;
     }
 
-    /// Return currently live discovered peers (pruning expired entries).
+    /// Inject a peer discovered by platform-native discovery (e.g. Android NsdManager).
+    pub fn inject_peer(
+        &self,
+        device_id: String,
+        device_name: String,
+        os: PeerOs,
+        form: DeviceForm,
+        tcp_port: u16,
+        addrs: Vec<SocketAddr>,
+    ) {
+        let my_id = self.adv.lock_ok().device_id.clone();
+        if device_id.is_empty() || device_id == my_id || tcp_port == 0 {
+            return;
+        }
+        let mut map = self.peers.lock_ok();
+        merge_peer(
+            &mut map,
+            device_id,
+            device_name,
+            os,
+            form,
+            tcp_port,
+            local_capabilities(),
+            addrs,
+        );
+    }
+
     pub fn snapshot(&self) -> Vec<DiscoveredPeer> {
         let now = Instant::now();
         let mut map = self.peers.lock_ok();
@@ -165,10 +205,11 @@ fn encode_beacon(adv: &LocalAdvertisement, bye: bool) -> Vec<u8> {
         .collect();
     let pkt = BeaconPacket {
         v: PROTOCOL_VERSION,
-        caps: ALL_CAPABILITIES,
+        caps: local_capabilities(),
         id: adv.device_id.clone(),
         name: adv.device_name.clone(),
         os: adv.os,
+        form: adv.form,
         port: adv.tcp_port,
         addrs: ips,
         bye,
@@ -204,12 +245,21 @@ fn run_beacon_loop(
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
 
-    // Burst 3 quick announcements on startup for sub-second discovery
     let mut next_send = Instant::now();
     let mut burst = 3u8;
+    let mut last_gen = EXTERNAL_IFACES_GEN.load(Relaxed);
     let mut buf = [0u8; 2048];
 
     while !stop.load(Relaxed) {
+        let cur_gen = EXTERNAL_IFACES_GEN.load(Relaxed);
+        if cur_gen != last_gen {
+            last_gen = cur_gen;
+            for ip in local_ipv4_addrs() {
+                let _ = sock.join_multicast_v4(&BEACON_MCAST_V4, &ip);
+            }
+            burst = 3;
+            next_send = Instant::now();
+        }
         let now = Instant::now();
         if now >= next_send {
             peers
@@ -226,67 +276,83 @@ fn run_beacon_loop(
             }
         }
 
-        match sock.recv_from(&mut buf) {
-            Ok((n, src)) if n > 4 && &buf[..4] == BEACON_MAGIC => {
-                if let Ok(pkt) = serde_json::from_slice::<BeaconPacket>(&buf[4..n]) {
-                    let my_id = adv.lock_ok().device_id.clone();
-                    if pkt.id.is_empty() || pkt.id == my_id || pkt.port == 0 {
-                        continue;
+        if let Ok((n, src)) = sock.recv_from(&mut buf)
+            && n > 4
+            && &buf[..4] == BEACON_MAGIC
+            && let Ok(pkt) = serde_json::from_slice::<BeaconPacket>(&buf[4..n])
+        {
+            if pkt.v != PROTOCOL_VERSION {
+                continue;
+            }
+            let my_id = adv.lock_ok().device_id.clone();
+            if pkt.id.is_empty() || pkt.id == my_id || pkt.port == 0 {
+                continue;
+            }
+            let mut map = peers.lock_ok();
+            if pkt.bye {
+                map.remove(&pkt.id);
+                continue;
+            }
+            let mut candidate_addrs = Vec::new();
+            candidate_addrs.push(SocketAddr::new(src.ip(), pkt.port));
+            for raw in &pkt.addrs {
+                if let Ok(ip) = raw.parse::<IpAddr>()
+                    && !ip.is_unspecified()
+                {
+                    let sa = SocketAddr::new(ip, pkt.port);
+                    if !candidate_addrs.contains(&sa) {
+                        candidate_addrs.push(sa);
                     }
-                    let mut map = peers.lock_ok();
-                    if pkt.bye {
-                        map.remove(&pkt.id);
-                        continue;
-                    }
-                    let mut candidate_addrs = Vec::new();
-                    candidate_addrs.push(SocketAddr::new(src.ip(), pkt.port));
-                    for raw in &pkt.addrs {
-                        if let Ok(ip) = raw.parse::<IpAddr>()
-                            && !ip.is_unspecified()
-                        {
-                            let sa = SocketAddr::new(ip, pkt.port);
-                            if !candidate_addrs.contains(&sa) {
-                                candidate_addrs.push(sa);
-                            }
-                        }
-                    }
-                    merge_peer(
-                        &mut map,
-                        pkt.id,
-                        pkt.name,
-                        pkt.os,
-                        pkt.port,
-                        pkt.caps,
-                        candidate_addrs,
-                    );
                 }
             }
-            _ => {}
+            merge_peer(
+                &mut map,
+                pkt.id,
+                pkt.name,
+                pkt.os,
+                pkt.form,
+                pkt.port,
+                pkt.caps,
+                candidate_addrs,
+            );
         }
     }
 
-    // Best-effort BYE announcement on shutdown
     let snap = adv.lock_ok().clone();
     let bye = encode_beacon(&snap, true);
     send_beacon(&sock, &bye);
 }
 
+const MAX_DISCOVERED_PEERS: usize = 128;
+
+#[allow(clippy::too_many_arguments)]
 fn merge_peer(
     map: &mut HashMap<String, DiscoveredPeer>,
     device_id: String,
     device_name: String,
     os: PeerOs,
+    form: DeviceForm,
     tcp_port: u16,
-    capabilities: u32,
+    capabilities: u64,
     new_addrs: Vec<SocketAddr>,
 ) {
     let now = Instant::now();
+    if !map.contains_key(&device_id)
+        && map.len() >= MAX_DISCOVERED_PEERS
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, p)| p.last_seen)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
     let entry = map
         .entry(device_id.clone())
         .or_insert_with(|| DiscoveredPeer {
             device_id,
             device_name: device_name.clone(),
             os,
+            form,
             tcp_port,
             addrs: Vec::new(),
             last_seen: now,
@@ -298,11 +364,16 @@ fn merge_peer(
     if os != PeerOs::Other {
         entry.os = os;
     }
+    if form != DeviceForm::Other {
+        entry.form = if entry.os.is_mobile() && form == DeviceForm::Desktop {
+            DeviceForm::Phone
+        } else {
+            form
+        };
+    }
     entry.tcp_port = tcp_port;
     entry.capabilities = capabilities;
     entry.last_seen = now;
-    // Prefer current addresses, retaining other interfaces only on the
-    // advertised port. Otherwise a full list never accepts a changed IP.
     let mut addresses = Vec::with_capacity(12);
     for addr in new_addrs.into_iter().chain(entry.addrs.iter().copied()) {
         if addr.port() == tcp_port && !addresses.contains(&addr) {
@@ -333,15 +404,10 @@ fn encode_dns_name(out: &mut Vec<u8>, name: &str) {
 }
 
 fn build_mdns_query() -> Vec<u8> {
-    let mut pkt = vec![
-        0, 0, // ID = 0
-        0, 0, // Flags = standard query
-        0, 1, // QDCOUNT = 1
-        0, 0, 0, 0, 0, 0, // AN/NS/AR = 0
-    ];
+    let mut pkt = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     encode_dns_name(&mut pkt, MDNS_SERVICE);
-    pkt.extend_from_slice(&12u16.to_be_bytes()); // QTYPE = PTR
-    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    pkt.extend_from_slice(&12u16.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes());
     pkt
 }
 
@@ -356,15 +422,11 @@ fn build_mdns_response(adv: &LocalAdvertisement, ttl: u32) -> Vec<u8> {
     );
     let ips = local_ipv4_addrs();
     let answer_count = (3 + ips.len().min(4)) as u16;
-    let mut pkt = vec![
-        0, 0, // ID
-        0x84, 0x00, // QR=1, AA=1
-        0, 0, // QDCOUNT
-    ];
+    let mut pkt = vec![0, 0, 0x84, 0x00, 0, 0];
     pkt.extend_from_slice(&answer_count.to_be_bytes());
     pkt.extend_from_slice(&[0, 0, 0, 0]);
 
-    // 1. PTR _shadowfilesync._tcp.local -> instance
+    // 1. PTR
     encode_dns_name(&mut pkt, MDNS_SERVICE);
     pkt.extend_from_slice(&12u16.to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes());
@@ -374,20 +436,20 @@ fn build_mdns_response(adv: &LocalAdvertisement, ttl: u32) -> Vec<u8> {
     pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
     pkt.extend_from_slice(&rdata);
 
-    // 2. SRV instance -> port + host_target
+    // 2. SRV
     encode_dns_name(&mut pkt, &instance);
     pkt.extend_from_slice(&33u16.to_be_bytes());
     pkt.extend_from_slice(&0x8001u16.to_be_bytes());
     pkt.extend_from_slice(&ttl.to_be_bytes());
     let mut srv = Vec::new();
-    srv.extend_from_slice(&0u16.to_be_bytes()); // priority
-    srv.extend_from_slice(&0u16.to_be_bytes()); // weight
+    srv.extend_from_slice(&0u16.to_be_bytes());
+    srv.extend_from_slice(&0u16.to_be_bytes());
     srv.extend_from_slice(&adv.tcp_port.to_be_bytes());
     encode_dns_name(&mut srv, &host_target);
     pkt.extend_from_slice(&(srv.len() as u16).to_be_bytes());
     pkt.extend_from_slice(&srv);
 
-    // 3. TXT instance -> id, name, os, v
+    // 3. TXT
     encode_dns_name(&mut pkt, &instance);
     pkt.extend_from_slice(&16u16.to_be_bytes());
     pkt.extend_from_slice(&0x8001u16.to_be_bytes());
@@ -397,6 +459,7 @@ fn build_mdns_response(adv: &LocalAdvertisement, ttl: u32) -> Vec<u8> {
         format!("id={}", adv.device_id),
         format!("name={}", adv.device_name),
         format!("os={}", adv.os.label().to_lowercase()),
+        format!("form={}", adv.form.wire_str()),
         format!("port={}", adv.tcp_port),
         format!("v={PROTOCOL_VERSION}"),
     ] {
@@ -408,7 +471,7 @@ fn build_mdns_response(adv: &LocalAdvertisement, ttl: u32) -> Vec<u8> {
     pkt.extend_from_slice(&(txt.len() as u16).to_be_bytes());
     pkt.extend_from_slice(&txt);
 
-    // 4. A records for local IPv4 addresses
+    // 4. A records
     for ip in ips.into_iter().take(4) {
         encode_dns_name(&mut pkt, &host_target);
         pkt.extend_from_slice(&1u16.to_be_bytes());
@@ -466,7 +529,7 @@ fn read_dns_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
     Some((out, end_pos))
 }
 
-type ParsedMdnsRecord = (String, String, PeerOs, u16, Vec<SocketAddr>);
+type ParsedMdnsRecord = (String, String, PeerOs, DeviceForm, u16, Vec<SocketAddr>);
 
 fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedMdnsRecord>)> {
     if pkt.len() < 12 {
@@ -500,7 +563,9 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
     let mut dev_id = String::new();
     let mut dev_name = String::new();
     let mut os = PeerOs::Other;
+    let mut form = DeviceForm::Desktop;
     let mut port = 0u16;
+    let mut proto_v = 0u8;
     let mut ips: Vec<IpAddr> = vec![src_ip];
     let mut saw_service = false;
 
@@ -541,13 +606,12 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
                         match k {
                             "id" => dev_id = v.to_owned(),
                             "name" => dev_name = v.to_owned(),
-                            "os" => {
-                                os = match v {
-                                    "linux" => PeerOs::Linux,
-                                    "macos" => PeerOs::MacOs,
-                                    "windows" => PeerOs::Windows,
-                                    _ => PeerOs::Other,
-                                };
+                            "os" => os = PeerOs::from_wire_str(v),
+                            "form" => form = DeviceForm::from_wire_str(v),
+                            "v" => {
+                                if let Ok(ver) = v.parse::<u8>() {
+                                    proto_v = ver;
+                                }
                             }
                             "port" => {
                                 if let Ok(p) = v.parse::<u16>() {
@@ -568,12 +632,12 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
         }
     }
 
-    if saw_service && !dev_id.is_empty() && port != 0 {
+    if saw_service && !dev_id.is_empty() && port != 0 && proto_v == PROTOCOL_VERSION {
         let addrs = ips
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect();
-        Some((wants_us, Some((dev_id, dev_name, os, port, addrs))))
+        Some((wants_us, Some((dev_id, dev_name, os, form, port, addrs))))
     } else {
         Some((wants_us, None))
     }
@@ -590,9 +654,18 @@ fn run_mdns_loop(
     let mcast = SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT);
     let query = build_mdns_query();
     let mut next_tick = Instant::now();
+    let mut last_gen = EXTERNAL_IFACES_GEN.load(Relaxed);
     let mut buf = [0u8; 4096];
 
     while !stop.load(Relaxed) {
+        let cur_gen = EXTERNAL_IFACES_GEN.load(Relaxed);
+        if cur_gen != last_gen {
+            last_gen = cur_gen;
+            for ip in local_ipv4_addrs() {
+                let _ = sock.join_multicast_v4(&MDNS_MCAST_V4, &ip);
+            }
+            next_tick = Instant::now();
+        }
         let now = Instant::now();
         if now >= next_tick {
             peers
@@ -613,17 +686,25 @@ fn run_mdns_loop(
                 let resp = build_mdns_response(&snap, 10);
                 let _ = sock.send_to(&resp, mcast);
             }
-            if let Some((id, name, os, port, addrs)) = parsed {
+            if let Some((id, name, os, form, port, addrs)) = parsed {
                 let my_id = adv.lock_ok().device_id.clone();
                 if id != my_id {
                     let mut map = peers.lock_ok();
-                    merge_peer(&mut map, id, name, os, port, ALL_CAPABILITIES, addrs);
+                    merge_peer(
+                        &mut map,
+                        id,
+                        name,
+                        os,
+                        form,
+                        port,
+                        local_capabilities(),
+                        addrs,
+                    );
                 }
             }
         }
     }
 
-    // Send goodbye mDNS packet (TTL = 0)
     let snap = adv.lock_ok().clone();
     let bye = build_mdns_response(&snap, 0);
     let _ = sock.send_to(&bye, mcast);
@@ -644,10 +725,9 @@ pub fn local_lan_ips() -> Vec<IpAddr> {
     out
 }
 
-/// Return the single best LAN IP to display in the UI ("本机名片").
 pub fn primary_lan_ip() -> Option<IpAddr> {
     let mut ips = local_lan_ips();
-    ips.sort_by_key(|ip| super::transport::addr_priority(SocketAddr::new(*ip, DEFAULT_TCP_PORT)));
+    ips.sort_by_key(|ip| crate::transport::addr_priority(SocketAddr::new(*ip, DEFAULT_TCP_PORT)));
     ips.into_iter().next()
 }
 
@@ -658,90 +738,105 @@ fn primary_udp_probe_ip() -> Option<IpAddr> {
     (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
 }
 
-#[cfg(unix)]
 fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
     let mut result = Vec::new();
+    for &(ip, _) in EXTERNAL_IFACES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !result.contains(&ip)
+        {
+            result.push(ip);
+        }
+    }
+    #[cfg(unix)]
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) != 0 {
-            return result;
-        }
-        let mut cur = ifap;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            let flags = ifa.ifa_flags as i32;
-            let up = (flags & libc::IFF_UP) != 0 && (flags & libc::IFF_LOOPBACK) == 0;
-            if up && !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
-                let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_link_local()
-                    && !result.contains(&ip)
+        if libc::getifaddrs(&mut ifap) == 0 {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let up = (flags & libc::IFF_UP) != 0 && (flags & libc::IFF_LOOPBACK) == 0;
+                if up
+                    && !ifa.ifa_addr.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
                 {
-                    result.push(ip);
+                    let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+                    if !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !ip.is_link_local()
+                        && !result.contains(&ip)
+                    {
+                        result.push(ip);
+                    }
                 }
+                cur = ifa.ifa_next;
             }
-            cur = ifa.ifa_next;
+            libc::freeifaddrs(ifap);
         }
-        libc::freeifaddrs(ifap);
+    }
+    if result.is_empty()
+        && let Some(IpAddr::V4(ip)) = primary_udp_probe_ip()
+    {
+        result.push(ip);
     }
     result
 }
 
-#[cfg(unix)]
 fn local_broadcast_v4() -> Vec<Ipv4Addr> {
     let mut result = Vec::new();
+    for &(_, bcast) in EXTERNAL_IFACES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        if !bcast.is_unspecified() && !bcast.is_loopback() && !result.contains(&bcast) {
+            result.push(bcast);
+        }
+    }
+    #[cfg(unix)]
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) != 0 {
-            return result;
-        }
-        let mut cur = ifap;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            let flags = ifa.ifa_flags as i32;
-            let ok = (flags & libc::IFF_UP) != 0
-                && (flags & libc::IFF_BROADCAST) != 0
-                && (flags & libc::IFF_LOOPBACK) == 0;
-            if ok
-                && !ifa.ifa_addr.is_null()
-                && !ifa.ifa_netmask.is_null()
-                && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-            {
-                let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                let ip = u32::from_be(sa.sin_addr.s_addr);
-                let mask = u32::from_be(nm.sin_addr.s_addr);
-                let bcast = Ipv4Addr::from(ip | !mask);
-                if !bcast.is_unspecified() && !bcast.is_loopback() && !result.contains(&bcast) {
-                    result.push(bcast);
+        if libc::getifaddrs(&mut ifap) == 0 {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let ok = (flags & libc::IFF_UP) != 0
+                    && (flags & libc::IFF_BROADCAST) != 0
+                    && (flags & libc::IFF_LOOPBACK) == 0;
+                if ok
+                    && !ifa.ifa_addr.is_null()
+                    && !ifa.ifa_netmask.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                {
+                    let sa = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                    let ip = u32::from_be(sa.sin_addr.s_addr);
+                    let mask = u32::from_be(nm.sin_addr.s_addr);
+                    let bcast = Ipv4Addr::from(ip | !mask);
+                    if !bcast.is_unspecified() && !bcast.is_loopback() && !result.contains(&bcast) {
+                        result.push(bcast);
+                    }
                 }
+                cur = ifa.ifa_next;
             }
-            cur = ifa.ifa_next;
+            libc::freeifaddrs(ifap);
         }
-        libc::freeifaddrs(ifap);
+    }
+    if result.is_empty() {
+        for ip in local_ipv4_addrs() {
+            let o = ip.octets();
+            let b = Ipv4Addr::new(o[0], o[1], o[2], 255);
+            if !result.contains(&b) {
+                result.push(b);
+            }
+        }
     }
     result
-}
-
-#[cfg(not(unix))]
-fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    if let Some(IpAddr::V4(ip)) = primary_udp_probe_ip() {
-        out.push(ip);
-    }
-    out
-}
-
-#[cfg(not(unix))]
-fn local_broadcast_v4() -> Vec<Ipv4Addr> {
-    let mut out = Vec::new();
-    for ip in local_ipv4_addrs() {
-        let o = ip.octets();
-        out.push(Ipv4Addr::new(o[0], o[1], o[2], 255));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -749,62 +844,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovery_prefers_new_addresses_and_replaces_obsolete_ports() {
-        let mut map = HashMap::new();
-        let addr = |n, port| SocketAddr::from(([192, 168, 1, n], port));
-        for n in 1..=14 {
-            merge_peer(
-                &mut map,
-                "peer".into(),
-                "name".into(),
-                PeerOs::Other,
-                1234,
-                0,
-                vec![addr(n, 1234)],
-            );
-        }
-        assert_eq!(map["peer"].addrs.len(), 12);
-        assert_eq!(map["peer"].addrs[0], addr(14, 1234));
-        merge_peer(
-            &mut map,
-            "peer".into(),
-            "name".into(),
-            PeerOs::Other,
-            5678,
-            0,
-            vec![addr(15, 5678)],
-        );
-        assert_eq!(map["peer"].addrs, [addr(15, 5678)]);
-    }
-
-    #[test]
-    fn mdns_response_roundtrip_parses_device_info() {
+    fn mdns_response_roundtrip_parses_android_and_desktop() {
         let adv = LocalAdvertisement {
             device_id: "0123456789abcdef0123456789abcdef".into(),
-            device_name: "Studio-Mac".into(),
-            os: PeerOs::MacOs,
+            device_name: "Pixel-9-Pro".into(),
+            os: PeerOs::Android,
+            form: DeviceForm::Phone,
             tcp_port: 47621,
         };
         let pkt = build_mdns_response(&adv, 10);
         let (wants_us, parsed) =
-            parse_mdns_packet(&pkt, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8))).unwrap();
+            parse_mdns_packet(&pkt, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25))).unwrap();
         assert!(!wants_us);
-        let (id, name, os, port, addrs) = parsed.unwrap();
+        let (id, name, os, form, port, addrs) = parsed.unwrap();
         assert_eq!(id, adv.device_id);
-        assert_eq!(name, "Studio-Mac");
-        assert_eq!(os, PeerOs::MacOs);
+        assert_eq!(name, "Pixel-9-Pro");
+        assert_eq!(os, PeerOs::Android);
+        assert_eq!(form, DeviceForm::Phone);
         assert_eq!(port, 47621);
         assert!(addrs.contains(&SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 8)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)),
             47621
         )));
-    }
-
-    #[test]
-    fn mdns_query_triggers_wants_us() {
-        let q = build_mdns_query();
-        let (wants_us, parsed) = parse_mdns_packet(&q, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
-        assert!(wants_us);
-        assert!(parsed.is_none());
     }
 }

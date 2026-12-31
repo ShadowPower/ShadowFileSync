@@ -31,7 +31,7 @@ pub(in crate::engine) fn delete_item(
     rel_path: String,
     stamp: &Stamp,
 ) -> BatchDeleteItem {
-    let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
+    let (sec, nsec) = stamp.wire_mtime();
     BatchDeleteItem {
         op_id,
         rel_path,
@@ -49,9 +49,7 @@ pub(in crate::engine) fn validate_item(
     rel: &Path,
     stamp: Option<&Stamp>,
 ) -> Result<ValidateItemReq> {
-    let (sec, nsec) = stamp
-        .map(|s| fs_ops::system_time_to_sec_nsec(s.modified))
-        .unwrap_or((0, 0));
+    let (sec, nsec) = stamp.map(Stamp::wire_mtime).unwrap_or((0, 0));
     Ok(ValidateItemReq {
         expected_hash: stamp.and_then(|s| s.hash),
         expected_file_id: stamp.and_then(|s| s.file_id).map_or(0, |v| v.get()),
@@ -67,7 +65,12 @@ pub(in crate::engine) fn validate_item(
     })
 }
 
-type ScanDirResult = std::result::Result<Vec<(String, Option<Stamp>)>, String>;
+pub(in crate::engine) enum PeerScanItem {
+    Entry(String, Option<Stamp>),
+    Error(String, String),
+}
+
+type ScanDirResult = std::result::Result<Vec<PeerScanItem>, String>;
 type ScanTreeMap = HashMap<String, ScanDirResult>;
 
 #[derive(Default)]
@@ -86,15 +89,37 @@ pub(crate) struct PeerRemote {
     /// Key = normalized relative dir path ("" for root, "a/b" for subdir).
     /// Stores `Err(msg)` when the remote peer could not read the directory or an entry inside it.
     scan_cache: Mutex<Option<ScanTreeMap>>,
+    last_link_mode: Mutex<LinkMode>,
     rule_hashes: Mutex<HashMap<PathBuf, [u8; 32]>>,
     rules: Mutex<RuleCache>,
     /// Active remote OS lock ID acquired via `AcquireLock`.
     pub(crate) lock_id: Mutex<Option<u64>>,
+    /// Shared sync progress lock-loss flag so non-batch Peer RPC `ERR_LOCK` failures
+    /// trip `p.lock_lost` immediately and abort `file_step` instead of prompting Retry/Skip.
+    lock_lost: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+/// Wrap genuine remote OS filesystem I/O errors (tagged `"ERR_IO:"` by the peer) as
+/// `std::io::Error` while the session is alive so `decisions::io_failure()` allows Desktop
+/// Retry/Skip on real read/stat I/O errors without masking symlink/policy/integrity failures.
+fn classify_remote_fs_error(sess: &PeerSession, err: anyhow::Error) -> anyhow::Error {
+    if sess.is_alive() {
+        let msg = format!("{err:#}");
+        if let Some(rest) = msg.strip_prefix("ERR_IO:")
+            && (msg.ends_with("(ERR_STAT)")
+                || msg.ends_with("(ERR_READ)")
+                || msg.ends_with("(ERR_FETCH)")
+                || msg.ends_with("(ERR_HASH)"))
+        {
+            return std::io::Error::other(rest.trim()).into();
+        }
+    }
+    err
 }
 
 impl From<&Stamp> for FileExpectation {
     fn from(stamp: &Stamp) -> Self {
-        let (mtime_sec, mtime_nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
+        let (mtime_sec, mtime_nsec) = stamp.wire_mtime();
         Self {
             size: stamp.size,
             mtime_sec,
@@ -113,9 +138,11 @@ impl PeerRemote {
             session: OnceLock::new(),
             probe: OnceLock::new(),
             scan_cache: Mutex::new(None),
+            last_link_mode: Mutex::new(LinkMode::Exclude),
             rule_hashes: Mutex::default(),
             rules: Mutex::default(),
             lock_id: Mutex::new(None),
+            lock_lost: Mutex::new(None),
         }
     }
 
@@ -150,10 +177,17 @@ impl PeerRemote {
 
     // Read only the initial probe. Checking the policy must never issue an RPC.
     pub(super) fn can_recycle(&self) -> bool {
-        !self.probe.get().is_some_and(|root| {
-            root.os == crate::peer::identity::PeerOs::Windows
-                && root.medium == crate::storage::Medium::Network
+        self.probe.get().is_none_or(|root| {
+            root.capabilities.supports_trash
+                && !(root.os == crate::peer::identity::PeerOs::Windows
+                    && root.medium == crate::storage::Medium::Network)
         })
+    }
+
+    pub(in crate::engine) fn coarse_mtime(&self) -> bool {
+        self.probe
+            .get()
+            .is_some_and(|root| root.mtime_granularity_ns >= 1_000_000_000)
     }
 
     pub fn preferred_lanes(&self) -> usize {
@@ -177,6 +211,7 @@ impl PeerRemote {
         link_mode: LinkMode,
         progress: &Progress,
     ) -> Result<()> {
+        *self.last_link_mode.lock_ok() = link_mode;
         let sess = self.session()?;
         let req = ScanTreeReq {
             root_path: self.root_wire.clone(),
@@ -186,6 +221,7 @@ impl PeerRemote {
             sub_path: String::new(),
             non_recursive: false,
         };
+        let coarse = self.coarse_mtime();
         let (tree, hashes) = sess.scan_tree(
             &req,
             progress,
@@ -200,38 +236,40 @@ impl PeerRemote {
                         );
                     }
                     let mut items = Vec::with_capacity(batch.entries.len());
-                    let mut scan_err: Option<String> = None;
+                    let mut dir_err: Option<String> = None;
                     for entry in batch.entries {
                         if entry.flags & SCAN_FLAG_SCAN_ERROR != 0 {
-                            // Never silently drop a failed entry in a directory with readable siblings:
-                            // mark the directory as failed so Mirror/TwoWay can never delete opposite-side
-                            // files based on a partial listing.
                             let reason = entry
                                 .reason
                                 .unwrap_or_else(|| "远程读取目录或文件失败".into());
-                            if scan_err.is_none() {
-                                scan_err = Some(if entry.name.is_empty() {
-                                    reason
-                                } else {
-                                    format!("{}：{reason}", entry.name)
-                                });
+                            if entry.name.is_empty() {
+                                // Whole directory failed `read_dir`: mark the directory failed so
+                                // Mirror/TwoWay can never delete opposite-side files from a partial list.
+                                if dir_err.is_none() {
+                                    dir_err = Some(reason);
+                                }
+                            } else {
+                                // Individual child failed `metadata`: preserve readable siblings and
+                                // report ONLY this child to `Scanner::on_bad` so root-level unreadable
+                                // files never abort the entire directory!
+                                items.push(PeerScanItem::Error(entry.name, reason));
                             }
                             continue;
                         }
-                        let stamp = scan_entry_to_stamp(&entry);
-                        items.push((entry.name, stamp));
+                        let stamp = scan_entry_to_stamp(&entry, coarse);
+                        items.push(PeerScanItem::Entry(entry.name, stamp));
                     }
                     // Merge chunks for wide directories (flushed in 2,048-entry chunks)
                     match tree.entry(batch.rel_path) {
                         std::collections::hash_map::Entry::Vacant(v) => {
-                            if let Some(err) = scan_err {
+                            if let Some(err) = dir_err {
                                 v.insert(Err(err));
                             } else {
                                 v.insert(Ok(items));
                             }
                         }
                         std::collections::hash_map::Entry::Occupied(mut o) => {
-                            if let Some(err) = scan_err {
+                            if let Some(err) = dir_err {
                                 if o.get().is_ok() {
                                     let _ = o.insert(Err(err));
                                 }
@@ -261,10 +299,14 @@ impl PeerRemote {
             let Some(Ok(entries)) = tree.get(&dir) else {
                 continue;
             };
-            let Some((_, Some(stamp))) = entries
-                .iter()
-                .find(|(name, _)| Some(std::ffi::OsStr::new(name)) == path.file_name())
-            else {
+            let Some(stamp) = entries.iter().find_map(|item| match item {
+                PeerScanItem::Entry(name, Some(stamp))
+                    if Some(std::ffi::OsStr::new(name)) == path.file_name() =>
+                {
+                    Some(stamp)
+                }
+                _ => None,
+            }) else {
                 continue;
             };
             if stamp.size <= SMALL_FILE_THRESHOLD && !stamp.dir && stamp.extra().link.is_none() {
@@ -386,11 +428,11 @@ impl PeerRemote {
         *self.scan_cache.lock_ok() = None;
     }
 
-    pub fn list_cached_or_rpc(
+    pub(in crate::engine) fn list_scan_items_cached_or_rpc(
         &self,
         rel: &Path,
         p: &Progress,
-    ) -> Result<Vec<(String, Option<Stamp>)>> {
+    ) -> Result<Vec<PeerScanItem>> {
         p.check()?;
         let rel_wire = rel_to_wire(rel)?;
         {
@@ -399,51 +441,73 @@ impl PeerRemote {
             if let Some(tree) = self.scan_cache.lock_ok().as_mut()
                 && let Some(items) = tree.remove(&rel_wire)
             {
-                return items.map_err(anyhow::Error::msg);
+                // Wrap scan errors as `std::io::Error` so `decisions::io_failure()` recognizes
+                // them and `Scanner::read_step` can skip unreadable subdirectories cleanly!
+                return items.map_err(|msg| std::io::Error::other(msg).into());
             }
         }
         // Fallback for standalone engine listings outside a prefetched scan: stream via
         // non-recursive `ScanTree` using `sub_path` (so `resolve_rel` rejects TOCTOU symlinks)
         // and drain through `FLAG_EOS` so scan errors never leave unread chunks on the control stream.
         let sess = self.session()?;
+        let link_mode = *self.last_link_mode.lock_ok();
         let req = ScanTreeReq {
             root_path: self.root_wire.clone(),
             filters: crate::model::Filters::default(),
-            link_mode: LinkMode::Exclude,
+            link_mode,
             need_file_id: true,
             sub_path: rel_wire,
             non_recursive: true,
         };
-        let (out, first_err) = sess.scan_tree(
+        let coarse = self.coarse_mtime();
+        let (out, dir_err) = sess.scan_tree(
             &req,
             p,
-            |(out, first_err): &mut (Vec<_>, Option<String>), batches| {
+            |(out, dir_err): &mut (Vec<PeerScanItem>, Option<String>), batches| {
                 for batch in batches {
                     for entry in batch.entries {
                         if entry.flags & SCAN_FLAG_SCAN_ERROR != 0 {
-                            if first_err.is_none() {
-                                let reason = entry
-                                    .reason
-                                    .unwrap_or_else(|| "远程读取目录或文件失败".into());
-                                *first_err = Some(if entry.name.is_empty() {
-                                    reason
-                                } else {
-                                    format!("{}：{reason}", entry.name)
-                                });
+                            let reason = entry
+                                .reason
+                                .unwrap_or_else(|| "远程读取目录或文件失败".into());
+                            if entry.name.is_empty() {
+                                if dir_err.is_none() {
+                                    *dir_err = Some(reason);
+                                }
+                            } else if dir_err.is_none() {
+                                out.push(PeerScanItem::Error(entry.name, reason));
                             }
                             continue;
                         }
-                        if first_err.is_none() {
-                            let stamp = scan_entry_to_stamp(&entry);
-                            out.push((entry.name, stamp));
+                        if dir_err.is_none() {
+                            let stamp = scan_entry_to_stamp(&entry, coarse);
+                            out.push(PeerScanItem::Entry(entry.name, stamp));
                         }
                     }
                 }
                 Ok(())
             },
         )?;
-        if let Some(err) = first_err {
-            bail!("{err}");
+        if let Some(err) = dir_err {
+            return Err(std::io::Error::other(err).into());
+        }
+        Ok(out)
+    }
+
+    pub fn list_cached_or_rpc(
+        &self,
+        rel: &Path,
+        p: &Progress,
+    ) -> Result<Vec<(String, Option<Stamp>)>> {
+        let items = self.list_scan_items_cached_or_rpc(rel, p)?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                PeerScanItem::Entry(name, stamp) => out.push((name, stamp)),
+                PeerScanItem::Error(name, reason) => {
+                    return Err(std::io::Error::other(format!("{name}：{reason}")).into());
+                }
+            }
         }
         Ok(out)
     }
@@ -470,7 +534,9 @@ impl PeerRemote {
     pub fn stat(&self, rel: &Path) -> Result<Option<Stamp>> {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
-        let resp = sess.stat_path(&self.root_wire, &rel_wire)?;
+        let resp = sess
+            .stat_path(&self.root_wire, &rel_wire)
+            .map_err(|e| classify_remote_fs_error(&sess, e))?;
         if !resp.exists {
             return Ok(None);
         }
@@ -481,6 +547,10 @@ impl PeerRemote {
             modified,
             std::num::NonZeroU64::new(resp.file_id),
         );
+        st.set_wire_mtime(resp.mtime_sec, resp.mtime_nsec);
+        if self.coarse_mtime() {
+            st.seconds_only = true;
+        }
         if resp.is_symlink {
             if let Some(target) = resp.link_target.filter(|t| !t.is_empty()) {
                 st.extra_mut().link = Some(links::Link {
@@ -494,15 +564,40 @@ impl PeerRemote {
         Ok(Some(st))
     }
 
+    pub(in crate::engine) fn invalidate_lock(&self) {
+        *self.lock_id.lock_ok() = None;
+        if let Some(flag) = self.lock_lost.lock_ok().as_ref() {
+            flag.store(true, Relaxed);
+        }
+    }
+
+    fn invalidate_lock_if_needed(&self, msg: &str) {
+        if msg.contains("ERR_LOCK:") || msg.contains("(ERR_LOCK)") {
+            self.invalidate_lock();
+        }
+    }
+
+    fn check_rpc_lock_err<T>(&self, res: Result<T>) -> Result<T> {
+        if let Err(ref e) = res {
+            let msg = format!("{e:#}");
+            self.invalidate_lock_if_needed(&msg);
+        }
+        res
+    }
+
     pub fn mkdir(&self, rel: &Path) -> Result<()> {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
-        let outcomes = sess.batch_mkdir(&BatchMkdirReq {
+        let outcomes = self.check_rpc_lock_err(sess.batch_mkdir(&BatchMkdirReq {
             require_absent: false,
+            continue_on_error: false,
             root_path: self.root_wire.clone(),
             rel_dirs: vec![(0, rel_wire)],
-        })?;
+        }))?;
         if let Some(o) = outcomes.first() {
+            if !o.ok {
+                self.invalidate_lock_if_needed(&o.error);
+            }
             ensure!(o.ok, "{}", o.error);
         }
         Ok(())
@@ -516,7 +611,7 @@ impl PeerRemote {
             Some((p, leaf)) => (join_wire(&self.root_wire, p), leaf),
             None => (self.root_wire.clone(), rel_wire.as_str()),
         };
-        let _ = sess.mkdir(&parent_wire, name)?;
+        let _ = self.check_rpc_lock_err(sess.mkdir(&parent_wire, name))?;
         Ok(())
     }
 
@@ -532,9 +627,7 @@ impl PeerRemote {
                 stamp.is_none_or(|s| s.hash.is_some() && s.verified_receipt()),
                 "缺少版本摘要"
             );
-            let (sec, nsec) = stamp
-                .map(|s| fs_ops::system_time_to_sec_nsec(s.modified))
-                .unwrap_or_default();
+            let (sec, nsec) = stamp.map(Stamp::wire_mtime).unwrap_or_default();
             items.push(BatchDeleteItem {
                 op_id: op as u32,
                 rel_path: rel_to_wire(path)?,
@@ -546,15 +639,19 @@ impl PeerRemote {
                 expected_hash: stamp.and_then(|s| s.hash),
             });
         }
-        let response = self.session()?.batch_delete(&BatchDeleteReq {
+        let response = self.check_rpc_lock_err(self.session()?.batch_delete(&BatchDeleteReq {
             root_path: self.root_wire.clone(),
             items,
             retain: false,
+            continue_on_error: false,
             deletion: crate::model::Deletion::Permanent,
             version_folder: String::new(),
             version_style: Default::default(),
             timestamp_tag: String::new(),
-        })?;
+        }))?;
+        if let Some(failed) = response.iter().find(|r| !r.ok) {
+            self.invalidate_lock_if_needed(&failed.error);
+        }
         Ok(response.iter().take_while(|r| r.ok).count())
     }
 
@@ -577,16 +674,20 @@ impl PeerRemote {
             ensure!(!current.dir, "不能将目录作为文件删除");
             &current
         };
-        let outcomes = sess.batch_delete(&BatchDeleteReq {
+        let outcomes = self.check_rpc_lock_err(sess.batch_delete(&BatchDeleteReq {
             retain: false,
+            continue_on_error: false,
             root_path: self.root_wire.clone(),
             deletion,
             version_folder: version_folder.to_owned(),
             version_style,
             timestamp_tag: timestamp_tag.to_owned(),
             items: vec![delete_item(0, rel_wire, stamp)],
-        })?;
+        }))?;
         if let Some(o) = outcomes.first() {
+            if !o.ok {
+                self.invalidate_lock_if_needed(&o.error);
+            }
             ensure!(o.ok, "{}", o.error);
             ensure!(!o.skipped, "远程目录非空，无法删除");
         }
@@ -597,7 +698,7 @@ impl PeerRemote {
         let sess = self.session()?;
         let from_wire = rel_to_wire(from)?;
         let to_wire = rel_to_wire(to)?;
-        let outcomes = sess.batch_move(&BatchMoveReq {
+        let outcomes = self.check_rpc_lock_err(sess.batch_move(&BatchMoveReq {
             root_path: self.root_wire.clone(),
             items: vec![BatchMoveItem {
                 op_id: 0,
@@ -606,8 +707,11 @@ impl PeerRemote {
                 is_dir: expected.is_some_and(|s| s.dir),
                 expected: expected.filter(|s| !s.dir).map(FileExpectation::from),
             }],
-        })?;
+        }))?;
         if let Some(o) = outcomes.first() {
+            if !o.ok {
+                self.invalidate_lock_if_needed(&o.error);
+            }
             ensure!(o.ok, "{}", o.error);
         }
         Ok(())
@@ -630,7 +734,8 @@ impl PeerRemote {
                 DownloadSource::Size(expected_size),
                 4,
                 p,
-            )?
+            )
+            .map_err(|e| classify_remote_fs_error(&sess, e))?
             .0)
     }
 
@@ -640,7 +745,7 @@ impl PeerRemote {
         dst: &mut fs::File,
         stamp: &Stamp,
         lanes: usize,
-        p: &Progress,
+        p: &dyn sfs_peer::host::TransferProgress,
     ) -> Result<Digest> {
         let (digest, meta) = self.session()?.get_file_to_writer(
             &self.root_wire,
@@ -655,7 +760,7 @@ impl PeerRemote {
     }
 
     pub fn hash_file(&self, rel: &Path, stamp: &Stamp, p: &Progress) -> Result<Digest> {
-        let (sec, nsec) = fs_ops::system_time_to_sec_nsec(stamp.modified);
+        let (sec, nsec) = stamp.wire_mtime();
         let results = self.session()?.batch_hash(
             &BatchHashReq {
                 root_path: self.root_wire.clone(),
@@ -672,7 +777,12 @@ impl PeerRemote {
             p,
         )?;
         let result = &results[0];
-        ensure!(result.ok, "{}", result.error);
+        if !result.ok {
+            if let Some(io_msg) = result.error.strip_prefix("ERR_IO:") {
+                return Err(std::io::Error::other(io_msg.trim()).into());
+            }
+            bail!("{}", result.error);
+        }
         Ok(result.xxh3_128)
     }
 
@@ -712,7 +822,7 @@ impl PeerRemote {
             source: FileExpectation::from(&saved),
             target,
         };
-        let (outcome, _) = self.session()?.put_large_file(
+        let (outcome, _) = self.check_rpc_lock_err(self.session()?.put_large_file(
             &self.root_wire,
             &file,
             crate::model::Deletion::Permanent,
@@ -724,12 +834,16 @@ impl PeerRemote {
             &temporary_name()?,
             true,
             p,
-        )?;
+        ))?;
+        if !outcome.ok {
+            self.invalidate_lock_if_needed(&outcome.error);
+        }
         ensure!(outcome.ok, "{}", outcome.error);
         saved.modified = fs_ops::sec_nsec_to_system_time(
             outcome.published_mtime_sec,
             outcome.published_mtime_nsec,
         );
+        saved.set_wire_mtime(outcome.published_mtime_sec, outcome.published_mtime_nsec);
         saved.file_id = std::num::NonZeroU64::new(outcome.published_file_id);
         p.verified.fetch_add(saved.size, Relaxed);
         Ok(saved)
@@ -752,7 +866,7 @@ impl PeerRemote {
             staged,
         };
         let token = super::temporary_name()?;
-        let (outcome, digest) = self.session()?.put_large_file(
+        let (outcome, digest) = self.check_rpc_lock_err(self.session()?.put_large_file(
             &self.root_wire,
             &file,
             crate::model::Deletion::Permanent,
@@ -764,7 +878,10 @@ impl PeerRemote {
             &token,
             false,
             p,
-        )?;
+        ))?;
+        if !outcome.ok {
+            self.invalidate_lock_if_needed(&outcome.error);
+        }
         ensure!(outcome.ok, "{}", outcome.error);
         Ok(digest)
     }
@@ -793,14 +910,16 @@ impl PeerRemote {
         self.upload_path(rel, tmp.path(), stamp, true, p)
     }
 
-    pub fn acquire_lock(&self) -> Result<()> {
+    pub fn acquire_lock(&self, lock_lost: Arc<AtomicBool>) -> Result<()> {
         let sess = self.session()?;
         let id = sess.acquire_lock(&self.root_wire)?;
         *self.lock_id.lock_ok() = Some(id);
+        *self.lock_lost.lock_ok() = Some(lock_lost);
         Ok(())
     }
 
     pub fn release_lock(&self) {
+        *self.lock_lost.lock_ok() = None;
         if let Some(id) = self.lock_id.lock_ok().take()
             && let Ok(sess) = self.session()
         {
@@ -886,7 +1005,7 @@ fn join_wire(root: &str, rel: &str) -> String {
     }
 }
 
-fn scan_entry_to_stamp(e: &ScanEntry) -> Option<Stamp> {
+fn scan_entry_to_stamp(e: &ScanEntry, coarse_mtime: bool) -> Option<Stamp> {
     if e.flags & (SCAN_FLAG_SPECIAL | SCAN_FLAG_EXCLUDED) != 0 {
         return None;
     }
@@ -894,6 +1013,7 @@ fn scan_entry_to_stamp(e: &ScanEntry) -> Option<Stamp> {
     if e.flags & SCAN_FLAG_SYMLINK != 0 {
         let target = e.link_target.as_deref().filter(|t| !t.is_empty())?;
         let mut st = Stamp::local(false, 0, modified, None);
+        st.set_wire_mtime(e.mtime_sec, e.mtime_nsec);
         st.extra_mut().link = Some(links::Link {
             text: target.to_owned(),
             directory: e.flags & SCAN_FLAG_SYMLINK_DIR != 0,
@@ -901,10 +1021,15 @@ fn scan_entry_to_stamp(e: &ScanEntry) -> Option<Stamp> {
         return Some(st);
     }
     let is_dir = e.flags & SCAN_FLAG_DIR != 0;
-    Some(Stamp::local(
+    let mut st = Stamp::local(
         is_dir,
         if is_dir { 0 } else { e.size },
         modified,
         std::num::NonZeroU64::new(e.file_id),
-    ))
+    );
+    st.set_wire_mtime(e.mtime_sec, e.mtime_nsec);
+    if coarse_mtime {
+        st.seconds_only = true;
+    }
+    Some(st)
 }

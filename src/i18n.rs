@@ -962,7 +962,10 @@ mod tests {
     #[test]
     fn desktop_translation_calls_have_dictionary_entries() {
         let calls = regex::Regex::new(r#"\b(?:tr|tf|tr_str)\(\s*("(?:[^"\\]|\\.)*")"#).unwrap();
-        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui")];
+        let mut dirs = vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui"),
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine"),
+        ];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
