@@ -72,6 +72,12 @@ use std::{
 #[derive(Default)]
 struct CachePad;
 
+#[derive(Clone, Default)]
+pub struct ScanSideMeta {
+    pub label: String,
+    pub peer_device: Option<(crate::peer::identity::PeerOs, crate::peer::identity::DeviceForm)>,
+}
+
 #[repr(C)]
 #[derive(Default)]
 pub struct Progress {
@@ -102,6 +108,12 @@ pub struct Progress {
     pub verified: AtomicU64,
     _pad_scanned: CachePad,
     pub scanned: AtomicU64,
+    pub left_scanned: AtomicU64,
+    pub right_scanned: AtomicU64,
+    warm_left_scanned: AtomicU64,
+    warm_right_scanned: AtomicU64,
+    scan_current: std::sync::Mutex<[String; 2]>,
+    scan_sides: std::sync::Mutex<[ScanSideMeta; 2]>,
     _pad_done: CachePad,
     pub done: AtomicU64,
     _pad_bytes: CachePad,
@@ -150,6 +162,10 @@ impl Progress {
         for counter in [
             &self.read,
             &self.scanned,
+            &self.left_scanned,
+            &self.right_scanned,
+            &self.warm_left_scanned,
+            &self.warm_right_scanned,
             &self.verified,
             &self.done,
             &self.retries,
@@ -160,6 +176,7 @@ impl Progress {
         ] {
             counter.store(0, Relaxed);
         }
+        *self.scan_current.lock_ok() = [String::new(), String::new()];
         self.set_phase(Phase::Scanning);
     }
 
@@ -172,6 +189,10 @@ impl Progress {
         for counter in [
             &self.read,
             &self.scanned,
+            &self.left_scanned,
+            &self.right_scanned,
+            &self.warm_left_scanned,
+            &self.warm_right_scanned,
             &self.verified,
             &self.retries,
             &self.skipped_conflicts,
@@ -181,7 +202,60 @@ impl Progress {
         ] {
             counter.store(0, Relaxed);
         }
+        *self.scan_current.lock_ok() = [String::new(), String::new()];
         self.set_phase(Phase::Rechecking);
+    }
+
+    pub fn add_side_scanned(&self, side: usize, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if side == 0 {
+            self.left_scanned.fetch_add(count, Relaxed);
+        } else {
+            self.right_scanned.fetch_add(count, Relaxed);
+        }
+    }
+
+    pub fn add_warm_scanned(&self, side: usize, count: u64) {
+        if count == 0 {
+            return;
+        }
+        if side == 0 {
+            self.warm_left_scanned.fetch_add(count, Relaxed);
+        } else {
+            self.warm_right_scanned.fetch_add(count, Relaxed);
+        }
+    }
+
+    pub fn side_scanned(&self, side: usize) -> u64 {
+        if side == 0 {
+            self.left_scanned
+                .load(Relaxed)
+                .max(self.warm_left_scanned.load(Relaxed))
+        } else {
+            self.right_scanned
+                .load(Relaxed)
+                .max(self.warm_right_scanned.load(Relaxed))
+        }
+    }
+
+    pub fn set_scan_current(&self, side: usize, path: impl Into<String>) {
+        if side < 2 {
+            self.scan_current.lock_ok()[side] = path.into();
+        }
+    }
+
+    pub fn scan_current(&self) -> [String; 2] {
+        self.scan_current.lock_ok().clone()
+    }
+
+    pub fn set_scan_sides(&self, left: ScanSideMeta, right: ScanSideMeta) {
+        *self.scan_sides.lock_ok() = [left, right];
+    }
+
+    pub fn scan_sides(&self) -> [ScanSideMeta; 2] {
+        self.scan_sides.lock_ok().clone()
     }
 
     pub(crate) fn set_phase(&self, phase: Phase) {
@@ -1309,6 +1383,7 @@ impl Scanner<'_> {
             root: &Path,
             data_dir: &Path,
             rules: &filter::Rules,
+            side: usize,
             done: &std::sync::atomic::AtomicBool,
             progress: &Progress,
         ) {
@@ -1316,6 +1391,8 @@ impl Scanner<'_> {
                 data_dir: &'s Path,
                 data_canon: PathBuf,
                 rules: &'s filter::Rules,
+                side: usize,
+                dir_tick: AtomicU64,
                 done: &'s std::sync::atomic::AtomicBool,
                 progress: &'s Progress,
             }
@@ -1323,6 +1400,8 @@ impl Scanner<'_> {
                 data_dir,
                 data_canon: fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
                 rules,
+                side,
+                dir_tick: AtomicU64::new(0),
                 done,
                 progress,
             };
@@ -1338,14 +1417,20 @@ impl Scanner<'_> {
                 if ctx.rules.check_tags && filter::has_valid_cache_tag(&dir) {
                     return;
                 }
+                let tick = ctx.dir_tick.fetch_add(1, Relaxed);
+                if tick.is_multiple_of(16) && !rel.as_os_str().is_empty() {
+                    ctx.progress
+                        .set_scan_current(ctx.side, rel.to_string_lossy().into_owned());
+                }
                 let Ok(rd) = fs::read_dir(&dir) else {
                     return;
                 };
+                let mut seen = 0u64;
                 for entry in rd.flatten() {
                     if ctx.done.load(std::sync::atomic::Ordering::Acquire)
                         || ctx.progress.stopping()
                     {
-                        return;
+                        break;
                     }
                     let name = entry.file_name();
                     if name.eq_ignore_ascii_case(".shadowfilesync") {
@@ -1354,7 +1439,11 @@ impl Scanner<'_> {
                     let Ok(meta) = entry.metadata() else {
                         continue;
                     };
-                    if !meta.file_type().is_symlink() && !special(&meta) && meta.is_dir() {
+                    if meta.file_type().is_symlink() || special(&meta) {
+                        continue;
+                    }
+                    seen += 1;
+                    if meta.is_dir() {
                         let sub = entry.path();
                         if sub == ctx.data_dir || sub == ctx.data_canon {
                             continue;
@@ -1370,9 +1459,25 @@ impl Scanner<'_> {
                         scope.spawn(move |s| walk(s, sub, sub_rel, ctx));
                     }
                 }
+                if seen > 0 {
+                    ctx.progress.add_warm_scanned(ctx.side, seen);
+                }
             }
             rayon::scope(|s| walk(s, root.to_path_buf(), PathBuf::new(), &ctx));
         }
+
+        let side_meta = |side: usize| -> ScanSideMeta {
+            if let Some(peer) = self.state.server(side).and_then(|s| s.peer.as_ref())
+                && let Ok(sess) = peer.session()
+            {
+                return ScanSideMeta {
+                    label: sess.device_name.clone(),
+                    peer_device: Some((sess.os, sess.form)),
+                };
+            }
+            ScanSideMeta::default()
+        };
+        self.progress.set_scan_sides(side_meta(0), side_meta(1));
 
         let root = Folder {
             exists: [self.state.exists(0), self.state.exists(1)],
@@ -1406,14 +1511,15 @@ impl Scanner<'_> {
             (Some(p0), Some(p1)) => {
                 // Peer <-> Peer: run both remote ScanTrees concurrently!
                 let (r0, r1) = rayon::join(
-                    || p0.prefetch_scan_tree(&self.job.filters, link_mode, self.progress),
-                    || p1.prefetch_scan_tree(&self.job.filters, link_mode, self.progress),
+                    || p0.prefetch_scan_tree(&self.job.filters, link_mode, 0, self.progress),
+                    || p1.prefetch_scan_tree(&self.job.filters, link_mode, 1, self.progress),
                 );
                 r0?;
                 r1?;
             }
             (Some(peer), None) | (None, Some(peer)) => {
-                let local_side = usize::from(peer0.is_some());
+                let peer_side = usize::from(peer0.is_none());
+                let local_side = 1 - peer_side;
                 let local_root = self.state.exists(local_side).then_some(
                     self.state.roots[local_side].as_path(),
                 );
@@ -1433,8 +1539,12 @@ impl Scanner<'_> {
                     let done = std::sync::atomic::AtomicBool::new(false);
                     let (remote_res, ()) = rayon::join(
                         || {
-                            let r =
-                                peer.prefetch_scan_tree(&self.job.filters, link_mode, self.progress);
+                            let r = peer.prefetch_scan_tree(
+                                &self.job.filters,
+                                link_mode,
+                                peer_side,
+                                self.progress,
+                            );
                             done.store(true, std::sync::atomic::Ordering::Release);
                             r
                         },
@@ -1443,6 +1553,7 @@ impl Scanner<'_> {
                                 lroot,
                                 self.data,
                                 self.rules,
+                                local_side,
                                 &done,
                                 self.progress,
                             )
@@ -1450,7 +1561,7 @@ impl Scanner<'_> {
                     );
                     remote_res?;
                 } else {
-                    peer.prefetch_scan_tree(&self.job.filters, link_mode, self.progress)?;
+                    peer.prefetch_scan_tree(&self.job.filters, link_mode, peer_side, self.progress)?;
                 }
             }
             (None, None) => {}
@@ -1833,6 +1944,11 @@ impl Scanner<'_> {
             reason
         };
         let mut local_scanned = 0u64;
+        let mut side_counts = [0u64; 2];
+        let peer_prefetched = [
+            self.state.server(0).and_then(|s| s.peer.as_ref()).is_some(),
+            self.state.server(1).and_then(|s| s.peer.as_ref()).is_some(),
+        ];
         let different_parents = rel[0] != rel[1];
         'items: for item in entries.items() {
             self.progress.check()?;
@@ -2026,6 +2142,12 @@ impl Scanner<'_> {
                 *side = Some(actual);
             }
             local_scanned += 1;
+            if sides[0].is_some() && !peer_prefetched[0] {
+                side_counts[0] += 1;
+            }
+            if sides[1].is_some() && !peer_prefetched[1] {
+                side_counts[1] += 1;
+            }
             let dirs = sides.each_ref().map(|s| s.as_ref().is_some_and(|m| m.dir));
             // When a directory faces a file, look only for a cache tag on
             // the directory side. Never enumerate descendants as sync rows.
@@ -2093,6 +2215,15 @@ impl Scanner<'_> {
         }
         if local_scanned != 0 {
             self.progress.scanned.fetch_add(local_scanned, Relaxed);
+        }
+        for (side, count) in side_counts.into_iter().enumerate() {
+            if count != 0 {
+                self.progress.add_side_scanned(side, count);
+                if !rel[side].as_os_str().is_empty() {
+                    self.progress
+                        .set_scan_current(side, rel[side].to_string_lossy().into_owned());
+                }
+            }
         }
         if !skipped.is_empty() {
             let mut excluded = self.excluded.lock_ok();
@@ -2420,6 +2551,11 @@ pub(crate) fn compare_at(
     let _activity = activity::begin();
     if progress.phase() == Phase::Saving {
         progress.scanned.store(0, Relaxed);
+        progress.left_scanned.store(0, Relaxed);
+        progress.right_scanned.store(0, Relaxed);
+        progress.warm_left_scanned.store(0, Relaxed);
+        progress.warm_right_scanned.store(0, Relaxed);
+        *progress.scan_current.lock_ok() = [String::new(), String::new()];
         progress.read.store(0, Relaxed);
         progress.set_phase(Phase::Rechecking);
     }
@@ -2427,8 +2563,15 @@ pub(crate) fn compare_at(
         scan(job, data, progress, at)
     } else {
         let scanned = progress.scanned.load(Relaxed);
+        let left_scanned = progress.left_scanned.load(Relaxed);
+        let right_scanned = progress.right_scanned.load(Relaxed);
         retry::run(&job, progress, || {
             progress.scanned.store(scanned, Relaxed);
+            progress.left_scanned.store(left_scanned, Relaxed);
+            progress.right_scanned.store(right_scanned, Relaxed);
+            progress.warm_left_scanned.store(0, Relaxed);
+            progress.warm_right_scanned.store(0, Relaxed);
+            *progress.scan_current.lock_ok() = [String::new(), String::new()];
             scan(job.clone(), data, progress, at)
         })
     };

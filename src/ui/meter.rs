@@ -163,7 +163,132 @@ fn copy_lines_keep_both_paths_and_shorten_only_the_middle() {
     assert!(shown.contains('…'));
 }
 
-fn duration(total: Duration) -> String {
+fn format_count(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    if len <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Shared, pixel-balanced dual-side live scan cards used in both the main comparison view
+/// and the "设备联机" sheet so both sides always have identical width, identical height,
+/// device-aware icons, thousand-separated counts, and compact relative-path capsules.
+pub(super) fn scan_side_cards(ui: &mut Ui<'_>, p: &Progress, card_bg: Color, total_width: u32) {
+    let t = ui.theme();
+    let sides = p.scan_sides();
+    let cur_paths = p.scan_current();
+    let counts = [p.side_scanned(0), p.side_scanned(1)];
+    let any_peer = sides.iter().any(|s| s.peer_device.is_some());
+    let gap = 10u32;
+    let col_w = total_width.saturating_sub(gap) / 2;
+    let path_bg = if card_bg == t.background {
+        t.muted.alpha(if t.is_dark() { 0.55 } else { 0.65 })
+    } else {
+        t.background.alpha(if t.is_dark() { 0.60 } else { 0.85 })
+    };
+
+    ui.row().w_fill().gap(gap).children(|ui| {
+        for idx in 0..2 {
+            let meta = &sides[idx];
+            let tint = if idx == 0 { t.accent } else { green(t) };
+            let icon = match meta.peer_device {
+                Some((os, form)) => peer::peer_device_icon(os, form),
+                None if any_peer => I::Monitor,
+                None => I::Folder,
+            };
+            let title = if !meta.label.is_empty() {
+                meta.label.clone()
+            } else if idx == 0 {
+                tr("左侧").to_owned()
+            } else {
+                tr("右侧").to_owned()
+            };
+            let badge = if meta.peer_device.is_some() {
+                Some(tr("远程"))
+            } else if any_peer {
+                Some(tr("本机"))
+            } else {
+                None
+            };
+            let count_str = format_count(counts[idx]);
+            let path = cur_paths[idx].as_str();
+            let path_shown = if path.is_empty() {
+                tr("等待扫描…")
+            } else {
+                path
+            };
+
+            ui.column()
+                .w(col_w)
+                .px(12)
+                .py(10)
+                .gap(7)
+                .rounded(8)
+                .bg(card_bg)
+                .border(1, t.border)
+                .children(|ui| {
+                    // Header: tinted device/folder badge + side name + optional 本机/远程 pill
+                    ui.row().w_fill().items_center().gap(7).children(|ui| {
+                        ui.row()
+                            .size(22, 22)
+                            .rounded(6)
+                            .bg(tint.alpha(0.12))
+                            .center()
+                            .children(|ui| {
+                                ui.icon(icon).size(13).text_color(tint);
+                            });
+                        ui.text(&title)
+                            .font_medium()
+                            .text_size(12)
+                            .layout_priority(-1.)
+                            .w_fill()
+                            .truncate()
+                            .tooltip(&title);
+                        if let Some(tag) = badge {
+                            peer::pill(ui, tag, tint);
+                        }
+                    });
+                    // Hero metric: crisp thousand-separated scanned item counter
+                    ui.row().w_fill().items_center().gap(5).children(|ui| {
+                        ui.text(&count_str)
+                            .font_semibold()
+                            .text_size(18)
+                            .text_color(tint);
+                        ui.text(tr("项")).text_size(12).muted();
+                    });
+                    // Fixed-height single-line current-folder capsule
+                    ui.row()
+                        .w_fill()
+                        .px(7)
+                        .py(4)
+                        .gap(5)
+                        .rounded(5)
+                        .bg(path_bg)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(I::Folder).size(12).text_color(tint.alpha(0.75));
+                            ui.text(path_shown)
+                                .text_size(11)
+                                .muted()
+                                .w_fill()
+                                .truncate()
+                                .tooltip(path_shown);
+                        });
+                });
+        }
+    });
+}
+
+pub(super) fn duration(total: Duration) -> String {
     let sec = total.as_secs();
     if sec >= 3600 {
         format!("{}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
@@ -263,7 +388,10 @@ impl Meter {
         };
         let done = p.done.load(Relaxed);
         let scanned = p.scanned.load(Relaxed);
-        let items_counter = if transfer { done } else { scanned };
+        let left_scanned = p.side_scanned(0);
+        let right_scanned = p.side_scanned(1);
+        let effective_scanned = scanned.max(left_scanned.saturating_add(right_scanned));
+        let items_counter = if transfer { done } else { effective_scanned };
         let verified = p.verified.load(Relaxed);
         let paused = p.paused();
         let waiting = p.waiting.load(Relaxed);
@@ -365,6 +493,14 @@ impl Meter {
                 if transfer {
                     ui.progress(pct).w_fill();
                 }
+                if !transfer && matches!(phase, Phase::Scanning | Phase::Rechecking) {
+                    scan_side_cards(
+                        ui,
+                        p,
+                        t.muted.alpha(if t.is_dark() { 0.45 } else { 0.55 }),
+                        492,
+                    );
+                }
                 if !compact && self.samples.len() > 1 && (has_byte_curve || has_item_curve) {
                     self.chart(ui, has_byte_curve, has_item_curve);
                 }
@@ -374,7 +510,7 @@ impl Meter {
                         ui.text(format!("{} / {}", bytes(amount), bytes(total.bytes)))
                             .muted();
                     } else {
-                        ui.text(tf("已扫描 {0} 项", &[&scanned]));
+                        ui.text(tf("已扫描 {0} 项", &[&effective_scanned]));
                         if amount > 0 {
                             ui.text(tf("已读 {0}", &[&bytes(amount)])).muted();
                         }

@@ -182,6 +182,8 @@ pub(super) fn translate_peer_activity(raw: &str) -> String {
                 .and_then(|s| s.strip_suffix(" 项"))
             {
                 tf("正在批量清理 {0} 项", &[&n])
+            } else if let Some(rel) = raw.strip_prefix("正在扫描目录 ") {
+                tf("正在扫描目录 {0}", &[&rel])
             } else if let Some(rel) = raw.strip_prefix("正在接收大文件 ") {
                 tf("正在接收大文件 {0}", &[&rel])
             } else if let Some(n) = raw
@@ -657,6 +659,35 @@ impl Desktop {
                     let mut remove_id: Option<String> = None;
                     let mut repair_target: Option<(String, String, std::net::SocketAddr)> = None;
                     let busy_work = self.work.is_some();
+                    // Live two-sided scan progress card inside the Peer panel whenever a compare/scan is active!
+                    if let Some(w) = &self.work
+                        && matches!(
+                            w.progress.phase(),
+                            engine::Phase::Scanning | engine::Phase::Rechecking
+                        )
+                    {
+                        let elapsed = w.start.elapsed();
+                        // Sheet inner width = `width` minus sheet horizontal padding (40) - scroll pr (10) - card padding (28).
+                        let cards_w = width.saturating_sub(78);
+                        ui.column()
+                            .w_fill()
+                            .p(14)
+                            .gap(10)
+                            .rounded(8)
+                            .bg(t.accent.alpha(if t.is_dark() { 0.10 } else { 0.05 }))
+                            .border(1, t.accent.alpha(0.28))
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    ui.spinner();
+                                    ui.text(tr("正在对比两侧文件夹"))
+                                        .font_semibold()
+                                        .text_size(14)
+                                        .w_fill();
+                                    pill(ui, &meter::duration(elapsed), t.accent);
+                                });
+                                meter::scan_side_cards(ui, &w.progress, t.background, cards_w);
+                            });
+                    }
                     for sess in active_sessions {
                         let ro = sess.read_only.load(Relaxed);
                         let recovering = sess.reconnecting.load(Relaxed);

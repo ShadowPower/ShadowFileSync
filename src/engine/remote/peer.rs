@@ -209,6 +209,7 @@ impl PeerRemote {
         &self,
         filters: &crate::model::Filters,
         link_mode: LinkMode,
+        side: usize,
         progress: &Progress,
     ) -> Result<()> {
         *self.last_link_mode.lock_ok() = link_mode;
@@ -222,11 +223,17 @@ impl PeerRemote {
             non_recursive: false,
         };
         let coarse = self.coarse_mtime();
+        let mut dir_tick: u64 = 0;
         let (tree, hashes) = sess.scan_tree(
             &req,
             progress,
             |(tree, hashes): &mut (ScanTreeMap, HashMap<PathBuf, [u8; 32]>), batches| {
                 for batch in batches {
+                    dir_tick += 1;
+                    progress.add_side_scanned(side, batch.entries.len() as u64);
+                    if dir_tick % 16 == 1 && !batch.rel_path.is_empty() {
+                        progress.set_scan_current(side, batch.rel_path.clone());
+                    }
                     for (name, hash) in batch.rules {
                         ensure!(
                             hashes

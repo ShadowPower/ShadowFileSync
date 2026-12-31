@@ -1661,6 +1661,7 @@ fn dispatch_control_rpc(
             let req: ScanTreeReq = frame.decode_json()?;
             state.set_activity("正在扫描远程目录");
             let check_pol = make_policy_check(req.root_path.clone(), false);
+            let mut scan_chunks: u64 = 0;
             let res = fs_ops::scan_tree_streaming(
                 &policy,
                 &req,
@@ -1670,6 +1671,19 @@ fn dispatch_control_rpc(
                 |batches| {
                     ensure!(!session_cancel.load(Relaxed), "会话已取消");
                     state.interrupt_once(stream, MsgType::ScanChunk)?;
+                    let chunk_items: u64 = batches.iter().map(|b| b.entries.len() as u64).sum();
+                    if chunk_items > 0 {
+                        state.items_processed.fetch_add(chunk_items, Relaxed);
+                    }
+                    scan_chunks += 1;
+                    if scan_chunks.is_multiple_of(8)
+                        && let Some(rel) = batches
+                            .iter()
+                            .rev()
+                            .find_map(|b| (!b.rel_path.is_empty()).then_some(b.rel_path.as_str()))
+                    {
+                        state.set_activity(format!("正在扫描目录 {rel}"));
+                    }
                     let payload = encode_scan_chunk(&batches);
                     write_payload(stream, MsgType::ScanChunk, 0, sid, &payload, true)
                 },

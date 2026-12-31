@@ -65,7 +65,11 @@ impl Desktop {
         } else if w.live {
             message_text(&self.status).into_owned()
         } else {
-            tf("已扫描 {0} 项", &[&p.scanned.load(Relaxed)])
+            let scanned = p
+                .scanned
+                .load(Relaxed)
+                .max(p.side_scanned(0).saturating_add(p.side_scanned(1)));
+            tf("已扫描 {0} 项", &[&scanned])
         };
         let name: String = if self.has_job() {
             self.job().name.chars().take(32).collect()
