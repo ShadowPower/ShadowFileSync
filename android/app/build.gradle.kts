@@ -11,11 +11,31 @@ android {
         applicationId = "io.shadowfilesync.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 30
-        versionName = "0.3.0"
+        versionCode = System.getenv("SFS_VERSION_CODE")?.toIntOrNull() ?: 30
+        versionName = System.getenv("SFS_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+    }
+
+    signingConfigs {
+        // Stable, committed debug keystore so every local & GitHub Actions APK shares the exact
+        // same signature and upgrades cleanly in-place without uninstalling or losing app data.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+        val customStore = System.getenv("SFS_SIGNING_STORE_FILE")?.takeIf { it.isNotBlank() }
+        if (customStore != null) {
+            create("customRelease") {
+                storeFile = file(customStore)
+                storePassword = System.getenv("SFS_SIGNING_STORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("SFS_SIGNING_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("SFS_SIGNING_KEY_PASSWORD").orEmpty()
+            }
         }
     }
 
@@ -23,7 +43,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("customRelease")
+                ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -6,12 +6,16 @@ SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
 ANDROID_API="${ANDROID_API:-26}"
 BUILD_MODE="debug"
 LIBS_ONLY=0
+LOCKED=0
+OFFLINE=0
 ABIS="arm64-v8a,x86_64"
 
 for arg in "$@"; do
   case "$arg" in
     --release) BUILD_MODE="release" ;;
     --libs-only) LIBS_ONLY=1 ;;
+    --locked) LOCKED=1 ;;
+    --offline) OFFLINE=1 ;;
     --abis=*) ABIS="${arg#*=}" ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -77,7 +81,11 @@ build_abi() {
     export "RANLIB_${env_lower}=$ranlib"
     # Ensure 16 KB page alignment on Android 15+ devices
     export "CARGO_TARGET_${env_upper}_RUSTFLAGS=-C link-arg=-Wl,-z,max-page-size=16384"
-    cargo build --release -p sfs-android-jni --target "$target"
+    local cargo_args=(build --release -p sfs-android-jni --target "$target")
+    if [[ "$LOCKED" -eq 1 ]]; then
+      cargo_args+=(--locked)
+    fi
+    cargo "${cargo_args[@]}"
   )
 
   local dst_dir="$ROOT_DIR/android/app/src/main/jniLibs/$abi"
@@ -117,10 +125,14 @@ echo "==> Building Android APK ($BUILD_MODE) with $GRADLE_BIN..."
 export ANDROID_HOME="$SDK_DIR"
 export ANDROID_SDK_ROOT="$SDK_DIR"
 cd "$ROOT_DIR/android"
+local_gradle_args=()
+if [[ "$OFFLINE" -eq 1 ]]; then
+  local_gradle_args+=(--offline)
+fi
 if [[ "$BUILD_MODE" == "release" ]]; then
-  "$GRADLE_BIN" assembleRelease
-  echo "==> APK: $ROOT_DIR/android/app/build/outputs/apk/release/"
+  "$GRADLE_BIN" assembleRelease "${local_gradle_args[@]}"
+  echo "==> APK: $ROOT_DIR/android/app/build/outputs/apk/release/app-release.apk"
 else
-  "$GRADLE_BIN" assembleDebug
+  "$GRADLE_BIN" assembleDebug "${local_gradle_args[@]}"
   echo "==> APK: $ROOT_DIR/android/app/build/outputs/apk/debug/app-debug.apk"
 fi

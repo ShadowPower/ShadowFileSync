@@ -1,0 +1,112 @@
+name: Android Build
+
+on:
+  push:
+    tags-ignore:
+      - 'v*'
+    paths:
+      - 'android/**'
+      - 'crates/**'
+      - 'scripts/build_android.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android.yml'
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'crates/**'
+      - 'scripts/build_android.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/android.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Android APK (arm64-v8a + x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ANDROID_NDK_VERSION: 27.1.12297006
+      ANDROID_COMPILE_SDK: 36
+      ANDROID_BUILD_TOOLS: 36.0.0
+      EXPECTED_DEBUG_CERT_SHA256: 4a2ae15a2dffeea8c7a11e18ff920afdc7c40cd8e865e14b21e972a19a424d61
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-jni
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 9.4.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.1'
+
+      - name: Ensure Android SDK Platform, Build-Tools & NDK
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_DIR"
+          export ANDROID_SDK_ROOT="$SDK_DIR"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" \
+            "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_DIR/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build Dual-ABI Native Libraries & Signed Release APK
+        run: |
+          bash scripts/build_android.sh --release --locked
+
+      - name: Verify JNI Symbol Parity & Stable Debug Signature
+        run: |
+          set -euo pipefail
+          ARM_SYMS=$(nm -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libsfs_android.so \
+            | awk '$3 ~ /^Java_io_shadowfilesync_android_nativebridge_SfsNative_/ {print $3}' | sort)
+          X86_SYMS=$(nm -D --defined-only android/app/src/main/jniLibs/x86_64/libsfs_android.so \
+            | awk '$3 ~ /^Java_io_shadowfilesync_android_nativebridge_SfsNative_/ {print $3}' | sort)
+          test -n "$ARM_SYMS"
+          test "$ARM_SYMS" = "$X86_SYMS"
+          echo "JNI symbols parity OK: $(echo "$ARM_SYMS" | wc -l) functions"
+
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK")
+          echo "$CERT_INFO"
+          echo "$CERT_INFO" | grep -qi "$EXPECTED_DEBUG_CERT_SHA256"
+
+          VERSION=$(sed -n 's/.*versionName *= *.*"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n 1)
+          VERSION="${VERSION:-0.3.0}"
+          mkdir -p target/dist
+          OUT_NAME="ShadowFileSync-${VERSION}-android-universal.apk"
+          cp "$APK" "target/dist/${OUT_NAME}"
+          (cd target/dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          ls -lh target/dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shadowfilesync-android-apk
+          path: target/dist/*
+          if-no-files-found: error

@@ -85,6 +85,8 @@ google_client*.json
 *.crt
 *.jks
 *.keystore
+# Public, non-secret debug keystore kept in-repo so local & CI APKs share a stable upgrade signature.
+!android/app/debug.keystore
 
 # ==============================================================================
 # Logs, Core Dumps & Temporary Files
