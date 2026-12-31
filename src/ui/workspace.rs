@@ -115,65 +115,62 @@ impl Desktop {
                         }
                     });
                     ui.row().h(1).w_fill().my(5).bg(t.border);
-                    ui.column()
-                        .w_fill()
-                        .pb(6)
-                        .disabled(disabled)
-                        .children(|ui| {
-                            let active_peers = crate::peer::list_active_sessions();
-                            let serving_peer = self.peer.serving_status();
-                            let peer_live = !active_peers.is_empty() || serving_peer.is_some();
-                            let (peer_label, peer_tip) = if let Some(sess) = active_peers.first() {
-                                let label = connected_label(&sess.device_name, active_peers.len());
-                                (label.clone(), label)
-                            } else if let Some(st) = serving_peer {
-                                (
-                                    tr("被控中").into(),
-                                    tf("被控中：{0}", &[&st.controller_name]),
-                                )
-                            } else {
-                                (tr("设备联机").into(), tr("设备联机").into())
-                            };
-                            let peer_active = ui.is_dialog_open("peer") || peer_live;
-                            let peer_clicked = if peer_live {
-                                let reconnecting =
-                                    active_peers.iter().any(|s| s.reconnecting.load(Relaxed));
-                                let tint = if reconnecting { orange(t) } else { green(t) };
-                                let (_, r) = ui
-                                    .row()
-                                    .h(31)
+                    ui.column().w_fill().pb(6).children(|ui| {
+                        let active_peers = crate::peer::list_active_sessions();
+                        let serving_peer = self.peer.serving_status();
+                        let peer_live = !active_peers.is_empty() || serving_peer.is_some();
+                        let (peer_label, peer_tip) = if let Some(sess) = active_peers.first() {
+                            let label = connected_label(&sess.device_name, active_peers.len());
+                            (label.clone(), label)
+                        } else if let Some(st) = serving_peer {
+                            (
+                                tr("被控中").into(),
+                                tf("被控中：{0}", &[&st.controller_name]),
+                            )
+                        } else {
+                            (tr("设备联机").into(), tr("设备联机").into())
+                        };
+                        let peer_active = ui.is_dialog_open("peer") || peer_live;
+                        let peer_clicked = if peer_live {
+                            let reconnecting =
+                                active_peers.iter().any(|s| s.reconnecting.load(Relaxed));
+                            let tint = if reconnecting { orange(t) } else { green(t) };
+                            let (_, r) = ui
+                                .row()
+                                .h(31)
+                                .w_fill()
+                                .px(9)
+                                .rounded(4)
+                                .gap(8)
+                                .items_center()
+                                .bg(tint.alpha(0.13))
+                                .hover(|s| s.bg(tint.alpha(0.19)))
+                                .children_with_response(|ui| {
+                                    ui.icon(I::Network).size(16).text_color(tint);
+                                    ui.text(if reconnecting {
+                                        tr("正在重新连接…")
+                                    } else {
+                                        &peer_label
+                                    })
+                                    .text_size(13)
+                                    .font_medium()
+                                    .text_color(tint)
                                     .w_fill()
-                                    .px(9)
-                                    .rounded(4)
-                                    .gap(8)
-                                    .items_center()
-                                    .bg(tint.alpha(0.13))
-                                    .hover(|s| s.bg(tint.alpha(0.19)))
-                                    .children_with_response(|ui| {
-                                        ui.icon(I::Network).size(16).text_color(tint);
-                                        ui.text(if reconnecting {
-                                            tr("正在重新连接…")
-                                        } else {
-                                            &peer_label
-                                        })
-                                        .text_size(13)
-                                        .font_medium()
-                                        .text_color(tint)
-                                        .w_fill()
-                                        .truncate();
-                                        ui.row().size(7, 7).rounded(4).bg(tint);
-                                    });
-                                ui.tooltip(&r, &peer_tip);
-                                if r.hovered() {
-                                    ui.set_cursor(cpui::CursorIcon::Pointer);
-                                }
-                                r.clicked()
-                            } else {
-                                nav(ui, I::Network, &peer_label, peer_active)
-                            };
-                            if peer_clicked {
-                                self.open_peer_sheet(ui);
+                                    .truncate();
+                                    ui.row().size(7, 7).rounded(4).bg(tint);
+                                });
+                            ui.tooltip(&r, &peer_tip);
+                            if r.hovered() {
+                                ui.set_cursor(cpui::CursorIcon::Pointer);
                             }
+                            r.clicked()
+                        } else {
+                            nav(ui, I::Network, &peer_label, peer_active)
+                        };
+                        if peer_clicked {
+                            self.open_peer_sheet(ui);
+                        }
+                        ui.column().w_fill().disabled(disabled).children(|ui| {
                             if !self.has_job() && nav(ui, I::Zap, tr("命令监视"), false) {
                                 self.command_watch = monitor::CommandWatch::default();
                                 self.command_watch.options.directories.push(String::new());
@@ -189,6 +186,7 @@ impl Desktop {
                                 ui.open_dialog("guide")
                             }
                         });
+                    });
                 });
             });
         searching
@@ -1302,7 +1300,6 @@ impl Desktop {
                         .items_center()
                         .bg(green(t).alpha(0.11))
                         .hover(|s| s.bg(green(t).alpha(0.18)))
-                        .disabled(self.work.is_some())
                         .children_with_response(|ui| {
                             ui.icon(I::Success).size(14).text_color(green(t));
                             ui.text(&label)
@@ -1310,10 +1307,10 @@ impl Desktop {
                                 .font_medium()
                                 .text_color(green(t));
                         });
-                    if r.hovered() && self.work.is_none() {
+                    if r.hovered() {
                         ui.set_cursor(cpui::CursorIcon::Pointer);
                     }
-                    if r.clicked() && self.work.is_none() {
+                    if r.clicked() {
                         self.open_peer_sheet(ui);
                     }
                     separator(ui);
@@ -1328,7 +1325,6 @@ impl Desktop {
                         .items_center()
                         .bg(green(t).alpha(0.11))
                         .hover(|s| s.bg(green(t).alpha(0.18)))
-                        .disabled(self.work.is_some())
                         .children_with_response(|ui| {
                             ui.icon(I::ShieldCheck).size(14).text_color(green(t));
                             ui.text(&label)
@@ -1336,10 +1332,10 @@ impl Desktop {
                                 .font_medium()
                                 .text_color(green(t));
                         });
-                    if r.hovered() && self.work.is_none() {
+                    if r.hovered() {
                         ui.set_cursor(cpui::CursorIcon::Pointer);
                     }
-                    if r.clicked() && self.work.is_none() {
+                    if r.clicked() {
                         self.open_peer_sheet(ui);
                     }
                     separator(ui);

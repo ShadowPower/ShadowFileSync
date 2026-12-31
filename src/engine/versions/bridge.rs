@@ -188,40 +188,62 @@ impl Endpoint {
         };
         let (hash, revision, displaced) = if let Some(server) = &self.server {
             server.ensure_dir(dest.parent().unwrap())?;
-            let temp = dest.with_file_name(remote::temporary_name()?);
-            let staged = (|| {
-                let send = |reader: &mut (dyn Read + Send)| {
-                    server.send_stream(&temp, reader, stamp, p, &p.read)
-                };
-                let (hash, mut saved) = if let Some(text) = stamp.link_target() {
-                    (
-                        Some(transfer::digest(text.as_bytes())),
-                        server.stage_link(source.server.as_deref(), from, &temp, stamp)?,
-                    )
-                } else if let Some(src) = &source.server
-                    && server.can_copy_drive(src)
-                {
-                    let saved = server.stage_drive_copy(
-                        src,
-                        from,
-                        &temp,
-                        stamp,
-                        stamp.document.is_none(),
-                        p,
-                    )?;
-                    ensure!(saved.verified_receipt(), "缺少 Drive 校验摘要或版本号");
-                    (saved.hash, saved)
-                } else {
-                    let digest = if let Some(src) = &source.server {
-                        src.read_for_transfer(server, from, stamp.size, p, send)?
-                    } else {
-                        send(&mut read_nofollow(&source.root.join(from))?)?
+            let stage_once = || -> Result<(PathBuf, Option<Digest>, Stamp)> {
+                let temp = dest.with_file_name(remote::temporary_name()?);
+                let staged = (|| {
+                    let send = |reader: &mut (dyn Read + Send)| {
+                        server.send_stream(&temp, reader, stamp, p, &p.read)
                     };
-                    (
-                        Some(digest),
-                        server.verify_stage(&temp, stamp, digest, true, p)?,
-                    )
-                };
+                    let (hash, saved) = if let Some(text) = stamp.link_target() {
+                        (
+                            Some(transfer::digest(text.as_bytes())),
+                            server.stage_link(source.server.as_deref(), from, &temp, stamp)?,
+                        )
+                    } else if let Some(src) = &source.server
+                        && server.can_copy_drive(src)
+                    {
+                        let saved = server.stage_drive_copy(
+                            src,
+                            from,
+                            &temp,
+                            stamp,
+                            stamp.document.is_none(),
+                            p,
+                        )?;
+                        ensure!(saved.verified_receipt(), "缺少 Drive 校验摘要或版本号");
+                        (saved.hash, saved)
+                    } else {
+                        let digest = if let Some(src) = &source.server {
+                            src.read_for_transfer(server, from, stamp.size, p, send)?
+                        } else {
+                            send(&mut read_nofollow(&source.root.join(from))?)?
+                        };
+                        (
+                            Some(digest),
+                            server.verify_stage(&temp, stamp, digest, true, p)?,
+                        )
+                    };
+                    Ok((hash, saved))
+                })();
+                match staged {
+                    Ok((hash, saved)) => Ok((temp, hash, saved)),
+                    Err(err) => {
+                        if remote::Remote::should_cleanup_stage(&err) {
+                            let _ = server.remove_file(&temp);
+                        }
+                        Err(err)
+                    }
+                }
+            };
+            let (temp, hash, mut saved) = match stage_once() {
+                Ok(staged) => staged,
+                Err(err) if retry::is_drive_auth_refreshed(&err) => {
+                    p.check()?;
+                    stage_once()?
+                }
+                Err(err) => return Err(err),
+            };
+            let published = (|| {
                 let previous = if check(hash)? {
                     let backup = dest.with_file_name(remote::temporary_name()?);
                     let mut parked = old.context("旧版本记录缺失")?.clone();
@@ -243,13 +265,13 @@ impl Endpoint {
                 }
                 Ok((hash, saved.extra.and_then(|e| e.drive_revision), previous))
             })();
-            if staged
+            if published
                 .as_ref()
                 .is_err_and(remote::Remote::should_cleanup_stage)
             {
                 let _ = server.remove_file(&temp);
             }
-            staged?
+            published?
         } else if let Some(link) = &stamp.extra().link {
             ensure!(self.direct && cfg!(unix), "此平台不能无损保存 SFTP 链接");
             let hash = transfer::digest(link.text.as_bytes());
@@ -267,7 +289,9 @@ impl Endpoint {
                 let parked_abs = self.root.join(&parked_rel);
                 moves::rename(&abs, &parked_abs)?;
                 if let Err(err) = staged.publish(&abs, None, p) {
-                    let _ = moves::rename(&parked_abs, &abs);
+                    moves::rename(&parked_abs, &abs).with_context(|| {
+                        format!("存档回滚失败，旧版本保存在 {}", parked_abs.display())
+                    })?;
                     return Err(err);
                 }
                 Some((parked_rel, old.context("旧版本记录缺失")?.clone()))
@@ -300,7 +324,9 @@ impl Endpoint {
                 let parked_abs = self.root.join(&parked_rel);
                 moves::rename(&abs, &parked_abs)?;
                 if let Err(err) = staged.publish(&abs, false) {
-                    let _ = moves::rename(&parked_abs, &abs);
+                    moves::rename(&parked_abs, &abs).with_context(|| {
+                        format!("存档回滚失败，旧版本保存在 {}", parked_abs.display())
+                    })?;
                     return Err(err);
                 }
                 Some((parked_rel, old.context("旧版本记录缺失")?.clone()))
@@ -310,24 +336,72 @@ impl Endpoint {
             };
             (Some(hash), None, parked)
         };
-        let is_mtp = self
-            .server
-            .as_ref()
-            .is_some_and(|s| s.address.protocol == remote::Protocol::Mtp);
-        let mut result = self.stat(dest)?.context("无法复查已保存版本")?;
-        ensure!(
-            result.size == stamp.size
-                && result.document == stamp.document
-                && result.extra().drive_revision == revision
-                && result.extra().link == stamp.extra().link
-                && (stamp.extra().link.is_some()
-                    || is_mtp
-                    || timestamp::seconds(result.modified) == timestamp::seconds(stamp.modified)),
-            "存档文件大小或时间不一致"
-        );
-        result.hash = hash;
-        self.validate(dest, &result, p)?;
-        Ok((result, displaced))
+        self.finalize_copy_from(dest, stamp, hash, revision, displaced, guard, p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_copy_from(
+        &self,
+        dest: &Path,
+        stamp: &Stamp,
+        hash: Option<Digest>,
+        revision: Option<DriveRevision>,
+        displaced: Option<(PathBuf, Stamp)>,
+        guard: &Guard,
+        p: &Progress,
+    ) -> Result<(Stamp, Option<(PathBuf, Stamp)>)> {
+        let verified = (|| -> Result<Stamp> {
+            let is_mtp = self
+                .server
+                .as_ref()
+                .is_some_and(|s| s.address.protocol == remote::Protocol::Mtp);
+            let mut result = self.stat(dest)?.context("无法复查已保存版本")?;
+            ensure!(
+                result.size == stamp.size
+                    && result.document == stamp.document
+                    && result.extra().drive_revision == revision
+                    && result.extra().link == stamp.extra().link
+                    && (stamp.extra().link.is_some()
+                        || is_mtp
+                        || timestamp::seconds(result.modified)
+                            == timestamp::seconds(stamp.modified)),
+                "存档文件大小或时间不一致"
+            );
+            result.hash = hash;
+            self.validate(dest, &result, p)?;
+            Ok(result)
+        })();
+        match verified {
+            Ok(result) => Ok((result, displaced)),
+            Err(err) => {
+                if let Some((parked, old_stamp)) = displaced {
+                    let restored = (|| -> Result<()> {
+                        guard.verify()?;
+                        self.validate(&parked, &old_stamp, p)?;
+                        guard.verify()?;
+                        if let Some(server) = &self.server {
+                            server.restore_backup(&parked, dest, || guard.verify())?;
+                        } else {
+                            moves::rename(&self.root.join(&parked), &self.root.join(dest))?;
+                        }
+                        Ok(())
+                    })();
+                    if restored.is_err() {
+                        let kept = self.root.join(&parked);
+                        p.cleanup_warnings
+                            .lock_ok()
+                            .push(format!("存档校验失败，旧历史版本保留在 {}", kept.display()));
+                        return Err(err).with_context(|| {
+                            format!(
+                                "存档校验失败且无法恢复旧版本，旧版本保存在 {}",
+                                kept.display()
+                            )
+                        });
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -965,6 +1039,109 @@ fn workspace_custom_archive_copies_rechecks_and_restores_document() {
     reader.join().unwrap();
     writer.join().unwrap();
 
+    // Verify remote staging retries once with a fresh temp path on Drive 401 refresh.
+    let (src_retry, reader_retry) = endpoint(vec![list(json!([source])); 5]);
+    let (dst_server, writer_retry) = remote::workspace_auth_server(
+        vec![
+            // Attempt 1: destination check ok, POST /copy hits 401 -> refreshes token, cleans up temp1 (not found).
+            (
+                "GET /drive/v3/files?",
+                "stale",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (
+                "POST /drive/v3/files/original/copy?",
+                "stale",
+                "unauthorized".into(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            // Attempt 2: fresh temp2 -> destination + POST /copy + verify + publish succeed!
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (
+                "POST /drive/v3/files/original/copy?",
+                "fresh",
+                json!({"id":"copied","version":"9"}).to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[stage]}).to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[stage]}).to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[]}).to_string(),
+            ),
+            ("GET /drive/v3/files/copied?", "fresh", stage.to_string()),
+            (
+                "PATCH /drive/v3/files/copied?",
+                "fresh",
+                published.to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[published]}).to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                json!({"incompleteSearch":false,"files":[published]}).to_string(),
+            ),
+        ],
+        3,
+    );
+    let (root_retry, mut anchor_retry) =
+        roots::Anchor::endpoint("gdrive:/user@example.org:team|documents", time).unwrap();
+    anchor_retry.server = Some(dst_server);
+    let dst_retry = Endpoint {
+        direct: false,
+        root: root_retry,
+        server: anchor_retry.server.clone(),
+        anchor: Box::new(anchor_retry),
+    };
+    let file_retry = src_retry.stat(&item.rel).unwrap().unwrap();
+    let item_retry = Saved {
+        file: file_retry,
+        ..item.clone()
+    };
+    let (res_retry, _) = dst_retry
+        .copy_from(
+            &src_retry,
+            &item_retry,
+            Path::new("archive"),
+            None,
+            &guard,
+            &p,
+        )
+        .unwrap();
+    assert!(res_retry.verified_receipt());
+    reader_retry.join().unwrap();
+    let copy_names = writer_retry.join().unwrap();
+    assert_eq!(copy_names.len(), 2);
+    assert_ne!(
+        copy_names[0], copy_names[1],
+        "retry must generate a fresh temp staging name"
+    );
+
     let (vault, reader) = endpoint(vec![list(json!([published])); 3]);
     let stage = remote::workspace_entry("restored", "__TEMP__");
     let mut restored = remote::workspace_entry("restored", "report");
@@ -1192,4 +1369,77 @@ fn bridge_cleanup_never_unlinks_changed_parked_file() {
     );
     assert_eq!(fs::read(parked).unwrap(), b"another writer");
     assert_eq!(p.cleanup_warnings.lock_ok().len(), 1);
+}
+
+#[test]
+fn copy_from_post_publish_verification_failure_restores_or_records_displaced() {
+    // Case 1: published file vanishes on post-publish stat -> parked old version is restored cleanly.
+    let (_temp, bridge, latest, parked) = rollback_fixture();
+    let rel_latest = latest.strip_prefix(&bridge.vault.root).unwrap().to_owned();
+    let rel_parked = parked.strip_prefix(&bridge.vault.root).unwrap().to_owned();
+    let mut old_stamp = bridge.vault.stat(&rel_parked).unwrap().unwrap();
+    old_stamp.hash = Some(transfer::digest(b"earlier"));
+    let expected_new = bridge.vault.stat(&rel_latest).unwrap().unwrap();
+    fs::remove_file(&latest).unwrap();
+
+    let p = Progress::default();
+    let guard = Guard::Local(dir_lock::Writers::default());
+    let err = bridge
+        .vault
+        .finalize_copy_from(
+            &rel_latest,
+            &expected_new,
+            Some(transfer::digest(b"current")),
+            None,
+            Some((rel_parked.clone(), old_stamp.clone())),
+            &guard,
+            &p,
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("无法复查已保存版本"), "{err:#}");
+    assert_eq!(fs::read(&latest).unwrap(), b"earlier");
+    assert!(
+        !parked.exists(),
+        "parked backup must be restored, not leaked"
+    );
+    assert!(p.cleanup_warnings.lock_ok().is_empty());
+
+    // Case 2: published file has mismatched content so restore cannot overwrite dest ->
+    // parked backup path is surfaced in both error context and cleanup_warnings.
+    let (_temp2, bridge2, latest2, parked2) = rollback_fixture();
+    let rel_latest2 = latest2
+        .strip_prefix(&bridge2.vault.root)
+        .unwrap()
+        .to_owned();
+    let rel_parked2 = parked2
+        .strip_prefix(&bridge2.vault.root)
+        .unwrap()
+        .to_owned();
+    let mut old_stamp2 = bridge2.vault.stat(&rel_parked2).unwrap().unwrap();
+    old_stamp2.hash = Some(transfer::digest(b"earlier"));
+    let expected_new2 = bridge2.vault.stat(&rel_latest2).unwrap().unwrap();
+    fs::write(&latest2, b"corrupted-size").unwrap();
+
+    let p2 = Progress::default();
+    let err2 = bridge2
+        .vault
+        .finalize_copy_from(
+            &rel_latest2,
+            &expected_new2,
+            Some(transfer::digest(b"current")),
+            None,
+            Some((rel_parked2, old_stamp2)),
+            &guard,
+            &p2,
+        )
+        .unwrap_err();
+    let msg = format!("{err2:#}");
+    assert!(
+        msg.contains("旧版本保存在") && msg.contains(".shadow-old-test.sfs_tmp"),
+        "expected parked path in error: {msg}"
+    );
+    assert!(parked2.exists());
+    let warnings = p2.cleanup_warnings.lock_ok();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains(".shadow-old-test.sfs_tmp"));
 }

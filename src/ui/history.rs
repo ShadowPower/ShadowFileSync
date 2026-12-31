@@ -181,7 +181,15 @@ impl Desktop {
                     let prev = self.pair;
                     ui.select(&mut self.pair, &options).w(120);
                     if self.pair != prev {
+                        let job = self.job().clone();
+                        let pair = self.pair;
                         self.history.reset();
+                        self.history.folder = job.protection_for(pair).folder.clone();
+                        self.history.replace = job.protection_for(pair).style == Style::Replace;
+                        self.history.side = usize::from(!job.pairs[pair].right.is_empty());
+                        if !self.history.legacy {
+                            self.history.load(job, pair, self.data.clone());
+                        }
                     }
                 } else {
                     ui.text(tf("第 {0} 组", &[&(self.pair + 1)]))

@@ -1540,6 +1540,7 @@ impl Version {
 
     pub fn restore_batch(items: &[Self], data: &Path, p: &Progress) -> Result<Vec<PathBuf>> {
         ensure!(!items.is_empty(), "没有选择版本");
+        p.set_phase(Phase::Transferring);
         let mut restored = Vec::with_capacity(items.len());
         for batch in Self::restore_batches(items, p)? {
             p.check()?;

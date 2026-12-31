@@ -36,7 +36,7 @@ pub mod mtp;
 pub(in crate::engine) mod peer;
 pub(super) use drive::DrivePath;
 #[cfg(test)]
-pub(super) use drive::tests::{workspace_entry, workspace_server};
+pub(super) use drive::tests::{workspace_auth_server, workspace_entry, workspace_server};
 mod oauth;
 pub(crate) use oauth::Grant;
 mod sftp;
@@ -595,6 +595,7 @@ fn env_multi_account_secret(key: &str, auth: Auth) -> Option<String> {
 }
 
 pub(super) static KEYRING_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+static KEYRING_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static KEYRING_QUEUE: LazyLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>> =
     LazyLock::new(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
@@ -611,10 +612,26 @@ static KEYRING_QUEUE: LazyLock<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send +
 /// Run persistent OS keyring mutations in strict FIFO order so a clear
 /// followed immediately by a save can never be reordered by thread scheduling.
 pub(crate) fn enqueue_keyring(task: impl FnOnce() + Send + 'static) {
-    let _ = KEYRING_QUEUE.send(Box::new(task));
+    KEYRING_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let sent = KEYRING_QUEUE.send(Box::new(move || {
+        struct PendingGuard;
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                KEYRING_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = PendingGuard;
+        task();
+    }));
+    if sent.is_err() {
+        KEYRING_PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(super) fn flush_keyring_queue() {
+    if KEYRING_PENDING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     if KEYRING_QUEUE
         .send(Box::new(move || {
@@ -660,6 +677,7 @@ impl Address {
         ) {
             return None;
         }
+        flush_keyring_queue();
         let _guard = KEYRING_LOCK.lock_ok();
         let entry = keyring_entry(&self.key())?;
         let secret = entry.get_password().ok()?;
@@ -766,7 +784,19 @@ impl Address {
         )
     }
     fn connect(&self) -> Result<Client> {
-        self.connect_with(self.password()?)
+        let token = self.password()?;
+        match self.connect_with(token) {
+            Ok(client) => Ok(client),
+            Err(err) if self.protocol == Protocol::Drive && is_drive_401(&err) => {
+                if let Some(Credential::Google(grant)) = self.credential()
+                    && let Ok(refreshed) = grant.lock_ok().force_refresh()
+                {
+                    return self.connect_with(refreshed);
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
     pub fn browse(mut self, password: String) -> Result<Vec<String>> {
         self.expand_folder(chrono::Local::now())?;
@@ -920,6 +950,15 @@ fn socket_data(
     socket(peer, timeout).map_err(suppaftp::FtpError::ConnectionError)
 }
 
+fn is_drive_401(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ureq::Error>(),
+            Some(ureq::Error::StatusCode(401))
+        )
+    })
+}
+
 enum DriveAuth {
     Google {
         grant: std::sync::Arc<Mutex<Grant>>,
@@ -985,16 +1024,31 @@ impl Remote {
             peer,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_peer_mkdir_exclusive(&self, rel: &Path) -> Result<()> {
+        self.peer
+            .as_ref()
+            .context("not a peer remote")?
+            .mkdir_exclusive(rel)
+    }
     fn drive_auth_fresh(checked: std::time::Instant, checked_wall: SystemTime) -> bool {
         checked.elapsed() < Duration::from_secs(30)
             && checked_wall
                 .elapsed()
                 .is_ok_and(|d| d < Duration::from_secs(30))
     }
-    fn force_refresh_drive_auth(&self) -> Result<bool> {
+    fn force_refresh_drive_auth(
+        &self,
+        failed_header: Option<&ureq::http::HeaderValue>,
+    ) -> Result<bool> {
         let mut guard = self.drive_auth.write_ok();
         let grant = match guard.as_mut() {
-            Some(DriveAuth::Google { grant, .. }) => Some(grant.clone()),
+            Some(DriveAuth::Google { grant, header, .. }) => {
+                if failed_header.is_some_and(|failed| failed != header) {
+                    return Ok(true);
+                }
+                Some(grant.clone())
+            }
             _ => match self.address.credential() {
                 Some(Credential::Google(grant)) => Some(grant),
                 _ => None,
@@ -1003,7 +1057,20 @@ impl Remote {
         let Some(grant) = grant else {
             return Ok(false);
         };
-        let next = grant.lock_ok().force_refresh()?;
+        let next = {
+            let mut g = grant.lock_ok();
+            if let Some(failed) = failed_header
+                && let Some(current) = g.fresh_access_token()
+                && clean(current)
+                && drive::bearer_header(current)
+                    .ok()
+                    .is_some_and(|h| h != *failed)
+            {
+                current.to_owned()
+            } else {
+                g.force_refresh()?
+            }
+        };
         ensure!(clean(&next), "密码含无效控制字符");
         let header = drive::bearer_header(&next)?;
         *guard = Some(DriveAuth::Google {
@@ -1160,13 +1227,29 @@ impl Remote {
                 .drive_http
                 .get_or_init(|| drive::make_agent(timeout))
                 .clone();
-            let client = drive::Drive::connect_pooled(
+            let client = match drive::Drive::connect_pooled(
                 &self.address,
-                auth,
-                http,
+                auth.clone(),
+                http.clone(),
                 self.drive_location.get(),
                 self.drive_folders.clone(),
-            )?;
+            ) {
+                Ok(client) => client,
+                Err(err)
+                    if is_drive_401(&err)
+                        && self.force_refresh_drive_auth(Some(&auth)).unwrap_or(false) =>
+                {
+                    let auth = self.connect_drive_auth()?;
+                    drive::Drive::connect_pooled(
+                        &self.address,
+                        auth,
+                        http,
+                        self.drive_location.get(),
+                        self.drive_folders.clone(),
+                    )?
+                }
+                Err(err) => return Err(err),
+            };
             return Ok(Client::Drive(client));
         }
         self.address.connect()
@@ -1212,6 +1295,19 @@ impl Remote {
 
     fn with<T>(&self, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
         self.with_client(false, f)
+    }
+    fn with_retry<T>(&self, f: impl FnMut(&mut Client) -> Result<T>) -> Result<T> {
+        self.with_client_retry(false, f)
+    }
+    fn with_client_retry<T>(
+        &self,
+        listing: bool,
+        mut f: impl FnMut(&mut Client) -> Result<T>,
+    ) -> Result<T> {
+        match self.with_client(listing, &mut f) {
+            Err(err) if retry::is_drive_auth_refreshed(&err) => self.with_client(listing, f),
+            other => other,
+        }
     }
     fn with_client<T>(&self, listing: bool, f: impl FnOnce(&mut Client) -> Result<T>) -> Result<T> {
         if self.address.protocol == Protocol::Mtp {
@@ -1279,11 +1375,14 @@ impl Remote {
             Ok(v) => v,
             Err(err) => {
                 if self.address.protocol == Protocol::Drive
-                    && matches!(
-                        err.downcast_ref::<ureq::Error>(),
-                        Some(ureq::Error::StatusCode(401))
-                    )
-                    && self.force_refresh_drive_auth().unwrap_or(false)
+                    && is_drive_401(&err)
+                    && !retry::is_drive_auth_refreshed(&err)
+                    && self
+                        .force_refresh_drive_auth(match &client {
+                            Client::Drive(d) => Some(d.auth()),
+                            _ => None,
+                        })
+                        .unwrap_or(false)
                 {
                     return Err(anyhow::Error::new(retry::DriveAuthRefreshed(err)));
                 }
@@ -1335,7 +1434,7 @@ impl Remote {
             return self.list(rel, p);
         }
         let path = self.path(rel)?;
-        self.with_client(true, |client| match client {
+        self.with_client_retry(true, |client| match client {
             Client::Sftp(c) => sftp::list(c, &path, sftp::LinkListing::Deferred, p),
             Client::Drive(d) => d.list_entries(&path, p, true),
             Client::Ftp(_) | Client::Mtp(_) => bail!("此协议不支持保留链接"),
@@ -1347,7 +1446,7 @@ impl Remote {
             return peer.list_cached_or_rpc(rel, p);
         }
         let path = self.path(rel)?;
-        self.with_client(true, |ftp| {
+        self.with_client_retry(true, |ftp| {
             let ftp = match ftp {
                 Client::Ftp(c) => c,
                 Client::Sftp(c) => {
@@ -1430,7 +1529,7 @@ impl Remote {
         p.check()?;
         if self.address.protocol == Protocol::Drive {
             let path = self.path(folder)?;
-            return self.with(|client| {
+            return self.with_retry(|client| {
                 let Client::Drive(drive) = client else {
                     unreachable!()
                 };
@@ -1442,6 +1541,27 @@ impl Remote {
         // FTP must finish RETR before reusing the control connection. For
         // oversized markers discard a dedicated connection after the prefix.
         const MAX_POOLED: u64 = 64 * 1024;
+        if let Some(peer) = &self.peer {
+            let stamp = peer
+                .stat(&file)?
+                .with_context(|| format!("远程标记文件不存在：{}", file.display()))?;
+            ensure!(!stamp.dir, "远程标记不是普通文件：{}", file.display());
+            ensure!(stamp.size >= prefix.len() as u64, "远程标记文件大小已改变");
+            // Stream via bounded pipe on a single lane so large files stop after
+            // reading the prefix instead of downloading the whole file to `/tmp`.
+            return Self::stream_peer_read(peer, &file, stamp.size, 1, p, |stream| {
+                stream.read_exact(prefix)?;
+                if stamp.size <= MAX_POOLED {
+                    let tail =
+                        std::io::copy(&mut stream.take(MAX_POOLED + 1), &mut std::io::sink())?;
+                    ensure!(
+                        tail + prefix.len() as u64 == stamp.size,
+                        "远程标记文件大小已改变"
+                    );
+                }
+                Ok(())
+            });
+        }
         let ftp = self.address.protocol == Protocol::Ftp;
         if ftp && size > MAX_POOLED {
             let (_slot, client) = self
@@ -1512,6 +1632,24 @@ impl Remote {
         }
     }
 
+    fn stream_peer_read<T>(
+        peer: &peer::PeerRemote,
+        rel: &Path,
+        expected_size: u64,
+        lanes: usize,
+        p: &Progress,
+        f: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
+    ) -> Result<T> {
+        stream_via_channel(
+            |writer, stop| {
+                let gp = sfs_peer::host::GroupAbortProgress::new(p, stop);
+                peer.download_to_writer_with_progress(rel, writer, expected_size, lanes, &gp)?;
+                Ok(())
+            },
+            f,
+        )
+    }
+
     pub(super) fn read_stream_with_progress<T>(
         &self,
         rel: &Path,
@@ -1520,15 +1658,11 @@ impl Remote {
     ) -> Result<T> {
         p.check()?;
         if let Some(peer) = &self.peer {
-            let mut tmp = tempfile::NamedTempFile::new()?;
-            let _ = peer.download_to_writer(
-                rel,
-                &mut tmp,
-                peer.stat(rel)?.map(|s| s.size).unwrap_or(0),
-                p,
-            )?;
-            tmp.as_file_mut().seek(std::io::SeekFrom::Start(0))?;
-            return f(tmp.as_file_mut());
+            let stamp = peer
+                .stat(rel)?
+                .with_context(|| format!("远程文件不存在：{}", rel.display()))?;
+            ensure!(!stamp.dir, "远程来源不是普通文件：{}", rel.display());
+            return Self::stream_peer_read(peer, rel, stamp.size, 4, p, f);
         }
         let path = self.path(rel)?;
         if self.address.protocol == Protocol::Mtp {
@@ -1543,6 +1677,15 @@ impl Remote {
             })?;
             return f(&mut file);
         }
+        if self.address.protocol == Protocol::Drive {
+            let mut stream = self.with_retry(|client| {
+                let Client::Drive(c) = client else {
+                    unreachable!()
+                };
+                c.open(&path)
+            })?;
+            return f(&mut stream);
+        }
         self.with(|ftp| {
             let ftp = match ftp {
                 Client::Ftp(c) => c,
@@ -1553,8 +1696,7 @@ impl Remote {
                     );
                     return f(&mut c.open_read(Path::new(&path))?);
                 }
-                Client::Drive(c) => return f(&mut c.open(&path)?),
-                Client::Mtp(_) => unreachable!(),
+                Client::Drive(_) | Client::Mtp(_) => unreachable!(),
             };
             let mut stream = ftp
                 .retr_as_stream(&path)
@@ -1646,6 +1788,186 @@ pub(super) fn remote_fingerprint(id: &str) -> FileId {
     }
     std::num::NonZeroU64::new(hash)
 }
+
+enum PipeChunk {
+    Data(Vec<u8>),
+    Eof,
+}
+
+struct PipeWriter<'a> {
+    tx: crossbeam_channel::Sender<PipeChunk>,
+    stop: &'a AtomicBool,
+}
+
+impl Write for PipeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stream closed",
+            ));
+        }
+        self.tx
+            .send(PipeChunk::Data(buf.to_vec()))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PipeReader {
+    rx: crossbeam_channel::Receiver<PipeChunk>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+    broken: bool,
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.buf.len() {
+                let n = (self.buf.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if self.eof {
+                return Ok(0);
+            }
+            match self.rx.recv() {
+                Ok(PipeChunk::Data(chunk)) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Ok(PipeChunk::Eof) => {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                Err(_) => {
+                    self.broken = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "远程文件流意外中断",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn stream_via_channel<T>(
+    produce: impl FnOnce(&mut PipeWriter<'_>, &AtomicBool) -> Result<()> + Send,
+    consume: impl FnOnce(&mut (dyn Read + Send)) -> Result<T>,
+) -> Result<T> {
+    let (tx, rx) = crossbeam_channel::bounded::<PipeChunk>(8);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let producer = std::thread::Builder::new()
+            .name("peer-read-stream".into())
+            .spawn_scoped(scope, || -> Result<()> {
+                let mut writer = PipeWriter { tx, stop: &stop };
+                produce(&mut writer, &stop)?;
+                let _ = writer.tx.send(PipeChunk::Eof);
+                Ok(())
+            })?;
+        let mut reader = PipeReader {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            eof: false,
+            broken: false,
+        };
+        let consumer_res = consume(&mut reader);
+        let saw_eof = reader.eof;
+        let stream_broken = reader.broken;
+        if !saw_eof {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        drop(reader);
+        let producer_res = producer
+            .join()
+            .map_err(|_| anyhow::anyhow!("远程读取线程意外中断"))?;
+        match (consumer_res, producer_res) {
+            (Ok(val), Ok(())) => Ok(val),
+            (Ok(val), Err(_)) if !saw_eof && !stream_broken => Ok(val),
+            (Ok(_), Err(prod_err)) => Err(prod_err),
+            (Err(_), Err(prod_err)) if stream_broken => Err(prod_err),
+            (Err(cons_err), _) => Err(cons_err),
+        }
+    })
+}
+
+#[test]
+fn stream_via_channel_streams_full_aborts_early_and_propagates_errors() {
+    // 1. Full stream without staging to disk.
+    let out = stream_via_channel(
+        |w, _| {
+            for chunk in [b"hello ".as_slice(), b"world!"] {
+                w.write_all(chunk)?;
+            }
+            Ok(())
+        },
+        |r| {
+            let mut s = String::new();
+            r.read_to_string(&mut s)?;
+            Ok(s)
+        },
+    )
+    .unwrap();
+    assert_eq!(out, "hello world!");
+
+    // 2. Early stop (bounded prefix read) cancels producer without draining a huge stream.
+    let produced_chunks = std::sync::atomic::AtomicUsize::new(0);
+    let prefix = stream_via_channel(
+        |w, stop| {
+            for _ in 0..10_000 {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    bail!("aborted");
+                }
+                produced_chunks.fetch_add(1, Relaxed);
+                w.write_all(&[b'x'; 4096])?;
+            }
+            Ok(())
+        },
+        |r| {
+            let mut buf = [0u8; 43];
+            r.read_exact(&mut buf)?;
+            Ok(buf)
+        },
+    )
+    .unwrap();
+    assert_eq!(prefix, [b'x'; 43]);
+    assert!(produced_chunks.load(Relaxed) < 32);
+
+    // 3. Producer failure propagates the real producer error instead of false EOF.
+    let err = stream_via_channel(
+        |w, _| {
+            w.write_all(b"partial")?;
+            bail!("network_checksum_mismatch")
+        },
+        |r| {
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf)?;
+            Ok(buf)
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("network_checksum_mismatch"),
+        "{err:#}"
+    );
+}
+
 #[test]
 fn remote_ids_match_reference_binary_string_hash() {
     // Values from the 14.13 zen/string_tools.h implementation on x86_64.
@@ -2118,5 +2440,88 @@ mod tests {
     #[test]
     fn ftps_rustls_connector_initializes_with_system_root_certs() {
         assert!(ftps_tls_connector().is_ok());
+    }
+
+    #[test]
+    fn is_drive_401_detects_direct_and_wrapped_401_only() {
+        let direct = anyhow::Error::new(ureq::Error::StatusCode(401));
+        assert!(is_drive_401(&direct));
+        let wrapped = direct.context("authorize failed");
+        assert!(is_drive_401(&wrapped));
+        assert!(!is_drive_401(&anyhow::Error::new(ureq::Error::StatusCode(
+            403
+        ))));
+        assert!(!is_drive_401(&anyhow::Error::new(ureq::Error::StatusCode(
+            500
+        ))));
+        assert!(!is_drive_401(&anyhow::anyhow!("HTTP 401 text only")));
+    }
+
+    #[test]
+    fn force_refresh_drive_auth_skips_when_cached_header_already_rotated() {
+        let addr = Address::parse("gdrive:/test@example.com/").unwrap();
+        let remote = Remote::new(addr);
+        let grant = std::sync::Arc::new(Mutex::new(Grant::dummy_for_test("fresh-token")));
+        let old_header = drive::bearer_header("stale-token").unwrap();
+        let new_header = drive::bearer_header("fresh-token").unwrap();
+        *remote.drive_auth.write_ok() = Some(DriveAuth::Google {
+            grant: std::sync::Arc::clone(&grant),
+            token: "fresh-token".into(),
+            header: new_header.clone(),
+            checked: std::time::Instant::now(),
+            checked_wall: SystemTime::now(),
+        });
+        // Even though `grant` has no refresh_token (so hitting Google's token
+        // endpoint would fail), passing the stale header returns Ok(true)
+        // immediately without stampeding the token endpoint.
+        assert!(remote.force_refresh_drive_auth(Some(&old_header)).unwrap());
+        // Cross-Remote stampede prevention: another Remote sharing the same
+        // Grant with its local cache still on `old_header` adopts `grant`'s
+        // already-rotated fresh token instead of refreshing again.
+        let other = Remote::new(Address::parse("gdrive:/test@example.com/sub").unwrap());
+        *other.drive_auth.write_ok() = Some(DriveAuth::Google {
+            grant,
+            token: "stale-token".into(),
+            header: old_header.clone(),
+            checked: std::time::Instant::now(),
+            checked_wall: SystemTime::now(),
+        });
+        assert!(other.force_refresh_drive_auth(Some(&old_header)).unwrap());
+        assert!(matches!(
+            other.drive_auth.read_ok().as_ref(),
+            Some(DriveAuth::Google { header, .. }) if *header == new_header
+        ));
+    }
+
+    #[test]
+    fn flush_keyring_queue_fast_path_and_fifo_ordering() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        // Fast-path when queue is drained.
+        flush_keyring_queue();
+        assert_eq!(KEYRING_PENDING.load(SeqCst), 0);
+
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        enqueue_keyring(move || {
+            let _ = gate_rx.recv();
+            done_worker.store(true, SeqCst);
+        });
+        assert!(KEYRING_PENDING.load(SeqCst) >= 1);
+        assert!(!done.load(SeqCst));
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = gate_tx.send(());
+            });
+            flush_keyring_queue();
+        });
+        assert!(done.load(SeqCst));
+        assert_eq!(KEYRING_PENDING.load(SeqCst), 0);
+        // Subsequent flush takes the zero-cost fast path.
+        flush_keyring_queue();
     }
 }

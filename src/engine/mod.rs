@@ -75,7 +75,10 @@ struct CachePad;
 #[derive(Clone, Default)]
 pub struct ScanSideMeta {
     pub label: String,
-    pub peer_device: Option<(crate::peer::identity::PeerOs, crate::peer::identity::DeviceForm)>,
+    pub peer_device: Option<(
+        crate::peer::identity::PeerOs,
+        crate::peer::identity::DeviceForm,
+    )>,
 }
 
 #[repr(C)]
@@ -86,6 +89,7 @@ pub struct Progress {
     decisions: decisions::Decisions,
     pub cancel: AtomicBool,
     paused: AtomicBool,
+    wait_epoch: AtomicU64,
     lock_lost: std::sync::Arc<AtomicBool>,
     held_writers: std::sync::Arc<AtomicU64>,
     phase: std::sync::atomic::AtomicU8,
@@ -112,6 +116,9 @@ pub struct Progress {
     pub right_scanned: AtomicU64,
     warm_left_scanned: AtomicU64,
     warm_right_scanned: AtomicU64,
+    scan_dir_tick: [AtomicU64; 2],
+    scan_active: AtomicBool,
+    pass_generation: AtomicU64,
     scan_current: std::sync::Mutex<[String; 2]>,
     scan_sides: std::sync::Mutex<[ScanSideMeta; 2]>,
     _pad_done: CachePad,
@@ -166,6 +173,8 @@ impl Progress {
             &self.right_scanned,
             &self.warm_left_scanned,
             &self.warm_right_scanned,
+            &self.scan_dir_tick[0],
+            &self.scan_dir_tick[1],
             &self.verified,
             &self.done,
             &self.retries,
@@ -176,7 +185,10 @@ impl Progress {
         ] {
             counter.store(0, Relaxed);
         }
+        self.scan_active.store(false, Relaxed);
+        self.pass_generation.fetch_add(1, Relaxed);
         *self.scan_current.lock_ok() = [String::new(), String::new()];
+        *self.scan_sides.lock_ok() = Default::default();
         self.set_phase(Phase::Scanning);
     }
 
@@ -193,6 +205,8 @@ impl Progress {
             &self.right_scanned,
             &self.warm_left_scanned,
             &self.warm_right_scanned,
+            &self.scan_dir_tick[0],
+            &self.scan_dir_tick[1],
             &self.verified,
             &self.retries,
             &self.skipped_conflicts,
@@ -202,7 +216,10 @@ impl Progress {
         ] {
             counter.store(0, Relaxed);
         }
+        self.scan_active.store(false, Relaxed);
+        self.pass_generation.fetch_add(1, Relaxed);
         *self.scan_current.lock_ok() = [String::new(), String::new()];
+        *self.scan_sides.lock_ok() = Default::default();
         self.set_phase(Phase::Rechecking);
     }
 
@@ -241,8 +258,22 @@ impl Progress {
     }
 
     pub fn set_scan_current(&self, side: usize, path: impl Into<String>) {
-        if side < 2 {
-            self.scan_current.lock_ok()[side] = path.into();
+        if side < 2
+            && let Ok(mut guard) = self.scan_current.try_lock()
+        {
+            guard[side] = path.into();
+        }
+    }
+
+    pub(crate) fn note_scan_dir(&self, side: usize, rel: &Path) {
+        if side < 2
+            && !rel.as_os_str().is_empty()
+            && self.scan_dir_tick[side]
+                .fetch_add(1, Relaxed)
+                .is_multiple_of(16)
+            && let Ok(mut guard) = self.scan_current.try_lock()
+        {
+            guard[side] = rel.to_string_lossy().into_owned();
         }
     }
 
@@ -252,13 +283,25 @@ impl Progress {
 
     pub fn set_scan_sides(&self, left: ScanSideMeta, right: ScanSideMeta) {
         *self.scan_sides.lock_ok() = [left, right];
+        self.scan_active.store(true, Relaxed);
     }
 
     pub fn scan_sides(&self) -> [ScanSideMeta; 2] {
         self.scan_sides.lock_ok().clone()
     }
 
+    pub fn scan_active(&self) -> bool {
+        self.scan_active.load(Relaxed)
+    }
+
+    pub fn pass_generation(&self) -> u64 {
+        self.pass_generation.load(Relaxed)
+    }
+
     pub(crate) fn set_phase(&self, phase: Phase) {
+        if !matches!(phase, Phase::Scanning | Phase::Rechecking) {
+            self.scan_active.store(false, Relaxed);
+        }
         self.phase.store(phase as u8, Relaxed);
     }
     pub fn phase(&self) -> Phase {
@@ -270,11 +313,20 @@ impl Progress {
             _ => Phase::Scanning,
         }
     }
+    pub fn wait_epoch(&self) -> u64 {
+        self.wait_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn bump_wait_epoch(&self) {
+        self.wait_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     pub fn paused(&self) -> bool {
         self.paused.load(Relaxed)
     }
     pub fn toggle_pause(&self) {
-        self.paused.fetch_xor(true, Relaxed);
+        self.paused
+            .fetch_xor(true, std::sync::atomic::Ordering::AcqRel);
+        self.bump_wait_epoch();
     }
     pub(crate) fn waiting_for_input(&self) -> bool {
         self.paused() || self.decisions.asking.load(Relaxed)
@@ -285,8 +337,13 @@ impl Progress {
     pub(crate) fn check(&self) -> Result<()> {
         // Wait only at safe boundaries. A paused job keeps its writer
         // locks and can be cancelled without having to resume it first.
+        let mut waited = false;
         while self.waiting_for_input() && !self.stopping() {
+            waited = true;
             std::thread::sleep(Duration::from_millis(50));
+        }
+        if waited {
+            self.bump_wait_epoch();
         }
         ensure!(
             !self.lock_lost.load(Relaxed),
@@ -1520,9 +1577,10 @@ impl Scanner<'_> {
             (Some(peer), None) | (None, Some(peer)) => {
                 let peer_side = usize::from(peer0.is_none());
                 let local_side = 1 - peer_side;
-                let local_root = self.state.exists(local_side).then_some(
-                    self.state.roots[local_side].as_path(),
-                );
+                let local_root = self
+                    .state
+                    .exists(local_side)
+                    .then_some(self.state.roots[local_side].as_path());
                 if let Some(lroot) = local_root
                     && self.subset.is_none()
                     && self.state.server(local_side).is_none()
@@ -1561,7 +1619,12 @@ impl Scanner<'_> {
                     );
                     remote_res?;
                 } else {
-                    peer.prefetch_scan_tree(&self.job.filters, link_mode, peer_side, self.progress)?;
+                    peer.prefetch_scan_tree(
+                        &self.job.filters,
+                        link_mode,
+                        peer_side,
+                        self.progress,
+                    )?;
                 }
             }
             (None, None) => {}
@@ -2112,11 +2175,25 @@ impl Scanner<'_> {
                 });
                 continue;
             }
-            ensure!(
-                sub.to_str().is_some() && right.as_ref().is_none_or(|p| p.to_str().is_some()),
-                "路径不是有效的 UTF-8：{}",
-                sub.display()
-            );
+            if sub.to_str().is_none() || right.as_ref().is_some_and(|p| p.to_str().is_none()) {
+                let bad = if sub.to_str().is_none() {
+                    &sub
+                } else {
+                    right.as_deref().unwrap_or(&sub)
+                };
+                if self
+                    .read_step(&sub, "验证路径编码", || -> Result<()> {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("路径不是有效的 UTF-8：{}", bad.display()),
+                        )
+                        .into())
+                    })?
+                    .is_none()
+                {
+                    continue 'items;
+                }
+            }
             for (i, side) in sides.iter_mut().enumerate() {
                 let Some(stamp) = side.as_ref().filter(|s| s.extra().link.is_some()) else {
                     continue;
@@ -2219,10 +2296,7 @@ impl Scanner<'_> {
         for (side, count) in side_counts.into_iter().enumerate() {
             if count != 0 {
                 self.progress.add_side_scanned(side, count);
-                if !rel[side].as_os_str().is_empty() {
-                    self.progress
-                        .set_scan_current(side, rel[side].to_string_lossy().into_owned());
-                }
+                self.progress.note_scan_dir(side, rel[side]);
             }
         }
         if !skipped.is_empty() {
@@ -2459,8 +2533,12 @@ impl Scanner<'_> {
             let l = left_map.remove(&idx);
             let r = right_map.remove(&idx);
             let first_err = match (l, r) {
-                (Some(Err(e)), _) => Some(e.context(format!("读取左侧文件失败 {}", row.rel.display()))),
-                (_, Some(Err(e))) => Some(e.context(format!("读取右侧文件失败 {}", row.rel.display()))),
+                (Some(Err(e)), _) => {
+                    Some(e.context(format!("读取左侧文件失败 {}", row.rel.display())))
+                }
+                (_, Some(Err(e))) => {
+                    Some(e.context(format!("读取右侧文件失败 {}", row.rel.display())))
+                }
                 (l_ok, r_ok) => {
                     if let Some(Ok((lh, _))) = &l_ok
                         && let Some(st) = &mut row.sides[0]
@@ -2555,7 +2633,12 @@ pub(crate) fn compare_at(
         progress.right_scanned.store(0, Relaxed);
         progress.warm_left_scanned.store(0, Relaxed);
         progress.warm_right_scanned.store(0, Relaxed);
+        progress.scan_dir_tick[0].store(0, Relaxed);
+        progress.scan_dir_tick[1].store(0, Relaxed);
+        progress.scan_active.store(false, Relaxed);
+        progress.pass_generation.fetch_add(1, Relaxed);
         *progress.scan_current.lock_ok() = [String::new(), String::new()];
+        *progress.scan_sides.lock_ok() = Default::default();
         progress.read.store(0, Relaxed);
         progress.set_phase(Phase::Rechecking);
     }
@@ -2571,7 +2654,11 @@ pub(crate) fn compare_at(
             progress.right_scanned.store(right_scanned, Relaxed);
             progress.warm_left_scanned.store(0, Relaxed);
             progress.warm_right_scanned.store(0, Relaxed);
+            progress.scan_dir_tick[0].store(0, Relaxed);
+            progress.scan_dir_tick[1].store(0, Relaxed);
+            progress.scan_active.store(false, Relaxed);
             *progress.scan_current.lock_ok() = [String::new(), String::new()];
+            *progress.scan_sides.lock_ok() = Default::default();
             scan(job.clone(), data, progress, at)
         })
     };

@@ -477,7 +477,7 @@ impl StageDir {
                 #[cfg(windows)]
                 None => {
                     if self.released_id.is_some() {
-                        self.released_id == file_id::exact_at(self.path())
+                        self.released_id == file_id::dir_at(self.path())
                     } else {
                         cleanup && self.released
                     }
@@ -502,7 +502,7 @@ impl StageDir {
             self.released_id = self
                 .identity
                 .as_ref()
-                .and_then(|h| file_id::handle(h.as_file()));
+                .and_then(|h| file_id::dir_handle(h.as_file()));
             self.released = true;
             drop(self.identity.take());
         }

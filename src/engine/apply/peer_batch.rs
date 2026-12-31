@@ -210,8 +210,10 @@ fn validate_window_detail(
     {
         return Ok(None);
     }
-    let allow_partial =
-        p.can_prompt() || plan.job.continue_on_error || plan.job.copy_locked || plan.job.retry_count > 0;
+    let allow_partial = p.can_prompt()
+        || plan.job.continue_on_error
+        || plan.job.copy_locked
+        || plan.job.retry_count > 0;
     // Bound transient path copies, expected metadata and the parent cache together.
     let mut remote_reqs: [Vec<ValidateItemReq>; 2] = [Vec::new(), Vec::new()];
     let mut local_checks: Vec<(usize, usize, &Row)> = Vec::new();
@@ -246,7 +248,8 @@ fn validate_window_detail(
         }
     }
 
-    let parents = (!remote_only).then(|| CheckedParents::prepare_rows(&plan.pairs, group));
+    let parents =
+        (!remote_only).then(|| CheckedParents::prepare_rows(&plan.pairs, group, p.wait_epoch()));
 
     let (remote_res, local_res) = rayon::join(
         || -> Result<Vec<usize>> {
@@ -309,8 +312,8 @@ fn validate_window_detail(
                     )? {
                         let idx = h.item_id as usize;
                         let row = group[idx];
-                        let ok =
-                            h.ok && row.sides[side].as_ref().and_then(|s| s.hash) == Some(h.xxh3_128);
+                        let ok = h.ok
+                            && row.sides[side].as_ref().and_then(|s| s.hash) == Some(h.xxh3_128);
                         if !ok {
                             if !allow_partial {
                                 bail!(
@@ -350,32 +353,44 @@ fn validate_window_detail(
                 return Ok(Vec::new());
             }
             let local_bad = std::sync::Mutex::new(Vec::new());
-            local_checks.par_iter().try_for_each(|(idx, side, row)| -> Result<()> {
-                p.check()?;
-                let ok = (|| -> Result<()> {
-                    Plan::validate_side_with_parents(row, state, *side, p, true, parents.as_ref())?;
-                    if row.diff == Diff::Moved {
-                        validate_preview(
-                            &state.roots[*side],
-                            row.path(1 - *side),
-                            None,
+            local_checks
+                .par_iter()
+                .try_for_each(|(idx, side, row)| -> Result<()> {
+                    p.check()?;
+                    let ok = (|| -> Result<()> {
+                        Plan::validate_side_with_parents(
+                            row,
+                            state,
+                            *side,
                             p,
-                            false,
-                            state.policy.buffer,
+                            true,
+                            parents.as_ref(),
                         )?;
-                        ensure!(
-                            moves::single_link(state, *side, row.path(*side))?,
-                            "移动前文件链接数量已改变"
-                        );
+                        if row.diff == Diff::Moved {
+                            validate_preview(
+                                &state.roots[*side],
+                                row.path(1 - *side),
+                                None,
+                                p,
+                                false,
+                                state.policy.buffer,
+                            )?;
+                            ensure!(
+                                moves::single_link(state, *side, row.path(*side))?,
+                                "移动前文件链接数量已改变"
+                            );
+                        }
+                        Ok(())
+                    })();
+                    if ok.is_err() {
+                        p.check()?;
+                        local_bad
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(*idx);
                     }
                     Ok(())
-                })();
-                if ok.is_err() {
-                    p.check()?;
-                    local_bad.lock().unwrap_or_else(|e| e.into_inner()).push(*idx);
-                }
-                Ok(())
-            })?;
+                })?;
             Ok(local_bad.into_inner().unwrap_or_else(|e| e.into_inner()))
         },
     );
@@ -872,7 +887,11 @@ pub(super) fn peer_batch_files(
                 // a lost local/vault/remote lock can never fall through to `transfer_file`,
                 // and require intact destinations before offering Retry/Skip.
                 let state = &plan.pairs[window[0].pair];
-                if let Err(lock_err) = commit.writers.verify().and_then(|()| commit.archives.verify()) {
+                if let Err(lock_err) = commit
+                    .writers
+                    .verify()
+                    .and_then(|()| commit.archives.verify())
+                {
                     p.lock_lost.store(true, Relaxed);
                     return Err(lock_err);
                 }
@@ -951,13 +970,11 @@ pub(super) fn peer_batch_files(
                 {
                     return Err(e).context(format!("无法确认提交后的文件状态：{changed:#}"));
                 }
-                fallback.extend(
-                    (base..base + count).filter(|&i| group[i].completed.get().is_none()),
-                );
+                fallback
+                    .extend((base..base + count).filter(|&i| group[i].completed.get().is_none()));
                 if is_fatal_batch_err(&e) {
                     fallback.extend(
-                        (base + count..group.len())
-                            .filter(|&i| group[i].completed.get().is_none()),
+                        (base + count..group.len()).filter(|&i| group[i].completed.get().is_none()),
                     );
                     break;
                 }
@@ -1219,7 +1236,8 @@ fn transfer_window(
                                 op.finish(p, Some(pub_info));
                                 record_archive(plan, op, target_side, &a, p);
                             } else if is_fatal_peer_err(&a.error) {
-                                if a.error.starts_with("ERR_LOCK:") || a.error.contains("(ERR_LOCK)")
+                                if a.error.starts_with("ERR_LOCK:")
+                                    || a.error.contains("(ERR_LOCK)")
                                 {
                                     peer.invalidate_lock();
                                     p.lock_lost.store(true, Relaxed);
@@ -1326,104 +1344,111 @@ fn transfer_window(
                 let group_failed = std::sync::atomic::AtomicBool::new(false);
                 let first_group_err: std::sync::Mutex<Option<anyhow::Error>> =
                     std::sync::Mutex::new(None);
-                let res = buckets.into_par_iter().try_for_each(|bucket| -> Result<()> {
-                    if bucket.is_empty() {
-                        return Ok(());
-                    }
-                    let gp = sfs_peer::host::GroupAbortProgress::new(prog, &group_failed);
-                    sfs_peer::host::TransferProgress::check(&gp)?;
-                    state.server(target_side).unwrap().check_writer()?;
-                    let slice: Vec<(&UploadFile, String)> =
-                        bucket.iter().map(|(_, uf, tok)| (*uf, tok.clone())).collect();
-                    let record_group_fatal = |err: anyhow::Error| {
-                        if is_lock_lost_err(&err) {
-                            peer.invalidate_lock();
-                            p.lock_lost.store(true, Relaxed);
+                let res = buckets
+                    .into_par_iter()
+                    .try_for_each(|bucket| -> Result<()> {
+                        if bucket.is_empty() {
+                            return Ok(());
                         }
-                        {
-                            let mut slot = first_group_err
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(err);
+                        let gp = sfs_peer::host::GroupAbortProgress::new(prog, &group_failed);
+                        sfs_peer::host::TransferProgress::check(&gp)?;
+                        state.server(target_side).unwrap().check_writer()?;
+                        let slice: Vec<(&UploadFile, String)> = bucket
+                            .iter()
+                            .map(|(_, uf, tok)| (*uf, tok.clone()))
+                            .collect();
+                        let record_group_fatal = |err: anyhow::Error| {
+                            if is_lock_lost_err(&err) {
+                                peer.invalidate_lock();
+                                p.lock_lost.store(true, Relaxed);
                             }
-                        }
-                        group_failed.store(true, std::sync::atomic::Ordering::Release);
-                    };
-                    let mut handle_outcome = |local_idx: usize, outcome: BatchOpOutcome, _: [u8; 16]| {
-                        let op_idx = bucket[local_idx].0;
-                        let op = &group[op_idx];
-                        if outcome.ok {
-                            let pub_info = Published::from_peer(
-                                outcome.published_mtime_sec,
-                                outcome.published_mtime_nsec,
-                                std::num::NonZeroU64::new(outcome.published_file_id),
-                            );
-                            if plan.job.verify {
-                                p.verified.fetch_add(
-                                    op.sides[src_side].as_ref().unwrap().size,
-                                    Relaxed,
-                                );
-                            }
-                            op.finish(p, Some(pub_info));
-                            record_archive(plan, op, target_side, &outcome, p);
-                        } else if resilient && !is_fatal_peer_err(&outcome.error) {
-                            if !outcome.skipped && op.sides[target_side].is_some() {
-                                if let Err(pub_err) = plan.publication_error(
-                                    op,
-                                    commit.archives,
-                                    commit.writers,
-                                    p,
-                                    anyhow::anyhow!("{}", outcome.error),
-                                ) {
-                                    record_group_fatal(pub_err);
+                            {
+                                let mut slot =
+                                    first_group_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some(err);
                                 }
-                            } else {
-                                resilient_failed
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .push(op_idx);
                             }
+                            group_failed.store(true, std::sync::atomic::Ordering::Release);
+                        };
+                        let mut handle_outcome =
+                            |local_idx: usize, outcome: BatchOpOutcome, _: [u8; 16]| {
+                                let op_idx = bucket[local_idx].0;
+                                let op = &group[op_idx];
+                                if outcome.ok {
+                                    let pub_info = Published::from_peer(
+                                        outcome.published_mtime_sec,
+                                        outcome.published_mtime_nsec,
+                                        std::num::NonZeroU64::new(outcome.published_file_id),
+                                    );
+                                    if plan.job.verify {
+                                        p.verified.fetch_add(
+                                            op.sides[src_side].as_ref().unwrap().size,
+                                            Relaxed,
+                                        );
+                                    }
+                                    op.finish(p, Some(pub_info));
+                                    record_archive(plan, op, target_side, &outcome, p);
+                                } else if resilient && !is_fatal_peer_err(&outcome.error) {
+                                    if !outcome.skipped && op.sides[target_side].is_some() {
+                                        if let Err(pub_err) = plan.publication_error(
+                                            op,
+                                            commit.archives,
+                                            commit.writers,
+                                            p,
+                                            anyhow::anyhow!("{}", outcome.error),
+                                        ) {
+                                            record_group_fatal(pub_err);
+                                        }
+                                    } else {
+                                        resilient_failed
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .push(op_idx);
+                                    }
+                                } else {
+                                    record_group_fatal(anyhow::anyhow!("{}", outcome.error));
+                                }
+                            };
+                        let lane_res = if resilient {
+                            sess.put_large_files_pipelined_resilient(
+                                &peer.root_wire,
+                                &slice,
+                                rule.deletion,
+                                &rule.folder,
+                                rule.style,
+                                &tag,
+                                retain,
+                                total,
+                                plan.job.verify,
+                                &gp,
+                                &mut handle_outcome,
+                            )
                         } else {
-                            record_group_fatal(anyhow::anyhow!("{}", outcome.error));
+                            sess.put_large_files_pipelined(
+                                &peer.root_wire,
+                                &slice,
+                                rule.deletion,
+                                &rule.folder,
+                                rule.style,
+                                &tag,
+                                retain,
+                                total,
+                                plan.job.verify,
+                                &gp,
+                                &mut handle_outcome,
+                            )
+                        };
+                        if let Err(err) = lane_res {
+                            record_group_fatal(err);
+                            return Err(anyhow::anyhow!("并行大文件传输中断"));
                         }
-                    };
-                    let lane_res = if resilient {
-                        sess.put_large_files_pipelined_resilient(
-                            &peer.root_wire,
-                            &slice,
-                            rule.deletion,
-                            &rule.folder,
-                            rule.style,
-                            &tag,
-                            retain,
-                            total,
-                            plan.job.verify,
-                            &gp,
-                            &mut handle_outcome,
-                        )
-                    } else {
-                        sess.put_large_files_pipelined(
-                            &peer.root_wire,
-                            &slice,
-                            rule.deletion,
-                            &rule.folder,
-                            rule.style,
-                            &tag,
-                            retain,
-                            total,
-                            plan.job.verify,
-                            &gp,
-                            &mut handle_outcome,
-                        )
-                    };
-                    if let Err(err) = lane_res {
-                        record_group_fatal(err);
-                        return Err(anyhow::anyhow!("并行大文件传输中断"));
-                    }
-                    Ok(())
-                });
-                if let Some(err) = first_group_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        Ok(())
+                    });
+                if let Some(err) = first_group_err
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
                     return Err(err);
                 }
                 res
@@ -1453,16 +1478,32 @@ fn transfer_window(
                 let target_root = &state.roots[target_side];
 
                 // Pre-validate & create local parent directories safely (never following symlinks)
+                let cached_epoch = p.wait_epoch();
                 let mut created_dirs = std::collections::HashSet::new();
+                let mut parents_table = CheckedParents::new(cached_epoch);
                 for (idx, ..) in batch.iter() {
                     let op = &group[*idx as usize];
-                    if let Some(par) = op.path(target_side).parent()
+                    let rel = op.path(target_side);
+                    if let Some(par) = rel.parent()
                         && !par.as_os_str().is_empty()
                         && created_dirs.insert(par)
                     {
-                        check_parents(target_root, op.path(target_side), true)?;
+                        check_parents(target_root, rel, true)?;
+                        parents_table.record(target_root, rel, false);
                     }
                 }
+                if !batch.is_empty() {
+                    // Cache the verified root even when all files sit directly under `target_root`.
+                    parents_table.record(target_root, Path::new(""), false);
+                }
+                let parents = std::sync::RwLock::new(
+                    (p.wait_epoch() == cached_epoch).then_some(parents_table),
+                );
+                let initial_retries = p.retries.load(Relaxed);
+                let invalidate_parents = || {
+                    let mut guard = parents.write().unwrap_or_else(|e| e.into_inner());
+                    *guard = None;
+                };
 
                 let get_abort = std::sync::atomic::AtomicBool::new(false);
                 let fatal_err: std::sync::Mutex<Option<anyhow::Error>> =
@@ -1474,6 +1515,11 @@ fn transfer_window(
                         input,
                         |pf| {
                             p.check()?;
+                            if p.wait_epoch() != cached_epoch
+                                || p.retries.load(Relaxed) != initial_retries
+                            {
+                                invalidate_parents();
+                            }
                             let op = &group[pf.op_id as usize];
                             let source = op.sides[src_side].as_ref().context("缺少来源文件信息")?;
                             ensure!(
@@ -1482,10 +1528,20 @@ fn transfer_window(
                                 "远程来源文件已改变：{}",
                                 pf.name
                             );
-                            ensure!(
-                                check_parents(target_root, op.path(target_side), false)?,
-                                "目标父目录已改变"
-                            );
+                            let parent_ok = {
+                                let guard = parents.read().unwrap_or_else(|e| e.into_inner());
+                                match guard.as_ref().filter(|c| c.is_fresh(p)) {
+                                    Some(cache) => cache.check_parents(
+                                        target_root,
+                                        op.path(target_side),
+                                        false,
+                                    )?,
+                                    None => {
+                                        check_parents(target_root, op.path(target_side), false)?
+                                    }
+                                }
+                            };
+                            ensure!(parent_ok, "目标父目录已改变");
                             let dst = target_root.join(op.path(target_side));
                             let parent = dst.parent().context("目标缺少父目录")?;
                             Ok(Some((sfs_peer::platform::StageFile::in_dir(parent)?, dst)))
@@ -1507,10 +1563,38 @@ fn transfer_window(
                                 plan.job.verify,
                                 replace,
                                 |pf, tmp, dst| {
+                                    let epoch_before = p.wait_epoch();
+                                    if epoch_before != cached_epoch
+                                        || p.retries.load(Relaxed) != initial_retries
+                                    {
+                                        invalidate_parents();
+                                    }
                                     let op = &group[pf.op_id as usize];
-                                    op.validate_side(state, target_side, p, true)?;
+                                    {
+                                        let guard =
+                                            parents.read().unwrap_or_else(|e| e.into_inner());
+                                        Plan::validate_side_with_parents(
+                                            op,
+                                            state,
+                                            target_side,
+                                            p,
+                                            true,
+                                            guard.as_ref().filter(|c| c.is_fresh(p)),
+                                        )?;
+                                    }
 
                                     p.check()?;
+                                    if p.wait_epoch() != epoch_before {
+                                        invalidate_parents();
+                                        Plan::validate_side_with_parents(
+                                            op,
+                                            state,
+                                            target_side,
+                                            p,
+                                            true,
+                                            None,
+                                        )?;
+                                    }
                                     if op.sides[target_side].is_some() {
                                         tmp.check()?;
                                     }
@@ -1521,19 +1605,16 @@ fn transfer_window(
                                     let fid = file_id::handle(tmp.file());
                                     #[cfg(not(windows))]
                                     let fid = file_id::metadata(tmp.metadata());
-                                    if let Err(err) = plan.publish(
-                                        op,
-                                        commit.archives,
-                                        p,
-                                        &dst,
-                                        |overwrite| {
+                                    if let Err(err) =
+                                        plan.publish(op, commit.archives, p, &dst, |overwrite| {
                                             if overwrite {
                                                 fs_ops::clear_readonly_windows(&dst);
                                             }
                                             tmp.persist(&dst, overwrite)?;
                                             Ok(())
-                                        },
-                                    ) {
+                                        })
+                                    {
+                                        invalidate_parents();
                                         if resilient && !is_fatal_batch_err(&err) {
                                             // Route post-stage publication errors through
                                             // `publication_error` so unrolled-back/trashed
@@ -1587,6 +1668,7 @@ fn transfer_window(
                             }
                             for (op_id, result) in outcomes {
                                 if let Err(e) = result {
+                                    invalidate_parents();
                                     if resilient
                                         && !p.cancel.load(Relaxed)
                                         && !p.lock_lost.load(Relaxed)
@@ -1614,6 +1696,7 @@ fn transfer_window(
                         lanes,
                         &gp,
                         &|op_id, err| {
+                            invalidate_parents();
                             if is_fatal_peer_err(&err) {
                                 let mut slot = fatal_err.lock().unwrap_or_else(|e| e.into_inner());
                                 if slot.is_none() {
@@ -1657,7 +1740,9 @@ fn transfer_window(
                                     let rows: Vec<_> =
                                         staged.iter().map(|s| group[s.idx].row).collect();
                                     let bad_set: std::collections::HashSet<usize> =
-                                        match validate_window_detail(plan, state, &rows, p, true, false)? {
+                                        match validate_window_detail(
+                                            plan, state, &rows, p, true, false,
+                                        )? {
                                             Some(bad) if bad.is_empty() => {
                                                 std::collections::HashSet::new()
                                             }
@@ -1868,7 +1953,7 @@ pub(super) fn peer_batch_deletes(
             // This window is read-only on the source. Reuse only confirmed
             // directories, never negative lookups, and verify the original
             // volume identity again before authorizing the peer to delete.
-            let mut parents = CheckedParents::default();
+            let mut parents = CheckedParents::new(p.wait_epoch());
             for op in group {
                 parents.record(&state.roots[source], op.path(source), false);
                 Plan::validate_side_with_parents(op, state, source, p, true, Some(&parents))?;

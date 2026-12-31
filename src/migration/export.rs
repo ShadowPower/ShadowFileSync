@@ -148,6 +148,10 @@ fn synchronize(
         let addr =
             crate::engine::remote::Address::parse(&crate::engine::remote::redact(&rule.folder))?;
         ensure!(
+            addr.protocol != crate::engine::remote::Protocol::Peer,
+            "FreeFileSync 版本目录不支持设备联机（peer://）路径，请导出任务（JSON）"
+        );
+        ensure!(
             !addr.shortcuts && !addr.documents,
             "FreeFileSync 版本目录不支持 Drive 快捷方式或在线文档选项，请导出 JSON"
         );
@@ -386,13 +390,25 @@ pub fn document(job: &Job, batch: bool) -> Result<String> {
             .into_iter()
             .enumerate()
         {
+            if crate::engine::remote::is_remote(path)
+                && let Ok(addr) = crate::engine::remote::Address::parse(path)
+            {
+                ensure!(
+                    addr.protocol != crate::engine::remote::Protocol::Peer,
+                    "第 {} 组使用了设备联机（peer://）路径，FreeFileSync 不支持，请导出任务（JSON）",
+                    i + 1
+                );
+            }
             ensure!(
                 (!path.is_empty() || job.browse_only())
                     && path.trim() == path
                     && (!path.contains(['\n', '\r', '|']) && !path.contains("://")
                         || crate::engine::remote::is_remote(path)
-                            && crate::engine::remote::Address::parse(path)
-                                .is_ok_and(|addr| !addr.shortcuts && !addr.documents)),
+                            && crate::engine::remote::Address::parse(path).is_ok_and(|addr| {
+                                addr.protocol != crate::engine::remote::Protocol::Peer
+                                    && !addr.shortcuts
+                                    && !addr.documents
+                            })),
                 "第 {} 组的目录不适合导出",
                 i + 1
             );
@@ -915,5 +931,21 @@ mod tests {
         let exclude = crate::model::mask::Expressions::compile(&mask.exclude).unwrap();
         assert!(exclude.matches("REPORT.TXT", false));
         assert!(exclude.matches("SUB", true));
+    }
+
+    #[test]
+    fn freefilesync_export_rejects_peer_paths_in_pairs_and_version_folder() {
+        let mut job = Job::default();
+        job.protection.deletion = Deletion::Recycle;
+        job.pairs[0].left = "A".into();
+        job.pairs[0].right = "peer://deadbeef01234567/photos".into();
+        let err = document(&job, false).unwrap_err().to_string();
+        assert!(err.contains("peer://") && err.contains("JSON"), "{err}");
+
+        job.pairs[0].right = "B".into();
+        job.protection.deletion = Deletion::Versions;
+        job.protection.folder = "peer://deadbeef01234567/versions".into();
+        let err = document(&job, true).unwrap_err().to_string();
+        assert!(err.contains("peer://") && err.contains("JSON"), "{err}");
     }
 }

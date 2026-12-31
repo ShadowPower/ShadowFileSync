@@ -578,6 +578,14 @@ impl Desktop {
         }
         .into();
         let progress = Arc::new(Progress::default());
+        if let Some(items) = &restore_items {
+            self.results.totals = Totals {
+                count: items.len(),
+                bytes: items.iter().map(engine::versions::Version::size).sum(),
+                ..Default::default()
+            };
+            progress.set_phase(engine::Phase::Transferring);
+        }
         let p = progress.clone();
         let (tx, receiver) = mpsc::sync_channel(16);
         self.work = Some(Work {
@@ -599,6 +607,9 @@ impl Desktop {
                     .transpose()?;
                 if !recompare {
                     return Ok(Outcome::Restored(paths.and_then(restore_summary_path)));
+                }
+                if paths.is_some() {
+                    p.start_recheck();
                 }
                 let mut plan = engine::compare(job, &data, &p)?;
                 let path = paths.and_then(|paths| {

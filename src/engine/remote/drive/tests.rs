@@ -2784,3 +2784,359 @@ fn upload_range_pool_bounds_extra_memory_and_releases_it() {
     assert_eq!(UploadRange::reserve(64 << 20).bytes(), 16 << 20);
     assert_eq!(UploadRange::reserve(6 << 20).bytes(), 8 << 20);
 }
+
+fn auth_remote_with_address(
+    addr: &str,
+    root: &str,
+    documents: bool,
+    replies: Vec<(&'static str, &'static str, String)>,
+    clients: usize,
+) -> (std::sync::Arc<Remote>, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}/drive/v3", listener.local_addr().unwrap());
+    let worker = thread::spawn(move || {
+        let mut stage_name = String::new();
+        let mut copy_names = Vec::new();
+        for (expected, expected_token, reply) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            assert!(
+                req_line.contains(expected),
+                "{req_line} should contain {expected}"
+            );
+            let mut size = 0usize;
+            let mut auth = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.trim().to_ascii_lowercase();
+                if let Some(n) = lower.strip_prefix("content-length: ") {
+                    size = n.parse().unwrap();
+                }
+                if let Some(v) = lower.strip_prefix("authorization: ") {
+                    auth = v.to_owned();
+                }
+            }
+            assert_eq!(
+                auth,
+                format!("bearer {expected_token}"),
+                "token mismatch for {expected}"
+            );
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            if expected.contains("/copy?")
+                && !body.is_empty()
+                && let Ok(req) = serde_json::from_slice::<serde_json::Value>(&body)
+                && let Some(name) = req["name"].as_str()
+            {
+                stage_name = name.to_owned();
+                copy_names.push(stage_name.clone());
+            }
+            let reply = reply.replace("__TEMP__", &stage_name);
+            let (status, payload) = match reply.as_str() {
+                "unauthorized" => ("401 Unauthorized", "{}".to_owned()),
+                "missing" => ("404 Not Found", "{}".to_owned()),
+                "unavailable" => ("503 Service Unavailable", "{}".to_owned()),
+                "renewed" => ("412 Precondition Failed", "{}".to_owned()),
+                _ => ("200 OK", reply),
+            };
+            let extra_headers = if matches!(
+                expected,
+                "GET /drive/v3/files/marker?" | "GET /drive/v3/files/copied?"
+            ) {
+                "ETag: \"marker-v1\"\r\n"
+            } else {
+                ""
+            };
+            let mut response = format!(
+                "HTTP/1.1 {status}\r\n{extra_headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            response.extend(payload.into_bytes());
+            stream.write_all(&response).unwrap();
+        }
+        copy_names
+    });
+    let remote = std::sync::Arc::new(Remote::new(parse(addr).unwrap()));
+    let grant = std::sync::Arc::new(Mutex::new(Grant::dummy_for_test("fresh")));
+    *remote.drive_auth.write_ok() = Some(DriveAuth::Google {
+        grant,
+        token: "stale".into(),
+        header: bearer_header("stale").unwrap(),
+        checked: std::time::Instant::now(),
+        checked_wall: SystemTime::now(),
+    });
+    for _ in 0..clients {
+        let http = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .new_agent();
+        remote.idle.lock_ok().push((
+            Client::Drive(Drive {
+                http,
+                auth: bearer_header("stale").unwrap(),
+                root: root.into(),
+                drive_id: None,
+                api: api.clone(),
+                direct: false,
+                documents,
+                targets: None,
+                stages: Default::default(),
+                folders: Default::default(),
+            }),
+            std::time::Instant::now(),
+        ));
+    }
+    (remote, worker)
+}
+
+fn auth_remote(
+    replies: Vec<(&'static str, &'static str, String)>,
+    clients: usize,
+) -> (std::sync::Arc<Remote>, thread::JoinHandle<Vec<String>>) {
+    auth_remote_with_address("auth@example.org", "root", false, replies, clients)
+}
+
+pub(in crate::engine) fn workspace_auth_server(
+    replies: Vec<(&'static str, &'static str, String)>,
+    clients: usize,
+) -> (std::sync::Arc<Remote>, thread::JoinHandle<Vec<String>>) {
+    auth_remote_with_address(
+        "user@example.org:team|documents",
+        "team",
+        true,
+        replies,
+        clients,
+    )
+}
+
+#[test]
+fn drive_read_stream_retries_401_and_outer_with_client_skips_already_refreshed_error() {
+    // 1. Remote::download (via read_stream_with_progress) refreshes & retries 401 on Drive open().
+    let (remote, worker) = auth_remote(
+        vec![
+            ("GET /drive/v3/files?", "stale", "unauthorized".into()),
+            ("GET /drive/v3/files?", "fresh", page().to_string()),
+            ("GET /drive/v3/files/file_1?", "fresh", "hello".into()),
+        ],
+        2,
+    );
+    let mut out = Vec::new();
+    let digest = remote
+        .download(Path::new("hello.txt"), &mut out, 5, &Progress::default())
+        .unwrap();
+    assert_eq!(out, b"hello");
+    assert_eq!(digest, transfer::digest(b"hello"));
+    worker.join().unwrap();
+
+    // 2. An outer Drive Remote::with_client must NOT refresh its own auth when the inner
+    // closure already returned an inner Remote's DriveAuthRefreshed(401) error.
+    let (outer, outer_worker) = auth_remote(vec![], 1);
+    let inner_err = anyhow::Error::new(retry::DriveAuthRefreshed(
+        ureq::Error::StatusCode(401).into(),
+    ));
+    let err = outer.with::<()>(|_| Err(inner_err)).unwrap_err();
+    assert!(retry::is_drive_auth_refreshed(&err));
+    // Verify it was NOT double-wrapped and outer auth stayed on "stale".
+    let refreshed_count = err
+        .chain()
+        .filter(|c| c.is::<retry::DriveAuthRefreshed>())
+        .count();
+    assert_eq!(refreshed_count, 1);
+    assert!(matches!(
+        outer.drive_auth.read_ok().as_ref(),
+        Some(DriveAuth::Google { token, .. }) if token == "stale"
+    ));
+    outer_worker.join().unwrap();
+}
+
+#[test]
+fn drive_lease_drop_retries_401_on_folder_without_retrying_marker() {
+    let lock_path = format!("/{}", lease::LOCK);
+    let marker_path = format!("{lock_path}/beat");
+    let page_of =
+        |files: serde_json::Value| json!({"incompleteSearch": false, "files": files}).to_string();
+    let owner = || page_of(json!([{"id": "owner", "name": lease::LOCK, "mimeType": FOLDER}]));
+    let child = || page_of(json!([{"id": "child", "name": "beat", "mimeType": FOLDER}]));
+    let empty = || page_of(json!([]));
+    let (remote, worker) = auth_remote(
+        vec![
+            // Step 1 (stale): remove marker succeeds.
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", child()),
+            ("GET /drive/v3/files?", "stale", empty()),
+            ("PATCH /drive/v3/files/child?", "stale", "{}".into()),
+            // Step 2 attempt 1 (stale): removing lock folder hits 401.
+            ("GET /drive/v3/files?", "stale", "unauthorized".into()),
+            // Step 2 retry (fresh): ONLY removes lock folder (never retries marker!).
+            ("GET /drive/v3/files?", "fresh", owner()),
+            ("GET /drive/v3/files?", "fresh", empty()),
+            ("PATCH /drive/v3/files/owner?", "fresh", "{}".into()),
+        ],
+        2,
+    );
+    {
+        let mut stages = remote.drive_stages.lock_ok();
+        stages.insert(
+            lock_path.clone(),
+            Stage {
+                id: "owner".into(),
+                document_version: None,
+            },
+        );
+        stages.insert(
+            marker_path,
+            Stage {
+                id: "child".into(),
+                document_version: None,
+            },
+        );
+    }
+    *remote.lease.write_ok() = Some("beat".into());
+    let p = Progress::default();
+    let lease = lease::Lease::from_held_for_test(std::sync::Arc::clone(&remote), &p);
+    drop(lease);
+    assert!(remote.drive_stages.lock_ok().is_empty());
+    worker.join().unwrap();
+}
+
+#[test]
+fn drive_stale_lock_takeover_retries_once_on_401() {
+    let lock_path = format!("/{}", lease::LOCK);
+    let old_beat = "sfs-drive-heartbeat-v2-00112233445566778899aabbccddeeff";
+    let page_of =
+        |files: serde_json::Value| json!({"incompleteSearch": false, "files": files}).to_string();
+    let owner = || page_of(json!([{"id": "owner", "name": lease::LOCK, "mimeType": FOLDER}]));
+    let old_list = || page_of(json!([{"id": "marker", "name": old_beat, "mimeType": FOLDER}]));
+    let empty = || page_of(json!([]));
+    let marker_obj = json!({
+        "id": "marker",
+        "name": old_beat,
+        "mimeType": FOLDER,
+        "parents": ["owner"],
+        "trashed": false
+    })
+    .to_string();
+    let (remote, worker) = auth_remote(
+        vec![
+            // Iter 1 (stale): mkdir sees existing lock, stat_fresh, list -> observes old_beat.
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", old_list()),
+            // Iter 2 (stale): mkdir sees existing lock, stat_fresh, list -> unchanged >= stale.
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", owner()),
+            ("GET /drive/v3/files?", "stale", old_list()),
+            // Takeover attempt 1 (stale): retire_heartbeat hits 401 before marker_removed.
+            ("GET /drive/v3/files?", "stale", "unauthorized".into()),
+            // Takeover retry (fresh): retire_heartbeat + rmdir(LOCK) succeed.
+            ("GET /drive/v3/files?", "fresh", owner()),
+            ("GET /drive/v3/files?", "fresh", old_list()),
+            ("GET /drive/v3/files/marker?", "fresh", marker_obj),
+            ("GET /drive/v3/files?", "fresh", empty()),
+            (
+                "PATCH /drive/v3/files/marker?",
+                "fresh",
+                json!({"id": "marker", "trashed": true}).to_string(),
+            ),
+            ("GET /drive/v3/files?", "fresh", owner()),
+            ("GET /drive/v3/files?", "fresh", empty()),
+            ("PATCH /drive/v3/files/owner?", "fresh", "{}".into()),
+            // Iter 3 (fresh): mkdir acquires new lock!
+            ("GET /drive/v3/files?", "fresh", empty()),
+            (
+                "POST /drive/v3/files?",
+                "fresh",
+                json!({"id": "ours", "parents": ["real_root"]}).to_string(),
+            ),
+            (
+                "GET /drive/v3/files?",
+                "fresh",
+                page_of(json!([{"id": "ours", "name": lease::LOCK, "mimeType": FOLDER}])),
+            ),
+        ],
+        4,
+    );
+    let p = Progress::default();
+    lease::acquire_with_timing(
+        &remote,
+        &lock_path,
+        &p,
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
+fn drive_restore_empty_dir_retries_401_only_before_post_receipt() {
+    let page_of =
+        |files: serde_json::Value| json!({"incompleteSearch": false, "files": files}).to_string();
+    let created = || page_of(json!([{"id": "new_dir", "name": "empty", "mimeType": FOLDER}]));
+    let empty = || page_of(json!([]));
+
+    // Case 1: 401 before POST receipt -> refreshes token and retries mkdir_with_receipt once.
+    let (remote, worker) = auth_remote(
+        vec![
+            // validate(empty, None)
+            ("GET /drive/v3/files?", "stale", empty()),
+            // mkdir_with_receipt attempt 1 -> 401 before POST
+            ("GET /drive/v3/files?", "stale", "unauthorized".into()),
+            // mkdir_with_receipt retry -> destination + POST + verify children
+            ("GET /drive/v3/files?", "fresh", empty()),
+            (
+                "POST /drive/v3/files?",
+                "fresh",
+                json!({"id": "new_dir"}).to_string(),
+            ),
+            ("GET /drive/v3/files?", "fresh", created()),
+            // verify_created(empty, Some("new_dir")) -> directory_uncached
+            ("GET /drive/v3/files?", "fresh", created()),
+            // list(empty) -> directory_with_origin (from cache -> children empty -> live recheck)
+            ("GET /drive/v3/files?", "fresh", created()),
+            ("GET /drive/v3/files?", "fresh", empty()),
+        ],
+        2,
+    );
+    remote.lock_disabled.store(true, Relaxed);
+    remote
+        .restore_empty_dir(Path::new("empty"), &Progress::default())
+        .unwrap();
+    worker.join().unwrap();
+
+    // Case 2: 401 AFTER POST receipt (during follow-up children check) -> must NOT retry POST.
+    let (remote2, worker2) = auth_remote(
+        vec![
+            // validate(empty, None)
+            ("GET /drive/v3/files?", "stale", empty()),
+            // destination check succeeds, POST returns receipt id="new_dir", follow-up children hits 401
+            ("GET /drive/v3/files?", "stale", empty()),
+            (
+                "POST /drive/v3/files?",
+                "stale",
+                json!({"id": "new_dir"}).to_string(),
+            ),
+            ("GET /drive/v3/files?", "stale", "unauthorized".into()),
+        ],
+        2,
+    );
+    remote2.lock_disabled.store(true, Relaxed);
+    let err = remote2
+        .restore_empty_dir(Path::new("empty"), &Progress::default())
+        .unwrap_err();
+    assert!(retry::is_drive_auth_refreshed(&err), "{err:#}");
+    worker2.join().unwrap();
+}

@@ -95,6 +95,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     ("编辑完成后自动上传修改（保留旧版本）", "Upload edits automatically and keep previous versions", "編輯完成後自動上傳修改（保留舊版本）", "編集後に自動アップロード（旧版を保持）"),
     ("请使用支持等待退出的编辑器（如 code --wait %local_paths%），关闭编辑器后自动回写。", "Use an editor that waits for exit, e.g. code --wait %local_paths%. Changes upload on exit.", "請使用支援等待退出的編輯器（如 code --wait %local_paths%），關閉編輯器後自動回寫。", "終了を待機できるエディタ（code --wait %local_paths% など）を使用してください。終了時に変更を反映します。"),
     ("远程文件将下载至临时副本打开，默认仅查看，退出时自动清理。", "Remote files open as temporary copies, read-only by default. Removed on exit.", "遠端檔案將下載至臨時副本開啟，預設僅檢視，退出時自動清理。", "リモートファイルは既定で閲覧用の一時コピーとして開き、終了時に削除します。"),
+    ("所选远程项目不可回写（如只读连接、目录、链接或在线文档），仅支持下载临时副本查看。", "Selected remote items cannot be written back (read-only connection, folder, symlink, or cloud document) and can only be viewed as temporary copies.", "所選遠端項目不可回寫（如唯讀連線、目錄、連結或線上文件），僅支援下載臨時副本檢視。", "選択したリモート項目は書き戻しできないため（読み取り専用接続・フォルダ・リンク・オンライン文書など）、一時コピーでの閲覧のみ可能です。"),
     ("确认启动该外部应用", "Allow launching this app", "確認啟動該外部應用", "このアプリの起動を許可"),
     ("确认同时打开所选文件", "Open all selected files together", "確認同時開啟所選檔案", "選択したファイルをまとめて開く"),
     ("打开 {0} 项", "Open {0} items", "開啟 {0} 項", "{0} 件を開く"),

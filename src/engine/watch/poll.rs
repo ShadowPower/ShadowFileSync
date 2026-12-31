@@ -58,9 +58,11 @@ impl Snapshot {
             }
             return None;
         }
-        fallback_root
-            .filter(|root| !skipped(root, "Update"))
-            .map(|root| (root.to_path_buf(), "Update"))
+        // In coarse mode (`tracked` overflowed MAX_TRACKED_PATHS), we only know
+        // that *something* changed (`self != prev`), never which path changed.
+        // Never suppress `fallback_root` via `ignore`, or concurrent edits made
+        // during command execution would be silently dropped.
+        fallback_root.map(|root| (root.to_path_buf(), "Update"))
     }
 
     fn record(&mut self, path: &Path, meta: &Metadata) -> Result<()> {
@@ -335,5 +337,32 @@ mod tests {
             .changed_ignoring(&data, &p, Duration::ZERO, Some((&a, "Update")))
             .unwrap();
         assert_eq!(ev2, None);
+    }
+
+    #[test]
+    fn coarse_snapshot_diff_does_not_suppress_fallback_root_via_ignore() {
+        let root = Path::new("/tmp/large-watched-root");
+        let prev = Snapshot {
+            count: MAX_TRACKED_PATHS + 1,
+            sum: 100,
+            tracked: None,
+        };
+        let same = Snapshot {
+            count: MAX_TRACKED_PATHS + 1,
+            sum: 100,
+            tracked: None,
+        };
+        let changed = Snapshot {
+            count: MAX_TRACKED_PATHS + 1,
+            sum: 200,
+            tracked: None,
+        };
+        // Unchanged coarse snapshots still produce no event.
+        assert_eq!(same.diff(&prev, Some(root), Some((root, "Update"))), None);
+        // Any change in coarse mode must NOT be swallowed by `ignore = Some((root, "Update"))`.
+        assert_eq!(
+            changed.diff(&prev, Some(root), Some((root, "Update"))),
+            Some((root.to_path_buf(), "Update"))
+        );
     }
 }

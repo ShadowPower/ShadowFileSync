@@ -147,7 +147,7 @@ impl Remote {
             return peer.stat(rel);
         }
         let path = self.path(rel)?;
-        self.with(|ftp| {
+        self.with_retry(|ftp| {
             let ftp = match ftp {
                 Client::Ftp(c) => c,
                 Client::Sftp(c) => return sftp::stat(c, &path, self.direct),
@@ -238,7 +238,7 @@ impl Remote {
         p: &Progress,
     ) -> Result<(Stamp, Digest)> {
         let path = self.path(rel)?;
-        self.with(|client| match client {
+        self.with_retry(|client| match client {
             Client::Drive(drive) => drive.digest_checked(&path, expected, stage, p),
             Client::Sftp(channel) => {
                 let stamp = sftp::stat(channel, &path, false)?.context("SFTP 文件已不存在")?;
@@ -355,7 +355,7 @@ impl Remote {
                     self.list_for_scan(parent, p)
                 } else {
                     let path = self.path(parent)?;
-                    self.with(|client| {
+                    self.with_retry(|client| {
                         let Client::Drive(drive) = client else {
                             unreachable!()
                         };
@@ -395,6 +395,16 @@ impl Remote {
             })
     }
 
+    pub(super) fn download_digest(&self, rel: &Path, limit: u64, p: &Progress) -> Result<Digest> {
+        match self.download(rel, &mut std::io::sink(), limit, p) {
+            Err(err) if retry::is_drive_auth_refreshed(&err) => {
+                p.check()?;
+                self.download(rel, &mut std::io::sink(), limit, p)
+            }
+            other => other,
+        }
+    }
+
     pub(in crate::engine) fn validate_contents(
         &self,
         rel: &Path,
@@ -409,7 +419,7 @@ impl Remote {
                 Some(id) => transfer::digest(id.as_bytes()),
                 None => match &self.peer {
                     Some(peer) => peer.hash_file(rel, stamp, p)?,
-                    None => self.download(rel, &mut std::io::sink(), stamp.size, p)?,
+                    None => self.download_digest(rel, stamp.size, p)?,
                 },
             };
             ensure!(actual == digest, "远程文件内容已改变");
@@ -465,7 +475,7 @@ impl Remote {
             ensure!(meta.dir, "远程父路径不是目录");
         } else {
             let path = self.path(dir)?;
-            if let Err(e) = self.with(|ftp| ftp.mkdir(&path))
+            if let Err(e) = self.with_retry(|ftp| ftp.mkdir(&path))
                 && !self.stat(dir)?.is_some_and(|v| v.dir)
             {
                 if let Some(parent) = dir.parent()
@@ -497,6 +507,9 @@ impl std::error::Error for RenameSent {
 
 fn is_ambiguous_rename_error(error: &anyhow::Error) -> bool {
     if !error.chain().any(|cause| cause.is::<RenameSent>()) {
+        return false;
+    }
+    if retry::is_drive_auth_refreshed(error) {
         return false;
     }
     retry::drive_io_failure(error)
@@ -574,7 +587,7 @@ impl Remote {
         } else {
             None
         };
-        let rename_res = self.with(|client| match client {
+        let rename_res = self.with_retry(|client| match client {
             Client::Drive(d) => d.rename_bound(&src, &dst, saved).map(|_| ()),
             Client::Sftp(c) if spelling => {
                 // SFTP v3 SSH_FXP_RENAME forbids overwriting an existing target, so
@@ -759,7 +772,7 @@ impl Remote {
             verify_lock()?;
             if self.address.protocol == Protocol::Drive {
                 let dst = self.path(to)?;
-                self.with(|client| {
+                self.with_retry(|client| {
                     let Client::Drive(d) = client else {
                         return Ok(());
                     };
@@ -804,7 +817,7 @@ impl Remote {
         }
         ensure!(self.sftp_parents(rel)?, "SFTP 删除路径的父目录已消失");
         let path = self.path(rel)?;
-        let res = self.with(|ftp| ftp.rm(&path));
+        let res = self.with_retry(|ftp| ftp.rm(&path));
         if res.is_err()
             && let Some(parent) = rel.parent()
             && !parent.as_os_str().is_empty()
@@ -838,7 +851,7 @@ impl Remote {
         let dir = expected.dir;
         ensure!(self.sftp_parents(rel)?, "SFTP 删除路径的父目录已消失");
         let path = self.path(rel)?;
-        let result = self.with(|client| {
+        let result = self.with_retry(|client| {
             if let Client::Drive(d) = client {
                 d.remove_bound(&path, dir, None, Some(expected))
             } else if dir {
@@ -894,7 +907,7 @@ impl Remote {
             .file_name()
             .and_then(|v| v.to_str())
             .context("回收文件名称无效")?;
-        self.with(|client| {
+        self.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("此远程服务器不支持回收站")
             };
@@ -937,7 +950,7 @@ impl Remote {
                 Some(id) => transfer::digest(id.as_bytes()),
                 None => match &self.peer {
                     Some(peer) => peer.hash_file(rel, stamp, p)?,
-                    None => self.download(rel, &mut std::io::sink(), stamp.size, p)?,
+                    None => self.download_digest(rel, stamp.size, p)?,
                 },
             });
         }
@@ -1130,7 +1143,7 @@ impl Remote {
             let _verify = p.verifying();
             let stored = match &self.peer {
                 Some(peer) => peer.hash_file(staging, &saved, p)?,
-                None => self.download(staging, &mut std::io::sink(), stamp.size, p)?,
+                None => self.download_digest(staging, stamp.size, p)?,
             };
             ensure!(stored == hash, "远程写后校验失败");
             p.verified.fetch_add(stamp.size, Relaxed);
@@ -1254,50 +1267,66 @@ impl Remote {
             target.set_file_name(name);
         }
         self.ensure_dir(target.parent().unwrap())?;
-        let staging = rel.with_file_name(random_name()?);
-        let result = (|| {
-            if stamp.extra().link.is_some() {
-                let saved = self.stage_link(Some(self), source, &staging, stamp)?;
-                self.validate(source, Some(stamp), false, p)?;
+        let attempt = || -> Result<PathBuf> {
+            let staging = rel.with_file_name(random_name()?);
+            let result = (|| {
+                if stamp.extra().link.is_some() {
+                    let saved = self.stage_link(Some(self), source, &staging, stamp)?;
+                    self.validate(source, Some(stamp), false, p)?;
+                    self.check_writer()?;
+                    p.check()?;
+                    self.publish_verified_with_progress(
+                        &staging,
+                        &target,
+                        &saved,
+                        || self.check_writer(),
+                        p,
+                    )?;
+                    return Ok(PathBuf::from(self.address.uri()).join(&target));
+                }
+                let mut saved = if self.address.protocol == Protocol::Drive {
+                    // Drive cannot stream Workspace documents. files.copy
+                    // validates the returned ID, MIME type, size and timestamp.
+                    self.stage_drive_copy(
+                        self,
+                        source,
+                        &staging,
+                        stamp,
+                        stamp.document.is_none(),
+                        p,
+                    )?
+                } else {
+                    let hash = self.read_for_transfer(self, source, stamp.size, p, |file| {
+                        self.send_stream(&staging, file, stamp, p, &p.bytes)
+                    })?;
+                    self.verify_stage(&staging, stamp, hash, true, p)?
+                };
+                let mut expected = stamp.clone();
+                expected.hash = saved.hash;
+                self.validate(source, Some(&expected), true, p)?;
                 self.check_writer()?;
                 p.check()?;
-                self.publish_verified_with_progress(
+                self.publish_saved_with_progress(
                     &staging,
                     &target,
-                    &saved,
+                    &mut saved,
                     || self.check_writer(),
                     p,
                 )?;
-                return Ok(PathBuf::from(self.address.uri()).join(target));
+                Ok(PathBuf::from(self.address.uri()).join(&target))
+            })();
+            if result.as_ref().is_err_and(Self::should_cleanup_stage) {
+                let _ = self.remove_file(&staging);
             }
-            let mut saved = if self.address.protocol == Protocol::Drive {
-                // Drive cannot stream Workspace documents. files.copy
-                // validates the returned ID, MIME type, size and timestamp.
-                self.stage_drive_copy(self, source, &staging, stamp, stamp.document.is_none(), p)?
-            } else {
-                let hash = self.read_for_transfer(self, source, stamp.size, p, |file| {
-                    self.send_stream(&staging, file, stamp, p, &p.bytes)
-                })?;
-                self.verify_stage(&staging, stamp, hash, true, p)?
-            };
-            let mut expected = stamp.clone();
-            expected.hash = saved.hash;
-            self.validate(source, Some(&expected), true, p)?;
-            self.check_writer()?;
-            p.check()?;
-            self.publish_saved_with_progress(
-                &staging,
-                &target,
-                &mut saved,
-                || self.check_writer(),
-                p,
-            )?;
-            Ok(PathBuf::from(self.address.uri()).join(target))
-        })();
-        if result.as_ref().is_err_and(Self::should_cleanup_stage) {
-            let _ = self.remove_file(&staging);
+            result
+        };
+        match attempt() {
+            Err(err) if retry::is_drive_auth_refreshed(&err) => {
+                p.check()?;
+                attempt()
+            }
+            other => other,
         }
-        result
     }
     fn stage_upload(
         &self,
@@ -1409,6 +1438,7 @@ impl Remote {
             let mut receipt = None;
             let external = archives.external(row);
             let mut external_backed_up = false;
+            let mut recycle_park_dir: Option<PathBuf> = None;
             let old = if let Some(stamp) = &row.sides[t] {
                 if rule.deletion == Deletion::Versions && !external {
                     let (mut saved, retain) = self.prepare_archive(
@@ -1427,9 +1457,30 @@ impl Remote {
                         archives.backup(plan, row, p)?;
                         external_backed_up = true;
                     }
-                    let park_res = (|| -> Result<PathBuf> {
+                    let park_res = (|| -> Result<(PathBuf, Option<PathBuf>)> {
                         if external {
                             self.check_writer()?;
+                        }
+                        if let Some(peer) = &self.peer
+                            && rule.deletion == Deletion::Recycle
+                        {
+                            // Park under a temporary directory so recycling keeps the
+                            // original filename in the remote OS recycle bin.
+                            let park_dir = rel.with_file_name(random_name()?);
+                            let name = rel.file_name().context("远程文件缺少文件名")?;
+                            peer.mkdir_exclusive(&park_dir)?;
+                            let backup = park_dir.join(name);
+                            if let Err(err) = self.publish_saved_with_progress(
+                                rel,
+                                &backup,
+                                &mut stamp.clone(),
+                                || self.check_writer(),
+                                p,
+                            ) {
+                                let _ = peer.remove_empty_dir(&park_dir);
+                                return Err(err);
+                            }
+                            return Ok((backup, Some(park_dir)));
                         }
                         let backup = rel.with_file_name(random_name()?);
                         self.publish_saved_with_progress(
@@ -1439,10 +1490,10 @@ impl Remote {
                             || self.check_writer(),
                             p,
                         )?;
-                        Ok(backup)
+                        Ok((backup, None))
                     })();
-                    let backup = match park_res {
-                        Ok(backup) => backup,
+                    let (backup, park_dir) = match park_res {
+                        Ok(res) => res,
                         Err(err) => {
                             if external_backed_up {
                                 let _ = archives.rollback_backup(plan, row, p);
@@ -1450,6 +1501,7 @@ impl Remote {
                             return Err(err);
                         }
                     };
+                    recycle_park_dir = park_dir;
                     Some((backup, None))
                 }
             } else {
@@ -1474,6 +1526,9 @@ impl Remote {
                     }
                     self.restore_backup(&old, rel, || self.check_writer())
                         .with_context(|| format!("远程回滚失败，原件保存在 {}", old.display()))?;
+                    if let (Some(peer), Some(dir)) = (&self.peer, &recycle_park_dir) {
+                        let _ = peer.remove_empty_dir(dir);
+                    }
                     if let Some(previous) = previous {
                         self.restore_backup(&previous, &old, || self.check_writer())
                             .with_context(|| {
@@ -1500,11 +1555,14 @@ impl Remote {
             if let Some((old, _)) = &old
                 && rule.deletion == Deletion::Recycle
             {
-                p.cleanup(
-                    old,
-                    self.check_writer()
-                        .and_then(|()| self.recycle(old, rel, None)),
-                );
+                let res = self.check_writer().and_then(|()| {
+                    self.recycle(old, rel, None)?;
+                    if let (Some(peer), Some(dir)) = (&self.peer, &recycle_park_dir) {
+                        let _ = peer.remove_empty_dir(dir);
+                    }
+                    Ok(())
+                });
+                p.cleanup(old, res);
             }
             if let Some((old, previous)) = old
                 && let Some(cleanup) = previous
@@ -1527,7 +1585,22 @@ impl Remote {
 
 impl Snapshot {
     pub(crate) fn editable(&self) -> bool {
-        !self.server.address.shortcuts && !self.stamp.dir && self.stamp.document.is_none()
+        if self.server.address.shortcuts
+            || self.stamp.dir
+            || self.stamp.document.is_some()
+            || self.stamp.extra().link.is_some()
+        {
+            return false;
+        }
+        if let Some(peer) = &self.server.peer {
+            let Ok(session) = peer.session() else {
+                return false;
+            };
+            if session.read_only.load(Relaxed) {
+                return false;
+            }
+        }
+        true
     }
     pub(crate) fn write_back(&self, local: &Path, p: &Progress) -> Result<bool> {
         ensure!(self.editable(), "此远程连接为只读");
@@ -1561,11 +1634,31 @@ impl Snapshot {
         let lease = Lease::hold(server.clone(), p)?;
         let rel = &self.rel;
         server.validate(rel, Some(&self.stamp), true, p)?;
-        let stage = rel.with_file_name(random_name()?);
+        let stage_once = || -> Result<(PathBuf, Stamp)> {
+            let stage = rel.with_file_name(random_name()?);
+            let staged = (|| -> Result<Stamp> {
+                let mut file = read_nofollow(local)?;
+                server.send_stream(&stage, &mut file, &stamp, p, &p.bytes)?;
+                server.verify_stage(&stage, &stamp, hash, true, p)
+            })();
+            match staged {
+                Ok(saved) => Ok((stage, saved)),
+                Err(err) => {
+                    if Remote::should_cleanup_stage(&err) {
+                        let _ = server.remove_file(&stage);
+                    }
+                    Err(err)
+                }
+            }
+        };
+        let (stage, saved) = match stage_once() {
+            Err(err) if retry::is_drive_auth_refreshed(&err) => {
+                p.check()?;
+                stage_once()?
+            }
+            other => other?,
+        };
         let result = (|| {
-            let mut file = read_nofollow(local)?;
-            server.send_stream(&stage, &mut file, &stamp, p, &p.bytes)?;
-            let saved = server.verify_stage(&stage, &stamp, hash, true, p)?;
             apply::validate(
                 local.parent().unwrap(),
                 Path::new(local.file_name().unwrap()),
@@ -1638,4 +1731,18 @@ fn directory_cache_invalidation_preserves_unrelated_prefixes() {
     let dirs = server.verified_dirs.read_ok();
     assert_eq!(dirs.len(), 3);
     assert!(dirs.contains(Path::new("a/b2")) && dirs.contains(Path::new("other")));
+}
+
+#[test]
+fn drive_auth_refreshed_is_never_an_ambiguous_rename_error() {
+    let auth_err = anyhow::Error::new(RenameSent(anyhow::Error::new(retry::DriveAuthRefreshed(
+        anyhow::Error::new(ureq::Error::StatusCode(401)),
+    ))))
+    .context("远程改名失败");
+    assert!(!is_ambiguous_rename_error(&auth_err));
+
+    let transient_err =
+        anyhow::Error::new(RenameSent(anyhow::Error::new(ureq::Error::StatusCode(503))))
+            .context("远程改名失败");
+    assert!(is_ambiguous_rename_error(&transient_err));
 }

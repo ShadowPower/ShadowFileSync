@@ -8,6 +8,8 @@ pub(super) struct Meter {
     samples: VecDeque<f64>,
     item_samples: VecDeque<f64>,
     phase: Phase,
+    pass_gen: u64,
+    pass_start: Option<Instant>,
     last: Option<(Instant, u64, u64)>,
     rate: f64,
     item_rate: f64,
@@ -307,6 +309,39 @@ pub(super) fn fraction(total: Totals, bytes: u64, done: u64) -> f64 {
     current as f64 / sum as f64
 }
 impl Meter {
+    fn sync_pass(&mut self, now: Instant, p: &Progress) {
+        let pass = p.pass_generation();
+        if pass != self.pass_gen {
+            self.pass_gen = pass;
+            self.pass_start = Some(now);
+            self.pause = None;
+            self.idle = Duration::ZERO;
+            self.samples.clear();
+            self.item_samples.clear();
+            self.rate = 0.;
+            self.item_rate = 0.;
+            self.estimate = TransferEstimate::default();
+            self.last = None;
+        }
+    }
+
+    pub(super) fn elapsed(&mut self, start: Instant, p: &Progress) -> Duration {
+        let now = Instant::now();
+        self.sync_pass(now, p);
+        let paused = p.paused() || p.file_issue().is_some();
+        if paused {
+            self.pause.get_or_insert(now);
+        } else if let Some(at) = self.pause.take() {
+            self.idle += now - at;
+            self.estimate = TransferEstimate::default();
+            self.rate = 0.;
+            self.item_rate = 0.;
+            self.last = None;
+        }
+        let base = self.pass_start.unwrap_or(start);
+        (self.pause.unwrap_or(now) - base).saturating_sub(self.idle)
+    }
+
     fn sample(
         &mut self,
         now: Instant,
@@ -396,6 +431,7 @@ impl Meter {
         let paused = p.paused();
         let waiting = p.waiting.load(Relaxed);
         let now = Instant::now();
+        self.sync_pass(now, p);
         let issue = p.file_issue();
         self.sample(
             now,
@@ -411,7 +447,8 @@ impl Meter {
             file_question(ui, &issue, done, syncing);
             return;
         }
-        let elapsed = (self.pause.unwrap_or(now) - start).saturating_sub(self.idle);
+        let base = self.pass_start.unwrap_or(start);
+        let elapsed = (self.pause.unwrap_or(now) - base).saturating_sub(self.idle);
         let compact = ui.window_size().1 < 620.;
         let lock_wait = p.lock_wait.lock_ok().clone();
         let checking_root = p.checking_root.lock_ok().clone();
@@ -493,7 +530,10 @@ impl Meter {
                 if transfer {
                     ui.progress(pct).w_fill();
                 }
-                if !transfer && matches!(phase, Phase::Scanning | Phase::Rechecking) {
+                if !transfer
+                    && p.scan_active()
+                    && matches!(phase, Phase::Scanning | Phase::Rechecking)
+                {
                     scan_side_cards(
                         ui,
                         p,

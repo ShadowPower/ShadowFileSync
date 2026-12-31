@@ -98,11 +98,12 @@ impl Progress {
         error: &anyhow::Error,
         retryable: bool,
     ) -> Result<Decision> {
-        struct AskingGuard<'a>(&'a Decisions);
+        struct AskingGuard<'a>(&'a Progress);
         impl Drop for AskingGuard<'_> {
             fn drop(&mut self) {
-                self.0.current.lock_ok().take();
-                self.0.asking.store(false, Release);
+                self.0.decisions.current.lock_ok().take();
+                self.0.decisions.asking.store(false, Release);
+                self.0.bump_wait_epoch();
             }
         }
         let d = &self.decisions;
@@ -124,7 +125,8 @@ impl Progress {
         };
         *d.current.lock_ok() = Some(Arc::new(issue));
         d.asking.store(true, Release);
-        let _asking = AskingGuard(d);
+        self.bump_wait_epoch();
+        let _asking = AskingGuard(self);
         let choice = loop {
             if self.cancel.load(Relaxed) || self.lock_lost.load(Relaxed) {
                 break Decision::Cancel;
@@ -525,5 +527,66 @@ mod tests {
         );
         assert!(both_export.skipped_copy(&p_both, left_file));
         assert!(!both_export.skipped_copy(&p_both, right_file));
+    }
+
+    #[test]
+    fn wait_epoch_increments_on_pause_resume_check_and_ask() {
+        let p = Arc::new(Progress::default());
+        let e0 = p.wait_epoch();
+
+        // Pause and resume both bump wait_epoch.
+        p.toggle_pause();
+        let e1 = p.wait_epoch();
+        assert!(e1 > e0);
+        p.toggle_pause();
+        let e2 = p.wait_epoch();
+        assert!(e2 > e1);
+
+        // Progress::check() waiting inside the pause loop bumps wait_epoch too.
+        p.toggle_pause();
+        let e_paused = p.wait_epoch();
+        let p_worker = Arc::clone(&p);
+        let worker = std::thread::spawn(move || p_worker.check());
+        std::thread::sleep(Duration::from_millis(70));
+        p.toggle_pause();
+        let e_resumed = p.wait_epoch();
+        assert!(e_resumed > e_paused);
+        worker.join().unwrap().unwrap();
+        let e_after_check = p.wait_epoch();
+        assert!(
+            e_after_check > e_resumed,
+            "Progress::check() should bump wait_epoch after waiting in pause loop"
+        );
+
+        // Progress::ask() bumps wait_epoch on entry and again on exit.
+        let p_ask = Arc::clone(&p);
+        let ask_thread = std::thread::spawn(move || {
+            p_ask.ask(
+                0,
+                Path::new("item.txt"),
+                "写入",
+                IssueKind::Other,
+                &anyhow::anyhow!("transient"),
+                true,
+            )
+        });
+        let issue = loop {
+            if let Some(issue) = p.file_issue() {
+                break issue;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let e_during_ask = p.wait_epoch();
+        assert!(
+            e_during_ask > e_after_check,
+            "Progress::ask() should bump wait_epoch on entry"
+        );
+        issue.answer(Decision::Skip);
+        let decision = ask_thread.join().unwrap().unwrap();
+        assert!(matches!(decision, Decision::Skip));
+        assert!(
+            p.wait_epoch() > e_during_ask,
+            "Progress::ask() should bump wait_epoch on exit"
+        );
     }
 }

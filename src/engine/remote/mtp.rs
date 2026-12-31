@@ -32,6 +32,7 @@ use {
 static USB_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
 
 const MTP_IDLE_TTL: Duration = Duration::from_secs(20);
+const MAX_IDLE_NON_EXCLUSIVE: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MtpKey {
@@ -235,6 +236,7 @@ impl SharedMtpPool {
             return Ok(MtpLease {
                 pool: self,
                 key,
+                exclusive: true,
                 is_usb,
                 client: Some(client),
                 released: false,
@@ -244,6 +246,7 @@ impl SharedMtpPool {
         let mut lease = MtpLease {
             pool: self,
             key,
+            exclusive: true,
             is_usb: true,
             client: None,
             released: false,
@@ -258,6 +261,41 @@ impl SharedMtpPool {
         }
         lease.client = Some(client);
         Ok(lease)
+    }
+
+    /// Non-exclusive idle session pool (used by Windows WPD) that reuses open
+    /// worker threads and folder caches per `MtpKey` without serializing
+    /// concurrent transfers or Lease heartbeats on `active_usb`.
+    #[cfg(any(windows, test))]
+    fn acquire_non_exclusive_with(
+        &self,
+        key: MtpKey,
+        connect: impl FnOnce() -> Result<Mtp>,
+    ) -> Result<MtpLease<'_>> {
+        let (cached, expired, usb_count) = {
+            let mut pool = self.state.lock_ok();
+            let expired = pool.take_expired();
+            let cached = pool
+                .idle
+                .iter()
+                .rposition(|e| e.key == key)
+                .map(|pos| pool.idle.swap_remove(pos).client);
+            let usb_count = Self::reserve_closing(&mut pool, &expired);
+            (cached, expired, usb_count)
+        };
+        self.drop_evicted(expired, usb_count);
+        let client = match cached {
+            Some(client) => client,
+            None => connect()?,
+        };
+        Ok(MtpLease {
+            pool: self,
+            key,
+            exclusive: false,
+            is_usb: false,
+            client: Some(client),
+            released: false,
+        })
     }
 }
 
@@ -278,6 +316,7 @@ static MTP_POOL: LazyLock<SharedMtpPool> = LazyLock::new(SharedMtpPool::new);
 pub(super) struct MtpLease<'a> {
     pool: &'a SharedMtpPool,
     key: MtpKey,
+    exclusive: bool,
     is_usb: bool,
     client: Option<Mtp>,
     released: bool,
@@ -292,21 +331,19 @@ impl MtpLease<'_> {
             return Ok(MtpLease {
                 pool: &MTP_POOL,
                 key: MtpKey::from_addr(addr),
+                exclusive: false,
                 is_usb: false,
                 client: Some(Mtp(Backend::Gvfs(gvfs))),
                 released: true,
             });
         }
-        // Windows WPD sessions are non-exclusive COM handles; do not serialize
-        // them on MTP_POOL so long transfers (>15s) never starve the Lease heartbeat.
+        // Windows WPD sessions are non-exclusive COM handles: reuse idle
+        // sessions per key so worker threads and `WpdSession.folders` caches
+        // stay warm without serializing concurrent transfers or heartbeats.
         #[cfg(windows)]
         {
-            return Ok(MtpLease {
-                pool: &MTP_POOL,
-                key: MtpKey::from_addr(addr),
-                is_usb: false,
-                client: Some(Mtp(Backend::Wpd(wpd_windows::WpdMtp::connect(addr)?))),
-                released: true,
+            return MTP_POOL.acquire_non_exclusive_with(MtpKey::from_addr(addr), || {
+                Ok(Mtp(Backend::Wpd(wpd_windows::WpdMtp::connect(addr)?)))
             });
         }
         #[cfg(not(windows))]
@@ -324,13 +361,29 @@ impl MtpLease<'_> {
         }
         let (discarded, usb_count) = {
             let mut pool = self.pool.state.lock_ok();
-            pool.active.remove(&self.key);
-            if self.is_usb {
-                pool.active_usb = pool.active_usb.saturating_sub(1);
+            if self.exclusive {
+                pool.active.remove(&self.key);
+                if self.is_usb {
+                    pool.active_usb = pool.active_usb.saturating_sub(1);
+                }
             }
             let keep = pool.refs.get(&self.key).copied().unwrap_or(0) > 0;
             let mut discarded = pool.take_expired();
             if keep {
+                if !self.exclusive {
+                    let idle_for_key = pool.idle.iter().filter(|e| e.key == self.key).count();
+                    if idle_for_key >= MAX_IDLE_NON_EXCLUSIVE
+                        && let Some(oldest) = pool
+                            .idle
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| e.key == self.key)
+                            .min_by_key(|(_, e)| e.idle_since)
+                            .map(|(idx, _)| idx)
+                    {
+                        discarded.push(pool.idle.swap_remove(oldest).client);
+                    }
+                }
                 pool.idle.push(PooledMtp {
                     key: self.key.clone(),
                     client,
@@ -341,7 +394,9 @@ impl MtpLease<'_> {
             }
             let usb_count = SharedMtpPool::reserve_closing(&mut pool, &discarded);
             self.released = true;
-            self.pool.ready.notify_all();
+            if self.exclusive {
+                self.pool.ready.notify_all();
+            }
             (discarded, usb_count)
         };
         self.pool.drop_evicted(discarded, usb_count);
@@ -356,13 +411,15 @@ impl Drop for MtpLease<'_> {
         impl Drop for LeaseRelease<'_, '_> {
             fn drop(&mut self) {
                 if !self.lease.released {
-                    let mut pool = self.lease.pool.state.lock_ok();
-                    pool.active.remove(&self.lease.key);
-                    if self.lease.is_usb {
-                        pool.active_usb = pool.active_usb.saturating_sub(1);
+                    if self.lease.exclusive {
+                        let mut pool = self.lease.pool.state.lock_ok();
+                        pool.active.remove(&self.lease.key);
+                        if self.lease.is_usb {
+                            pool.active_usb = pool.active_usb.saturating_sub(1);
+                        }
+                        self.lease.pool.ready.notify_all();
                     }
                     self.lease.released = true;
-                    self.lease.pool.ready.notify_all();
                 }
             }
         }
@@ -825,18 +882,19 @@ impl PtpMtp {
             }
             cur_key.push_str(&part_key);
             if allow_cache && let Some(&cached) = self.folders.get(&cur_key) {
-                // Sessions are pooled. A cached handle can survive a rename
-                // or be reassigned while a different comparison is running.
-                let info = self.session.get_object_info(cached)?;
-                ensure!(
-                    info.is_dir()
-                        && info.storage_id == self.storage_id
-                        && (info.parent == cur_id || (cur_id == ROOT_HANDLE && info.parent == 0))
-                        && names::canonical(&info.filename) == part_key,
-                    "MTP 缓存目录已改变，请重新比较：{path}"
-                );
-                cur_id = cached;
-                continue;
+                // Sessions are pooled. A cached handle can become stale if the
+                // folder was deleted, renamed, moved, or reassigned; treat any
+                // error or mismatch as a cache miss and re-resolve from `cur_id`.
+                if let Ok(info) = self.session.get_object_info(cached)
+                    && info.is_dir()
+                    && info.storage_id == self.storage_id
+                    && (info.parent == cur_id || (cur_id == ROOT_HANDLE && info.parent == 0))
+                    && names::canonical(&info.filename) == part_key
+                {
+                    cur_id = cached;
+                    continue;
+                }
+                self.invalidate_key(&cur_key);
             }
             let entries = self.children(cur_id)?;
             let found = entries
@@ -1776,5 +1834,312 @@ mod tests {
         assert_eq!(canonical_path_key(&clean_rel("Dir/ Sub")), "DIR/SUB");
         assert_eq!(canonical_path_key(&clean_rel("/Dir / Sub /")), "DIR/SUB");
         assert_eq!(canonical_path_key(&clean_rel("")), "");
+    }
+
+    #[test]
+    fn non_exclusive_pool_allows_concurrency_reuses_idle_and_cleans_on_unregister() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingUsb(Arc<AtomicUsize>);
+        impl Drop for CountingUsb {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl ptp::UsbBulk for CountingUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(data.len())
+            }
+            fn bulk_read(&mut self, _buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                Ok(0)
+            }
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+            fn clear_halt(&mut self) {}
+        }
+
+        let pool = SharedMtpPool::new();
+        let key = MtpKey {
+            device: "pixel 9".into(),
+            storage: "internal".into(),
+        };
+        let live = Arc::new(AtomicUsize::new(0));
+        let connects = AtomicUsize::new(0);
+        let open = || {
+            connects.fetch_add(1, Ordering::SeqCst);
+            live.fetch_add(1, Ordering::SeqCst);
+            Ok(Mtp(Backend::Ptp(PtpMtp::from_session(
+                Session::from_usb_for_test(Box::new(CountingUsb(live.clone()))),
+                1,
+            ))))
+        };
+
+        pool.register(key.clone());
+        // Two concurrent leases for the same key must NOT block each other.
+        let mut l1 = pool.acquire_non_exclusive_with(key.clone(), open).unwrap();
+        let l2 = pool.acquire_non_exclusive_with(key.clone(), open).unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert_eq!(live.load(Ordering::SeqCst), 2);
+
+        // Returning one lease makes it reusable without calling `connect` again.
+        let c1 = l1.take();
+        l1.checkin(c1);
+        let mut l3 = pool.acquire_non_exclusive_with(key.clone(), open).unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2);
+        assert_eq!(live.load(Ordering::SeqCst), 2);
+
+        // Dropping a lease without checkin closes the broken client instead of pooling it.
+        drop(l2);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        // Checking in l3 keeps it pooled until unregister evicts it.
+        let c3 = l3.take();
+        l3.checkin(c3);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+
+        pool.unregister(&key);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolve_dir_recovers_from_stale_folder_cache_entries() {
+        use std::collections::{BTreeMap, VecDeque};
+        use std::sync::{Arc, Mutex};
+
+        const CONTAINER_DATA: u16 = 2;
+        const CONTAINER_RESPONSE: u16 = 3;
+        const OP_GET_OBJECT_HANDLES: u16 = 0x1007;
+        const OP_GET_OBJECT_INFO: u16 = 0x1008;
+        const RESP_OK: u16 = 0x2001;
+        const RESP_INVALID_OBJECT_HANDLE: u16 = 0x2009;
+        const FORMAT_ASSOCIATION: u16 = 0x3001;
+        const FORMAT_FILE: u16 = 0x3000;
+        const STORAGE_ID: u32 = 0x0001_0001;
+
+        #[derive(Clone)]
+        struct MockObj {
+            parent: u32,
+            format: u16,
+            name: String,
+        }
+
+        fn make_container(ctype: u16, code: u16, tx: u32, payload: &[u8]) -> Vec<u8> {
+            let total = (12 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(&total.to_le_bytes());
+            out.extend_from_slice(&ctype.to_le_bytes());
+            out.extend_from_slice(&code.to_le_bytes());
+            out.extend_from_slice(&tx.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn encode_info(obj: &MockObj) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&STORAGE_ID.to_le_bytes());
+            out.extend_from_slice(&obj.format.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // protection
+            out.extend_from_slice(&0u32.to_le_bytes()); // compressed_size
+            out.extend_from_slice(&0u16.to_le_bytes()); // thumb_format
+            out.extend_from_slice(&0u32.to_le_bytes()); // thumb_compressed
+            out.extend_from_slice(&0u32.to_le_bytes()); // thumb_w
+            out.extend_from_slice(&0u32.to_le_bytes()); // thumb_h
+            out.extend_from_slice(&0u32.to_le_bytes()); // img_w
+            out.extend_from_slice(&0u32.to_le_bytes()); // img_h
+            out.extend_from_slice(&0u32.to_le_bytes()); // img_depth
+            out.extend_from_slice(&obj.parent.to_le_bytes());
+            let assoc: u16 = if obj.format == FORMAT_ASSOCIATION {
+                1
+            } else {
+                0
+            };
+            out.extend_from_slice(&assoc.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // assoc_desc
+            out.extend_from_slice(&0u32.to_le_bytes()); // seq
+            // PTP string: filename (UTF-16LE + NUL)
+            let units: Vec<u16> = obj.name.encode_utf16().chain(std::iter::once(0)).collect();
+            out.push(units.len() as u8);
+            for u in units {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out.push(0); // created
+            out.push(0); // modified
+            out
+        }
+
+        struct MockUsb {
+            objects: Arc<Mutex<BTreeMap<u32, MockObj>>>,
+            rx: VecDeque<Vec<u8>>,
+        }
+
+        impl ptp::UsbBulk for MockUsb {
+            fn bulk_write(&mut self, data: &[u8], _timeout_ms: u32) -> Result<usize> {
+                let op = u16::from_le_bytes([data[6], data[7]]);
+                let tx = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                let mut params = Vec::new();
+                for &chunk in data[12..].as_chunks::<4>().0 {
+                    params.push(u32::from_le_bytes(chunk));
+                }
+                let objs = self.objects.lock().unwrap();
+                match op {
+                    OP_GET_OBJECT_HANDLES => {
+                        let parent = params[2];
+                        let ids: Vec<u32> = objs
+                            .iter()
+                            .filter(|(_, o)| {
+                                o.parent == parent || (parent == ROOT_HANDLE && o.parent == 0)
+                            })
+                            .map(|(&id, _)| id)
+                            .collect();
+                        let mut body = Vec::new();
+                        body.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+                        for id in ids {
+                            body.extend_from_slice(&id.to_le_bytes());
+                        }
+                        self.rx
+                            .push_back(make_container(CONTAINER_DATA, op, tx, &body));
+                        self.rx
+                            .push_back(make_container(CONTAINER_RESPONSE, RESP_OK, tx, &[]));
+                    }
+                    OP_GET_OBJECT_INFO => {
+                        let id = params[0];
+                        if let Some(o) = objs.get(&id) {
+                            self.rx.push_back(make_container(
+                                CONTAINER_DATA,
+                                op,
+                                tx,
+                                &encode_info(o),
+                            ));
+                            self.rx
+                                .push_back(make_container(CONTAINER_RESPONSE, RESP_OK, tx, &[]));
+                        } else {
+                            self.rx.push_back(make_container(
+                                CONTAINER_RESPONSE,
+                                RESP_INVALID_OBJECT_HANDLE,
+                                tx,
+                                &[],
+                            ));
+                        }
+                    }
+                    other => bail!("unexpected PTP op 0x{other:04x}"),
+                }
+                Ok(data.len())
+            }
+
+            fn bulk_read(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize> {
+                let pkt = self.rx.pop_front().context("unexpected bulk_read")?;
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+
+            fn max_packet_size(&self) -> usize {
+                512
+            }
+
+            fn clear_halt(&mut self) {}
+        }
+
+        let objects = Arc::new(Mutex::new(BTreeMap::from([
+            (
+                10,
+                MockObj {
+                    parent: ROOT_HANDLE,
+                    format: FORMAT_ASSOCIATION,
+                    name: "Photos".into(),
+                },
+            ),
+            (
+                20,
+                MockObj {
+                    parent: 10,
+                    format: FORMAT_ASSOCIATION,
+                    name: "Trips".into(),
+                },
+            ),
+        ])));
+        let mut mtp = PtpMtp::from_session(
+            Session::from_usb_for_test(Box::new(MockUsb {
+                objects: Arc::clone(&objects),
+                rx: VecDeque::new(),
+            })),
+            STORAGE_ID,
+        );
+
+        // 1. Prime cache with Photos (10) -> Trips (20).
+        assert_eq!(mtp.resolve_dir("Photos/Trips", true).unwrap(), Some(20));
+        assert_eq!(mtp.folders.get("PHOTOS"), Some(&10));
+        assert_eq!(mtp.folders.get("PHOTOS/TRIPS"), Some(&20));
+
+        // 2. Deleted & recreated handles: get_object_info(10) returns InvalidObjectHandle.
+        //    Must recover cleanly via fresh lookup instead of aborting.
+        {
+            let mut objs = objects.lock().unwrap();
+            objs.clear();
+            objs.insert(
+                11,
+                MockObj {
+                    parent: ROOT_HANDLE,
+                    format: FORMAT_ASSOCIATION,
+                    name: "Photos".into(),
+                },
+            );
+            objs.insert(
+                21,
+                MockObj {
+                    parent: 11,
+                    format: FORMAT_ASSOCIATION,
+                    name: "Trips".into(),
+                },
+            );
+        }
+        assert_eq!(mtp.resolve_dir("Photos/Trips", true).unwrap(), Some(21));
+        assert_eq!(mtp.folders.get("PHOTOS"), Some(&11));
+        assert_eq!(mtp.folders.get("PHOTOS/TRIPS"), Some(&21));
+
+        // 3. Cached folder renamed & replaced by a new folder of the same name.
+        {
+            let mut objs = objects.lock().unwrap();
+            objs.get_mut(&11).unwrap().name = "PhotosOld".into();
+            objs.insert(
+                12,
+                MockObj {
+                    parent: ROOT_HANDLE,
+                    format: FORMAT_ASSOCIATION,
+                    name: "Photos".into(),
+                },
+            );
+            objs.insert(
+                22,
+                MockObj {
+                    parent: 12,
+                    format: FORMAT_ASSOCIATION,
+                    name: "Trips".into(),
+                },
+            );
+        }
+        assert_eq!(mtp.resolve_dir("Photos/Trips", true).unwrap(), Some(22));
+        assert_eq!(mtp.folders.get("PHOTOS"), Some(&12));
+        assert_eq!(mtp.folders.get("PHOTOS/TRIPS"), Some(&22));
+
+        // 4. Cached folder replaced by a regular file -> Ok(None) and cache evicted.
+        {
+            let mut objs = objects.lock().unwrap();
+            objs.get_mut(&22).unwrap().format = FORMAT_FILE;
+        }
+        assert_eq!(mtp.resolve_dir("Photos/Trips", true).unwrap(), None);
+        assert!(!mtp.folders.contains_key("PHOTOS/TRIPS"));
+
+        // 5. Cached folder deleted permanently -> Ok(None) and cache evicted.
+        {
+            let mut objs = objects.lock().unwrap();
+            objs.remove(&12);
+        }
+        assert_eq!(mtp.resolve_dir("Photos", true).unwrap(), None);
+        assert!(!mtp.folders.contains_key("PHOTOS"));
     }
 }

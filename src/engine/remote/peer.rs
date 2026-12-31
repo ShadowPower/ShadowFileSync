@@ -614,11 +614,17 @@ impl PeerRemote {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
         ensure!(!rel_wire.is_empty(), "远程目录名不能为空");
-        let (parent_wire, name) = match rel_wire.rsplit_once('/') {
-            Some((p, leaf)) => (join_wire(&self.root_wire, p), leaf),
-            None => (self.root_wire.clone(), rel_wire.as_str()),
-        };
-        let _ = self.check_rpc_lock_err(sess.mkdir(&parent_wire, name))?;
+        let outcomes = self.check_rpc_lock_err(sess.batch_mkdir(&BatchMkdirReq {
+            root_path: self.root_wire.clone(),
+            rel_dirs: vec![(0, rel_wire)],
+            require_absent: true,
+            continue_on_error: false,
+        }))?;
+        let outcome = outcomes.first().context("远程目录创建缺少返回结果")?;
+        if !outcome.ok {
+            self.invalidate_lock_if_needed(&outcome.error);
+            bail!("{}", outcome.error);
+        }
         Ok(())
     }
 
@@ -701,6 +707,18 @@ impl PeerRemote {
         Ok(())
     }
 
+    pub fn remove_empty_dir(&self, rel: &Path) -> Result<()> {
+        let dir = Stamp::local(true, 0, SystemTime::UNIX_EPOCH, None);
+        self.remove_one(
+            rel,
+            Some(&dir),
+            crate::model::Deletion::Permanent,
+            "",
+            crate::model::Style::Folder,
+            "",
+        )
+    }
+
     pub fn rename_one(&self, from: &Path, to: &Path, expected: Option<&Stamp>) -> Result<()> {
         let sess = self.session()?;
         let from_wire = rel_to_wire(from)?;
@@ -731,6 +749,17 @@ impl PeerRemote {
         expected_size: u64,
         p: &Progress,
     ) -> Result<Digest> {
+        self.download_to_writer_with_progress(rel, dst, expected_size, 4, p)
+    }
+
+    pub fn download_to_writer_with_progress(
+        &self,
+        rel: &Path,
+        dst: &mut impl Write,
+        expected_size: u64,
+        lanes: usize,
+        p: &dyn sfs_peer::host::TransferProgress,
+    ) -> Result<Digest> {
         let sess = self.session()?;
         let rel_wire = rel_to_wire(rel)?;
         Ok(sess
@@ -739,7 +768,7 @@ impl PeerRemote {
                 &rel_wire,
                 dst,
                 DownloadSource::Size(expected_size),
-                4,
+                lanes,
                 p,
             )
             .map_err(|e| classify_remote_fs_error(&sess, e))?
@@ -1000,16 +1029,6 @@ pub(crate) fn rel_to_wire(rel: &Path) -> Result<String> {
         }
     }
     Ok(wire)
-}
-
-fn join_wire(root: &str, rel: &str) -> String {
-    if rel.is_empty() {
-        root.to_owned()
-    } else if root.ends_with('/') {
-        format!("{root}{rel}")
-    } else {
-        format!("{root}/{rel}")
-    }
 }
 
 fn scan_entry_to_stamp(e: &ScanEntry, coarse_mtime: bool) -> Option<Stamp> {

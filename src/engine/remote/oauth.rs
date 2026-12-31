@@ -105,6 +105,30 @@ impl Grant {
             || self.issued.elapsed().as_secs() >= safe_ttl_secs(self.tokens.expires_in)
             || SystemTime::now() >= self.expires_at
     }
+    pub(super) fn fresh_access_token(&self) -> Option<&str> {
+        (!self.pending_save && !self.is_expired()).then_some(self.tokens.access_token.as_str())
+    }
+    #[cfg(test)]
+    pub(super) fn dummy_for_test(access_token: &str) -> Self {
+        let now = SystemTime::now();
+        Self {
+            client: DesktopClient {
+                client_id: "test-client".into(),
+                client_secret: "test-secret".into(),
+            },
+            tokens: Tokens {
+                access_token: access_token.into(),
+                refresh_token: None,
+                expires_in: 3600,
+                scope: None,
+            },
+            issued: Instant::now(),
+            expires_at: compute_expires_at(now, 3600),
+            account: "gdrive:test@example.com".into(),
+            store: None,
+            pending_save: false,
+        }
+    }
     pub(super) fn force_refresh(&mut self) -> Result<String> {
         self.persist_rotation()?;
         let refresh = self
@@ -288,6 +312,7 @@ impl Address {
             return Ok(false);
         }
         let client = DesktopClient::load()?;
+        super::flush_keyring_queue();
         let (account, entry, refresh) = {
             let _guard = super::KEYRING_LOCK.lock_ok();
             let mut account = self.oauth_key();

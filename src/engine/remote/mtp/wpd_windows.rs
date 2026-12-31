@@ -582,14 +582,18 @@ impl WpdSession {
                 cur_key.push('/');
             }
             cur_key.push_str(&part_key);
-            if allow_cache && let Some(cached) = self.folders.get(&cur_key) {
-                let (name, stamp) = self.read_object_meta(cached, &cur_id)?;
-                ensure!(
-                    stamp.dir && names::canonical(&name) == part_key,
-                    "WPD 缓存目录已改变，请重新比较：{path}"
-                );
-                cur_id = cached.clone();
-                continue;
+            if allow_cache && let Some(cached) = self.folders.get(&cur_key).cloned() {
+                // Sessions are pooled. A cached object ID can become stale if the
+                // folder was deleted, renamed, moved, or replaced; treat any error
+                // or mismatch as a cache miss and re-resolve from `cur_id`.
+                if let Ok((name, stamp)) = self.read_object_meta(&cached, &cur_id)
+                    && stamp.dir
+                    && names::canonical(&name) == part_key
+                {
+                    cur_id = cached;
+                    continue;
+                }
+                self.invalidate_key(&cur_key);
             }
             let entries = self.children(&cur_id)?;
             let found = entries
@@ -1362,7 +1366,7 @@ impl WpdMtp {
                     if total_read > stamp.size {
                         cancel.store(true, Ordering::Relaxed);
                         let msg = format!("上传源文件大小已增长（预期 {} 字节）", stamp.size);
-                        let _ = chunk_tx.send(Err(msg.clone()));
+                        let _ = chunk_tx.try_send(Err(msg.clone()));
                         read_err = Some(anyhow::anyhow!(msg));
                         break;
                     }
@@ -1395,8 +1399,9 @@ impl WpdMtp {
                     }
                 }
                 Err(e) => {
+                    cancel.store(true, Ordering::Relaxed);
                     let msg = format!("读取源文件失败：{e}");
-                    let _ = chunk_tx.send(Err(msg));
+                    let _ = chunk_tx.try_send(Err(msg));
                     read_err =
                         Some(anyhow::Error::from(e).context(crate::engine::transfer::SourceRead));
                     break;

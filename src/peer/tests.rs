@@ -1735,7 +1735,9 @@ fn peer_control_recovers_lost_mutation_receipt_without_replaying_or_dropping_loc
     let root = SecurityPolicy::to_wire_path(&dir);
     fs::write(dir.join("before"), "once").unwrap();
     let lock = env.session.acquire_lock(&root).unwrap();
-    env.server.state.set_drop_frame(Some(MsgType::BatchMoveResp));
+    env.server
+        .state
+        .set_drop_frame(Some(MsgType::BatchMoveResp));
     let results = env
         .session
         .batch_move(&BatchMoveReq {
@@ -3680,7 +3682,10 @@ fn desktop_peer_scan_continue_on_error_skips_unreadable_remote_subdir() {
         res.is_err(),
         "desktop apply reports partial completion summary when scan errors were skipped"
     );
-    assert_eq!(fs::read(remote.join("ok_dir/a.txt")).unwrap(), b"hello-desktop-peer");
+    assert_eq!(
+        fs::read(remote.join("ok_dir/a.txt")).unwrap(),
+        b"hello-desktop-peer"
+    );
     assert!(remote.join("locked_dir").exists());
 }
 
@@ -3704,7 +3709,10 @@ fn desktop_peer_batch_continue_on_error_streams_healthy_files_without_rtt_cliff(
     let before_streams = env.session.stream_counter();
     let progress = Progress::default();
     let res = plan.apply(&progress);
-    assert!(res.is_err(), "partial skip still reports non-zero error summary");
+    assert!(
+        res.is_err(),
+        "partial skip still reports non-zero error summary"
+    );
     let streams_used = env.session.stream_counter() - before_streams;
     assert!(
         streams_used < 20,
@@ -3718,7 +3726,11 @@ fn desktop_peer_batch_continue_on_error_streams_healthy_files_without_rtt_cliff(
         );
     }
     let errs = progress.file_errors.lock().unwrap();
-    assert_eq!(errs.len(), 1, "only f_00.txt should be recorded as failed: {errs:?}");
+    assert_eq!(
+        errs.len(),
+        1,
+        "only f_00.txt should be recorded as failed: {errs:?}"
+    );
 }
 
 #[test]
@@ -3738,4 +3750,60 @@ fn peer_manager_auto_restarts_listening_when_in_peer_view_and_idle() {
         "PeerManager must auto-restart listening & discovery when in_peer_view and all sessions are gone"
     );
     mgr.leave_peer_view();
+}
+
+#[cfg(unix)]
+#[test]
+fn peer_remote_mkdir_exclusive_enforces_exclusivity_symlink_guard_and_writer_lock() {
+    let env = TestPeerEnv::new(AccessScope::FullAccess, false);
+    let root = env._tmp.path().join("mkdir_excl");
+    let escape = env._tmp.path().join("escape_target");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&escape).unwrap();
+    std::os::unix::fs::symlink(&escape, root.join("link_parent")).unwrap();
+
+    let uri = format_peer_uri(
+        &env.server_id.device_id,
+        &SecurityPolicy::to_wire_path(&root),
+    );
+    let remote =
+        crate::engine::remote::Remote::new(crate::engine::remote::Address::parse(&uri).unwrap());
+
+    // Creating a brand-new directory succeeds.
+    remote
+        .test_peer_mkdir_exclusive(std::path::Path::new("fresh"))
+        .unwrap();
+    assert!(root.join("fresh").is_dir());
+
+    // Creating an already-existing directory must fail (require_absent = true).
+    assert!(
+        remote
+            .test_peer_mkdir_exclusive(std::path::Path::new("fresh"))
+            .is_err()
+    );
+
+    // Traversing through a symlink parent must be rejected and never write outside root.
+    assert!(
+        remote
+            .test_peer_mkdir_exclusive(std::path::Path::new("link_parent/escaped"))
+            .is_err()
+    );
+    assert!(!escape.join("escaped").exists());
+
+    // When a foreign writer lock replaces our lock marker, mkdir_exclusive must fail with ERR_LOCK.
+    let wire = SecurityPolicy::to_wire_path(&root);
+    let lock_id = env.session.acquire_lock(&wire).unwrap();
+    let marker = root.join(".shadowfilesync/writer.lock");
+    fs::rename(&marker, root.join("old.lock")).unwrap();
+    fs::write(&marker, b"").unwrap();
+    let err = remote
+        .test_peer_mkdir_exclusive(std::path::Path::new("under_lock"))
+        .unwrap_err();
+    assert!(!root.join("under_lock").exists());
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("ERR_LOCK") || msg.contains("锁"),
+        "expected lock rejection, got: {msg}"
+    );
+    env.session.release_lock(lock_id);
 }

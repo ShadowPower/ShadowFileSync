@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::c_void,
     fs::{self, File, OpenOptions},
-    marker::PhantomData,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -608,28 +607,30 @@ fn map_urb_status(status: i32) -> anyhow::Error {
 }
 
 /// RAII guard ensuring an in-flight kernel URB is always reaped or discarded
-/// before its heap URB descriptor or caller buffer is dropped.
-struct ActiveUrb<'a> {
+/// before its heap URB descriptor or owned DMA buffer is dropped.
+struct ActiveUrb {
     fd: i32,
     urb: Option<Box<UsbDevFsUrb>>,
+    buf: Option<Vec<u8>>,
     in_flight: bool,
-    _buf: PhantomData<&'a mut [u8]>,
 }
 
-impl<'a> ActiveUrb<'a> {
-    unsafe fn submit(
+impl ActiveUrb {
+    fn submit(
         fd: i32,
         endpoint: u8,
-        buffer: *mut c_void,
-        buffer_length: i32,
+        mut buf: Vec<u8>,
+        buffer_length: usize,
     ) -> std::io::Result<Self> {
+        debug_assert!(buffer_length <= buf.len());
+        debug_assert!(!buf.is_empty());
         let mut urb = Box::new(UsbDevFsUrb {
             ty: USBDEVFS_URB_TYPE_BULK,
             endpoint,
             status: 0,
             flags: 0,
-            buffer,
-            buffer_length,
+            buffer: buf.as_mut_ptr().cast(),
+            buffer_length: buffer_length as i32,
             actual_length: 0,
             start_frame: 0,
             number_of_packets: 0,
@@ -638,8 +639,8 @@ impl<'a> ActiveUrb<'a> {
             usercontext: std::ptr::null_mut(),
         });
         let ptr: *mut UsbDevFsUrb = &mut *urb;
-        // SAFETY: `fd` is an open usbfs descriptor, `urb` is heap-pinned and
-        // stays alive until reaped; `buffer` is valid for `'a`.
+        // SAFETY: `fd` is an open usbfs descriptor; `urb` and `buf` are heap-allocated
+        // and stay alive, unmoved, and unaliased until reaped or leaked on timeout.
         let rc = unsafe { libc::ioctl(fd, USBDEVFS_SUBMITURB, ptr) };
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
@@ -647,9 +648,14 @@ impl<'a> ActiveUrb<'a> {
         Ok(Self {
             fd,
             urb: Some(urb),
+            buf: Some(buf),
             in_flight: true,
-            _buf: PhantomData,
         })
+    }
+
+    fn buf(&self) -> &[u8] {
+        debug_assert!(!self.in_flight);
+        self.buf.as_deref().unwrap_or(&[])
     }
 
     fn try_reap(&mut self) -> std::io::Result<Option<(i32, usize)>> {
@@ -709,19 +715,58 @@ impl<'a> ActiveUrb<'a> {
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        // If the kernel never reaped the URB, leak the 56-byte Box rather than
-        // risk freeing memory the host controller could still reference.
-        if self.in_flight
-            && let Some(urb) = self.urb.take()
-        {
-            std::mem::forget(urb);
+        // If the kernel never reaped the URB, leak both the URB descriptor and
+        // its owned DMA buffer rather than risking use-after-free or caller
+        // memory corruption while the host controller may still reference them.
+        if self.in_flight {
+            if let Some(urb) = self.urb.take() {
+                std::mem::forget(urb);
+            }
+            if let Some(buf) = self.buf.take() {
+                std::mem::forget(buf);
+            }
+            self.in_flight = false;
         }
     }
 }
 
-impl Drop for ActiveUrb<'_> {
+impl Drop for ActiveUrb {
     fn drop(&mut self) {
         self.discard_and_reap();
+    }
+}
+
+enum UrbBuf<'a> {
+    Write(&'a [u8]),
+    Read(&'a mut [u8]),
+}
+
+impl UrbBuf<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Write(s) => s.len(),
+            Self::Read(s) => s.len(),
+        }
+    }
+
+    fn make_dma_buf(&self, chunk_len: usize) -> Vec<u8> {
+        let mut dma = vec![0u8; chunk_len.max(1)];
+        if let Self::Write(src) = self
+            && chunk_len > 0
+        {
+            dma[..chunk_len].copy_from_slice(&src[..chunk_len]);
+        }
+        dma
+    }
+
+    fn finish_reaped(self, active: &ActiveUrb, chunk_len: usize, actual: usize) -> usize {
+        let n = actual.min(chunk_len);
+        if let Self::Read(dst) = self
+            && n > 0
+        {
+            dst[..n].copy_from_slice(&active.buf()[..n]);
+        }
+        n
     }
 }
 
@@ -829,11 +874,33 @@ impl LinuxUsb {
         Ok(rc as usize)
     }
 
+    fn sync_bulk_buf(&self, ep: u8, buf: UrbBuf<'_>, timeout_ms: u32) -> Result<usize> {
+        let mut dummy = 0u8;
+        let (ptr, len) = match buf {
+            UrbBuf::Write(src) => (
+                if src.is_empty() {
+                    (&mut dummy as *mut u8).cast()
+                } else {
+                    src.as_ptr() as *mut c_void
+                },
+                src.len(),
+            ),
+            UrbBuf::Read(dst) => (
+                if dst.is_empty() {
+                    (&mut dummy as *mut u8).cast()
+                } else {
+                    dst.as_mut_ptr().cast()
+                },
+                dst.len(),
+            ),
+        };
+        self.sync_bulk_io(ep, ptr, len, timeout_ms)
+    }
+
     fn urb_io(
         &mut self,
         ep: u8,
-        ptr: *mut c_void,
-        len: usize,
+        buf: UrbBuf<'_>,
         timeout_ms: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<usize> {
@@ -841,34 +908,30 @@ impl LinuxUsb {
             bail!("操作已取消");
         }
         if !self.use_urb {
-            return self.sync_bulk_io(ep, ptr, len, timeout_ms);
+            return self.sync_bulk_buf(ep, buf, timeout_ms);
         }
         let fd = self.file.as_raw_fd();
-        let mut dummy = 0u8;
-        let (buf_ptr, mut chunk_len) = if len == 0 {
-            (&mut dummy as *mut u8 as *mut c_void, 0usize)
-        } else {
-            (ptr, len.min(self.max_urb_size))
-        };
-        let mut active = match unsafe { ActiveUrb::submit(fd, ep, buf_ptr, chunk_len as i32) } {
+        let total_len = buf.len();
+        let mut chunk_len = total_len.min(self.max_urb_size);
+        let mut active = match ActiveUrb::submit(fd, ep, buf.make_dma_buf(chunk_len), chunk_len) {
             Ok(active) => active,
             Err(e)
                 if chunk_len > MAX_USBFS_BUFFER
                     && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOMEM)) =>
             {
                 self.max_urb_size = MAX_USBFS_BUFFER;
-                chunk_len = len.min(MAX_USBFS_BUFFER);
-                match unsafe { ActiveUrb::submit(fd, ep, buf_ptr, chunk_len as i32) } {
+                chunk_len = total_len.min(MAX_USBFS_BUFFER);
+                match ActiveUrb::submit(fd, ep, buf.make_dma_buf(chunk_len), chunk_len) {
                     Ok(active) => active,
                     Err(_) => {
                         self.use_urb = false;
-                        return self.sync_bulk_io(ep, ptr, len, timeout_ms);
+                        return self.sync_bulk_buf(ep, buf, timeout_ms);
                     }
                 }
             }
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::ENOTTY)) => {
                 self.use_urb = false;
-                return self.sync_bulk_io(ep, ptr, len, timeout_ms);
+                return self.sync_bulk_buf(ep, buf, timeout_ms);
             }
             Err(e) => {
                 return Err(e).context("USB Bulk 提交 URB 失败");
@@ -880,7 +943,7 @@ impl LinuxUsb {
             if let Some((status, actual)) = active.try_reap().context("USB Bulk 回收 URB 失败")?
             {
                 if status == 0 {
-                    return Ok(actual);
+                    return Ok(buf.finish_reaped(&active, chunk_len, actual));
                 }
                 return Err(map_urb_status(status));
             }
@@ -913,7 +976,7 @@ impl LinuxUsb {
             if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 // Reap once in case the final status is already queued.
                 if let Ok(Some((0, actual))) = active.try_reap() {
-                    return Ok(actual);
+                    return Ok(buf.finish_reaped(&active, chunk_len, actual));
                 }
                 active.discard_and_reap();
                 bail!("USB MTP 设备已断开连接");
@@ -937,13 +1000,7 @@ impl UsbBulk for LinuxUsb {
         timeout_ms: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<usize> {
-        self.urb_io(
-            self.ep_out,
-            data.as_ptr() as *mut c_void,
-            data.len(),
-            timeout_ms,
-            cancel,
-        )
+        self.urb_io(self.ep_out, UrbBuf::Write(data), timeout_ms, cancel)
     }
 
     fn bulk_read_cancellable(
@@ -952,13 +1009,7 @@ impl UsbBulk for LinuxUsb {
         timeout_ms: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<usize> {
-        self.urb_io(
-            self.ep_in,
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            timeout_ms,
-            cancel,
-        )
+        self.urb_io(self.ep_in, UrbBuf::Read(buf), timeout_ms, cancel)
     }
 
     /// Double-buffered 2-URB async Bulk IN streaming: overlaps USB DMA of the
@@ -1124,8 +1175,7 @@ impl UsbBulk for LinuxUsb {
                     while off < submitted {
                         let wrote = self.urb_io(
                             ep_out,
-                            pair.slots[in_flight].buf()[off..submitted].as_ptr() as *mut c_void,
-                            submitted - off,
+                            UrbBuf::Write(&pair.slots[in_flight].buf()[off..submitted]),
                             timeout_ms,
                             cancel,
                         )?;
@@ -1297,5 +1347,56 @@ mod tests {
             definite.iter().map(|i| i.interface_num).collect::<Vec<_>>(),
             vec![0]
         );
+    }
+
+    #[test]
+    fn active_urb_owned_dma_buffer_handles_zlp_read_write_and_double_discard() {
+        // ZLP write/read must allocate at least 1 byte for a non-dangling kernel buffer pointer.
+        let zlp_w = UrbBuf::Write(&[]).make_dma_buf(0);
+        assert_eq!(zlp_w.len(), 1);
+        let mut empty = [];
+        let zlp_r = UrbBuf::Read(&mut empty).make_dma_buf(0);
+        assert_eq!(zlp_r.len(), 1);
+
+        // Write copies only the chunk prefix into the owned DMA buffer.
+        let payload = [1u8, 2, 3, 4, 5];
+        let dma = UrbBuf::Write(&payload).make_dma_buf(3);
+        assert_eq!(dma, vec![1, 2, 3]);
+
+        // Read copies reaped bytes out only after completion and clamps oversized actual lengths.
+        let mut dst = [0u8; 4];
+        let completed = ActiveUrb {
+            fd: -1,
+            urb: None,
+            buf: Some(vec![9, 8, 7, 6]),
+            in_flight: false,
+        };
+        let n = UrbBuf::Read(&mut dst).finish_reaped(&completed, 3, 99);
+        assert_eq!(n, 3);
+        assert_eq!(dst, [9, 8, 7, 0]);
+
+        // Discarding twice on an EBADF fd clears in_flight cleanly and Drop does not panic.
+        let mut active = ActiveUrb {
+            fd: -1,
+            urb: Some(Box::new(UsbDevFsUrb {
+                ty: USBDEVFS_URB_TYPE_BULK,
+                endpoint: 0x81,
+                status: 0,
+                flags: 0,
+                buffer: std::ptr::null_mut(),
+                buffer_length: 0,
+                actual_length: 0,
+                start_frame: 0,
+                number_of_packets: 0,
+                error_count: 0,
+                signr: 0,
+                usercontext: std::ptr::null_mut(),
+            })),
+            buf: Some(vec![0u8; 8]),
+            in_flight: true,
+        };
+        active.discard_and_reap();
+        assert!(!active.in_flight);
+        active.discard_and_reap();
     }
 }

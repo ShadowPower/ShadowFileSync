@@ -18,7 +18,8 @@ impl Plan {
         // Share only the first validation pass, as for unverified batches.
         // Recheck the destination parents before creating each stage, and
         // validate the opened source descriptor inside copy_staged.
-        let parents = (!p.can_prompt()).then(|| CheckedParents::prepare_rows(&self.pairs, rows));
+        let parents = (!p.can_prompt())
+            .then(|| CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch()));
         let pending = rows
             .par_iter()
             .map(|row| {
@@ -31,7 +32,7 @@ impl Plan {
                         row,
                         p,
                         retry,
-                        parents.as_ref().filter(|_| !retry),
+                        parents.as_ref().filter(|c| !retry && c.is_fresh(p)),
                         [false; 2],
                     )?;
                     row.ensure_parents(self, commit.pending, root, row.path(target), None)?;

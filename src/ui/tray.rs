@@ -27,13 +27,42 @@ struct Active {
     /// when the platform actually hid the window, `Some(false)` when hiding is
     /// unsupported (Wayland) and we fell back to minimizing instead.
     hidden_window: Option<bool>,
+    /// On Wayland (`hidden_window == Some(false)`), track once the window actually
+    /// reports minimized so a subsequent un-minimize from the dock/taskbar tears
+    /// down the tray icon cleanly.
+    saw_minimized: bool,
+}
+
+fn check_visible_restored(
+    hidden_window: &mut Option<bool>,
+    saw_minimized: &mut bool,
+    is_visible: bool,
+    is_minimized: bool,
+) -> bool {
+    if hidden_window.is_none() {
+        *hidden_window = Some(!is_visible);
+    }
+    match *hidden_window {
+        Some(true) => is_visible,
+        Some(false) => {
+            if is_minimized {
+                *saw_minimized = true;
+                false
+            } else {
+                *saw_minimized
+            }
+        }
+        None => false,
+    }
 }
 #[derive(Clone, PartialEq)]
 struct State {
     tip: String,
     paused: bool,
     percent: Option<u8>,
+    can_pause: bool,
 }
+#[derive(Clone, Copy)]
 enum Command {
     Open,
     Toggle,
@@ -80,6 +109,7 @@ impl Desktop {
             tip: format!("ShadowFileSync - {name}\n{status}"),
             paused,
             percent,
+            can_pause: true,
         }
     }
     fn peer_tray_state(&self, st: &crate::peer::server::ServerLiveStatus) -> State {
@@ -91,6 +121,7 @@ impl Desktop {
             ),
             paused: false,
             percent: None,
+            can_pause: false,
         }
     }
     pub(super) fn update_tray(&mut self, app: &mut AppControl<'_>) {
@@ -124,11 +155,12 @@ impl Desktop {
         let Some(active) = self.tray.active.as_mut() else {
             return;
         };
-        if active.hidden_window.is_none() {
-            active.hidden_window = Some(!app.is_window_visible(Window::MAIN));
-        }
-        let visible_restored =
-            active.hidden_window == Some(true) && app.is_window_visible(Window::MAIN);
+        let visible_restored = check_visible_restored(
+            &mut active.hidden_window,
+            &mut active.saw_minimized,
+            app.is_window_visible(Window::MAIN),
+            app.is_window_minimized(Window::MAIN),
+        );
         let action = self.tray_tick(app);
         if app.reopened() || visible_restored || action == BgAction::Focus {
             self.tray.active = None;
@@ -141,6 +173,19 @@ impl Desktop {
         let Some(w) = &self.work else {
             // Support minimizing Controlled Peer ("被控中") to tray while no local sync is running.
             let _ = self.peer.poll();
+            let (bg_done, bg_error) = self.drain_bg_tasks_headless();
+            if bg_done {
+                self.autosave.save_soon();
+            }
+            if self.exit_error.is_none()
+                && let Err(e) = self.autosave.poll(&self.settings, &self.data)
+            {
+                self.tray.error = Some(tf("保存失败：{0}", &[&e]));
+                return BgAction::Focus;
+            }
+            if bg_error || self.peer.incoming_prompt_fresh || self.peer.pending_incoming.is_some() {
+                return BgAction::Focus;
+            }
             let Some(st) = self.peer.serving_status() else {
                 return BgAction::Focus;
             };
@@ -201,6 +246,7 @@ impl Active {
             icon,
             last,
             hidden_window: None,
+            saw_minimized: false,
         })
     }
 }
@@ -282,18 +328,25 @@ mod platform {
             false
         }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-            [tr("恢复窗口"), self.0.toggle(), tr("停止任务")]
+            let mut entries = vec![(tr("恢复窗口"), Command::Open)];
+            if self.0.can_pause {
+                entries.push((self.0.toggle(), Command::Toggle));
+            }
+            entries.push((
+                if self.0.can_pause {
+                    tr("停止任务")
+                } else {
+                    tr("立即断开")
+                },
+                Command::Cancel,
+            ));
+            entries
                 .into_iter()
-                .enumerate()
-                .map(|(i, label)| {
+                .map(|(label, cmd)| {
                     ksni::menu::StandardItem {
                         label: label.into(),
                         activate: Box::new(move |item: &mut Self| {
-                            let _ = item.1.send(match i {
-                                0 => Command::Open,
-                                1 => Command::Toggle,
-                                _ => Command::Cancel,
-                            });
+                            let _ = item.1.send(cmd);
                         }),
                         ..Default::default()
                     }
@@ -342,12 +395,25 @@ mod platform {
             // Drain stale events from previous tray icon lifetimes.
             while TrayIconEvent::receiver().try_recv().is_ok() {}
             while MenuEvent::receiver().try_recv().is_ok() {}
-            let items =
-                [tr("恢复窗口"), s.toggle(), tr("停止任务")].map(|v| MenuItem::new(v, true, None));
+            let items = [
+                MenuItem::new(tr("恢复窗口"), true, None),
+                MenuItem::new(s.toggle(), s.can_pause, None),
+                MenuItem::new(
+                    if s.can_pause {
+                        tr("停止任务")
+                    } else {
+                        tr("立即断开")
+                    },
+                    true,
+                    None,
+                ),
+            ];
             let menu = Menu::new();
-            for item in &items {
-                menu.append(item)?;
+            menu.append(&items[0])?;
+            if s.can_pause {
+                menu.append(&items[1])?;
             }
+            menu.append(&items[2])?;
             let icon = TrayIconBuilder::new()
                 .with_icon(tray_icon::Icon::from_rgba(s.rgba(), 32, 32)?)
                 .with_tooltip(&s.tip)
@@ -358,6 +424,12 @@ mod platform {
         }
         pub fn set(&self, s: &State) -> bool {
             self.items[1].set_text(s.toggle());
+            self.items[1].set_enabled(s.can_pause);
+            self.items[2].set_text(if s.can_pause {
+                tr("停止任务")
+            } else {
+                tr("立即断开")
+            });
             self.icon.set_tooltip(Some(&s.tip)).is_ok()
                 && tray_icon::Icon::from_rgba(s.rgba(), 32, 32)
                     .is_ok_and(|i| self.icon.set_icon(Some(i)).is_ok())
@@ -381,5 +453,65 @@ mod platform {
             }
             chosen
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_visible_restored_tracks_wayland_minimize_and_dock_restore() {
+        let mut hidden = None;
+        let mut saw_min = false;
+        // Wayland: hide_window ignored so window stays visible; minimize not yet applied.
+        assert!(!check_visible_restored(
+            &mut hidden,
+            &mut saw_min,
+            true,
+            false
+        ));
+        assert_eq!(hidden, Some(false));
+        assert!(!saw_min);
+        // Compositor applies minimize: tray stays active and records saw_minimized.
+        assert!(!check_visible_restored(
+            &mut hidden,
+            &mut saw_min,
+            true,
+            true
+        ));
+        assert!(saw_min);
+        // User restores window from dock/taskbar: minimized becomes false -> tear down tray.
+        assert!(check_visible_restored(
+            &mut hidden,
+            &mut saw_min,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn tray_visible_restored_tracks_hidden_window_platforms() {
+        let mut hidden = None;
+        let mut saw_min = false;
+        assert!(!check_visible_restored(
+            &mut hidden,
+            &mut saw_min,
+            false,
+            false
+        ));
+        assert_eq!(hidden, Some(true));
+        assert!(!check_visible_restored(
+            &mut hidden,
+            &mut saw_min,
+            false,
+            false
+        ));
+        assert!(check_visible_restored(
+            &mut hidden,
+            &mut saw_min,
+            true,
+            false
+        ));
     }
 }

@@ -14,9 +14,7 @@ pub use sfs_peer::server;
 #[cfg(test)]
 pub use sfs_peer::{stream, transport};
 
-pub use sfs_peer::{
-    format_peer_uri, get_active_session, list_active_sessions, parse_peer_uri,
-};
+pub use sfs_peer::{format_peer_uri, get_active_session, list_active_sessions, parse_peer_uri};
 #[cfg(test)]
 pub use sfs_peer::{parse_manual_socket_addrs, register_session, unregister_session};
 

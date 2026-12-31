@@ -152,7 +152,9 @@ pub(super) fn translate_peer_activity(raw: &str) -> String {
         "已连接，等待主控端操作" => tr("已连接，等待主控端操作").to_owned(),
         "正在扫描远程目录" => tr("正在扫描远程目录").to_owned(),
         "扫描完成，等待主控端操作" => tr("扫描完成，等待主控端操作").to_owned(),
-        "摘要校验完成，等待主控端操作" => tr("摘要校验完成，等待主控端操作").to_owned(),
+        "摘要校验完成，等待主控端操作" => {
+            tr("摘要校验完成，等待主控端操作").to_owned()
+        }
         "正在刷盘确认数据持久化" => tr("正在刷盘确认数据持久化").to_owned(),
         "同步完成，等待主控端操作" => tr("同步完成，等待主控端操作").to_owned(),
         "正在高速接收文件" => tr("正在高速接收文件").to_owned(),
@@ -660,13 +662,14 @@ impl Desktop {
                     let mut repair_target: Option<(String, String, std::net::SocketAddr)> = None;
                     let busy_work = self.work.is_some();
                     // Live two-sided scan progress card inside the Peer panel whenever a compare/scan is active!
-                    if let Some(w) = &self.work
+                    if let Some(w) = &mut self.work
+                        && w.progress.scan_active()
                         && matches!(
                             w.progress.phase(),
                             engine::Phase::Scanning | engine::Phase::Rechecking
                         )
                     {
-                        let elapsed = w.start.elapsed();
+                        let elapsed = w.meter.elapsed(w.start, &w.progress);
                         // Sheet inner width = `width` minus sheet horizontal padding (40) - scroll pr (10) - card padding (28).
                         let cards_w = width.saturating_sub(78);
                         ui.column()

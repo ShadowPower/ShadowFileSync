@@ -34,12 +34,22 @@ impl Remote {
         if let Some(peer) = &self.peer {
             peer.mkdir_exclusive(dir)?;
         } else {
-            self.with(|client| match client {
-                Client::Drive(drive) => {
-                    drive.mkdir_with_receipt(&path, |created| id = Some(created.to_owned()))
+            let create = |id: &mut Option<String>| {
+                self.with(|client| match client {
+                    Client::Drive(drive) => {
+                        drive.mkdir_with_receipt(&path, |created| *id = Some(created.to_owned()))
+                    }
+                    _ => client.mkdir(&path),
+                })
+            };
+            if let Err(err) = create(&mut id) {
+                if id.is_none() && retry::is_drive_auth_refreshed(&err) {
+                    p.check()?;
+                    create(&mut id)?;
+                } else {
+                    return Err(err);
                 }
-                _ => client.mkdir(&path),
-            })?;
+            }
         }
         ensure!(self.archive_parents(dir)?, "恢复父目录已消失");
         self.verify_created(dir, id.as_deref())?;
@@ -50,7 +60,7 @@ impl Remote {
     pub(super) fn verify_created(&self, dir: &Path, id: Option<&str>) -> Result<()> {
         if let Some(id) = id {
             let path = self.path(dir)?;
-            self.with(|client| {
+            self.with_retry(|client| {
                 let Client::Drive(drive) = client else {
                     bail!("远程目录协议已改变")
                 };
@@ -180,7 +190,7 @@ impl RootCreation {
             let next = dir.join(name);
             ensure!(parent.stat(&next)?.is_none(), "远程目录已被占用");
             if let Some(peer) = &parent.peer {
-                peer.mkdir(&next)?;
+                peer.mkdir_exclusive(&next)?;
                 state.confirmed = next;
             } else {
                 let path = parent.path(&next)?;

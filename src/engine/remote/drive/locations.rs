@@ -128,16 +128,54 @@ impl Address {
         ensure!(self.protocol == Protocol::Drive, "请选择 Google Drive");
         let mut primary = self.clone();
         primary.user = self.user.split(':').next().unwrap().to_owned();
-        let token = if password.is_empty() {
-            self.password()?
+        let use_saved = password.is_empty();
+        let client = if use_saved {
+            match primary.connect() {
+                Ok(client) => client,
+                Err(err) if self.user != primary.user => {
+                    // Fall back to location-scoped credentials (manual token or
+                    // legacy grant keyed under `self.key()`).
+                    let token = self.password().map_err(|_| err)?;
+                    match primary.connect_with(token) {
+                        Ok(client) => client,
+                        Err(e) if is_drive_401(&e) => {
+                            if let Some(Credential::Google(grant)) = self.credential()
+                                && let Ok(refreshed) = grant.lock_ok().force_refresh()
+                            {
+                                primary.connect_with(refreshed)?
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         } else {
-            password
+            primary.connect_with(password)?
         };
-        let Client::Drive(drive) = primary.connect_with(token)? else {
+        let Client::Drive(mut drive) = client else {
             unreachable!()
         };
-        let mut names: Vec<_> = drive
-            .locations()?
+        let locations = match drive.locations() {
+            Ok(locations) => locations,
+            Err(err) if use_saved && is_drive_401(&err) => {
+                if let Some(Credential::Google(grant)) =
+                    primary.credential().or_else(|| self.credential())
+                    && let Ok(refreshed) = grant.lock_ok().force_refresh()
+                    && clean(&refreshed)
+                    && let Ok(header) = bearer_header(&refreshed)
+                {
+                    drive.set_auth(header);
+                    drive.locations()?
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        };
+        let mut names: Vec<_> = locations
             .into_iter()
             .map(|item| item.name)
             .filter(|name| valid_name(name) && !name.contains('|'))
@@ -237,11 +275,11 @@ impl Remote {
         missing: PathBuf,
         p: &Progress,
     ) -> Result<DrivePath> {
-        self.with(|client| {
+        self.with_retry(|client| {
             let Client::Drive(drive) = client else {
                 bail!("此目录不在 Google Drive 上")
             };
-            drive.lineage(folder, missing, p)
+            drive.lineage(folder, missing.clone(), p)
         })
     }
 }

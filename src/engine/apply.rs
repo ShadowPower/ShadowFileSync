@@ -424,16 +424,29 @@ fn check_parents_with(
     Ok(true)
 }
 
-// Phase-scoped parent/root verification cache. Never shared across phases or
-// retries, and never caches errors: any unexpected or invalid component falls
-// back to uncached `check_parents` so error handling and retries stay identical.
-#[derive(Default)]
+// Phase-scoped parent/root verification cache. Never shared across phases,
+// waits/pauses/prompts, or retries, and never caches errors: any unexpected
+// or invalid component falls back to uncached `check_parents` so error
+// handling and retries stay identical.
 struct CheckedParents {
     mtp: remote::mtp::Preview,
     by_root: HashMap<PathBuf, HashMap<PathBuf, bool>>,
+    wait_epoch: u64,
 }
 
 impl CheckedParents {
+    fn new(wait_epoch: u64) -> Self {
+        Self {
+            mtp: remote::mtp::Preview::default(),
+            by_root: HashMap::new(),
+            wait_epoch,
+        }
+    }
+
+    fn is_fresh(&self, p: &Progress) -> bool {
+        p.wait_epoch() == self.wait_epoch
+    }
+
     fn ensure_root(&mut self, root: &Path) -> Option<&mut HashMap<PathBuf, bool>> {
         if !self.by_root.contains_key(root) {
             if metadata(root).ok().flatten().is_some_and(|m| m.is_dir())
@@ -493,8 +506,12 @@ impl CheckedParents {
         }
     }
 
-    fn prepare_rows<T: std::ops::Deref<Target = Row>>(pairs: &[PairState], rows: &[T]) -> Self {
-        let mut cache = Self::default();
+    fn prepare_rows<T: std::ops::Deref<Target = Row>>(
+        pairs: &[PairState],
+        rows: &[T],
+        wait_epoch: u64,
+    ) -> Self {
+        let mut cache = Self::new(wait_epoch);
         let mut last = [None; 2];
         for row in rows {
             let state = &pairs[row.pair];
@@ -595,7 +612,9 @@ fn validate_with_parents(
 ) -> Result<()> {
     progress.check()?;
     let exists = match validation {
-        Validation::Preview(Some(cache)) => cache.check_parents(root, rel, false)?,
+        Validation::Preview(Some(cache)) if cache.is_fresh(progress) => {
+            cache.check_parents(root, rel, false)?
+        }
         _ => check_parents(root, rel, false)?,
     };
     if !exists {
@@ -773,6 +792,7 @@ impl Plan {
         hash: bool,
         parents: Option<&CheckedParents>,
     ) -> Result<()> {
+        let parents = parents.filter(|cache| cache.is_fresh(p));
         if hash
             && p.phase() == Phase::Preflight
             && let Some(cache) = parents
@@ -780,9 +800,13 @@ impl Plan {
             && server.address.protocol == remote::Protocol::Mtp
             && row.sides[i].as_ref().is_none_or(|s| s.hash.is_none())
         {
-            return cache
-                .mtp
-                .validate(server, row.path(i), row.sides[i].as_ref(), p);
+            p.check()?;
+            if cache.is_fresh(p) {
+                return cache
+                    .mtp
+                    .validate(server, row.path(i), row.sides[i].as_ref(), p);
+            }
+            return row.validate_side(state, i, p, hash);
         }
         if let Some(cache) = parents
             && state.server(i).is_none()
@@ -1317,8 +1341,7 @@ impl Plan {
                         }
                         let batch = if special.is_empty() { group } else { &ordinary };
                         let names = combine_names && special.is_empty();
-                        if let Some(mismatched) =
-                            peer_batch::peer_preflight(self, batch, p, names)?
+                        if let Some(mismatched) = peer_batch::peer_preflight(self, batch, p, names)?
                         {
                             names_checked.store(names && mismatched.is_empty(), Relaxed);
                             if special.is_empty() && mismatched.is_empty() {
@@ -1329,7 +1352,13 @@ impl Plan {
                             group = &peer_fallback;
                         }
                     }
-                    let parents = CheckedParents::prepare_rows(&self.pairs, group);
+                    let parents_epoch = p.wait_epoch();
+                    let parents_failed = p.decisions.failed.load(Relaxed);
+                    let parents = if p.can_prompt() {
+                        CheckedParents::new(parents_epoch)
+                    } else {
+                        CheckedParents::prepare_rows(&self.pairs, group, parents_epoch)
+                    };
                     let state = &self.pairs[group[0].pair];
                     let listed = |side| -> Result<Vec<bool>> {
                         let mut flags = Vec::new();
@@ -1358,7 +1387,10 @@ impl Plan {
                         self.file_step(r, p, |retry| {
                             let mut first = !retry;
                             retry::run(&self.job, p, || {
-                                let cache = first.then_some(&parents);
+                                let cache = (first
+                                    && parents.is_fresh(p)
+                                    && p.decisions.failed.load(Relaxed) == parents_failed)
+                                    .then_some(&parents);
                                 first = false;
                                 self.validate_with_parents(
                                     r,
@@ -1903,7 +1935,13 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
-                    let mut dir_parents = CheckedParents::default();
+                    // A user decision can leave directory creation waiting indefinitely.
+                    // Disable parent caching when interactive prompts are enabled, and
+                    // invalidate across any pause/wait or error decision.
+                    let allow_dir_cache = !p.can_prompt();
+                    let mut last_wait_epoch = p.wait_epoch();
+                    let mut last_failed = p.decisions.failed.load(Relaxed);
+                    let mut dir_parents = CheckedParents::new(last_wait_epoch);
                     let peer = self.copy_destination.is_none()
                         && peer_batch::pair_has_peer(&self.pairs[group[0].pair]);
                     for run in
@@ -1926,12 +1964,14 @@ impl Plan {
                                 None
                             };
                             let failed_before = p.decisions.failed.load(Relaxed);
+                            let wait_before = p.wait_epoch();
                             let mut advanced = 0usize;
                             for row in window {
                                 if advanced > 0
                                     && allow_batch
                                     && checked_at.is_some_and(|at| at.elapsed() >= DELETE_RECHECK)
                                     && p.decisions.failed.load(Relaxed) == failed_before
+                                    && p.wait_epoch() == wait_before
                                 {
                                     // Refresh the remaining window in 1 BatchValidate RTT instead
                                     // of degrading to O(N) sequential StatPath calls!
@@ -1941,9 +1981,17 @@ impl Plan {
                                 if row.completed.get().is_some() {
                                     continue;
                                 }
+                                p.check()?;
+                                let cur_wait_epoch = p.wait_epoch();
+                                let cur_failed = p.decisions.failed.load(Relaxed);
+                                if cur_wait_epoch != last_wait_epoch || cur_failed != last_failed {
+                                    dir_parents = CheckedParents::new(cur_wait_epoch);
+                                    last_wait_epoch = cur_wait_epoch;
+                                    last_failed = cur_failed;
+                                }
                                 let t = row.action.target().unwrap();
                                 let state = &self.pairs[row.pair];
-                                if !row.follows_links() {
+                                if allow_dir_cache && !row.follows_links() {
                                     for side in 0..2 {
                                         if state.server(side).is_none() {
                                             dir_parents.record(
@@ -1961,12 +2009,19 @@ impl Plan {
                                     }
                                     let mut first = !retry;
                                     retry::run(&self.job, p, || {
-                                        let cache = first.then_some(&dir_parents);
+                                        let is_first = first;
                                         first = false;
-                                        let reuse_source = checked_at
-                                            .is_some_and(|at| at.elapsed() < DELETE_RECHECK)
-                                            && p.decisions.failed.load(Relaxed) == failed_before;
-                                        if reuse_source && cache.is_some() {
+                                        let cache = (allow_dir_cache
+                                            && is_first
+                                            && dir_parents.is_fresh(p)
+                                            && p.decisions.failed.load(Relaxed) == last_failed)
+                                            .then_some(&dir_parents);
+                                        let reuse_source = is_first
+                                            && checked_at
+                                                .is_some_and(|at| at.elapsed() < DELETE_RECHECK)
+                                            && p.decisions.failed.load(Relaxed) == failed_before
+                                            && p.wait_epoch() == wait_before;
+                                        if reuse_source {
                                             Self::validate_side_with_parents(
                                                 row, state, t, p, false, cache,
                                             )?;
@@ -1991,12 +2046,17 @@ impl Plan {
                                             return remote.ensure_dir(row.path(t));
                                         }
                                         let (target, rel) = row.location(&state.roots[t], t, false);
+                                        let ensure_cache = cache.filter(|c| {
+                                            !row.follows_links()
+                                                && c.is_fresh(p)
+                                                && p.decisions.failed.load(Relaxed) == last_failed
+                                        });
                                         row.ensure_parents(
                                             self,
                                             commit.pending,
                                             target,
                                             rel,
-                                            cache.filter(|_| !row.follows_links()),
+                                            ensure_cache,
                                         )?;
                                         let path = target.join(rel);
                                         let source = row.physical(state, 1 - t, false);
@@ -2006,11 +2066,24 @@ impl Plan {
                                             self.job.metadata,
                                             commit.pending,
                                         )
-                                        .with_context(|| format!("创建目录失败：{}", path.display()))
+                                        .with_context(
+                                            || format!("创建目录失败：{}", path.display()),
+                                        )
                                     })
                                 })?;
+                                let post_wait_epoch = p.wait_epoch();
+                                let post_failed = p.decisions.failed.load(Relaxed);
+                                if post_wait_epoch != last_wait_epoch || post_failed != last_failed
+                                {
+                                    dir_parents = CheckedParents::new(post_wait_epoch);
+                                    last_wait_epoch = post_wait_epoch;
+                                    last_failed = post_failed;
+                                }
                                 if created.is_some() {
-                                    if !row.follows_links() && state.server(t).is_none() {
+                                    if allow_dir_cache
+                                        && !row.follows_links()
+                                        && state.server(t).is_none()
+                                    {
                                         dir_parents.mark_existing(&state.roots[t], row.path(t));
                                     }
                                     row.finish(p, None);
@@ -2840,7 +2913,8 @@ impl Plan {
         let staged = if self.job.verify {
             self.verified_batch(rows, commit, p)?
         } else {
-            let stage_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
+            let stage_parents =
+                cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch()));
             let staged: Result<Vec<_>> = rows
                 .par_iter()
                 .map(|row| {
@@ -2849,7 +2923,9 @@ impl Plan {
                         let t = row.action.target().unwrap();
                         let state = &self.pairs[row.pair];
                         let target = &state.roots[t];
-                        let Some(stage_parents) = stage_parents.as_ref().filter(|_| !retry) else {
+                        let Some(stage_parents) =
+                            stage_parents.as_ref().filter(|c| !retry && c.is_fresh(p))
+                        else {
                             self.validate(row, p, retry)?;
                             row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
                             return self.prepare(row, false, false, 4, p);
@@ -2861,7 +2937,9 @@ impl Plan {
                             row.path(t),
                             Some(stage_parents),
                         )?;
-                        if stage_parents.lookup(&state.roots[1 - t], row.path(1 - t)) != Some(true)
+                        if !stage_parents.is_fresh(p)
+                            || stage_parents.lookup(&state.roots[1 - t], row.path(1 - t))
+                                != Some(true)
                         {
                             self.validate(row, p, false)?;
                         }
@@ -2880,7 +2958,8 @@ impl Plan {
             }
             staged
         };
-        let commit_parents = cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows));
+        let commit_parents =
+            cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch()));
         rows.par_iter()
             .zip(staged)
             .try_for_each(|(row, tmp)| -> Result<()> {
@@ -2893,9 +2972,13 @@ impl Plan {
                     row.action.target().unwrap(),
                     false,
                 )));
-                if let Err(error) =
-                    self.commit_with_parents(row, tmp, archives, p, commit_parents.as_ref())
-                {
+                if let Err(error) = self.commit_with_parents(
+                    row,
+                    tmp,
+                    archives,
+                    p,
+                    commit_parents.as_ref().filter(|c| c.is_fresh(p)),
+                ) {
                     return self.publication_error(row, archives, writers, p, error);
                 }
                 let t = row.action.target().unwrap();
@@ -3496,6 +3579,64 @@ mod tests {
         assert_eq!(
             fs::read(right.join("sync.ffs_lock")).unwrap(),
             b"foreign-right"
+        );
+    }
+
+    #[test]
+    fn checked_parents_invalidated_across_pause_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+
+        let p = Progress::default();
+        let mut cache = CheckedParents::new(p.wait_epoch());
+        cache.record(&root, Path::new("sub/file.txt"), false);
+        assert!(cache.is_fresh(&p));
+        assert_eq!(cache.lookup(&root, Path::new("sub/file.txt")), Some(true));
+
+        validate_with_parents(
+            &root,
+            Path::new("sub/file.txt"),
+            None,
+            &p,
+            false,
+            64 * 1024,
+            Validation::Preview(Some(&cache)),
+        )
+        .unwrap();
+
+        // Simulate a pause/resume during which `sub` is replaced by a symlink (or file).
+        p.toggle_pause();
+        fs::remove_dir(root.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(root.join("sub"), "not-a-dir").unwrap();
+        p.toggle_pause();
+
+        assert!(
+            !cache.is_fresh(&p),
+            "CheckedParents must be invalidated after pause/resume"
+        );
+        // Validation must ignore the stale CheckedParents entry and reject the altered parent.
+        let err = validate_with_parents(
+            &root,
+            Path::new("sub/file.txt"),
+            None,
+            &p,
+            false,
+            64 * 1024,
+            Validation::Preview(Some(&cache)),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("路径含链接或特殊文件") || msg.contains("父目录已改变"),
+            "unexpected error: {err:#}"
         );
     }
 }

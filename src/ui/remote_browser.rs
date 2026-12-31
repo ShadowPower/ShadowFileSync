@@ -1104,9 +1104,7 @@ impl Desktop {
                                     let visible_quick: Vec<_> = roots
                                         .quick
                                         .iter()
-                                        .filter(|q| {
-                                            !roots.volumes.iter().any(|v| v.path == q.path)
-                                        })
+                                        .filter(|q| !roots.volumes.iter().any(|v| v.path == q.path))
                                         .collect();
                                     if !visible_quick.is_empty() {
                                         section_hdr(ui, tr("常用位置"));

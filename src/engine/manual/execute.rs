@@ -18,6 +18,64 @@ impl EditMode {
 
 type Siblings = HashMap<PathBuf, HashMap<String, Option<std::ffi::OsString>>>;
 
+fn is_peer_lock_err(msg: &str) -> bool {
+    msg.contains("ERR_LOCK:") || msg.contains("(ERR_LOCK)")
+}
+
+fn is_fatal_peer_outcome(msg: &str) -> bool {
+    sfs_peer::platform::fatal_error_prefix(msg).is_some()
+}
+
+enum PeerDeleteBatchOutcome {
+    Done(usize),
+    Retryable {
+        completed: usize,
+        error: anyhow::Error,
+    },
+    Fatal {
+        completed: usize,
+        lock_lost: bool,
+        error: anyhow::Error,
+    },
+}
+
+fn classify_peer_delete_outcomes(
+    results: &[crate::peer::protocol::BatchOpOutcome],
+) -> Result<PeerDeleteBatchOutcome> {
+    let mut completed = 0;
+    let mut retryable: Option<anyhow::Error> = None;
+    let mut fatal: Option<(bool, anyhow::Error)> = None;
+    for result in results {
+        ensure!(!result.skipped, "远程文件删除未完成");
+        if result.ok {
+            ensure!(
+                retryable.is_none() && fatal.is_none(),
+                "远程删除结果顺序异常，已停止操作"
+            );
+            completed += 1;
+        } else if retryable.is_none() && fatal.is_none() {
+            if is_peer_lock_err(&result.error) {
+                fatal = Some((true, anyhow::anyhow!("{}", result.error)));
+            } else if is_fatal_peer_outcome(&result.error) {
+                fatal = Some((false, anyhow::anyhow!("{}", result.error)));
+            } else {
+                retryable = Some(anyhow::anyhow!("{}", result.error));
+            }
+        }
+    }
+    if let Some((lock_lost, error)) = fatal {
+        return Ok(PeerDeleteBatchOutcome::Fatal {
+            completed,
+            lock_lost,
+            error,
+        });
+    }
+    if let Some(error) = retryable {
+        return Ok(PeerDeleteBatchOutcome::Retryable { completed, error });
+    }
+    Ok(PeerDeleteBatchOutcome::Done(completed))
+}
+
 impl Plan {
     pub(super) fn check_rename_name(
         &self,
@@ -158,20 +216,38 @@ impl Plan {
         } else {
             FileTask::Delete(path)
         });
-        let results = peer.session()?.batch_delete(&request)?;
-        let mut completed = 0;
-        let mut error = None;
-        for result in results {
-            ensure!(!result.skipped, "远程文件删除未完成");
-            if result.ok {
-                ensure!(error.is_none(), "远程删除结果顺序异常，已停止操作");
-                completed += 1;
-            } else if error.is_none() {
-                error = Some(anyhow::anyhow!("{}", result.error));
+        let results = match peer.session()?.batch_delete(&request) {
+            Ok(results) => results,
+            Err(e) => {
+                if is_peer_lock_err(&format!("{e:#}")) {
+                    peer.invalidate_lock();
+                    p.lock_lost.store(true, Relaxed);
+                }
+                return Err(e);
+            }
+        };
+        match classify_peer_delete_outcomes(&results)? {
+            PeerDeleteBatchOutcome::Done(completed) => {
+                p.done.fetch_add(completed as u64, Relaxed);
+                Ok((completed, None))
+            }
+            PeerDeleteBatchOutcome::Retryable { completed, error } => {
+                p.done.fetch_add(completed as u64, Relaxed);
+                Ok((completed, Some(error)))
+            }
+            PeerDeleteBatchOutcome::Fatal {
+                completed,
+                lock_lost,
+                error,
+            } => {
+                p.done.fetch_add(completed as u64, Relaxed);
+                if lock_lost {
+                    peer.invalidate_lock();
+                    p.lock_lost.store(true, Relaxed);
+                }
+                Err(error)
             }
         }
-        p.done.fetch_add(completed as u64, Relaxed);
-        Ok((completed, error))
     }
 
     fn edit_one(
@@ -477,5 +553,82 @@ impl Plan {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peer::protocol::BatchOpOutcome;
+
+    fn outcome(op_id: u32, ok: bool, error: &str) -> BatchOpOutcome {
+        BatchOpOutcome {
+            op_id,
+            ok,
+            skipped: false,
+            error: error.to_owned(),
+            archive: None,
+            published_mtime_sec: 0,
+            published_mtime_nsec: 0,
+            published_file_id: 0,
+        }
+    }
+
+    #[test]
+    fn peer_delete_batch_classifies_lock_and_fatal_mid_batch_outcomes() {
+        for err in ["ERR_LOCK: writer lost", "远程锁已失效 (ERR_LOCK)"] {
+            let res = classify_peer_delete_outcomes(&[
+                outcome(0, true, ""),
+                outcome(1, false, err),
+                outcome(2, false, "stopped"),
+            ])
+            .unwrap();
+            match res {
+                PeerDeleteBatchOutcome::Fatal {
+                    completed,
+                    lock_lost,
+                    ..
+                } => {
+                    assert_eq!(completed, 1);
+                    assert!(lock_lost, "{err}");
+                }
+                _ => panic!("expected fatal lock error for {err}"),
+            }
+        }
+        for err in [
+            "ERR_READ_ONLY: peer is read only",
+            "ERR_AUTH: revoked",
+            "ERR_DISK_FULL: no space",
+            "ERR_CANCELLED: aborted",
+        ] {
+            let res =
+                classify_peer_delete_outcomes(&[outcome(0, true, ""), outcome(1, false, err)])
+                    .unwrap();
+            match res {
+                PeerDeleteBatchOutcome::Fatal {
+                    completed,
+                    lock_lost,
+                    ..
+                } => {
+                    assert_eq!(completed, 1);
+                    assert!(!lock_lost, "{err}");
+                }
+                _ => panic!("expected fatal error for {err}"),
+            }
+        }
+        let retryable =
+            classify_peer_delete_outcomes(&[outcome(0, true, ""), outcome(1, false, "file busy")])
+                .unwrap();
+        assert!(matches!(
+            retryable,
+            PeerDeleteBatchOutcome::Retryable { completed: 1, .. }
+        ));
+        assert!(
+            classify_peer_delete_outcomes(&[
+                outcome(0, false, "ERR_LOCK: lost"),
+                outcome(1, true, ""),
+            ])
+            .is_err()
+        );
     }
 }

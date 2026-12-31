@@ -399,6 +399,9 @@ pub(super) struct Drive {
     pub(super) folders: FolderCache,
 }
 impl Drive {
+    pub(super) fn auth(&self) -> &HeaderValue {
+        &self.auth
+    }
     pub(super) fn set_auth(&mut self, header: HeaderValue) {
         self.auth = header;
     }
@@ -1491,7 +1494,7 @@ impl Drive {
         self.stages.lock_ok().remove(path);
         Ok(())
     }
-    pub(super) fn release_lock(&self, path: &str, token: &str) -> Result<()> {
+    pub(super) fn release_lock_marker(&self, path: &str, token: &str) -> Result<()> {
         let marker = format!("{path}/{token}");
         // A failed PATCH response may leave an empty owner folder behind.
         // remove() checks both the saved POST ID and emptiness on each
@@ -1501,6 +1504,11 @@ impl Drive {
         {
             return Err(error);
         }
+        Ok(())
+    }
+
+    pub(super) fn release_lock_folder(&self, path: &str, token: &str) -> Result<()> {
+        let marker = format!("{path}/{token}");
         if let Err(error) = self.remove(path, true, None) {
             if !retry::drive_io_failure(&error) {
                 return Err(error);
@@ -1509,6 +1517,12 @@ impl Drive {
         }
         self.stages.lock_ok().remove(&marker);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_lock(&self, path: &str, token: &str) -> Result<()> {
+        self.release_lock_marker(path, token)?;
+        self.release_lock_folder(path, token)
     }
 
     pub(super) fn check_lock(&self, path: &str, token: &str) -> Result<()> {
@@ -2404,7 +2418,7 @@ impl Remote {
         target: &str,
         recheck: Option<&Path>,
     ) -> Result<Option<Stamp>> {
-        self.with(|client| {
+        self.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("非 Drive 快捷方式连接")
             };
@@ -2449,7 +2463,7 @@ impl Remote {
         }
         verify()?;
         let (src, dst) = (self.path(from)?, self.path(to)?);
-        let revision = self.with(|client| {
+        let revision = self.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("在线文档只能保存到 Drive")
             };
@@ -2468,7 +2482,7 @@ impl Remote {
 
     pub(in crate::engine) fn retire_empty_archive(&self, rel: &Path, p: &Progress) -> Result<()> {
         let path = self.path(rel)?;
-        let res = self.with(|client| {
+        let res = self.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("存档协议已改变")
             };
@@ -2499,7 +2513,7 @@ impl Remote {
         let path = self.path(rel)?;
         let (folder, name) = path.rsplit_once('/').context("无效的 Drive 存档路径")?;
         p.check()?;
-        let result = self.with(|client| {
+        let result = self.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("在线文档只能存档到 Drive")
             };
@@ -2547,7 +2561,7 @@ impl Remote {
         );
         let target = stamp.link_target().context("缺少快捷方式目标")?;
         let src = source.path(from)?;
-        let resource = source.with(|client| {
+        let resource = source.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("需要 Drive 快捷方式来源")
             };
@@ -2599,7 +2613,7 @@ impl Remote {
         }
         let src = source.path(from)?;
         let dst = self.path(to)?;
-        let (item, resource) = source.with(|client| {
+        let (item, resource) = source.with_retry(|client| {
             let Client::Drive(d) = client else {
                 bail!("需要 Drive 来源")
             };
@@ -2628,10 +2642,10 @@ impl Remote {
             let _verify = p.verifying();
             let digest = match expected.hash {
                 Some(hash) => hash,
-                None => source.download(from, &mut std::io::sink(), expected.size, p)?,
+                None => source.download_digest(from, expected.size, p)?,
             };
             ensure!(
-                self.download(to, &mut std::io::sink(), saved.size, p)? == digest,
+                self.download_digest(to, saved.size, p)? == digest,
                 "Drive 云端副本内容校验失败"
             );
             saved.hash = Some(digest);

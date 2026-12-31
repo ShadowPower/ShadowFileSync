@@ -107,7 +107,7 @@ impl Remote {
                     dir_lock::marker_signature(&bytes).context("远程目录锁格式无效，已保留")
                 };
                 if self.address.shortcuts {
-                    self.with(|client| {
+                    self.with_retry(|client| {
                         let Client::Drive(drive) = client else {
                             bail!("快捷方式仅适用于 Drive")
                         };
@@ -206,7 +206,7 @@ pub(super) fn acquire_with_timing(
     loop {
         let iter_start = std::time::Instant::now();
         p.check()?;
-        let Err(error) = server.with(|c| c.mkdir(path)) else {
+        let Err(error) = server.with_retry(|c| c.mkdir(path)) else {
             return Ok(());
         };
         let root = Path::new(LOCK);
@@ -270,55 +270,68 @@ pub(super) fn acquire_with_timing(
             previous.clone_from(name);
             observed_new = true;
         } else if (!drive || renewable) && unchanged >= stale {
-            p.check()?;
-            let mut marker_removed = false;
-            let result = server.with(|c| {
-                c.check_lock_dir(path)?;
-                let marker = format!("{path}/{name}");
-                if let Client::Drive(d) = c {
-                    d.retire_heartbeat(path, name)?;
-                } else {
-                    c.rmdir(marker).context("远程锁已续期或无法接管")?;
-                }
-                marker_removed = true;
-                c.rmdir(path)
-            });
-            if let Err(error) = result {
-                // If we already deleted the stale heartbeat marker and only the
-                // outer `rmdir(LOCK)` failed on a transient disconnect, retry
-                // `rmdir(LOCK)` once on a fresh connection so we never leave an
-                // un-reclaimable empty lock directory behind.
-                if marker_removed && p.check().is_ok() && server.with(|c| c.rmdir(path)).is_ok() {
+            let mut auth_retried = false;
+            loop {
+                p.check()?;
+                let mut marker_removed = false;
+                let result = server.with(|c| {
+                    c.check_lock_dir(path)?;
+                    let marker = format!("{path}/{name}");
+                    if let Client::Drive(d) = c {
+                        d.retire_heartbeat(path, name)?;
+                    } else {
+                        c.rmdir(marker).context("远程锁已续期或无法接管")?;
+                    }
+                    marker_removed = true;
+                    c.rmdir(path)
+                });
+                if let Err(error) = result {
+                    // If we already deleted the stale heartbeat marker and only the
+                    // outer `rmdir(LOCK)` failed on a transient disconnect, retry
+                    // `rmdir(LOCK)` once on a fresh connection so we never leave an
+                    // un-reclaimable empty lock directory behind.
+                    if marker_removed
+                        && p.check().is_ok()
+                        && server.with_retry(|c| c.rmdir(path)).is_ok()
+                    {
+                        previous.clear();
+                        unchanged = Duration::ZERO;
+                        break;
+                    }
+                    if !marker_removed && !auth_retried && retry::is_drive_auth_refreshed(&error) {
+                        auth_retried = true;
+                        continue;
+                    }
+                    // A live owner may have renewed or released just before
+                    // removal. Observe the successor from scratch, never try
+                    // to delete it using the prior owner's elapsed time.
+                    p.check()?;
+                    let still_present = if server.stat_fresh(root)?.is_none() {
+                        false
+                    } else {
+                        match server.list(root, p) {
+                            Ok(entries) => {
+                                if marker_removed && entries.is_empty() {
+                                    let _ = server.with_retry(|c| c.rmdir(path));
+                                    false
+                                } else {
+                                    entries.iter().any(|(entry, _)| entry == name)
+                                }
+                            }
+                            Err(_) if p.check().is_ok() && server.stat_fresh(root)?.is_none() => {
+                                false
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    if still_present {
+                        return Err(error);
+                    }
                     previous.clear();
                     unchanged = Duration::ZERO;
-                    continue;
+                    pause(true, None)?;
                 }
-                // A live owner may have renewed or released just before
-                // removal. Observe the successor from scratch, never try
-                // to delete it using the prior owner's elapsed time.
-                p.check()?;
-                let still_present = if server.stat_fresh(root)?.is_none() {
-                    false
-                } else {
-                    match server.list(root, p) {
-                        Ok(entries) => {
-                            if marker_removed && entries.is_empty() {
-                                let _ = server.with(|c| c.rmdir(path));
-                                false
-                            } else {
-                                entries.iter().any(|(entry, _)| entry == name)
-                            }
-                        }
-                        Err(_) if p.check().is_ok() && server.stat_fresh(root)?.is_none() => false,
-                        Err(e) => return Err(e),
-                    }
-                };
-                if still_present {
-                    return Err(error);
-                }
-                previous.clear();
-                unchanged = Duration::ZERO;
-                pause(true, None)?;
+                break;
             }
             continue;
         }
@@ -377,7 +390,7 @@ impl Lease {
         };
         let name = token(prefix)?;
         acquire(&server, &path, p)?;
-        if let Err(e) = server.with(|c| {
+        if let Err(e) = server.with_retry(|c| {
             c.check_lock_dir(&path)?;
             c.mkdir(format!("{path}/{name}"))
         }) {
@@ -390,7 +403,7 @@ impl Lease {
                     .list(Path::new(LOCK), &cleanup_p)
                     .is_ok_and(|items| items.is_empty())
                 {
-                    let _ = server.with(|c| c.rmdir(&path));
+                    let _ = server.with_retry(|c| c.rmdir(&path));
                 }
                 return Err(e);
             }
@@ -460,6 +473,15 @@ impl Lease {
     pub fn verify(&self) -> Result<()> {
         self.server.check_writer()
     }
+    #[cfg(test)]
+    pub(super) fn from_held_for_test(server: Arc<Remote>, p: &Progress) -> Self {
+        Self {
+            server,
+            _held: dir_lock::Held::new(p),
+            worker: None,
+            unlocked: false,
+        }
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -480,21 +502,38 @@ impl Drop for Lease {
         if let Some(token) = self.server.lease.write_ok().take()
             && let Ok(path) = self.server.path(Path::new(LOCK))
         {
-            let _ = self.server.with(|c| {
-                if let Client::Drive(drive) = c {
-                    return drive.release_lock(&path, &token);
+            if self.server.address.protocol == Protocol::Drive {
+                if self
+                    .server
+                    .with_retry(|c| {
+                        let Client::Drive(drive) = c else {
+                            unreachable!()
+                        };
+                        drive.release_lock_marker(&path, &token)
+                    })
+                    .is_ok()
+                {
+                    let _ = self.server.with_retry(|c| {
+                        let Client::Drive(drive) = c else {
+                            unreachable!()
+                        };
+                        drive.release_lock_folder(&path, &token)
+                    });
                 }
-                c.check_lock_dir(&path)?;
-                c.rmdir(format!("{path}/{token}"))?;
-                c.rmdir(&path)
-            });
+            } else {
+                let _ = self.server.with_retry(|c| {
+                    c.check_lock_dir(&path)?;
+                    c.rmdir(format!("{path}/{token}"))?;
+                    c.rmdir(&path)
+                });
+            }
         }
     }
 }
 
 impl Remote {
     fn check_drive_lock(&self, path: &str, token: &str) -> Result<()> {
-        self.with(|client| {
+        self.with_retry(|client| {
             let Client::Drive(drive) = client else {
                 bail!("写入锁协议不一致");
             };
@@ -504,7 +543,7 @@ impl Remote {
 
     fn renew_heartbeat(&self, path: &str, old: &str, next: &str, p: &Progress) -> bool {
         let rename = || {
-            self.with(|c| {
+            self.with_retry(|c| {
                 c.check_lock_dir(path)?;
                 c.rename(&format!("{path}/{old}"), &format!("{path}/{next}"))
             })
@@ -535,7 +574,7 @@ impl Remote {
     fn confirm_heartbeat(&self, path: &str, old: Option<&str>, next: &str, p: &Progress) -> bool {
         if self.address.protocol == Protocol::Drive {
             return self
-                .with(|client| {
+                .with_retry(|client| {
                     let Client::Drive(drive) = client else {
                         bail!("写入锁协议不一致");
                     };

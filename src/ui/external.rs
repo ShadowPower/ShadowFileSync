@@ -320,20 +320,39 @@ impl Desktop {
         line(ui);
         let custom = dialog.selected != 0;
         let remote = !dialog.sources.is_empty();
+        let all_editable = remote
+            && dialog
+                .sources
+                .values()
+                .all(crate::engine::remote::Snapshot::editable);
+        if !all_editable {
+            dialog.write_back = false;
+        }
         if remote {
-            if custom
-                && ui
-                    .checkbox(
-                        &mut dialog.write_back,
-                        tr("编辑完成后自动上传修改（保留旧版本）"),
-                    )
-                    .changed()
-            {
-                dialog.confirmed = false;
+            if custom {
+                let mut changed_wb = false;
+                ui.row().w_fill().disabled(!all_editable).children(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut dialog.write_back,
+                            tr("编辑完成后自动上传修改（保留旧版本）"),
+                        )
+                        .changed()
+                    {
+                        changed_wb = true;
+                    }
+                });
+                if !all_editable {
+                    dialog.write_back = false;
+                } else if changed_wb {
+                    dialog.confirmed = false;
+                }
             }
             let uses_local = dialog.draft.1.contains("%local_path");
             ui.text(if dialog.write_back {
                 tr("请使用支持等待退出的编辑器（如 code --wait %local_paths%），关闭编辑器后自动回写。")
+            } else if custom && !all_editable {
+                tr("所选远程项目不可回写（如只读连接、目录、链接或在线文档），仅支持下载临时副本查看。")
             } else if custom && !uses_local {
                 tr("当前命令未使用 %local_path% / %local_paths%，将直接传入原始远程地址而非临时文件。")
             } else {

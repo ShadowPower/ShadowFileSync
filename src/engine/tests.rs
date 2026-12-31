@@ -8281,3 +8281,80 @@ fn batched_copy_checks_the_open_source_identity_not_just_the_path() {
     assert!(result.is_err());
     assert_eq!(stage.as_file().metadata().unwrap().len(), 0);
 }
+
+#[test]
+fn start_pass_and_start_recheck_reset_scan_sides_and_scan_active() {
+    let p = Progress::default();
+    assert!(!p.scan_active());
+    let meta = ScanSideMeta {
+        label: "Phone".into(),
+        peer_device: Some((
+            crate::peer::identity::PeerOs::Android,
+            crate::peer::identity::DeviceForm::Phone,
+        )),
+    };
+    p.set_scan_sides(meta.clone(), ScanSideMeta::default());
+    assert!(p.scan_active());
+    assert_eq!(p.scan_sides()[0].label, "Phone");
+
+    let gen0 = p.pass_generation();
+    p.start_pass();
+    assert!(!p.scan_active());
+    assert!(p.scan_sides()[0].label.is_empty());
+    assert!(p.scan_sides()[0].peer_device.is_none());
+    assert_eq!(p.pass_generation(), gen0 + 1);
+
+    p.set_scan_sides(ScanSideMeta::default(), meta);
+    assert!(p.scan_active());
+    p.start_recheck();
+    assert!(!p.scan_active());
+    assert!(p.scan_sides()[1].label.is_empty());
+    assert!(p.scan_sides()[1].peer_device.is_none());
+    assert_eq!(p.pass_generation(), gen0 + 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_filename_respects_continue_on_error_and_protects_incomplete_scan() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut s = Sandbox::new();
+    s.job.mode = Mode::Mirror;
+    put(s.l.join("good.txt"), "hello", 1);
+    put(s.r.join("extra_on_right.txt"), "keep_safe", 1);
+    let bad_name = OsStr::from_bytes(b"bad_\xff_name.txt");
+    put(s.l.join(bad_name), "invalid_utf8", 1);
+
+    // Without continue_on_error (and non-interactive), non-UTF-8 aborts scan.
+    let err = compare(s.job.clone(), &s.data, &Progress::default())
+        .err()
+        .expect("non-UTF-8 should fail without continue_on_error");
+    assert!(format!("{err:#}").contains("UTF-8"), "{err:#}");
+
+    // With continue_on_error, the bad item is recorded as a scan error and
+    // incomplete-scan protection prevents deleting `extra_on_right.txt`.
+    s.job.continue_on_error = true;
+    let p = Progress::default();
+    let plan = compare(s.job.clone(), &s.data, &p).unwrap();
+    assert_eq!(plan.scan_errors(), 1);
+    let extra = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("extra_on_right.txt"))
+        .expect("extra_on_right.txt should remain listed");
+    assert_eq!(extra.action, Action::Skip);
+    let good = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("good.txt"))
+        .expect("good.txt should still be synced");
+    assert_eq!(good.action, Action::ToRight);
+    let apply_err = plan
+        .apply(&p)
+        .err()
+        .expect("apply should report the skipped scan error after committing safe items");
+    assert!(format!("{apply_err:#}").contains("UTF-8"), "{apply_err:#}");
+    assert_eq!(read(s.r.join("good.txt")), "hello");
+    assert_eq!(read(s.r.join("extra_on_right.txt")), "keep_safe");
+}

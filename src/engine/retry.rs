@@ -42,6 +42,10 @@ impl std::error::Error for DriveAuthRefreshed {
     }
 }
 
+pub(super) fn is_drive_auth_refreshed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<DriveAuthRefreshed>())
+}
+
 pub(super) fn drive_io_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<RateLimited>()
@@ -129,7 +133,7 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
 }
 
 fn backoff_delay(base_secs: u32, attempt: u32, error: &anyhow::Error) -> Duration {
-    if error.chain().any(|cause| cause.is::<DriveAuthRefreshed>()) {
+    if is_drive_auth_refreshed(error) {
         return Duration::ZERO;
     }
     let hinted = error
@@ -158,18 +162,28 @@ fn backoff_delay(base_secs: u32, attempt: u32, error: &anyhow::Error) -> Duratio
 
 pub(super) fn run<T>(job: &Job, p: &Progress, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     let mut retries = 0;
+    let mut auth_refreshed_retry_used = false;
     loop {
         p.check()?;
         match attempt() {
             Ok(value) => return Ok(value),
+            Err(error) if !auth_refreshed_retry_used && is_drive_auth_refreshed(&error) => {
+                auth_refreshed_retry_used = true;
+                continue;
+            }
             Err(error) if retries < job.retry_count && retryable(&error) => {
                 let delay = backoff_delay(job.retry_delay, retries, &error);
                 let start = Instant::now();
                 p.waiting.fetch_add(1, Relaxed);
+                let mut slept = false;
                 while !p.cancel.load(Relaxed)
                     && !p.lock_lost.load(Relaxed)
                     && start.elapsed() < delay
                 {
+                    if !slept {
+                        slept = true;
+                        p.bump_wait_epoch();
+                    }
                     std::thread::sleep(
                         delay
                             .saturating_sub(start.elapsed())
@@ -177,6 +191,9 @@ pub(super) fn run<T>(job: &Job, p: &Progress, mut attempt: impl FnMut() -> Resul
                     );
                 }
                 p.waiting.fetch_sub(1, Relaxed);
+                if slept {
+                    p.bump_wait_epoch();
+                }
                 p.check()?;
                 retries += 1;
                 p.retries.fetch_add(1, Relaxed);
@@ -239,5 +256,92 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("取消"));
         assert_eq!(p.waiting.load(Relaxed), 0);
         assert_eq!(p.retries.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn wait_epoch_increments_on_retry_sleep() {
+        let p = Progress::default();
+        let job = Job {
+            retry_count: 2,
+            retry_delay: 0,
+            ..Job::default()
+        };
+        let before = p.wait_epoch();
+        let mut attempts = 0;
+        run(&job, &p, || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(anyhow::Error::new(RateLimited {
+                    retry_after: Some(Duration::from_millis(15)),
+                }));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(p.retries.load(Relaxed), 1);
+        assert!(
+            p.wait_epoch() >= before + 2,
+            "expected wait_epoch to advance on retry sleep entry and exit"
+        );
+    }
+
+    #[test]
+    fn drive_auth_refreshed_gets_one_free_immediate_retry_even_when_retry_count_is_zero() {
+        let p = Progress::default();
+        let job = Job {
+            retry_count: 0,
+            retry_delay: 60,
+            ..Job::default()
+        };
+        let before_wait = p.wait_epoch();
+        let mut attempts = 0;
+        run(&job, &p, || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(anyhow::Error::new(DriveAuthRefreshed(anyhow::Error::new(
+                    ureq::Error::StatusCode(401),
+                ))));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(p.retries.load(Relaxed), 0);
+        assert_eq!(p.wait_epoch(), before_wait);
+
+        // If DriveAuthRefreshed persists, stop after the single free retry.
+        let mut attempts = 0;
+        let err = run::<()>(&job, &p, || {
+            attempts += 1;
+            Err(anyhow::Error::new(DriveAuthRefreshed(anyhow::Error::new(
+                ureq::Error::StatusCode(401),
+            ))))
+        })
+        .unwrap_err();
+        assert!(is_drive_auth_refreshed(&err));
+        assert_eq!(attempts, 2);
+        assert_eq!(p.retries.load(Relaxed), 0);
+
+        // Free auth retry must not consume regular retry budget.
+        let job_with_budget = Job {
+            retry_count: 1,
+            retry_delay: 0,
+            ..Job::default()
+        };
+        let mut attempts = 0;
+        run(&job_with_budget, &p, || {
+            attempts += 1;
+            match attempts {
+                1 => Err(anyhow::Error::new(DriveAuthRefreshed(anyhow::Error::new(
+                    ureq::Error::StatusCode(401),
+                )))),
+                2 => Err(std::io::Error::from(ErrorKind::TimedOut).into()),
+                _ => Ok(()),
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(p.retries.load(Relaxed), 1);
     }
 }
