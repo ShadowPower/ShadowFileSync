@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">ShadowFileSync</string>
+    <string name="notification_channel_transfer">文件传输与同步</string>
+    <string name="notification_channel_transfer_desc">在后台进行文件传输、文件夹同步或与其他设备联机时显示进度</string>
+</resources>
