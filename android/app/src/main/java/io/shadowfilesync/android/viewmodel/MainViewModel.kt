@@ -29,6 +29,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +44,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -81,6 +83,8 @@ data class SyncWizardState(
     val options: SyncOptionsConfig = SyncOptionsConfig(),
     val preview: SyncPreview? = null,
     val previewLoading: Boolean = false,
+    val previewMutating: Boolean = false,
+    val startingSync: Boolean = false,
     val previewFilter: String = "diff",
     val previewSearch: String = "",
     val previewItems: List<SyncActionItem> = emptyList(),
@@ -169,7 +173,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val browserReqSeq = AtomicLong(0L)
     private val previewReqSeq = AtomicLong(0L)
     private val previewPageReqSeq = AtomicLong(0L)
-    private val previewOverrideSeq = AtomicLong(0L)
+    private val previewMutationMutex = Mutex()
+    private val previewMutationLock = Any()
+    private var mutatingPreviewId = 0L
+    private var mutatingPreviewCount = 0
+    private val startingWizardSync = AtomicBoolean(false)
     private val startingTransfers = AtomicInteger(0)
     private var lastNotificationMs = 0L
     private var lastSeenNotice = ""
@@ -349,17 +357,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         val changedPeer = chosenId != cur.selectedSessionId
                         val activeSess = snap.activeSessions.find { it.deviceId == chosenId }
-                        val adjustedSyncMode = if (activeSess?.readOnly == true &&
-                            cur.syncMode in setOf(
-                                SyncMode.TWO_WAY,
-                                SyncMode.MIRROR_UPLOAD,
-                                SyncMode.UPDATE_UPLOAD,
-                            )
-                        ) {
-                            SyncMode.UPDATE_DOWNLOAD
-                        } else {
-                            cur.syncMode
-                        }
+                        val adjustedSyncMode = normalizeModeForReadOnly(
+                            cur.syncMode,
+                            activeSess?.readOnly == true,
+                        )
                         val adjustedSubTab = if (activeSess?.readOnly == true &&
                             cur.transferSubTab == TransferSubTab.SEND
                         ) {
@@ -383,9 +384,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // prioritizing sessions that just arrived. On RULES/PREVIEW, never
                         // silently switch peers if the bound peer disconnects — cancel preview!
                         val prevSessionIds = cur.snapshot.activeSessions.mapTo(HashSet()) { it.deviceId }
+                        var wizardReadOnlyNotice: String? = null
                         val updatedWizard = if (cur.wizard.step != WizardStep.HOME && !cur.wizard.isLocal) {
                             val currentBound = snap.activeSessions.find { it.deviceId == cur.wizard.peerDeviceId }
                             if (cur.wizard.step == WizardStep.FOLDERS) {
+                                val wasBoundBefore = cur.wizard.peerDeviceId in prevSessionIds
                                 val newlyArrived = snap.activeSessions.find { it.deviceId !in prevSessionIds }
                                 val target = newlyArrived
                                     ?: currentBound
@@ -395,26 +398,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         null
                                     }
                                 if (target != null &&
-                                    (currentBound == null || target.deviceId != cur.wizard.peerDeviceId)
+                                    (!wasBoundBefore || target.deviceId != cur.wizard.peerDeviceId)
                                 ) {
                                     val samePeer = cur.wizard.peerDeviceId == target.deviceId
                                     val nextDel = when {
                                         cur.wizard.options.deletion == SyncDeletionMode.VERSIONS ->
                                             SyncDeletionMode.VERSIONS
-                                        target.hasRecycleBin() -> SyncDeletionMode.RECYCLE
-                                        else -> SyncDeletionMode.PERMANENT
+                                        !target.hasRecycleBin() -> SyncDeletionMode.PERMANENT
+                                        samePeer -> cur.wizard.options.deletion
+                                        else -> SyncDeletionMode.RECYCLE
                                     }
-                                    val nextMode = if (target.readOnly &&
-                                        cur.wizard.options.mode in setOf(
-                                            SyncMode.TWO_WAY,
-                                            SyncMode.MIRROR_UPLOAD,
-                                            SyncMode.UPDATE_UPLOAD,
-                                        )
-                                    ) {
-                                        SyncMode.UPDATE_DOWNLOAD
-                                    } else {
-                                        cur.wizard.options.mode
-                                    }
+                                    val nextMode = normalizeModeForReadOnly(
+                                        cur.wizard.options.mode,
+                                        target.readOnly,
+                                    )
                                     cur.wizard.copy(
                                         peerDeviceId = target.deviceId,
                                         peerDeviceName = target.deviceName,
@@ -424,6 +421,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             deletion = nextDel,
                                         ),
                                     )
+                                } else if (currentBound?.readOnly == true) {
+                                    val nextMode = normalizeModeForReadOnly(
+                                        cur.wizard.options.mode,
+                                        true,
+                                    )
+                                    if (nextMode != cur.wizard.options.mode) {
+                                        cur.wizard.copy(
+                                            options = cur.wizard.options.copy(mode = nextMode),
+                                        )
+                                    } else {
+                                        cur.wizard
+                                    }
                                 } else {
                                     cur.wizard
                                 }
@@ -437,11 +446,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 cur.wizard.copy(
                                     preview = null,
                                     previewLoading = false,
+                                    previewMutating = false,
                                     previewItems = emptyList(),
                                     previewTotalMatched = 0,
                                     previewHasMore = false,
                                     previewLoadingMore = false,
                                 )
+                            } else if (currentBound?.readOnly == true) {
+                                val nextMode = normalizeModeForReadOnly(cur.wizard.options.mode, true)
+                                if (cur.wizard.step == WizardStep.RULES) {
+                                    if (nextMode != cur.wizard.options.mode) {
+                                        cur.wizard.copy(
+                                            options = cur.wizard.options.copy(mode = nextMode),
+                                        )
+                                    } else {
+                                        cur.wizard
+                                    }
+                                } else if (cur.wizard.step == WizardStep.PREVIEW) {
+                                    val staleRemoteWritePreview =
+                                        cur.wizard.preview?.hasRemoteWrite() == true ||
+                                            (cur.wizard.previewLoading && nextMode != cur.wizard.options.mode)
+                                    if (staleRemoteWritePreview) {
+                                        didInvalidatePreview = true
+                                        shouldClearNativePreview = true
+                                        wizardReadOnlyNotice = "对方设备已切换为只读模式，请重新对比"
+                                        cur.wizard.copy(
+                                            step = WizardStep.RULES,
+                                            options = cur.wizard.options.copy(mode = nextMode),
+                                            preview = null,
+                                            previewLoading = false,
+                                            previewMutating = false,
+                                            previewItems = emptyList(),
+                                            previewTotalMatched = 0,
+                                            previewHasMore = false,
+                                            previewLoadingMore = false,
+                                        )
+                                    } else if (nextMode != cur.wizard.options.mode) {
+                                        cur.wizard.copy(
+                                            options = cur.wizard.options.copy(mode = nextMode),
+                                        )
+                                    } else {
+                                        cur.wizard
+                                    }
+                                } else {
+                                    cur.wizard
+                                }
                             } else {
                                 cur.wizard
                             }
@@ -453,6 +502,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             selectedSessionId = chosenId,
                             snackbarMessage = when {
                                 browserDisconnected -> "与远程设备的联机已断开"
+                                wizardReadOnlyNotice != null -> wizardReadOnlyNotice
                                 notice != null -> notice
                                 else -> cur.snackbarMessage
                             },
@@ -474,9 +524,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     if (didInvalidatePreview) {
                         previewReqSeq.incrementAndGet()
+                        previewPageReqSeq.incrementAndGet()
                     }
                     if (shouldClearNativePreview) {
                         previewJob?.cancel()
+                        previewPageJob?.cancel()
                         runCatching {
                             SfsNative.nativeCancelPreview()
                             SfsNative.nativeClearCachedPreview()
@@ -630,17 +682,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     cur.transferSubTab
                 }
-                val adjustedSyncMode = if (sess?.readOnly == true &&
-                    cur.syncMode in setOf(
-                        SyncMode.TWO_WAY,
-                        SyncMode.MIRROR_UPLOAD,
-                        SyncMode.UPDATE_UPLOAD,
-                    )
-                ) {
-                    SyncMode.UPDATE_DOWNLOAD
-                } else {
-                    cur.syncMode
-                }
+                val adjustedSyncMode = normalizeModeForReadOnly(
+                    cur.syncMode,
+                    sess?.readOnly == true,
+                )
                 cur.copy(
                     selectedSessionId = deviceId,
                     transferSubTab = adjustedSubTab,
@@ -663,12 +708,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val hadPreview = cur.syncPreviewLoading || cur.syncPreview != null ||
             cur.localSyncPreviewLoading || cur.localSyncPreview != null ||
             cur.wizard.previewLoading || cur.wizard.preview != null
-        if (cur.syncPreviewLoading || cur.localSyncPreviewLoading || cur.wizard.previewLoading) {
+        if (cur.syncPreviewLoading || cur.localSyncPreviewLoading || cur.wizard.previewLoading || cur.wizard.previewMutating) {
             _uiState.update {
                 it.copy(
                     syncPreviewLoading = false,
                     localSyncPreviewLoading = false,
-                    wizard = it.wizard.copy(previewLoading = false),
+                    wizard = it.wizard.copy(
+                        previewLoading = false,
+                        previewMutating = false,
+                    ),
                 )
             }
         }
@@ -679,6 +727,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { SfsNative.nativeCancelPreview() }
                 triggerPollNow()
             }
+        }
+    }
+
+    private fun normalizeModeForReadOnly(mode: SyncMode, readOnly: Boolean): SyncMode {
+        if (!readOnly) return mode
+        return when (mode) {
+            SyncMode.TWO_WAY -> SyncMode.UPDATE_DOWNLOAD
+            SyncMode.MIRROR_UPLOAD -> SyncMode.MIRROR_DOWNLOAD
+            SyncMode.UPDATE_UPLOAD -> SyncMode.UPDATE_DOWNLOAD
+            SyncMode.MIRROR_DOWNLOAD, SyncMode.UPDATE_DOWNLOAD -> mode
         }
     }
 
@@ -696,7 +754,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     peerDeviceId = deviceId,
                     peerDeviceName = sess?.deviceName.orEmpty(),
                     options = SyncOptionsConfig(
-                        mode = if (sess?.readOnly == true) SyncMode.UPDATE_DOWNLOAD else SyncMode.TWO_WAY,
+                        mode = normalizeModeForReadOnly(SyncMode.TWO_WAY, sess?.readOnly == true),
                         deletion = if (sess?.hasRecycleBin() == true) {
                             SyncDeletionMode.RECYCLE
                         } else {
@@ -1268,6 +1326,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     step = step,
                     preview = if (step == WizardStep.PREVIEW) cur.wizard.preview else null,
                     previewLoading = if (step == WizardStep.PREVIEW) cur.wizard.previewLoading else false,
+                    previewMutating = if (step == WizardStep.PREVIEW) cur.wizard.previewMutating else false,
                 ),
             )
         }
@@ -1281,7 +1340,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val peerSess = if (isLocal) null else {
                 cur.snapshot.activeSessions.find { it.deviceId == peerId } ?: firstPeer
             }
+            val resolvedPeerId = if (isLocal) "" else (peerSess?.deviceId ?: peerId)
             val peerName = peerSess?.deviceName.orEmpty()
+            val nextMode = if (isLocal) {
+                cur.wizard.options.mode
+            } else {
+                normalizeModeForReadOnly(cur.wizard.options.mode, peerSess?.readOnly == true)
+            }
             val nextDeletion = when {
                 isLocal || peerSess?.hasRecycleBin() != true -> {
                     if (cur.wizard.options.deletion == SyncDeletionMode.RECYCLE) {
@@ -1296,10 +1361,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             cur.copy(
                 wizard = cur.wizard.copy(
                     isLocal = isLocal,
-                    peerDeviceId = peerId,
+                    peerDeviceId = resolvedPeerId,
                     peerDeviceName = peerName,
                     rightDir = "",
-                    options = cur.wizard.options.copy(deletion = nextDeletion),
+                    options = cur.wizard.options.copy(
+                        mode = nextMode,
+                        deletion = nextDeletion,
+                    ),
                     preview = null,
                     previewLoading = false,
                 ),
@@ -1311,16 +1379,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelRunningPreview()
         _uiState.update { cur ->
             val sess = cur.snapshot.activeSessions.find { it.deviceId == deviceId }
-            val adjustedMode = if (sess?.readOnly == true && cur.wizard.options.mode in setOf(
-                    SyncMode.TWO_WAY,
-                    SyncMode.MIRROR_UPLOAD,
-                    SyncMode.UPDATE_UPLOAD,
-                )
-            ) {
-                SyncMode.UPDATE_DOWNLOAD
-            } else {
-                cur.wizard.options.mode
-            }
+            val adjustedMode = normalizeModeForReadOnly(
+                cur.wizard.options.mode,
+                sess?.readOnly == true,
+            )
             val nextDeletion = when {
                 sess?.hasRecycleBin() != true && cur.wizard.options.deletion == SyncDeletionMode.RECYCLE ->
                     SyncDeletionMode.PERMANENT
@@ -1391,13 +1453,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.value.snapshot.activeSessions.find { it.deviceId == task.peerDeviceId }
         }
         val livePeerName = livePeer?.deviceName ?: task.peerDeviceName
-        val safeOptions = if ((task.isLocal || livePeer?.hasRecycleBin() == false) &&
+        val normalizedMode = if (!task.isLocal && livePeer?.readOnly == true) {
+            normalizeModeForReadOnly(task.options.mode, true)
+        } else {
+            task.options.mode
+        }
+        val modeAdjustedForReadOnly = normalizedMode != task.options.mode
+        val safeDeletion = if ((task.isLocal || livePeer?.hasRecycleBin() == false) &&
             task.options.deletion == SyncDeletionMode.RECYCLE
         ) {
-            task.options.copy(deletion = SyncDeletionMode.PERMANENT)
+            SyncDeletionMode.PERMANENT
         } else {
-            task.options
+            task.options.deletion
         }
+        val safeOptions = task.options.copy(
+            mode = normalizedMode,
+            deletion = safeDeletion,
+        )
         _uiState.update { cur ->
             cur.copy(
                 transferScope = TransferScope.LOCAL_SYNC,
@@ -1417,7 +1489,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (runCompareImmediately) {
-            previewWizardSync()
+            if (modeAdjustedForReadOnly) {
+                showMessage("对方已开启只读模式，已切换为「${normalizedMode.label}」，请确认后开始对比")
+            } else {
+                previewWizardSync()
+            }
         }
     }
 
@@ -1451,6 +1527,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 wizard = cur.wizard.copy(
                     step = WizardStep.PREVIEW,
                     previewLoading = true,
+                    previewMutating = false,
+                    startingSync = false,
                     preview = null,
                     previewFilter = "diff",
                     previewSearch = "",
@@ -1521,16 +1599,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ),
             )
         }
-        queryWizardPreviewPage(reset = true)
+        queryWizardPreviewPage(
+            reset = true,
+            debounceMs = if (query.isNotEmpty()) 160L else 0L,
+        )
     }
 
     fun loadMoreWizardPreviewItems() {
         val w = _uiState.value.wizard
-        if (w.preview == null || !w.previewHasMore || w.previewLoadingMore) return
+        if (w.preview == null || !w.previewHasMore || w.previewLoadingMore || w.previewMutating) return
         queryWizardPreviewPage(reset = false)
     }
 
-    private fun queryWizardPreviewPage(reset: Boolean, keepCount: Int? = null) {
+    private fun beginPreviewMutation(previewId: Long) {
+        synchronized(previewMutationLock) {
+            if (mutatingPreviewId != previewId) {
+                mutatingPreviewId = previewId
+                mutatingPreviewCount = 0
+            }
+            mutatingPreviewCount += 1
+        }
+        _uiState.update { cur ->
+            if (cur.wizard.preview?.previewId != previewId) cur
+            else cur.copy(
+                wizard = cur.wizard.copy(
+                    previewMutating = true,
+                    previewLoadingMore = true,
+                ),
+            )
+        }
+    }
+
+    private fun endPreviewMutation(previewId: Long) {
+        val stillMutating = synchronized(previewMutationLock) {
+            if (mutatingPreviewId == previewId) {
+                mutatingPreviewCount = (mutatingPreviewCount - 1).coerceAtLeast(0)
+                mutatingPreviewCount > 0
+            } else {
+                false
+            }
+        }
+        _uiState.update { cur ->
+            if (cur.wizard.preview?.previewId == previewId) {
+                cur.copy(wizard = cur.wizard.copy(previewMutating = stillMutating))
+            } else if (cur.wizard.preview == null && cur.wizard.previewMutating) {
+                cur.copy(wizard = cur.wizard.copy(previewMutating = false))
+            } else {
+                cur
+            }
+        }
+    }
+
+    private fun queryWizardPreviewPage(
+        reset: Boolean,
+        keepCount: Int? = null,
+        debounceMs: Long = 0L,
+    ) {
         val w = _uiState.value.wizard
         val previewId = w.preview?.previewId ?: return
         val filter = w.previewFilter
@@ -1544,9 +1668,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(wizard = it.wizard.copy(previewLoadingMore = true)) }
         }
         previewPageJob = viewModelScope.launch(Dispatchers.IO) {
-            val res = NativeParser.parsePreviewPage(
-                SfsNative.nativeQueryPreviewPage(previewId, filter, search, offset, limit),
-            )
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            if (seq != previewPageReqSeq.get()) return@launch
+            val res = previewMutationMutex.withLock {
+                if (seq != previewPageReqSeq.get()) return@withLock null
+                NativeParser.parsePreviewPage(
+                    SfsNative.nativeQueryPreviewPage(previewId, filter, search, offset, limit),
+                )
+            } ?: return@launch
             if (seq != previewPageReqSeq.get()) return@launch
             if (res.ok && res.data != null) {
                 val page = res.data
@@ -1567,10 +1698,135 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } else {
+                var stillCurrent = false
                 _uiState.update { cur ->
-                    cur.copy(wizard = cur.wizard.copy(previewLoadingMore = false))
+                    if (cur.wizard.preview?.previewId != previewId) {
+                        stillCurrent = false
+                        return@update cur
+                    }
+                    stillCurrent = true
+                    cur.copy(
+                        wizard = cur.wizard.copy(
+                            previewHasMore = false,
+                            previewLoadingMore = false,
+                        ),
+                    )
+                }
+                val err = res.error
+                if (stillCurrent && !err.isNullOrBlank()) {
+                    showMessage(err)
                 }
             }
+        }
+    }
+
+    private fun applyOverridesLocked(
+        targetPreviewId: Long,
+        overrides: Map<String, String>,
+    ) {
+        val currentWizard = _uiState.value.wizard
+        if (currentWizard.preview?.previewId != targetPreviewId || overrides.isEmpty()) {
+            _uiState.update { cur ->
+                if (cur.wizard.preview?.previewId == targetPreviewId && cur.wizard.previewLoadingMore) {
+                    cur.copy(wizard = cur.wizard.copy(previewLoadingMore = false))
+                } else {
+                    cur
+                }
+            }
+            return
+        }
+        val keepCount = currentWizard.previewItems.size.coerceAtLeast(150)
+        val obj = JSONObject()
+        overrides.forEach { (k, v) -> obj.put(k, v) }
+        val res = NativeParser.parseSyncPreview(
+            SfsNative.nativeUpdatePreviewOverrides(targetPreviewId, obj.toString()),
+        )
+        if (!res.ok || res.data == null) {
+            _uiState.update { cur ->
+                if (cur.wizard.preview?.previewId != targetPreviewId) cur
+                else cur.copy(wizard = cur.wizard.copy(previewLoadingMore = false))
+            }
+            showMessage(res.error ?: "更新操作失败")
+            return
+        }
+        val updatedPrev = res.data
+        // Immediately publish updated summary counts before re-querying the visible page.
+        _uiState.update { cur ->
+            if (cur.wizard.preview?.previewId != targetPreviewId) return@update cur
+            cur.copy(wizard = cur.wizard.copy(preview = updatedPrev))
+        }
+        // Re-query the visible items using the LATEST filter/search AFTER native overrides
+        // are applied, cancelling any pre-override page query so stale items can never overwrite.
+        val seq = previewPageReqSeq.incrementAndGet()
+        previewPageJob?.cancel()
+        val curW = _uiState.value.wizard
+        if (curW.preview?.previewId != targetPreviewId) return
+        val filter = curW.previewFilter
+        val search = curW.previewSearch
+        val collected = ArrayList<SyncActionItem>(keepCount.coerceAtMost(2000))
+        var offset = 0
+        var totalMatched = updatedPrev.totalItems
+        var hasMore = updatedPrev.truncated
+        var pageFailed = false
+        var pageError: String? = null
+        while (collected.size < keepCount) {
+            if (seq != previewPageReqSeq.get()) return
+            val want = (keepCount - collected.size).coerceAtMost(500)
+            val pageRes = NativeParser.parsePreviewPage(
+                SfsNative.nativeQueryPreviewPage(
+                    targetPreviewId,
+                    filter,
+                    search,
+                    offset,
+                    want,
+                ),
+            )
+            val page = pageRes.data
+            if (!pageRes.ok || page == null) {
+                hasMore = false
+                pageFailed = true
+                pageError = pageRes.error
+                break
+            }
+            totalMatched = page.totalMatched
+            hasMore = page.hasMore
+            collected.addAll(page.items)
+            offset += page.items.size
+            if (!page.hasMore || page.items.isEmpty()) break
+        }
+        if (seq != previewPageReqSeq.get()) return
+        val previewExpired = pageFailed && (
+            pageError?.contains("过期") == true ||
+                pageError?.contains("expired", ignoreCase = true) == true
+            )
+        var stillCurrent = false
+        _uiState.update { cur ->
+            if (cur.wizard.preview?.previewId != targetPreviewId) {
+                stillCurrent = false
+                return@update cur
+            }
+            stillCurrent = true
+            if (pageFailed && collected.isEmpty() && !previewExpired) {
+                cur.copy(
+                    wizard = cur.wizard.copy(
+                        previewHasMore = false,
+                        previewLoadingMore = false,
+                    ),
+                )
+            } else {
+                cur.copy(
+                    wizard = cur.wizard.copy(
+                        previewItems = collected.distinctBy { it.action to it.relPath },
+                        previewTotalMatched = if (previewExpired && collected.isEmpty()) 0 else totalMatched,
+                        previewHasMore = hasMore,
+                        previewLoadingMore = false,
+                    ),
+                )
+            }
+        }
+        val err = pageError
+        if (stillCurrent && !err.isNullOrBlank()) {
+            showMessage(err)
         }
     }
 
@@ -1582,78 +1838,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prev = w.preview ?: return
         if (expectedPreviewId != null && prev.previewId != expectedPreviewId) return
         if (overrides.isEmpty()) return
-        val keepCount = w.previewItems.size.coerceAtLeast(150)
-        val seq = previewPageReqSeq.incrementAndGet()
-        val ovSeq = previewOverrideSeq.incrementAndGet()
-        previewPageJob?.cancel()
-        // Block `loadMoreWizardPreviewItems()` while override + page re-query runs so pagination
-        // can never concatenate post-override shifted items onto pre-override items.
-        _uiState.update { cur ->
-            if (cur.wizard.preview?.previewId != prev.previewId) cur
-            else cur.copy(wizard = cur.wizard.copy(previewLoadingMore = true))
-        }
-        previewPageJob = viewModelScope.launch(Dispatchers.IO) {
-            val obj = JSONObject()
-            overrides.forEach { (k, v) -> obj.put(k, v) }
-            val res = NativeParser.parseSyncPreview(
-                SfsNative.nativeUpdatePreviewOverrides(prev.previewId, obj.toString()),
-            )
-            if (res.ok && res.data != null) {
-                val updatedPrev = res.data
-                // Immediately publish updated summary counts even if a concurrent filter/search
-                // supersedes the page re-fetch below.
-                _uiState.update { cur ->
-                    if (cur.wizard.preview?.previewId != prev.previewId ||
-                        ovSeq != previewOverrideSeq.get()
-                    ) {
-                        return@update cur
-                    }
-                    cur.copy(wizard = cur.wizard.copy(preview = updatedPrev))
+        val targetPreviewId = prev.previewId
+        beginPreviewMutation(targetPreviewId)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                previewMutationMutex.withLock {
+                    applyOverridesLocked(targetPreviewId, overrides)
                 }
-                val curW = _uiState.value.wizard
-                val collected = ArrayList<SyncActionItem>(keepCount.coerceAtMost(2000))
-                var offset = 0
-                var totalMatched = updatedPrev.totalItems
-                var hasMore = updatedPrev.truncated
-                while (collected.size < keepCount) {
-                    if (seq != previewPageReqSeq.get()) return@launch
-                    val want = (keepCount - collected.size).coerceAtMost(500)
-                    val pageRes = NativeParser.parsePreviewPage(
-                        SfsNative.nativeQueryPreviewPage(
-                            prev.previewId,
-                            curW.previewFilter,
-                            curW.previewSearch,
-                            offset,
-                            want,
-                        ),
-                    )
-                    val page = pageRes.data ?: break
-                    totalMatched = page.totalMatched
-                    hasMore = page.hasMore
-                    collected.addAll(page.items)
-                    offset += page.items.size
-                    if (!page.hasMore || page.items.isEmpty()) break
-                }
-                if (seq != previewPageReqSeq.get()) return@launch
-                _uiState.update { cur ->
-                    if (cur.wizard.preview?.previewId != prev.previewId) return@update cur
-                    cur.copy(
-                        wizard = cur.wizard.copy(
-                            previewItems = collected.distinctBy { it.action to it.relPath },
-                            previewTotalMatched = totalMatched,
-                            previewHasMore = hasMore,
-                            previewLoadingMore = false,
-                        ),
-                    )
-                }
-            } else {
-                _uiState.update { cur ->
-                    if (cur.wizard.preview?.previewId != prev.previewId) cur
-                    else cur.copy(wizard = cur.wizard.copy(previewLoadingMore = false))
-                }
-                if (!res.ok) {
-                    showMessage(res.error ?: "更新操作失败")
-                }
+            } finally {
+                endPreviewMutation(targetPreviewId)
             }
         }
     }
@@ -1661,56 +1854,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resolveAllWizardConflicts(actionWire: String) {
         val prev = _uiState.value.wizard.preview ?: return
         val targetPreviewId = prev.previewId
+        beginPreviewMutation(targetPreviewId)
         viewModelScope.launch(Dispatchers.IO) {
-            // Paginate through 100% of conflict items in native RAM (even when >500 conflicts!).
-            val map = LinkedHashMap<String, String>()
-            var offset = 0
-            while (true) {
-                if (_uiState.value.wizard.preview?.previewId != targetPreviewId) return@launch
-                val pageRes = NativeParser.parsePreviewPage(
-                    SfsNative.nativeQueryPreviewPage(targetPreviewId, "conflict", "", offset, 500),
-                )
-                val page = pageRes.data ?: break
-                for (it in page.items) {
-                    val target = when (actionWire) {
-                        "upload" -> when {
-                            it.isDir && it.localExists && !it.remoteExists -> "mkdir-remote"
-                            !it.isDir && it.localExists -> "upload"
-                            it.remoteExists -> "delete-remote"
-                            else -> "skip"
+            try {
+                previewMutationMutex.withLock {
+                    if (_uiState.value.wizard.preview?.previewId != targetPreviewId) return@withLock
+                    // Paginate through 100% of conflict items in native RAM (even when >500 conflicts!).
+                    val map = LinkedHashMap<String, String>()
+                    var offset = 0
+                    while (true) {
+                        if (_uiState.value.wizard.preview?.previewId != targetPreviewId) return@withLock
+                        val pageRes = NativeParser.parsePreviewPage(
+                            SfsNative.nativeQueryPreviewPage(targetPreviewId, "conflict", "", offset, 500),
+                        )
+                        val page = pageRes.data ?: break
+                        for (it in page.items) {
+                            val target = when (actionWire) {
+                                "upload" -> when {
+                                    it.isDir && it.localExists && !it.remoteExists -> "mkdir-remote"
+                                    !it.isDir && it.localExists -> "upload"
+                                    it.remoteExists -> "delete-remote"
+                                    else -> "skip"
+                                }
+                                "download" -> when {
+                                    it.isDir && it.remoteExists && !it.localExists -> "mkdir-local"
+                                    !it.isDir && it.remoteExists -> "download"
+                                    it.localExists -> "delete-local"
+                                    else -> "skip"
+                                }
+                                else -> "skip"
+                            }
+                            map[it.relPath] = target
                         }
-                        "download" -> when {
-                            it.isDir && it.remoteExists && !it.localExists -> "mkdir-local"
-                            !it.isDir && it.remoteExists -> "download"
-                            it.localExists -> "delete-local"
-                            else -> "skip"
-                        }
-                        else -> "skip"
+                        offset += page.items.size
+                        if (!page.hasMore || page.items.isEmpty()) break
                     }
-                    map[it.relPath] = target
+                    if (map.isNotEmpty() && _uiState.value.wizard.preview?.previewId == targetPreviewId) {
+                        applyOverridesLocked(targetPreviewId, map)
+                    } else {
+                        _uiState.update { cur ->
+                            if (cur.wizard.preview?.previewId == targetPreviewId && cur.wizard.previewLoadingMore) {
+                                cur.copy(wizard = cur.wizard.copy(previewLoadingMore = false))
+                            } else {
+                                cur
+                            }
+                        }
+                    }
                 }
-                offset += page.items.size
-                if (!page.hasMore || page.items.isEmpty()) break
-            }
-            if (map.isNotEmpty() && _uiState.value.wizard.preview?.previewId == targetPreviewId) {
-                overrideWizardPreviewItems(map, expectedPreviewId = targetPreviewId)
+            } finally {
+                endPreviewMutation(targetPreviewId)
             }
         }
     }
 
     fun executeWizardSync() {
-        val st = _uiState.value
-        val w = st.wizard
-        val preview = w.preview ?: return showMessage("请先对比差异")
-        if (preview.actionableCount == 0) return showMessage("没有需要同步的项目")
+        val st0 = _uiState.value
+        val w0 = st0.wizard
+        if (w0.startingSync || !startingWizardSync.compareAndSet(false, true)) return
+        val initialPreview = w0.preview
+        if (initialPreview == null) {
+            startingWizardSync.set(false)
+            return showMessage("请先对比差异")
+        }
+        if (!w0.previewMutating && initialPreview.actionableCount == 0) {
+            startingWizardSync.set(false)
+            return showMessage("没有需要同步的项目")
+        }
 
+        _uiState.update { cur ->
+            cur.copy(wizard = cur.wizard.copy(startingSync = true))
+        }
         startingTransfers.incrementAndGet()
         if (wantForeground) {
             TransferForegroundService.clearTimeoutOnUserAction()
             if (!TransferForegroundService.isRunning()) {
                 TransferForegroundService.startOrUpdate(
                     context = app,
-                    title = if (w.isLocal) "正在同步本地文件夹" else "正在同步文件夹",
+                    title = if (w0.isLocal) "正在同步本地文件夹" else "正在同步文件夹",
                     subtitle = "正在准备同步…",
                     progress = TransferForegroundService.PROGRESS_INDETERMINATE,
                 )
@@ -1718,25 +1938,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val res = NativeParser.parseLong(
-                    SfsNative.nativeStartExecuteSync(preview.previewId, w.taskId),
-                )
-                if (res.ok && res.data != null) {
-                    _uiState.update { cur ->
-                        cur.copy(
-                            wizard = cur.wizard.copy(
-                                step = WizardStep.RUNNING,
-                                runningJobId = res.data,
-                                preview = null,
-                                previewItems = emptyList(),
-                                previewHasMore = false,
-                            ),
-                        )
+                previewMutationMutex.withLock {
+                    val curW = _uiState.value.wizard
+                    val latestPreview = curW.preview
+                    if (curW.step != WizardStep.PREVIEW || latestPreview == null) {
+                        showMessage("请先对比差异")
+                        return@withLock
                     }
-                } else {
-                    showMessage(res.error ?: "启动同步失败")
+                    if (latestPreview.actionableCount == 0) {
+                        showMessage("没有需要同步的项目")
+                        return@withLock
+                    }
+                    val res = NativeParser.parseLong(
+                        SfsNative.nativeStartExecuteSync(latestPreview.previewId, curW.taskId),
+                    )
+                    if (res.ok && res.data != null) {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                wizard = cur.wizard.copy(
+                                    step = WizardStep.RUNNING,
+                                    runningJobId = res.data,
+                                    preview = null,
+                                    previewItems = emptyList(),
+                                    previewHasMore = false,
+                                    previewMutating = false,
+                                    startingSync = false,
+                                ),
+                            )
+                        }
+                    } else {
+                        showMessage(res.error ?: "启动同步失败")
+                    }
                 }
             } finally {
+                startingWizardSync.set(false)
+                _uiState.update { cur ->
+                    if (cur.wizard.startingSync) {
+                        cur.copy(wizard = cur.wizard.copy(startingSync = false))
+                    } else {
+                        cur
+                    }
+                }
                 startingTransfers.decrementAndGet()
                 triggerPollNow()
             }
@@ -1959,11 +2201,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBrowserHidden() {
-        val b = _uiState.value.browser ?: return
-        val next = !b.showHidden
-        _uiState.update { it.copy(browser = b.copy(showHidden = next)) }
-        if (b.currentPath.isNotBlank()) {
-            navigateBrowser(b.currentPath, bypassCache = false)
+        var currentPath = ""
+        _uiState.update { st ->
+            currentPath = ""
+            val b = st.browser ?: return@update st
+            currentPath = b.currentPath
+            st.copy(browser = b.copy(showHidden = !b.showHidden))
+        }
+        if (currentPath.isNotBlank()) {
+            navigateBrowser(currentPath, bypassCache = false)
         }
     }
 

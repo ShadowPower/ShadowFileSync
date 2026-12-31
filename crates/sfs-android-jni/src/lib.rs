@@ -26,7 +26,10 @@ use sfs_protocol::wire::{ListDirReq, MkdirReq};
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{self, Relaxed}};
+use std::sync::atomic::{
+    AtomicU8, AtomicU64,
+    Ordering::{self, Relaxed},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -474,7 +477,9 @@ pub fn build_snapshot_json() -> Result<String> {
         if fresh {
             cache.1.clone()
         } else {
-            let ip = primary_lan_ip().map(|ip| ip.to_string()).unwrap_or_default();
+            let ip = primary_lan_ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default();
             *cache = (Some(now), ip.clone());
             ip
         }
@@ -576,10 +581,7 @@ pub fn build_snapshot_json() -> Result<String> {
         .into_iter()
         .map(|tp| {
             let connected = get_active_session(&tp.device_id).is_some();
-            let online = connected
-                || raw_discovered
-                    .iter()
-                    .any(|d| d.device_id == tp.device_id);
+            let online = connected || raw_discovered.iter().any(|d| d.device_id == tp.device_id);
             TrustedPeerDto {
                 short_id: short_id(&tp.device_id),
                 device_id: tp.device_id,
@@ -665,15 +667,17 @@ pub fn build_snapshot_json() -> Result<String> {
         }
     });
 
-    let preview_status = c.active_preview.lock_ok().as_ref().map(|(p, started)| {
-        PreviewStatusDto {
+    let preview_status = c
+        .active_preview
+        .lock_ok()
+        .as_ref()
+        .map(|(p, started)| PreviewStatusDto {
             stage: p.stage(),
             local_scanned: p.local_scanned.load(Ordering::Relaxed),
             remote_scanned: p.remote_scanned.load(Ordering::Relaxed),
             current_path: p.current(),
             elapsed_ms: started.elapsed().as_millis() as u64,
-        }
-    });
+        });
 
     // Keep Android screen awake whenever actively transferring, scanning/comparing, serving,
     // or completing an accepted pairing handoff!
@@ -901,6 +905,10 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
     });
 }
 
+fn should_shutdown_if_idle(mgr: &PeerManager, job_running: bool, preview_running: bool) -> bool {
+    !mgr.in_peer_view && !job_running && !preview_running && !mgr.is_serving_or_accepting()
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nativeShutdownIfIdle(
     _env: JNIEnv<'_>,
@@ -909,7 +917,8 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
     jni_void(|| {
         if let Ok(c) = core() {
             // Lock manager BEFORE active_job (consistent with build_snapshot_json lock order)
-            // and never tear down sessions while UI is back in foreground (`in_peer_view == true`).
+            // and never tear down sessions while UI is back in foreground (`in_peer_view == true`)
+            // or while serving / within the post-accept handoff window (`is_serving_or_accepting()`).
             let mut mgr = c.manager.lock_ok();
             let job_running = c
                 .active_job
@@ -917,7 +926,7 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
                 .as_ref()
                 .is_some_and(|j| j.is_running());
             let preview_running = c.active_preview.lock_ok().is_some();
-            if !mgr.in_peer_view && !job_running && !preview_running && !mgr.is_serving() {
+            if should_shutdown_if_idle(&mgr, job_running, preview_running) {
                 *c.cached_preview.lock_ok() = None;
                 mgr.disconnect_all();
             }
@@ -967,7 +976,9 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
 ) {
     jni_void(|| {
         if let Ok(c) = core() {
-            c.manager.lock_ok().set_auto_accept_trusted(auto_accept != 0);
+            c.manager
+                .lock_ok()
+                .set_auto_accept_trusted(auto_accept != 0);
         }
     });
 }
@@ -1151,6 +1162,19 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
     });
 }
 
+fn parse_nsd_ipv4(ip: &str) -> Option<Ipv4Addr> {
+    let addr: Ipv4Addr = ip.trim().parse().ok()?;
+    if addr.is_loopback()
+        || addr.is_unspecified()
+        || addr.is_link_local()
+        || addr.is_multicast()
+        || addr.is_broadcast()
+    {
+        return None;
+    }
+    Some(addr)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nativeInjectNsdPeer(
     mut env: JNIEnv<'_>,
@@ -1170,7 +1194,7 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
             get_string(env, &os_str),
             get_string(env, &form_str),
             get_string(env, &ip_str),
-        ) && let Ok(parsed_ip) = ip.parse::<IpAddr>()
+        ) && let Some(parsed_ip) = parse_nsd_ipv4(&ip)
             && (1..=65535).contains(&port)
         {
             c.manager.lock_ok().inject_discovered_peer(
@@ -1179,7 +1203,7 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
                 PeerOs::from_wire_str(&os),
                 DeviceForm::from_wire_str(&form),
                 port as u16,
-                vec![SocketAddr::new(parsed_ip, port as u16)],
+                vec![SocketAddr::new(IpAddr::V4(parsed_ip), port as u16)],
             );
         }
     });
@@ -1353,7 +1377,14 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         let sess = get_active_session(&id).context("设备未连接或已断开")?;
         let host = c.host.clone();
         let job_id = spawn_transfer_job(&c, "receive", move |progress| {
-            receive_remote_paths(&sess, &remote_root, &rels, &local_dir, host.as_ref(), &progress)
+            receive_remote_paths(
+                &sess,
+                &remote_root,
+                &rels,
+                &local_dir,
+                host.as_ref(),
+                &progress,
+            )
         })?;
         Ok(ok_json(job_id))
     })
@@ -1382,6 +1413,7 @@ struct SyncPreviewUiDto {
     download_count: usize,
     delete_count: usize,
     local_delete_count: usize,
+    remote_write_count: usize,
     conflict_count: usize,
     manual_skipped_count: usize,
     actionable_count: usize,
@@ -1443,8 +1475,7 @@ fn save_sync_tasks(data_dir: &Path, tasks: &[SavedSyncTask]) -> Result<()> {
     serde_json::to_writer_pretty(&mut f, tasks)?;
     let _ = f.sync_all();
     drop(f);
-    std::fs::rename(&tmp_path, sync_tasks_path(data_dir))
-        .context("保存同步任务失败")?;
+    std::fs::rename(&tmp_path, sync_tasks_path(data_dir)).context("保存同步任务失败")?;
     Ok(())
 }
 
@@ -1656,9 +1687,13 @@ fn build_sync_preview_ui_dto(preview_id: u64, preview: &SyncPreview) -> SyncPrev
     let total_items = preview.items.len();
     let page = query_preview_page_inner(preview, "diff", "", 0, INITIAL_PAGE_SIZE);
     let mut local_delete_count = 0usize;
+    let mut remote_write_count = 0usize;
     let mut manual_skipped_count = 0usize;
     let mut actionable_count = 0usize;
     for it in &preview.items {
+        if is_remote_write_action(it.action) {
+            remote_write_count += 1;
+        }
         match it.action {
             SyncActionKind::DeleteLocal => {
                 local_delete_count += 1;
@@ -1687,6 +1722,7 @@ fn build_sync_preview_ui_dto(preview_id: u64, preview: &SyncPreview) -> SyncPrev
         download_count: preview.download_count,
         delete_count: preview.delete_count,
         local_delete_count,
+        remote_write_count,
         conflict_count: preview.conflict_count,
         manual_skipped_count,
         actionable_count,
@@ -1715,8 +1751,8 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         let local_dir = PathBuf::from(get_string(env, &local_dir)?);
         let remote_dir = get_string(env, &remote_dir)?;
         let mode_raw = get_string(env, &mode_str)?;
-        let mode: SyncDirectionMode = serde_json::from_str(&format!("\"{mode_raw}\""))
-            .unwrap_or(SyncDirectionMode::TwoWay);
+        let mode: SyncDirectionMode =
+            serde_json::from_str(&format!("\"{mode_raw}\"")).unwrap_or(SyncDirectionMode::TwoWay);
         let sess = get_active_session(&id).context("设备未连接或已断开")?;
         let p = SimpleProgress::new();
         // Cancel any previous preview and register this one with an RAII guard so even a panic
@@ -1728,12 +1764,19 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         impl Drop for PreviewGuard<'_> {
             fn drop(&mut self) {
                 let mut guard = self.slot.lock_ok();
-                if guard.as_ref().is_some_and(|(cur, _)| Arc::ptr_eq(cur, &self.prog)) {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &self.prog))
+                {
                     *guard = None;
                 }
             }
         }
-        if let Some((prev, _)) = c.active_preview.lock_ok().replace((p.clone(), Instant::now())) {
+        if let Some((prev, _)) = c
+            .active_preview
+            .lock_ok()
+            .replace((p.clone(), Instant::now()))
+        {
             prev.cancel.store(true, Ordering::Release);
         }
         let _preview_guard = PreviewGuard {
@@ -1773,7 +1816,9 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         let preview = {
             let slot = c.cached_preview.lock_ok();
             match slot.as_ref() {
-                Some((cached_id, cached_dev, prev)) if *cached_id == want_id && *cached_dev == id => {
+                Some((cached_id, cached_dev, prev))
+                    if *cached_id == want_id && *cached_dev == id =>
+                {
                     Arc::clone(prev)
                 }
                 Some(_) => anyhow::bail!("同步预览已过期，请重新对比"),
@@ -1781,6 +1826,7 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
             }
         };
         let host = c.host.clone();
+        validate_remote_preview_for_read_only(sess.read_only.load(Relaxed), &preview)?;
         let job_id = spawn_transfer_job(&c, "sync", move |progress| {
             execute_dir_sync(&sess, &preview, host.as_ref(), &progress)
         })?;
@@ -1807,8 +1853,8 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         let left_dir = PathBuf::from(get_string(env, &left_dir)?);
         let right_dir = PathBuf::from(get_string(env, &right_dir)?);
         let mode_raw = get_string(env, &mode_str)?;
-        let mode: SyncDirectionMode = serde_json::from_str(&format!("\"{mode_raw}\""))
-            .unwrap_or(SyncDirectionMode::TwoWay);
+        let mode: SyncDirectionMode =
+            serde_json::from_str(&format!("\"{mode_raw}\"")).unwrap_or(SyncDirectionMode::TwoWay);
         let p = SimpleProgress::new();
         struct PreviewGuard<'a> {
             slot: &'a Mutex<Option<(Arc<SimpleProgress>, Instant)>>,
@@ -1817,12 +1863,19 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         impl Drop for PreviewGuard<'_> {
             fn drop(&mut self) {
                 let mut guard = self.slot.lock_ok();
-                if guard.as_ref().is_some_and(|(cur, _)| Arc::ptr_eq(cur, &self.prog)) {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &self.prog))
+                {
                     *guard = None;
                 }
             }
         }
-        if let Some((prev, _)) = c.active_preview.lock_ok().replace((p.clone(), Instant::now())) {
+        if let Some((prev, _)) = c
+            .active_preview
+            .lock_ok()
+            .replace((p.clone(), Instant::now()))
+        {
             prev.cancel.store(true, Ordering::Release);
         }
         let _preview_guard = PreviewGuard {
@@ -1840,7 +1893,11 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
             if p.cancel.load(Ordering::Acquire) {
                 anyhow::bail!("操作已取消");
             }
-            *slot = Some((preview_id, LOCAL_SYNC_PREVIEW_SCOPE.to_owned(), Arc::new(preview)));
+            *slot = Some((
+                preview_id,
+                LOCAL_SYNC_PREVIEW_SCOPE.to_owned(),
+                Arc::new(preview),
+            ));
         }
         drop(_preview_guard);
         Ok(ok_json(ui_dto))
@@ -1976,12 +2033,19 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         impl Drop for PreviewGuard<'_> {
             fn drop(&mut self) {
                 let mut guard = self.slot.lock_ok();
-                if guard.as_ref().is_some_and(|(cur, _)| Arc::ptr_eq(cur, &self.prog)) {
+                if guard
+                    .as_ref()
+                    .is_some_and(|(cur, _)| Arc::ptr_eq(cur, &self.prog))
+                {
                     *guard = None;
                 }
             }
         }
-        if let Some((prev, _)) = c.active_preview.lock_ok().replace((p.clone(), Instant::now())) {
+        if let Some((prev, _)) = c
+            .active_preview
+            .lock_ok()
+            .replace((p.clone(), Instant::now()))
+        {
             prev.cancel.store(true, Ordering::Release);
         }
         let _preview_guard = PreviewGuard {
@@ -2062,6 +2126,37 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
     })
 }
 
+fn is_remote_write_action(action: SyncActionKind) -> bool {
+    matches!(
+        action,
+        SyncActionKind::Upload | SyncActionKind::MkdirRemote | SyncActionKind::DeleteRemote
+    )
+}
+
+fn validate_remote_overrides_for_read_only(
+    is_read_only: bool,
+    overrides: &std::collections::HashMap<String, SyncActionKind>,
+) -> Result<()> {
+    if is_read_only && overrides.values().copied().any(is_remote_write_action) {
+        anyhow::bail!("对方已开启只读模式，无法修改或删除对方文件");
+    }
+    Ok(())
+}
+
+fn validate_remote_preview_for_read_only(is_read_only: bool, preview: &SyncPreview) -> Result<()> {
+    if is_read_only
+        && preview
+            .items
+            .iter()
+            .any(|it| is_remote_write_action(it.action))
+    {
+        anyhow::bail!(
+            "对方已开启只读模式，同步清单中包含写入或删除对方文件的操作，请先修改或重新对比"
+        );
+    }
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nativeUpdatePreviewOverrides(
     mut env: JNIEnv<'_>,
@@ -2076,17 +2171,19 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
         let overrides: std::collections::HashMap<String, SyncActionKind> =
             serde_json::from_str(&raw).context("单项修改格式无效")?;
         let mut slot = c.cached_preview.lock_ok();
-        let Some((cached_id, cached_scope, prev_arc)) = slot.as_ref() else {
+        let Some((cached_id, cached_scope, prev_arc)) = slot.as_mut() else {
             anyhow::bail!("同步预览已失效，请重新对比");
         };
         if *cached_id != want_id {
             anyhow::bail!("同步预览已过期，请重新对比");
         }
-        let mut updated = (**prev_arc).clone();
-        apply_preview_overrides(&mut updated, &overrides);
-        let ui_dto = build_sync_preview_ui_dto(want_id, &updated);
-        let scope_clone = cached_scope.clone();
-        *slot = Some((want_id, scope_clone, Arc::new(updated)));
+        if cached_scope.as_str() != LOCAL_SYNC_PREVIEW_SCOPE {
+            let sess = get_active_session(cached_scope.as_str()).context("设备未连接或已断开")?;
+            validate_remote_overrides_for_read_only(sess.read_only.load(Relaxed), &overrides)?;
+        }
+        let preview_mut = Arc::make_mut(prev_arc);
+        apply_preview_overrides(preview_mut, &overrides);
+        let ui_dto = build_sync_preview_ui_dto(want_id, preview_mut);
         Ok(ok_json(ui_dto))
     })
 }
@@ -2128,6 +2225,7 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
             })?
         } else {
             let sess = get_active_session(&scope_key).context("设备未连接或已断开")?;
+            validate_remote_preview_for_read_only(sess.read_only.load(Relaxed), &preview)?;
             spawn_transfer_job(&c, "sync", move |progress| {
                 let sum = execute_dir_sync_with_options(
                     &sess,
@@ -2224,6 +2322,7 @@ pub extern "system" fn Java_io_shadowfilesync_android_nativebridge_SfsNative_nat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
     fn android_core_snapshot_initializes_and_serializes_cleanly() {
@@ -2232,7 +2331,176 @@ mod tests {
         let json = build_snapshot_json().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["ok"], true);
-        assert!(parsed["data"]["deviceId"].as_str().is_some_and(|s| s.len() == 32));
+        assert!(
+            parsed["data"]["deviceId"]
+                .as_str()
+                .is_some_and(|s| s.len() == 32)
+        );
         assert_eq!(parsed["data"]["keepScreenOn"], false);
+    }
+
+    #[test]
+    fn read_only_remote_overrides_reject_writes_and_allow_local_actions() {
+        for forbidden in [
+            SyncActionKind::Upload,
+            SyncActionKind::MkdirRemote,
+            SyncActionKind::DeleteRemote,
+        ] {
+            let mut m = HashMap::new();
+            m.insert("a.txt".to_owned(), forbidden);
+            assert!(
+                validate_remote_overrides_for_read_only(true, &m).is_err(),
+                "expected {:?} to be rejected on read-only remote",
+                forbidden
+            );
+            assert!(validate_remote_overrides_for_read_only(false, &m).is_ok());
+        }
+
+        for allowed in [
+            SyncActionKind::Download,
+            SyncActionKind::MkdirLocal,
+            SyncActionKind::DeleteLocal,
+            SyncActionKind::Skip,
+        ] {
+            let mut m = HashMap::new();
+            m.insert("a.txt".to_owned(), allowed);
+            assert!(
+                validate_remote_overrides_for_read_only(true, &m).is_ok(),
+                "expected {:?} to be allowed on read-only remote",
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn nsd_ipv4_filter_rejects_ipv6_and_non_routable_ipv4() {
+        assert_eq!(
+            parse_nsd_ipv4("192.168.1.42"),
+            Some(Ipv4Addr::new(192, 168, 1, 42))
+        );
+        assert_eq!(
+            parse_nsd_ipv4(" 10.0.0.5 "),
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+        assert_eq!(
+            parse_nsd_ipv4("172.16.8.9"),
+            Some(Ipv4Addr::new(172, 16, 8, 9))
+        );
+
+        // Reject IPv6, loopback, unspecified, link-local (169.254/16), multicast, broadcast, invalid
+        for rejected in [
+            "::1",
+            "fe80::1",
+            "fe80::1%wlan0",
+            "2001:db8::1",
+            "::ffff:192.168.1.42",
+            "127.0.0.1",
+            "127.0.1.1",
+            "0.0.0.0",
+            "169.254.0.1",
+            "169.254.255.254",
+            "224.0.0.251",
+            "255.255.255.255",
+            "",
+            "not-an-ip",
+        ] {
+            assert_eq!(
+                parse_nsd_ipv4(rejected),
+                None,
+                "expected {rejected:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_ui_dto_counts_remote_writes_including_mkdir_remote() {
+        let mk_item = |rel: &str, action: SyncActionKind| sfs_peer::transfer::SyncActionItem {
+            rel_path: rel.to_owned(),
+            remote_rel_path: None,
+            action,
+            is_dir: matches!(
+                action,
+                SyncActionKind::MkdirLocal | SyncActionKind::MkdirRemote
+            ),
+            size: 0,
+            local_size: 0,
+            local_mtime_sec: 0,
+            local_mtime_nsec: 0,
+            local_file_id: 0,
+            local_exists: true,
+            remote_size: 0,
+            remote_mtime_sec: 0,
+            remote_mtime_nsec: 0,
+            remote_file_id: 0,
+            remote_exists: true,
+            conflict_reason: None,
+        };
+        let mut preview = SyncPreview {
+            local_root: "/l".into(),
+            remote_root: "/r".into(),
+            mode: SyncDirectionMode::TwoWay,
+            upload_count: 0,
+            download_count: 1,
+            delete_count: 1,
+            conflict_count: 0,
+            total_bytes: 0,
+            skipped_count: 0,
+            warnings: vec![],
+            options: SyncOptions::default(),
+            items: vec![
+                mk_item("dl.txt", SyncActionKind::Download),
+                mk_item("rm_local.txt", SyncActionKind::DeleteLocal),
+                mk_item("dir_local", SyncActionKind::MkdirLocal),
+            ],
+            equal_entries: vec![],
+            history_scope: String::new(),
+            case_insensitive: false,
+        };
+        let dto = build_sync_preview_ui_dto(1, &preview);
+        assert_eq!(dto.remote_write_count, 0);
+        assert_eq!(dto.local_delete_count, 1);
+
+        preview
+            .items
+            .push(mk_item("empty_remote_dir", SyncActionKind::MkdirRemote));
+        let dto2 = build_sync_preview_ui_dto(2, &preview);
+        assert_eq!(dto2.remote_write_count, 1);
+    }
+
+    #[test]
+    fn idle_shutdown_respects_accepting_handoff_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = PeerManager::new(dir.path().to_path_buf());
+        mgr.in_peer_view = false;
+        assert!(should_shutdown_if_idle(&mgr, false, false));
+        assert!(!should_shutdown_if_idle(&mgr, true, false));
+        assert!(!should_shutdown_if_idle(&mgr, false, true));
+
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        mgr.pending_incoming = Some(sfs_peer::server::IncomingPairPrompt {
+            peer_device_id: "peer-1".into(),
+            peer_pubkey: [0u8; 32],
+            peer_name: "Peer".into(),
+            peer_os: PeerOs::Linux,
+            peer_form: DeviceForm::Desktop,
+            remote_addr: SocketAddr::from(([192, 168, 1, 10], 12345)),
+            sas: sfs_protocol::identity::SasCode {
+                digits: "123 456".into(),
+                colors: [0, 1, 2],
+            },
+            created: Instant::now(),
+            expired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            respond: tx,
+        });
+        mgr.answer_incoming(UserPairReply {
+            accepted: true,
+            remember_trust: false,
+            read_only: false,
+            access_scope: AccessScope::FullAccess,
+        });
+
+        assert!(!mgr.is_serving());
+        assert!(mgr.is_serving_or_accepting());
+        assert!(!should_shutdown_if_idle(&mgr, false, false));
     }
 }

@@ -74,6 +74,7 @@ class TransferForegroundService : Service() {
         }
 
         if (intent.action == ACTION_HEADLESS_WATCH) {
+            acquireLocks()
             headlessRequested.set(true)
             startHeadlessWatch()
             return START_NOT_STICKY
@@ -122,6 +123,9 @@ class TransferForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        // Renew PARTIAL_WAKE_LOCK with a 6-hour timeout matching Android 15+ dataSync FGS window.
+        acquireLocks()
+
         // Handle race where Activity finished before async startForegroundService reached onStartCommand!
         if (shouldWatchHeadless) {
             startHeadlessWatch()
@@ -143,6 +147,7 @@ class TransferForegroundService : Service() {
             headlessRequested.set(false)
         }
         cancelHeadlessWatch()
+        releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         // Non-blocking atomic cancel immediately, then offload lock-release/teardown off Main!
@@ -293,24 +298,29 @@ class TransferForegroundService : Service() {
 
     private fun acquireLocks() {
         runCatching {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ShadowFileSync::TransferCPU")
-                .apply {
-                    setReferenceCounted(false)
-                    acquire(4 * 60 * 60 * 1000L) // safety cap 4h
-                }
+            val wl = wakeLock ?: run {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ShadowFileSync::TransferCPU")
+                    .apply { setReferenceCounted(false) }
+                    .also { wakeLock = it }
+            }
+            wl.acquire(WAKE_LOCK_TIMEOUT_MS)
         }
         runCatching {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-            } else {
-                @Suppress("DEPRECATION")
-                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            val wfl = wifiLock ?: run {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wm.createWifiLock(mode, "ShadowFileSync::TransferWifi")
+                    .apply { setReferenceCounted(false) }
+                    .also { wifiLock = it }
             }
-            wifiLock = wm.createWifiLock(mode, "ShadowFileSync::TransferWifi").apply {
-                setReferenceCounted(false)
-                acquire()
+            if (!wfl.isHeld) {
+                wfl.acquire()
             }
         }
     }
@@ -331,6 +341,7 @@ class TransferForegroundService : Service() {
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_SUBTITLE = "subtitle"
         private const val EXTRA_PROGRESS = "progress"
+        private const val WAKE_LOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L
         const val PROGRESS_INDETERMINATE = -2
 
         private val ipcLock = Any()

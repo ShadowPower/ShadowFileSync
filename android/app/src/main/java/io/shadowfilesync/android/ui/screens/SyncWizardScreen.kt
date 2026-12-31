@@ -413,6 +413,7 @@ private fun SavedTaskCard(
 @Composable
 fun SyncWizardOverlay(
     uiState: AppUiState,
+    peerReadOnly: Boolean = false,
     onRefreshNetwork: () -> Unit,
     onConnectDiscovered: (String) -> Unit,
     onConnectTrusted: (String) -> Unit,
@@ -438,6 +439,7 @@ fun SyncWizardOverlay(
     onOpenAdvanced: () -> Unit,
 ) {
     val wizard = uiState.wizard
+    val remoteReadOnly = !wizard.isLocal && peerReadOnly
     val anyJobRunning = uiState.snapshot.activeJob?.running == true
     val activeJob = uiState.snapshot.activeJob?.takeIf {
         wizard.runningJobId == 0L || it.jobId == wizard.runningJobId
@@ -450,8 +452,8 @@ fun SyncWizardOverlay(
 
     var searchExpanded by remember(wizard.preview?.previewId) { mutableStateOf(false) }
     var showSaveTaskDialog by remember { mutableStateOf(false) }
-    var editingItem by remember { mutableStateOf<SyncActionItem?>(null) }
-    var confirmPermanentDelete by remember { mutableStateOf(false) }
+    var editingItem by remember(wizard.step, wizard.preview?.previewId) { mutableStateOf<SyncActionItem?>(null) }
+    var confirmPermanentDelete by remember(wizard.step, wizard.preview?.previewId) { mutableStateOf(false) }
 
     val handleBack: () -> Unit = {
         when (wizard.step) {
@@ -547,10 +549,20 @@ fun SyncWizardOverlay(
                                 if (wizard.preview.totalItems > 0 || wizard.preview.equalCount > 0) {
                                     IconButton(
                                         onClick = {
-                                            if (searchExpanded && wizard.previewSearch.isNotEmpty()) {
-                                                onSetPreviewSearch("")
+                                            if (searchExpanded) {
+                                                if (wizard.previewSearch.isNotEmpty()) {
+                                                    onSetPreviewSearch("")
+                                                }
+                                                searchExpanded = false
+                                            } else {
+                                                if (wizard.preview.totalItems == 0 &&
+                                                    wizard.preview.equalCount > 0 &&
+                                                    wizard.previewFilter == "diff"
+                                                ) {
+                                                    onSetPreviewFilter("all")
+                                                }
+                                                searchExpanded = true
                                             }
-                                            searchExpanded = !searchExpanded
                                         },
                                     ) {
                                         Icon(
@@ -660,7 +672,10 @@ fun SyncWizardOverlay(
                                             prev.localDeleteCount > 0))
                                 if (wizard.previewLoading) {
                                     OutlinedButton(
-                                        onClick = onCancelPreview,
+                                        onClick = {
+                                            onCancelPreview()
+                                            onSetStep(WizardStep.RULES)
+                                        },
                                         shape = RoundedCornerShape(16.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -669,12 +684,15 @@ fun SyncWizardOverlay(
                                         Text("取消对比", color = MaterialTheme.colorScheme.error)
                                     }
                                 } else if (prev != null && actionable > 0) {
+                                    val startEnabled = !anyJobRunning &&
+                                        !wizard.previewMutating &&
+                                        !wizard.startingSync
                                     Button(
                                         onClick = {
                                             if (needsPermanentConfirm) confirmPermanentDelete = true
                                             else onExecuteSync()
                                         },
-                                        enabled = !anyJobRunning,
+                                        enabled = startEnabled,
                                         colors = if (needsPermanentConfirm) {
                                             ButtonDefaults.buttonColors(
                                                 containerColor = MaterialTheme.colorScheme.error,
@@ -688,18 +706,33 @@ fun SyncWizardOverlay(
                                             .fillMaxWidth()
                                             .height(52.dp),
                                     ) {
-                                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = if (prev.conflictCount > 0) {
-                                                "跳过冲突并开始同步 ($actionable 项)"
-                                            } else {
-                                                "开始同步 ($actionable 项)"
-                                            },
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        if (wizard.startingSync || wizard.previewMutating) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = if (wizard.startingSync) "正在启动同步…" else "正在更新清单…",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        } else {
+                                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = if (prev.conflictCount > 0) {
+                                                    "跳过冲突并开始同步 ($actionable 项)"
+                                                } else {
+                                                    "开始同步 ($actionable 项)"
+                                                },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 } else {
                                     FilledTonalButton(
@@ -787,12 +820,9 @@ fun SyncWizardOverlay(
                         )
 
                         WizardStep.RULES -> {
-                            val activePeer = uiState.snapshot.activeSessions.find {
-                                it.deviceId == wizard.peerDeviceId
-                            }
                             WizardRulesBody(
                                 wizard = wizard,
-                                peerReadOnly = !wizard.isLocal && activePeer?.readOnly == true,
+                                peerReadOnly = remoteReadOnly,
                                 onUpdateOptions = onUpdateOptions,
                                 onOpenAdvanced = onOpenAdvanced,
                             )
@@ -800,16 +830,13 @@ fun SyncWizardOverlay(
 
                         WizardStep.PREVIEW -> WizardPreviewBody(
                             wizard = wizard,
+                            peerReadOnly = remoteReadOnly,
                             previewStatus = uiState.snapshot.previewStatus,
                             searchExpanded = searchExpanded,
                             onSetFilter = onSetPreviewFilter,
                             onSetSearch = onSetPreviewSearch,
                             onLoadMore = onLoadMorePreview,
                             onRetryCompare = onPreviewSync,
-                            onCancelCompare = {
-                                onCancelPreview()
-                                onSetStep(WizardStep.RULES)
-                            },
                             onResolveAllConflicts = onResolveAllConflicts,
                             onTapItem = { editingItem = it },
                         )
@@ -827,150 +854,159 @@ fun SyncWizardOverlay(
     }
 
     // Native Material 3 ModalBottomSheet for per-file action override (smooth, thumb-friendly!)
-    editingItem?.let { item ->
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        val leftName = if (wizard.isLocal) "左侧" else "手机"
-        val rightName = if (wizard.isLocal) "右侧" else "对方"
-        val leftLeaf = remember(wizard.leftDir, leftName) {
-            File(wizard.leftDir).name.ifBlank { FormatUtils.formatDisplayPath(wizard.leftDir).ifBlank { leftName } }
-        }
-        val rightLeaf = remember(wizard.rightDir, rightName) {
-            File(wizard.rightDir).name.ifBlank { FormatUtils.formatDisplayPath(wizard.rightDir).ifBlank { rightName } }
-        }
-        val leaf = item.relPath.substringAfterLast('/')
-        val parent = item.relPath.substringBeforeLast('/', "")
-        val colors = LocalSfsColors.current
+    if (wizard.step == WizardStep.PREVIEW && wizard.preview != null) {
+        editingItem?.let { item ->
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val leftName = if (wizard.isLocal) "左侧" else "手机"
+            val rightName = if (wizard.isLocal) "右侧" else "对方"
+            val leftLeaf = remember(wizard.leftDir, leftName) {
+                File(wizard.leftDir).name.ifBlank { FormatUtils.formatDisplayPath(wizard.leftDir).ifBlank { leftName } }
+            }
+            val rightLeaf = remember(wizard.rightDir, rightName) {
+                File(wizard.rightDir).name.ifBlank { FormatUtils.formatDisplayPath(wizard.rightDir).ifBlank { rightName } }
+            }
+            val leaf = item.relPath.substringAfterLast('/')
+            val parent = item.relPath.substringBeforeLast('/', "")
+            val colors = LocalSfsColors.current
 
-        ModalBottomSheet(
-            onDismissRequest = { editingItem = null },
-            sheetState = sheetState,
-            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-            containerColor = MaterialTheme.colorScheme.surface,
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ModalBottomSheet(
+                onDismissRequest = { editingItem = null },
+                sheetState = sheetState,
+                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                containerColor = MaterialTheme.colorScheme.surface,
             ) {
-                Text(
-                    text = leaf,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (parent.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(
-                        text = parent,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        text = leaf,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                }
-                item.conflictReason?.let { reason ->
-                    StatusPill(
-                        text = reason,
-                        containerColor = colors.warningBg,
-                        contentColor = colors.warningFg,
-                    )
-                }
+                    if (parent.isNotEmpty()) {
+                        Text(
+                            text = parent,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    item.conflictReason?.let { reason ->
+                        StatusPill(
+                            text = reason,
+                            containerColor = colors.warningBg,
+                            contentColor = colors.warningFg,
+                        )
+                    }
+                    if (remoteReadOnly) {
+                        StatusPill(
+                            text = "对方已开启只读模式，无法修改或删除对方文件",
+                            containerColor = colors.infoBg,
+                            contentColor = colors.infoFg,
+                        )
+                    }
 
-                Spacer(Modifier.height(4.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Spacer(Modifier.height(2.dp))
+                    Spacer(Modifier.height(4.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(2.dp))
 
-                if (item.isDir && item.localExists && !item.remoteExists) {
+                    if (!remoteReadOnly && item.isDir && item.localExists && !item.remoteExists) {
+                        SheetActionRow(
+                            icon = Icons.Rounded.CreateNewFolder,
+                            tint = colors.infoFg,
+                            title = "在${rightName}新建此文件夹",
+                            subtitle = "目标目录：$rightLeaf",
+                            selected = item.action == "mkdir-remote",
+                            onClick = {
+                                onOverrideItem(item.relPath, "mkdir-remote")
+                                editingItem = null
+                            },
+                        )
+                    }
+                    if (item.isDir && item.remoteExists && !item.localExists) {
+                        SheetActionRow(
+                            icon = Icons.Rounded.CreateNewFolder,
+                            tint = colors.infoFg,
+                            title = "在${leftName}新建此文件夹",
+                            subtitle = "目标目录：$leftLeaf",
+                            selected = item.action == "mkdir-local",
+                            onClick = {
+                                onOverrideItem(item.relPath, "mkdir-local")
+                                editingItem = null
+                            },
+                        )
+                    }
+                    if (!remoteReadOnly && !item.isDir && item.localExists) {
+                        SheetActionRow(
+                            icon = Icons.Rounded.ArrowUpward,
+                            tint = MaterialTheme.colorScheme.primary,
+                            title = "使用${leftName}覆盖${rightName}",
+                            subtitle = "从「$leftLeaf」复制到「$rightLeaf」  ${FormatUtils.formatBytes(item.localSize)}",
+                            selected = item.action == "upload",
+                            onClick = {
+                                onOverrideItem(item.relPath, "upload")
+                                editingItem = null
+                            },
+                        )
+                    }
+                    if (!item.isDir && item.remoteExists) {
+                        SheetActionRow(
+                            icon = Icons.Rounded.ArrowDownward,
+                            tint = colors.successFg,
+                            title = "使用${rightName}覆盖${leftName}",
+                            subtitle = "从「$rightLeaf」复制到「$leftLeaf」  ${FormatUtils.formatBytes(item.remoteSize)}",
+                            selected = item.action == "download",
+                            onClick = {
+                                onOverrideItem(item.relPath, "download")
+                                editingItem = null
+                            },
+                        )
+                    }
+                    if (item.localExists && !item.remoteExists) {
+                        SheetActionRow(
+                            icon = Icons.Rounded.DeleteOutline,
+                            tint = colors.dangerFg,
+                            title = "删除${leftName}此项",
+                            subtitle = "位于「$leftLeaf」  ${if (item.isDir) "空文件夹" else FormatUtils.formatBytes(item.localSize)}",
+                            selected = item.action == "delete-local",
+                            onClick = {
+                                onOverrideItem(item.relPath, "delete-local")
+                                editingItem = null
+                            },
+                        )
+                    }
+                    if (!remoteReadOnly && item.remoteExists && !item.localExists) {
+                        SheetActionRow(
+                            icon = Icons.Rounded.DeleteOutline,
+                            tint = colors.dangerFg,
+                            title = "删除${rightName}此项",
+                            subtitle = "位于「$rightLeaf」  ${if (item.isDir) "空文件夹" else FormatUtils.formatBytes(item.remoteSize)}",
+                            selected = item.action == "delete-remote",
+                            onClick = {
+                                onOverrideItem(item.relPath, "delete-remote")
+                                editingItem = null
+                            },
+                        )
+                    }
                     SheetActionRow(
-                        icon = Icons.Rounded.CreateNewFolder,
-                        tint = colors.infoFg,
-                        title = "在${rightName}新建此文件夹",
-                        subtitle = "目标目录：$rightLeaf",
-                        selected = item.action == "mkdir-remote",
+                        icon = Icons.Rounded.Block,
+                        tint = colors.mutedText,
+                        title = "本次跳过不处理",
+                        subtitle = "保持两侧原样",
+                        selected = item.action == "skip",
                         onClick = {
-                            onOverrideItem(item.relPath, "mkdir-remote")
+                            onOverrideItem(item.relPath, "skip")
                             editingItem = null
                         },
                     )
                 }
-                if (item.isDir && item.remoteExists && !item.localExists) {
-                    SheetActionRow(
-                        icon = Icons.Rounded.CreateNewFolder,
-                        tint = colors.infoFg,
-                        title = "在${leftName}新建此文件夹",
-                        subtitle = "目标目录：$leftLeaf",
-                        selected = item.action == "mkdir-local",
-                        onClick = {
-                            onOverrideItem(item.relPath, "mkdir-local")
-                            editingItem = null
-                        },
-                    )
-                }
-                if (!item.isDir && item.localExists) {
-                    SheetActionRow(
-                        icon = Icons.Rounded.ArrowUpward,
-                        tint = MaterialTheme.colorScheme.primary,
-                        title = "使用${leftName}覆盖${rightName}",
-                        subtitle = "从「$leftLeaf」复制到「$rightLeaf」  ${FormatUtils.formatBytes(item.localSize)}",
-                        selected = item.action == "upload",
-                        onClick = {
-                            onOverrideItem(item.relPath, "upload")
-                            editingItem = null
-                        },
-                    )
-                }
-                if (!item.isDir && item.remoteExists) {
-                    SheetActionRow(
-                        icon = Icons.Rounded.ArrowDownward,
-                        tint = colors.successFg,
-                        title = "使用${rightName}覆盖${leftName}",
-                        subtitle = "从「$rightLeaf」复制到「$leftLeaf」  ${FormatUtils.formatBytes(item.remoteSize)}",
-                        selected = item.action == "download",
-                        onClick = {
-                            onOverrideItem(item.relPath, "download")
-                            editingItem = null
-                        },
-                    )
-                }
-                if (item.localExists && !item.remoteExists) {
-                    SheetActionRow(
-                        icon = Icons.Rounded.DeleteOutline,
-                        tint = colors.dangerFg,
-                        title = "删除${leftName}此项",
-                        subtitle = "位于「$leftLeaf」  ${if (item.isDir) "空文件夹" else FormatUtils.formatBytes(item.localSize)}",
-                        selected = item.action == "delete-local",
-                        onClick = {
-                            onOverrideItem(item.relPath, "delete-local")
-                            editingItem = null
-                        },
-                    )
-                }
-                if (item.remoteExists && !item.localExists) {
-                    SheetActionRow(
-                        icon = Icons.Rounded.DeleteOutline,
-                        tint = colors.dangerFg,
-                        title = "删除${rightName}此项",
-                        subtitle = "位于「$rightLeaf」  ${if (item.isDir) "空文件夹" else FormatUtils.formatBytes(item.remoteSize)}",
-                        selected = item.action == "delete-remote",
-                        onClick = {
-                            onOverrideItem(item.relPath, "delete-remote")
-                            editingItem = null
-                        },
-                    )
-                }
-                SheetActionRow(
-                    icon = Icons.Rounded.Block,
-                    tint = colors.mutedText,
-                    title = "本次跳过不处理",
-                    subtitle = "保持两侧原样",
-                    selected = item.action == "skip",
-                    onClick = {
-                        onOverrideItem(item.relPath, "skip")
-                        editingItem = null
-                    },
-                )
             }
         }
     }
@@ -1011,7 +1047,7 @@ fun SyncWizardOverlay(
         )
     }
 
-    if (confirmPermanentDelete && wizard.preview != null) {
+    if (confirmPermanentDelete && wizard.step == WizardStep.PREVIEW && wizard.preview != null) {
         val prev = wizard.preview
         val isRecycleWithLocal = wizard.options.deletion == SyncDeletionMode.RECYCLE
         AlertDialog(
@@ -1032,6 +1068,7 @@ fun SyncWizardOverlay(
                         confirmPermanentDelete = false
                         onExecuteSync()
                     },
+                    enabled = !anyJobRunning && !wizard.previewMutating && !wizard.startingSync,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError,
@@ -1743,7 +1780,7 @@ private fun WizardRulesBody(
                             fontWeight = FontWeight.SemiBold,
                         )
                         FilledTonalButton(
-                            enabled = !peerReadOnly,
+                            enabled = !peerReadOnly || leftToRight,
                             onClick = {
                                 val next = when (family) {
                                     PrimaryModeFamily.MIRROR ->
@@ -1960,13 +1997,13 @@ private fun DirectionEndpointRow(
 @Composable
 private fun WizardPreviewBody(
     wizard: SyncWizardState,
+    peerReadOnly: Boolean,
     previewStatus: PreviewStatus?,
     searchExpanded: Boolean,
     onSetFilter: (String) -> Unit,
     onSetSearch: (String) -> Unit,
     onLoadMore: () -> Unit,
     onRetryCompare: () -> Unit,
-    onCancelCompare: () -> Unit,
     onResolveAllConflicts: (String) -> Unit,
     onTapItem: (SyncActionItem) -> Unit,
 ) {
@@ -2097,14 +2134,6 @@ private fun WizardPreviewBody(
                             }
                         }
                     }
-
-                    OutlinedButton(
-                        onClick = onCancelCompare,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("取消对比")
-                    }
                 }
             }
         }
@@ -2192,8 +2221,15 @@ private fun WizardPreviewBody(
             lastVisible >= (wizard.previewItems.size - 40).coerceAtLeast(0)
         }
     }
-    LaunchedEffect(shouldLoadMore, wizard.previewItems.size) {
-        if (shouldLoadMore) onLoadMore()
+    LaunchedEffect(
+        shouldLoadMore,
+        wizard.previewItems.size,
+        wizard.previewLoadingMore,
+        wizard.previewMutating,
+    ) {
+        if (shouldLoadMore && !wizard.previewLoadingMore && !wizard.previewMutating) {
+            onLoadMore()
+        }
     }
 
     val copyCount = (preview.actionableCount - preview.deleteCount).coerceAtLeast(0)
@@ -2395,15 +2431,17 @@ private fun WizardPreviewBody(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                FilledTonalButton(
-                                    onClick = { onResolveAllConflicts("upload") },
-                                    shape = RoundedCornerShape(10.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                ) {
-                                    Text(
-                                        if (wizard.isLocal) "全用左侧" else "全用手机",
-                                        style = MaterialTheme.typography.labelMedium,
-                                    )
+                                if (!peerReadOnly) {
+                                    FilledTonalButton(
+                                        onClick = { onResolveAllConflicts("upload") },
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            if (wizard.isLocal) "全用左侧" else "全用手机",
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
                                 }
                                 FilledTonalButton(
                                     onClick = { onResolveAllConflicts("download") },

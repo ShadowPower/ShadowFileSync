@@ -13,11 +13,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import androidx.annotation.RequiresApi
 import io.shadowfilesync.android.nativebridge.SfsNative
 import org.json.JSONArray
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.ArrayDeque
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -40,6 +43,7 @@ class NetworkHelper(context: Context) {
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
     private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
 
     private data class NsdResolvedPeer(
@@ -53,10 +57,26 @@ class NetworkHelper(context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val resolveWatchdog = Executors.newSingleThreadScheduledExecutor()
+    private val nsdCallbackExecutor = Executor { command ->
+        if (!disposed) {
+            runCatching { resolveWatchdog.execute(command) }
+        }
+    }
     private val netLock = Any()
     private val activeNetworks = LinkedHashSet<Network>()
+    private data class PendingResolve(
+        val info: NsdServiceInfo,
+        val listener: NsdManager.DiscoveryListener,
+        val attempt: Int,
+    )
+
     private val resolveLock = Any()
-    private val resolveQueue = ArrayDeque<Pair<NsdServiceInfo, Int>>()
+    private val resolveQueue = ArrayDeque<PendingResolve>()
+    // Active NSD service names observed via onServiceFound and not yet lost via onServiceLost.
+    private val liveServiceNames = HashSet<String>()
+    // API 34+ NsdManager.ServiceInfoCallback instances keyed by serviceName (stored as Any so
+    // ART on API 26–33 never references the API 34 interface during class verification).
+    private val serviceInfoCallbacks = LinkedHashMap<String, Any>()
     // Live NSD peers kept refreshed every 4s because NsdManager.onServiceFound is edge-triggered
     // while Rust DiscoveryHandle evicts unseen peers after PEER_TTL (8s).
     private val resolvedPeers = LinkedHashMap<String, NsdResolvedPeer>()
@@ -77,11 +97,7 @@ class NetworkHelper(context: Context) {
         synchronized(netLock) {
             if (disposed || started) return
             started = true
-            synchronized(resolveLock) {
-                resolveEpoch++
-                resolveQueue.clear()
-                resolvedPeers.clear()
-            }
+            clearNsdResolveState()
             refreshInterfaces()
             acquireMulticastLock()
             registerNetworkCallback()
@@ -98,11 +114,7 @@ class NetworkHelper(context: Context) {
             activeNetworks.clear()
             stopNsdRefreshLocked()
             stopNsdDiscoveryLocked()
-            synchronized(resolveLock) {
-                resolveEpoch++
-                resolveQueue.clear()
-                resolvedPeers.clear()
-            }
+            clearNsdResolveState()
             unregisterNetworkCallback()
             releaseMulticastLock()
         }
@@ -116,11 +128,7 @@ class NetworkHelper(context: Context) {
             activeNetworks.clear()
             stopNsdRefreshLocked()
             stopNsdDiscoveryLocked()
-            synchronized(resolveLock) {
-                resolveEpoch++
-                resolveQueue.clear()
-                resolvedPeers.clear()
-            }
+            clearNsdResolveState()
             unregisterNetworkCallback()
             releaseMulticastLock()
         }
@@ -256,11 +264,7 @@ class NetworkHelper(context: Context) {
                         // Stop NSD while offline instead of restarting into a disconnected link;
                         // `onAvailable` will restart it cleanly once Wi-Fi/Ethernet returns.
                         stopNsdDiscoveryLocked()
-                        synchronized(resolveLock) {
-                            resolveEpoch++
-                            resolveQueue.clear()
-                            resolvedPeers.clear()
-                        }
+                        clearNsdResolveState()
                         false
                     } else {
                         // Another LAN interface (e.g. Wi-Fi alongside unplugged USB Ethernet)
@@ -303,13 +307,37 @@ class NetworkHelper(context: Context) {
             }
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                if (!started) return
-                enqueueResolve(serviceInfo)
+                if (!started || nsdDiscoveryListener !== this) return
+                val serviceName = serviceInfo.serviceName
+                synchronized(resolveLock) {
+                    if (disposed || !started || nsdDiscoveryListener !== this) return
+                    liveServiceNames.add(serviceName)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    registerServiceInfoCallbackApi34(serviceInfo, this)
+                } else {
+                    enqueueResolve(serviceInfo, this)
+                }
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                synchronized(resolveLock) {
-                    resolvedPeers.remove(serviceInfo.serviceName)
+                if (nsdDiscoveryListener !== this) return
+                val serviceName = serviceInfo.serviceName
+                val callbackToUnregister = synchronized(resolveLock) {
+                    if (nsdDiscoveryListener !== this) return
+                    liveServiceNames.remove(serviceName)
+                    resolvedPeers.remove(serviceName)
+                    resolveQueue.removeIf { it.info.serviceName == serviceName }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        serviceInfoCallbacks.remove(serviceName)
+                    } else {
+                        null
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    callbackToUnregister != null
+                ) {
+                    unregisterServiceInfoCallbackApi34(callbackToUnregister)
                 }
             }
             override fun onDiscoveryStopped(serviceType: String) {
@@ -356,12 +384,33 @@ class NetworkHelper(context: Context) {
         synchronized(netLock) {
             if (disposed || !started) return
             stopNsdDiscoveryLocked()
-            synchronized(resolveLock) {
-                resolveEpoch++
-                resolveQueue.clear()
-                resolvedPeers.clear()
-            }
+            clearNsdResolveState()
             startNsdDiscoveryLocked()
+        }
+    }
+
+    private fun clearNsdResolveState() {
+        val callbacksToUnregister = synchronized(resolveLock) {
+            resolveEpoch++
+            resolveQueue.clear()
+            liveServiceNames.clear()
+            resolvedPeers.clear()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                serviceInfoCallbacks.isNotEmpty()
+            ) {
+                val cbs = serviceInfoCallbacks.values.toList()
+                serviceInfoCallbacks.clear()
+                cbs
+            } else {
+                emptyList()
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            callbacksToUnregister.isNotEmpty()
+        ) {
+            for (cb in callbacksToUnregister) {
+                unregisterServiceInfoCallbackApi34(cb)
+            }
         }
     }
 
@@ -371,7 +420,13 @@ class NetworkHelper(context: Context) {
             nsdRefreshTask = resolveWatchdog.scheduleWithFixedDelay({
                 if (disposed || !started || !nsdActive) return@scheduleWithFixedDelay
                 val peers = synchronized(resolveLock) {
-                    if (disposed || !started) emptyList() else resolvedPeers.values.toList()
+                    if (disposed || !started) {
+                        emptyList()
+                    } else {
+                        resolvedPeers.entries
+                            .filter { it.key in liveServiceNames }
+                            .map { it.value }
+                    }
                 }
                 for (p in peers) {
                     runCatching {
@@ -387,11 +442,133 @@ class NetworkHelper(context: Context) {
         nsdRefreshTask = null
     }
 
-    private fun enqueueResolve(info: NsdServiceInfo, attempt: Int = 0) {
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun unregisterServiceInfoCallbackApi34(callback: Any) {
+        val cb = callback as? NsdManager.ServiceInfoCallback ?: return
+        runCatching { nsdManager?.unregisterServiceInfoCallback(cb) }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun registerServiceInfoCallbackApi34(
+        serviceInfo: NsdServiceInfo,
+        listener: NsdManager.DiscoveryListener,
+    ) {
+        val nsd = nsdManager ?: return
+        val serviceName = serviceInfo.serviceName
+        var epoch = 0L
+        val callback = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                synchronized(resolveLock) {
+                    if (serviceInfoCallbacks[serviceName] === this) {
+                        serviceInfoCallbacks.remove(serviceName)
+                    }
+                }
+                Log.w(TAG, "NSD ServiceInfoCallback registration failed ($errorCode) for $serviceName")
+            }
+
+            override fun onServiceUpdated(info: NsdServiceInfo) {
+                handleResolvedServiceInfo(info, serviceName, epoch)
+            }
+
+            override fun onServiceLost() {
+                synchronized(resolveLock) {
+                    if (epoch == resolveEpoch && serviceInfoCallbacks[serviceName] === this) {
+                        resolvedPeers.remove(serviceName)
+                    }
+                }
+            }
+
+            override fun onServiceInfoCallbackUnregistered() {
+                synchronized(resolveLock) {
+                    if (serviceInfoCallbacks[serviceName] === this) {
+                        serviceInfoCallbacks.remove(serviceName)
+                    }
+                }
+            }
+        }
+        val shouldRegister = synchronized(resolveLock) {
+            if (disposed || !started || nsdDiscoveryListener !== listener ||
+                serviceName !in liveServiceNames
+            ) {
+                false
+            } else if (serviceInfoCallbacks.containsKey(serviceName)) {
+                false
+            } else {
+                epoch = resolveEpoch
+                serviceInfoCallbacks[serviceName] = callback
+                true
+            }
+        }
+        if (!shouldRegister) return
+        val registered = runCatching {
+            nsd.registerServiceInfoCallback(serviceInfo, nsdCallbackExecutor, callback)
+            true
+        }.onFailure {
+            synchronized(resolveLock) {
+                if (serviceInfoCallbacks[serviceName] === callback) {
+                    serviceInfoCallbacks.remove(serviceName)
+                }
+            }
+            Log.w(TAG, "NSD registerServiceInfoCallback threw for $serviceName", it)
+        }.getOrDefault(false)
+        if (registered) {
+            val stillTracked = synchronized(resolveLock) {
+                !disposed && started && nsdDiscoveryListener === listener &&
+                    epoch == resolveEpoch &&
+                    serviceName in liveServiceNames &&
+                    serviceInfoCallbacks[serviceName] === callback
+            }
+            if (!stillTracked) {
+                runCatching { nsd.unregisterServiceInfoCallback(callback) }
+            }
+        }
+    }
+
+    private fun handleResolvedServiceInfo(info: NsdServiceInfo, serviceName: String, epoch: Long) {
         synchronized(resolveLock) {
-            if (disposed || !started) return
+            if (disposed || !started || epoch != resolveEpoch || serviceName !in liveServiceNames) {
+                return
+            }
+        }
+        val host = pickBestHostAddress(info) ?: return
+        val port = info.port
+        if (port <= 0) return
+        val attrs = info.attributes
+        val version = attrs["v"]?.let { String(it, Charsets.UTF_8) }
+        // Only inject compatible SFS v2 peers
+        if (version != "2") return
+        val id = attrs["id"]?.let { String(it, Charsets.UTF_8) } ?: return
+        val name = attrs["name"]?.let { String(it, Charsets.UTF_8) }
+            ?: info.serviceName
+        val os = attrs["os"]?.let { String(it, Charsets.UTF_8) } ?: "other"
+        val form = attrs["form"]?.let { String(it, Charsets.UTF_8) } ?: "desktop"
+        val peer = NsdResolvedPeer(id, name, os, form, host, port)
+        val injectNow = synchronized(resolveLock) {
+            if (disposed || !started || epoch != resolveEpoch || serviceName !in liveServiceNames) {
+                false
+            } else {
+                resolvedPeers[serviceName] = peer
+                true
+            }
+        }
+        if (injectNow) {
+            SfsNative.nativeInjectNsdPeer(id, name, os, form, host, port)
+        }
+    }
+
+    private fun enqueueResolve(
+        info: NsdServiceInfo,
+        listener: NsdManager.DiscoveryListener,
+        attempt: Int = 0,
+    ) {
+        synchronized(resolveLock) {
+            if (disposed || !started || nsdDiscoveryListener !== listener ||
+                info.serviceName !in liveServiceNames
+            ) {
+                return
+            }
             if (resolveQueue.size < 32) {
-                resolveQueue.addLast(info to attempt)
+                resolveQueue.addLast(PendingResolve(info, listener, attempt))
             }
             if (!osResolving) {
                 osResolving = true
@@ -407,12 +584,22 @@ class NetworkHelper(context: Context) {
             resolveQueue.clear()
             return
         }
-        val item = resolveQueue.pollFirst()
+        var item: PendingResolve? = null
+        while (resolveQueue.isNotEmpty()) {
+            val candidate = resolveQueue.pollFirst() ?: break
+            if (candidate.listener === nsdDiscoveryListener &&
+                candidate.info.serviceName in liveServiceNames
+            ) {
+                item = candidate
+                break
+            }
+        }
         if (item == null) {
             osResolving = false
             return
         }
-        val (next, attempt) = item
+        val (next, ownerListener, attempt) = item
+        val serviceName = next.serviceName
         val epoch = resolveEpoch
         val finished = AtomicBoolean(false)
         val timeoutRef = AtomicReference<ScheduledFuture<*>?>(null)
@@ -433,14 +620,20 @@ class NetworkHelper(context: Context) {
             override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
                 val shouldRetry = errorCode == NsdManager.FAILURE_ALREADY_ACTIVE &&
                     attempt < 3 &&
-                    synchronized(resolveLock) { !disposed && started && epoch == resolveEpoch }
+                    synchronized(resolveLock) {
+                        !disposed && started && nsdDiscoveryListener === ownerListener &&
+                            epoch == resolveEpoch &&
+                            serviceName in liveServiceNames
+                    }
                 if (shouldRetry) {
                     mainHandler.postDelayed({
                         val stillValid = synchronized(resolveLock) {
-                            !disposed && started && epoch == resolveEpoch
+                            !disposed && started && nsdDiscoveryListener === ownerListener &&
+                                epoch == resolveEpoch &&
+                                serviceName in liveServiceNames
                         }
                         if (stillValid) {
-                            enqueueResolve(next, attempt + 1)
+                            enqueueResolve(next, ownerListener, attempt + 1)
                         }
                     }, 250L)
                 }
@@ -449,34 +642,7 @@ class NetworkHelper(context: Context) {
 
             override fun onServiceResolved(info: NsdServiceInfo) {
                 try {
-                    synchronized(resolveLock) {
-                        if (disposed || !started || epoch != resolveEpoch) return
-                    }
-                    @Suppress("DEPRECATION")
-                    val host = info.host?.hostAddress ?: return
-                    val port = info.port
-                    if (port <= 0) return
-                    val attrs = info.attributes
-                    val version = attrs["v"]?.let { String(it, Charsets.UTF_8) }
-                    // Only inject compatible SFS v2 peers
-                    if (version != "2") return
-                    val id = attrs["id"]?.let { String(it, Charsets.UTF_8) } ?: return
-                    val name = attrs["name"]?.let { String(it, Charsets.UTF_8) }
-                        ?: info.serviceName
-                    val os = attrs["os"]?.let { String(it, Charsets.UTF_8) } ?: "other"
-                    val form = attrs["form"]?.let { String(it, Charsets.UTF_8) } ?: "desktop"
-                    val peer = NsdResolvedPeer(id, name, os, form, host, port)
-                    val injectNow = synchronized(resolveLock) {
-                        if (disposed || !started || epoch != resolveEpoch) {
-                            false
-                        } else {
-                            resolvedPeers[info.serviceName] = peer
-                            true
-                        }
-                    }
-                    if (injectNow) {
-                        SfsNative.nativeInjectNsdPeer(id, name, os, form, host, port)
-                    }
+                    handleResolvedServiceInfo(info, serviceName, epoch)
                 } finally {
                     onDone()
                 }
@@ -501,6 +667,29 @@ class NetworkHelper(context: Context) {
             @Suppress("DEPRECATION")
             nsd.resolveService(next, resolveListener)
         }.onFailure { onDone() }
+    }
+
+    private fun isAcceptableIpv4(addr: InetAddress?): Boolean =
+        addr is Inet4Address &&
+            !addr.isLoopbackAddress &&
+            !addr.isLinkLocalAddress &&
+            !addr.isAnyLocalAddress &&
+            !addr.isMulticastAddress &&
+            addr.hostAddress != "255.255.255.255"
+
+    private fun pickBestHostAddress(info: NsdServiceInfo): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val addrs = info.hostAddresses
+            if (addrs.isNotEmpty()) {
+                return addrs.firstOrNull { isAcceptableIpv4(it) }
+                    ?.hostAddress
+                    ?.substringBefore('%')
+            }
+        }
+        @Suppress("DEPRECATION")
+        val addr = info.host
+        if (!isAcceptableIpv4(addr)) return null
+        return addr?.hostAddress?.substringBefore('%')
     }
 
     private fun stopNsdDiscoveryLocked() {

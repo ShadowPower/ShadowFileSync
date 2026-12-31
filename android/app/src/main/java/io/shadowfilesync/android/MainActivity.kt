@@ -66,6 +66,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -79,6 +80,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import io.shadowfilesync.android.nativebridge.IncomingPair
+import io.shadowfilesync.android.nativebridge.SyncOptionsConfig
 import io.shadowfilesync.android.ui.components.FileBrowserDialog
 import io.shadowfilesync.android.ui.components.IncomingPairDialog
 import io.shadowfilesync.android.ui.components.KeepScreenOnBadge
@@ -87,14 +90,16 @@ import io.shadowfilesync.android.ui.screens.SettingsScreen
 import io.shadowfilesync.android.ui.screens.SyncAdvancedSettingsOverlay
 import io.shadowfilesync.android.ui.screens.SyncWizardOverlay
 import io.shadowfilesync.android.ui.screens.TransferSyncScreen
-import io.shadowfilesync.android.ui.theme.LocalSfsColors
 import io.shadowfilesync.android.ui.theme.ShadowFileSyncTheme
+import io.shadowfilesync.android.viewmodel.AppUiState
 import io.shadowfilesync.android.viewmodel.BrowserTarget
 import io.shadowfilesync.android.viewmodel.MainTab
 import io.shadowfilesync.android.viewmodel.MainViewModel
+import io.shadowfilesync.android.viewmodel.SyncWizardState
 import io.shadowfilesync.android.viewmodel.WizardStep
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 
 class MainActivity : ComponentActivity() {
@@ -207,7 +212,11 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }.onFailure {
-                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }.onFailure {
+                    viewModel.showMessage("当前系统不支持打开所有文件访问权限设置页")
+                }
             }
         } else {
             legacyStoragePermissionLauncher.launch(
@@ -220,41 +229,94 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ShadowFileSyncApp(
     viewModel: MainViewModel,
     onRequestAllFilesAccess: () -> Unit,
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     var showSyncAdvanced by remember { mutableStateOf(false) }
 
-    BackHandler(
-        enabled = uiState.currentTab != MainTab.CONNECT &&
-            uiState.browser == null &&
-            !showSyncAdvanced &&
-            uiState.wizard.step == WizardStep.HOME,
-    ) {
-        viewModel.selectTab(MainTab.CONNECT)
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Main tabbed Scaffold (paused while covered by opaque full-screen overlays so 200ms
+        // background polling causes ZERO hidden-tab recompositions at 120Hz!)
+        MainScaffoldHost(
+            viewModel = viewModel,
+            showSyncAdvanced = showSyncAdvanced,
+            onRequestAllFilesAccess = onRequestAllFilesAccess,
+        )
+
+        // Full-screen Guided Sync Wizard Overlay (isolated StateFlow host)
+        SyncWizardOverlayHost(
+            viewModel = viewModel,
+            onOpenAdvanced = { showSyncAdvanced = true },
+        )
+
+        // Full-screen Desktop-Parity Advanced Sync Settings Overlay (isolated StateFlow host)
+        if (showSyncAdvanced) {
+            SyncAdvancedSettingsOverlayHost(
+                viewModel = viewModel,
+                onDismiss = { showSyncAdvanced = false },
+            )
+        }
+
+        // Full-screen Local & Remote File/Folder Browser Overlay (isolated StateFlow host)
+        FileBrowserOverlayHost(viewModel = viewModel)
+
+        // Sleek Floating Auto-Dismissing Capsule Toast (isolated StateFlow host)
+        FloatingToastHost(
+            viewModel = viewModel,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
     }
 
-    // Unified compact floating toast for BOTH peer errors and user notices:
-    // auto-dismisses after 4 seconds AND supports instant manual close via X button.
-    val peerErr = uiState.snapshot.lastError.trim()
-    val snackMsg = uiState.snackbarMessage?.trim().orEmpty()
-    val toastIsError = peerErr.isNotEmpty()
-    val toastText = if (toastIsError) peerErr else snackMsg
+    // Incoming SAS pairing confirmation modal (isolated StateFlow host)
+    IncomingPairDialogHost(viewModel = viewModel)
+}
 
-    LaunchedEffect(toastText, toastIsError) {
-        if (toastText.isNotEmpty()) {
-            delay(4000L)
-            if (toastIsError) {
-                viewModel.clearBannerError()
-            } else {
-                viewModel.consumeSnackbar()
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MainScaffoldHost(
+    viewModel: MainViewModel,
+    showSyncAdvanced: Boolean,
+    onRequestAllFilesAccess: () -> Unit,
+) {
+    val overlayCoveringFlow = remember(viewModel, showSyncAdvanced) {
+        viewModel.uiState
+            .map { st ->
+                showSyncAdvanced || st.browser != null || st.wizard.step != WizardStep.HOME
             }
-        }
+            .distinctUntilChanged()
+    }
+    val overlayCovering by overlayCoveringFlow.collectAsState(initial = showSyncAdvanced)
+
+    val mainStateFlow = remember(viewModel, showSyncAdvanced) {
+        viewModel.uiState
+            .filter { st ->
+                !showSyncAdvanced && st.browser == null && st.wizard.step == WizardStep.HOME
+            }
+            .map { st ->
+                st.copy(
+                    snackbarMessage = null,
+                    wizard = SyncWizardState(),
+                    browser = null,
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val initialState = remember(viewModel) {
+        viewModel.uiState.value.copy(
+            snackbarMessage = null,
+            wizard = SyncWizardState(),
+            browser = null,
+        )
+    }
+    val uiState by mainStateFlow.collectAsState(initial = initialState)
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
+    BackHandler(
+        enabled = !overlayCovering && uiState.currentTab != MainTab.CONNECT,
+    ) {
+        viewModel.selectTab(MainTab.CONNECT)
     }
 
     val title = when (uiState.currentTab) {
@@ -265,8 +327,7 @@ private fun ShadowFileSyncApp(
 
     val barAndCutout = WindowInsets.systemBars.union(WindowInsets.displayCutout)
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        Scaffold(
+    Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = barAndCutout,
         containerColor = MaterialTheme.colorScheme.background,
@@ -307,70 +368,70 @@ private fun ShadowFileSyncApp(
                     containerColor = MaterialTheme.colorScheme.surface,
                     windowInsets = barAndCutout.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
                 ) {
-                val activeCount = uiState.snapshot.activeSessions.size +
-                    if (uiState.snapshot.isServing) 1 else 0
-                val jobRunning = uiState.snapshot.activeJob?.running == true
+                    val activeCount = uiState.snapshot.activeSessions.size +
+                        if (uiState.snapshot.isServing) 1 else 0
+                    val jobRunning = uiState.snapshot.activeJob?.running == true
 
-                NavigationBarItem(
-                    selected = uiState.currentTab == MainTab.CONNECT,
-                    onClick = { viewModel.selectTab(MainTab.CONNECT) },
-                    icon = {
-                        BadgedBox(
-                            badge = {
-                                if (activeCount > 0) {
-                                    Badge { Text(activeCount.toString()) }
-                                }
-                            },
-                        ) {
-                            Icon(Icons.Rounded.Devices, contentDescription = "联机")
-                        }
-                    },
-                    label = {
-                        Text(
-                            "联机",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                )
-
-                NavigationBarItem(
-                    selected = uiState.currentTab == MainTab.TRANSFER,
-                    onClick = { viewModel.selectTab(MainTab.TRANSFER) },
-                    icon = {
-                        if (jobRunning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.2.dp,
+                    NavigationBarItem(
+                        selected = uiState.currentTab == MainTab.CONNECT,
+                        onClick = { viewModel.selectTab(MainTab.CONNECT) },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (activeCount > 0) {
+                                        Badge { Text(activeCount.toString()) }
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Rounded.Devices, contentDescription = "联机")
+                            }
+                        },
+                        label = {
+                            Text(
+                                "联机",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                        } else {
-                            Icon(Icons.Rounded.Sync, contentDescription = "同步")
-                        }
-                    },
-                    label = {
-                        Text(
-                            "同步",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                )
+                        },
+                    )
 
-                NavigationBarItem(
-                    selected = uiState.currentTab == MainTab.SETTINGS,
-                    onClick = { viewModel.selectTab(MainTab.SETTINGS) },
-                    icon = { Icon(Icons.Rounded.Shield, contentDescription = "设置") },
-                    label = {
-                        Text(
-                            "设置",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                )
+                    NavigationBarItem(
+                        selected = uiState.currentTab == MainTab.TRANSFER,
+                        onClick = { viewModel.selectTab(MainTab.TRANSFER) },
+                        icon = {
+                            if (jobRunning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.2.dp,
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Sync, contentDescription = "同步")
+                            }
+                        },
+                        label = {
+                            Text(
+                                "同步",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+
+                    NavigationBarItem(
+                        selected = uiState.currentTab == MainTab.SETTINGS,
+                        onClick = { viewModel.selectTab(MainTab.SETTINGS) },
+                        icon = { Icon(Icons.Rounded.Shield, contentDescription = "设置") },
+                        label = {
+                            Text(
+                                "设置",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
                 }
             }
         },
@@ -433,99 +494,177 @@ private fun ShadowFileSyncApp(
             }
         }
     }
+}
 
-        // Full-screen Guided Sync Wizard Overlay (isolated StateFlow host so unrelated background
-        // snapshot changes don't churn the virtualized file list while scrolling at 120Hz!)
-        SyncWizardOverlayHost(
-            viewModel = viewModel,
-            onOpenAdvanced = { showSyncAdvanced = true },
-        )
+@Immutable
+private data class ToastHostState(
+    val text: String,
+    val isError: Boolean,
+)
 
-        // Full-screen Desktop-Parity Advanced Sync Settings Overlay
-        if (showSyncAdvanced) {
-            val activeWizardPeer = uiState.snapshot.activeSessions.find {
-                it.deviceId == uiState.wizard.peerDeviceId
-            }
-            SyncAdvancedSettingsOverlay(
-                options = uiState.wizard.options,
-                remoteHasRecycleBin = !uiState.wizard.isLocal && activeWizardPeer?.hasRecycleBin() == true,
-                onUpdateOptions = viewModel::updateWizardOptions,
-                onDismiss = { showSyncAdvanced = false },
-            )
-        }
-
-        // Full-screen Local & Remote File/Folder Browser Overlay (isolated StateFlow scope so
-        // 200ms background snapshot polling causes ZERO recompositions while scrolling!)
-        FileBrowserOverlayHost(viewModel = viewModel)
-
-        // Sleek Floating Auto-Dismissing Capsule Toast (floats cleanly above all screens)
-        AnimatedVisibility(
-            visible = toastText.isNotEmpty(),
-            enter = slideInVertically { -it } + fadeIn(),
-            exit = slideOutVertically { -it } + fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .windowInsetsPadding(
-                    barAndCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+@Composable
+private fun FloatingToastHost(
+    viewModel: MainViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val toastFlow = remember(viewModel) {
+        viewModel.uiState
+            .map { st ->
+                val peerErr = st.snapshot.lastError.trim()
+                val snackMsg = st.snackbarMessage?.trim().orEmpty()
+                val isError = peerErr.isNotEmpty()
+                ToastHostState(
+                    text = if (isError) peerErr else snackMsg,
+                    isError = isError,
                 )
-                .padding(horizontal = 24.dp, vertical = 10.dp),
+            }
+            .distinctUntilChanged()
+    }
+    val toast by toastFlow.collectAsState(initial = ToastHostState("", false))
+    val toastText = toast.text
+    val toastIsError = toast.isError
+
+    LaunchedEffect(toastText, toastIsError) {
+        if (toastText.isNotEmpty()) {
+            delay(4000L)
+            if (toastIsError) {
+                viewModel.clearBannerError()
+            } else {
+                viewModel.consumeSnackbar()
+            }
+        }
+    }
+
+    val barAndCutout = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+    AnimatedVisibility(
+        visible = toastText.isNotEmpty(),
+        enter = slideInVertically { -it } + fadeIn(),
+        exit = slideOutVertically { -it } + fadeOut(),
+        modifier = modifier
+            .windowInsetsPadding(
+                barAndCutout.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+            )
+            .padding(horizontal = 24.dp, vertical = 10.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = MaterialTheme.colorScheme.inverseSurface,
+            shadowElevation = 6.dp,
+            modifier = Modifier.widthIn(min = 160.dp, max = 380.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.inverseSurface,
-                shadowElevation = 6.dp,
-                modifier = Modifier.widthIn(min = 160.dp, max = 380.dp),
+            Row(
+                modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Icon(
+                    imageVector = if (toastIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = if (toastIsError) androidx.compose.ui.graphics.Color(0xFFF87171)
+                    else MaterialTheme.colorScheme.inverseOnSurface,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = toastText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                IconButton(
+                    onClick = {
+                        if (toastIsError) {
+                            viewModel.clearBannerError()
+                        } else {
+                            viewModel.consumeSnackbar()
+                        }
+                    },
+                    modifier = Modifier.size(26.dp),
                 ) {
                     Icon(
-                        imageVector = if (toastIsError) Icons.Rounded.ErrorOutline else Icons.Rounded.Info,
-                        contentDescription = null,
-                        tint = if (toastIsError) androidx.compose.ui.graphics.Color(0xFFF87171)
-                        else MaterialTheme.colorScheme.inverseOnSurface,
-                        modifier = Modifier.size(16.dp),
+                        Icons.Rounded.Close,
+                        contentDescription = "关闭提示",
+                        tint = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.78f),
+                        modifier = Modifier.size(14.dp),
                     )
-                    Text(
-                        text = toastText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.inverseOnSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    IconButton(
-                        onClick = {
-                            if (toastIsError) {
-                                viewModel.clearBannerError()
-                            } else {
-                                viewModel.consumeSnackbar()
-                            }
-                        },
-                        modifier = Modifier.size(26.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = "关闭提示",
-                            tint = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.78f),
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
                 }
             }
         }
     }
+}
 
-    // Incoming SAS pairing confirmation modal (high-priority overlay across all tabs)
-    uiState.snapshot.pendingIncoming?.let { incoming ->
+@Immutable
+private data class IncomingPairHostState(
+    val pendingIncoming: IncomingPair?,
+    val defaultReadOnly: Boolean,
+)
+
+@Composable
+private fun IncomingPairDialogHost(viewModel: MainViewModel) {
+    val pairFlow = remember(viewModel) {
+        viewModel.uiState
+            .map { st ->
+                IncomingPairHostState(
+                    pendingIncoming = st.snapshot.pendingIncoming,
+                    defaultReadOnly = st.snapshot.readOnly,
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val hostState by pairFlow.collectAsState(initial = IncomingPairHostState(null, false))
+    hostState.pendingIncoming?.let { incoming ->
         IncomingPairDialog(
             pair = incoming,
-            defaultReadOnly = uiState.snapshot.readOnly,
+            defaultReadOnly = hostState.defaultReadOnly,
             onRespond = viewModel::answerIncoming,
         )
     }
+}
+
+@Immutable
+private data class AdvancedSettingsHostState(
+    val options: SyncOptionsConfig,
+    val remoteHasRecycleBin: Boolean,
+)
+
+@Composable
+private fun SyncAdvancedSettingsOverlayHost(
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit,
+) {
+    val stateFlow = remember(viewModel) {
+        viewModel.uiState
+            .map { st ->
+                val activeWizardPeer = st.snapshot.activeSessions.find {
+                    it.deviceId == st.wizard.peerDeviceId
+                }
+                AdvancedSettingsHostState(
+                    options = st.wizard.options,
+                    remoteHasRecycleBin = !st.wizard.isLocal &&
+                        activeWizardPeer?.hasRecycleBin() == true,
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val initial = remember(viewModel) {
+        val st = viewModel.uiState.value
+        val activeWizardPeer = st.snapshot.activeSessions.find {
+            it.deviceId == st.wizard.peerDeviceId
+        }
+        AdvancedSettingsHostState(
+            options = st.wizard.options,
+            remoteHasRecycleBin = !st.wizard.isLocal &&
+                activeWizardPeer?.hasRecycleBin() == true,
+        )
+    }
+    val hostState by stateFlow.collectAsState(initial = initial)
+    SyncAdvancedSettingsOverlay(
+        options = hostState.options,
+        remoteHasRecycleBin = hostState.remoteHasRecycleBin,
+        onUpdateOptions = viewModel::updateWizardOptions,
+        onDismiss = onDismiss,
+    )
 }
 
 @Composable
@@ -549,6 +688,12 @@ private fun KeepAwakeEffect(
     }
 }
 
+@Immutable
+private data class WizardHostState(
+    val uiState: AppUiState,
+    val peerReadOnly: Boolean,
+)
+
 @Composable
 private fun SyncWizardOverlayHost(
     viewModel: MainViewModel,
@@ -562,6 +707,8 @@ private fun SyncWizardOverlayHost(
                     null
                 } else {
                     val rawSnap = st.snapshot
+                    val peerReadOnly = !wiz.isLocal &&
+                        rawSnap.activeSessions.find { it.deviceId == wiz.peerDeviceId }?.readOnly == true
                     val runningStub = rawSnap.activeJob?.takeIf { it.running }?.let {
                         io.shadowfilesync.android.nativebridge.ActiveJob(
                             jobId = it.jobId,
@@ -607,30 +754,34 @@ private fun SyncWizardOverlayHost(
                         )
                         WizardStep.HOME -> io.shadowfilesync.android.nativebridge.Snapshot()
                     }
-                    io.shadowfilesync.android.viewmodel.AppUiState(
-                        hasAllFilesAccess = st.hasAllFilesAccess,
-                        snapshot = scopedSnap,
-                        wizard = wiz,
-                        // Only track open/closed boolean for BackHandler so FileBrowser scrolling
-                        // never triggers Wizard recompositions either!
-                        browser = if (st.browser != null) {
-                            io.shadowfilesync.android.viewmodel.BrowserState(
-                                target = BrowserTarget.WIZARD_LEFT_DIR,
-                                title = "",
-                                pickFolder = true,
-                                multiSelect = false,
-                                loading = false,
-                            )
-                        } else null,
+                    WizardHostState(
+                        uiState = AppUiState(
+                            hasAllFilesAccess = st.hasAllFilesAccess,
+                            snapshot = scopedSnap,
+                            wizard = wiz,
+                            // Only track open/closed boolean for BackHandler so FileBrowser scrolling
+                            // never triggers Wizard recompositions either!
+                            browser = if (st.browser != null) {
+                                io.shadowfilesync.android.viewmodel.BrowserState(
+                                    target = BrowserTarget.WIZARD_LEFT_DIR,
+                                    title = "",
+                                    pickFolder = true,
+                                    multiSelect = false,
+                                    loading = false,
+                                )
+                            } else null,
+                        ),
+                        peerReadOnly = peerReadOnly,
                     )
                 }
             }
             .distinctUntilChanged()
     }
     val scopedState by wizardStateFlow.collectAsState(initial = null)
-    scopedState?.let { state ->
+    scopedState?.let { hostState ->
         SyncWizardOverlay(
-            uiState = state,
+            uiState = hostState.uiState,
+            peerReadOnly = hostState.peerReadOnly,
             onRefreshNetwork = viewModel::refreshNetwork,
             onConnectDiscovered = viewModel::connectDiscovered,
             onConnectTrusted = viewModel::connectTrusted,

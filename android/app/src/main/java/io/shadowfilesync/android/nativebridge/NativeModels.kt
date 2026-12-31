@@ -407,6 +407,7 @@ data class SyncPreview(
     val downloadCount: Int,
     val deleteCount: Int,
     val localDeleteCount: Int = 0,
+    val remoteWriteCount: Int = 0,
     val conflictCount: Int = 0,
     val manualSkippedCount: Int = 0,
     val actionableCount: Int = 0,
@@ -417,7 +418,10 @@ data class SyncPreview(
     val skippedCount: Int = 0,
     val warnings: List<String> = emptyList(),
     val items: List<SyncActionItem>,
-)
+) {
+    fun hasRemoteWrite(): Boolean =
+        remoteWriteCount > 0 || uploadCount > 0 || deleteCount > localDeleteCount
+}
 
 data class PreviewPage(
     val totalMatched: Int,
@@ -718,6 +722,7 @@ object NativeParser {
                 downloadCount = d.optInt("download_count"),
                 deleteCount = d.optInt("delete_count"),
                 localDeleteCount = d.optInt("local_delete_count", 0),
+                remoteWriteCount = d.optInt("remote_write_count", 0),
                 conflictCount = d.optInt("conflict_count", 0),
                 manualSkippedCount = d.optInt("manual_skipped_count", 0),
                 actionableCount = d.optInt("actionable_count", items.size),
