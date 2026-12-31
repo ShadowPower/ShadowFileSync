@@ -319,11 +319,7 @@ pub fn fold_path_segment(s: &str) -> String {
                 out.push(lower);
             }
         }
-        if changed {
-            out.nfc().collect()
-        } else {
-            out
-        }
+        if changed { out.nfc().collect() } else { out }
     }
 }
 
@@ -346,11 +342,7 @@ pub fn canonical_name(s: &str) -> String {
                 out.push(upper);
             }
         }
-        if changed {
-            out.nfc().collect()
-        } else {
-            out
-        }
+        if changed { out.nfc().collect() } else { out }
     }
 }
 
@@ -391,12 +383,26 @@ mod tests {
 
     #[test]
     fn windows_reserved_device_handles_multibyte_utf8_without_panicking() {
-        for safe in ["1月.jpg", "2日.txt", "a中", "café.pdf", "éé.md", "😀.png", "COM0.txt", "LPT0"] {
+        for safe in [
+            "1月.jpg",
+            "2日.txt",
+            "a中",
+            "café.pdf",
+            "éé.md",
+            "😀.png",
+            "COM0.txt",
+            "LPT0",
+        ] {
             assert!(!is_windows_reserved_device(safe), "should allow {safe}");
             assert!(valid_name(safe), "valid_name should accept {safe}");
         }
-        for reserved in ["CON", "con.txt", "PRN ", "AUX.log", "NUL.md", "COM1", "com9.bin", "LPT4.dat"] {
-            assert!(is_windows_reserved_device(reserved), "should block {reserved}");
+        for reserved in [
+            "CON", "con.txt", "PRN ", "AUX.log", "NUL.md", "COM1", "com9.bin", "LPT4.dat",
+        ] {
+            assert!(
+                is_windows_reserved_device(reserved),
+                "should block {reserved}"
+            );
         }
     }
 }

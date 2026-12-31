@@ -531,7 +531,22 @@ fn read_dns_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
 
 type ParsedMdnsRecord = (String, String, PeerOs, DeviceForm, u16, Vec<SocketAddr>);
 
-fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedMdnsRecord>)> {
+#[derive(Debug, PartialEq, Eq)]
+enum MdnsEvent {
+    Announce(ParsedMdnsRecord),
+    Goodbye {
+        device_id: String,
+        short_prefix: Option<String>,
+    },
+}
+
+fn extract_sfs_instance_prefix(name: &str) -> Option<String> {
+    let label = name.split('.').next()?;
+    let prefix = label.strip_prefix("sfs-")?;
+    (!prefix.is_empty()).then(|| prefix.to_owned())
+}
+
+fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<MdnsEvent>)> {
     if pkt.len() < 12 {
         return None;
     }
@@ -568,6 +583,8 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
     let mut proto_v = 0u8;
     let mut ips: Vec<IpAddr> = vec![src_ip];
     let mut saw_service = false;
+    let mut is_goodbye = false;
+    let mut short_prefix: Option<String> = None;
 
     for _ in 0..(ancount + nscount + arcount).min(64) {
         let (name, next) = read_dns_name(pkt, pos)?;
@@ -582,13 +599,23 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
         if pos + rdlen > pkt.len() {
             break;
         }
+        let rdata_start = pos;
         let rdata = &pkt[pos..pos + rdlen];
         pos += rdlen;
 
         if name.to_ascii_lowercase().ends_with(MDNS_SERVICE) {
             saw_service = true;
             if ttl == 0 {
-                continue;
+                is_goodbye = true;
+                if short_prefix.is_none() {
+                    short_prefix = extract_sfs_instance_prefix(&name);
+                }
+                if rtype == 12
+                    && short_prefix.is_none()
+                    && let Some((target, _)) = read_dns_name(pkt, rdata_start)
+                {
+                    short_prefix = extract_sfs_instance_prefix(&target);
+                }
             }
             if rtype == 33 && rdata.len() >= 6 {
                 port = u16::from_be_bytes([rdata[4], rdata[5]]);
@@ -624,7 +651,7 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
                     tpos += l;
                 }
             }
-        } else if rtype == 1 && rdlen == 4 && name.starts_with("sfs-") {
+        } else if rtype == 1 && rdlen == 4 && name.starts_with("sfs-") && ttl > 0 {
             let ip = IpAddr::V4(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]));
             if !ips.contains(&ip) {
                 ips.push(ip);
@@ -632,14 +659,66 @@ fn parse_mdns_packet(pkt: &[u8], src_ip: IpAddr) -> Option<(bool, Option<ParsedM
         }
     }
 
+    if saw_service && is_goodbye {
+        if !dev_id.is_empty() || short_prefix.is_some() {
+            return Some((
+                wants_us,
+                Some(MdnsEvent::Goodbye {
+                    device_id: dev_id,
+                    short_prefix,
+                }),
+            ));
+        }
+        return Some((wants_us, None));
+    }
+
     if saw_service && !dev_id.is_empty() && port != 0 && proto_v == PROTOCOL_VERSION {
         let addrs = ips
             .into_iter()
             .map(|ip| SocketAddr::new(ip, port))
             .collect();
-        Some((wants_us, Some((dev_id, dev_name, os, form, port, addrs))))
+        Some((
+            wants_us,
+            Some(MdnsEvent::Announce((
+                dev_id, dev_name, os, form, port, addrs,
+            ))),
+        ))
     } else {
         Some((wants_us, None))
+    }
+}
+
+fn apply_mdns_event(peers: &Mutex<HashMap<String, DiscoveredPeer>>, my_id: &str, event: MdnsEvent) {
+    match event {
+        MdnsEvent::Announce((id, name, os, form, port, addrs)) => {
+            if id != my_id {
+                let mut map = peers.lock_ok();
+                merge_peer(
+                    &mut map,
+                    id,
+                    name,
+                    os,
+                    form,
+                    port,
+                    local_capabilities(),
+                    addrs,
+                );
+            }
+        }
+        MdnsEvent::Goodbye {
+            device_id,
+            short_prefix,
+        } => {
+            if !device_id.is_empty() {
+                if device_id != my_id {
+                    peers.lock_ok().remove(&device_id);
+                }
+            } else if let Some(prefix) = short_prefix {
+                peers
+                    .lock_ok()
+                    .retain(|id, _| id == my_id || !id.starts_with(&prefix));
+            }
+        }
     }
 }
 
@@ -686,21 +765,9 @@ fn run_mdns_loop(
                 let resp = build_mdns_response(&snap, 10);
                 let _ = sock.send_to(&resp, mcast);
             }
-            if let Some((id, name, os, form, port, addrs)) = parsed {
+            if let Some(event) = parsed {
                 let my_id = adv.lock_ok().device_id.clone();
-                if id != my_id {
-                    let mut map = peers.lock_ok();
-                    merge_peer(
-                        &mut map,
-                        id,
-                        name,
-                        os,
-                        form,
-                        port,
-                        local_capabilities(),
-                        addrs,
-                    );
-                }
+                apply_mdns_event(&peers, &my_id, event);
             }
         }
     }
@@ -856,7 +923,9 @@ mod tests {
         let (wants_us, parsed) =
             parse_mdns_packet(&pkt, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25))).unwrap();
         assert!(!wants_us);
-        let (id, name, os, form, port, addrs) = parsed.unwrap();
+        let Some(MdnsEvent::Announce((id, name, os, form, port, addrs))) = parsed else {
+            panic!("expected MdnsEvent::Announce");
+        };
         assert_eq!(id, adv.device_id);
         assert_eq!(name, "Pixel-9-Pro");
         assert_eq!(os, PeerOs::Android);
@@ -866,5 +935,32 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 25)),
             47621
         )));
+    }
+
+    #[test]
+    fn mdns_goodbye_ttl_zero_immediately_evicts_peer() {
+        let adv = LocalAdvertisement {
+            device_id: "abcdef0123456789abcdef0123456789".into(),
+            device_name: "Pixel-9-Pro".into(),
+            os: PeerOs::Android,
+            form: DeviceForm::Phone,
+            tcp_port: 47621,
+        };
+        let peers = Mutex::new(HashMap::new());
+        let src = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
+
+        let announce_pkt = build_mdns_response(&adv, 10);
+        let (_, event) = parse_mdns_packet(&announce_pkt, src).unwrap();
+        apply_mdns_event(&peers, "local-self-id", event.unwrap());
+        assert!(peers.lock_ok().contains_key(&adv.device_id));
+
+        let bye_pkt = build_mdns_response(&adv, 0);
+        let (_, bye_event) = parse_mdns_packet(&bye_pkt, src).unwrap();
+        assert!(matches!(
+            bye_event,
+            Some(MdnsEvent::Goodbye { ref device_id, .. }) if device_id == &adv.device_id
+        ));
+        apply_mdns_event(&peers, "local-self-id", bye_event.unwrap());
+        assert!(!peers.lock_ok().contains_key(&adv.device_id));
     }
 }

@@ -66,14 +66,11 @@ impl TestEnv {
         .unwrap();
 
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_addr.port());
-        let session = PeerSession::connect(
-            &[addr],
-            cid,
-            "V2Client".into(),
-            Some(sid.pubkey),
-            |_| panic!("trusted peer should auto-authorize"),
-        )
-        .unwrap();
+        let session =
+            PeerSession::connect(&[addr], cid, "V2Client".into(), Some(sid.pubkey), |_| {
+                panic!("trusted peer should auto-authorize")
+            })
+            .unwrap();
 
         Self {
             _tmp: tmp,
@@ -149,10 +146,7 @@ fn v2_pipelined_large_files_with_verify_and_resume_on_disconnect() {
             p.as_ref(),
             &mut |idx, outcome, digest| {
                 assert!(outcome.ok, "upload failed: {}", outcome.error);
-                assert_eq!(
-                    digest,
-                    XxHash3_128::oneshot(&raw_data[idx]).to_le_bytes()
-                );
+                assert_eq!(digest, XxHash3_128::oneshot(&raw_data[idx]).to_le_bytes());
                 done_count += 1;
             },
         )
@@ -196,14 +190,25 @@ fn mobile_send_receive_and_twoway_dir_sync() {
     let sub = env.client_root.join("Photos");
     fs::create_dir_all(&sub).unwrap();
     for i in 0..20 {
-        fs::write(sub.join(format!("img_{i}.txt")), format!("content-{i}").repeat(200)).unwrap();
+        fs::write(
+            sub.join(format!("img_{i}.txt")),
+            format!("content-{i}").repeat(200),
+        )
+        .unwrap();
     }
     let big = sub.join("clip.bin");
     let big_bytes: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
     fs::write(&big, &big_bytes).unwrap();
 
     let remote_root = env.server_root.to_string_lossy().into_owned();
-    let summary = send_local_paths(&env.session, std::slice::from_ref(&sub), &remote_root, true, &p).unwrap();
+    let summary = send_local_paths(
+        &env.session,
+        std::slice::from_ref(&sub),
+        &remote_root,
+        true,
+        &p,
+    )
+    .unwrap();
     assert_eq!(summary.files_transferred, 21);
     assert_eq!(
         fs::read(env.server_root.join("Photos/clip.bin")).unwrap(),
@@ -222,7 +227,10 @@ fn mobile_send_receive_and_twoway_dir_sync() {
     )
     .unwrap();
     assert_eq!(dl_summary.files_transferred, 21);
-    assert_eq!(fs::read(recv_dir.join("Photos/clip.bin")).unwrap(), big_bytes);
+    assert_eq!(
+        fs::read(recv_dir.join("Photos/clip.bin")).unwrap(),
+        big_bytes
+    );
 
     // 3. Two-way directory sync between client_root/sync_a and server_root/sync_b
     let local_sync = env.client_root.join("sync_a");
@@ -246,8 +254,14 @@ fn mobile_send_receive_and_twoway_dir_sync() {
 
     let exec = execute_dir_sync(&env.session, &preview, &host, &p).unwrap();
     assert_eq!(exec.files_transferred, 2);
-    assert_eq!(fs::read(remote_sync.join("from_phone.txt")).unwrap(), b"hello from phone");
-    assert_eq!(fs::read(local_sync.join("from_pc.txt")).unwrap(), b"hello from pc");
+    assert_eq!(
+        fs::read(remote_sync.join("from_phone.txt")).unwrap(),
+        b"hello from phone"
+    );
+    assert_eq!(
+        fs::read(local_sync.join("from_pc.txt")).unwrap(),
+        b"hello from pc"
+    );
 
     // Re-preview should now show zero changes!
     let preview2 = preview_dir_sync(
@@ -306,13 +320,9 @@ fn v2_mobile_buffer_cap_and_capability_negotiation() {
     .unwrap();
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_addr.port());
-    let session = PeerSession::connect(
-        &[addr],
-        cid,
-        "Desktop-PC".into(),
-        Some(sid.pubkey),
-        |_| panic!("trusted peer should auto-authorize"),
-    )
+    let session = PeerSession::connect(&[addr], cid, "Desktop-PC".into(), Some(sid.pubkey), |_| {
+        panic!("trusted peer should auto-authorize")
+    })
     .unwrap();
 
     // Verify v2 capabilities & probe_root capability negotiation
@@ -331,10 +341,13 @@ fn v2_mobile_buffer_cap_and_capability_negotiation() {
 
     // Send a 6 MiB file safely within the 16 MiB negotiated mobile buffer cap
     let big = croot.join("video_clip.mp4");
-    let data: Vec<u8> = (0..(6 * 1024 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+    let data: Vec<u8> = (0..(6 * 1024 * 1024))
+        .map(|i| ((i * 7) % 251) as u8)
+        .collect();
     fs::write(&big, &data).unwrap();
     let p = SimpleProgress::new();
-    let summary = send_local_paths(&session, std::slice::from_ref(&big), &wire_root, true, &p).unwrap();
+    let summary =
+        send_local_paths(&session, std::slice::from_ref(&big), &wire_root, true, &p).unwrap();
     assert_eq!(summary.files_transferred, 1);
     assert_eq!(fs::read(sroot.join("video_clip.mp4")).unwrap(), data);
     assert_eq!(
@@ -504,7 +517,10 @@ fn v2_highly_compressible_files_never_deadlock_credit_window() {
     )
     .unwrap();
     assert_eq!(up.files_transferred, 301);
-    assert_eq!(fs::metadata(sroot.join("zeros_24m.bin")).unwrap().len(), 24 * 1024 * 1024);
+    assert_eq!(
+        fs::metadata(sroot.join("zeros_24m.bin")).unwrap().len(),
+        24 * 1024 * 1024
+    );
 
     // Download BOTH back to verify server-side handle_fetch_download also flushes before blocking
     let p_dl = SimpleProgress::new();
@@ -611,7 +627,10 @@ fn dir_sync_resolves_same_time_different_size_files() {
         &p,
     )
     .unwrap();
-    assert_eq!(up_prev.upload_count, 1, "UpdateUpload must not skip same-time diff-size file");
+    assert_eq!(
+        up_prev.upload_count, 1,
+        "UpdateUpload must not skip same-time diff-size file"
+    );
 
     let dl_prev = preview_dir_sync(
         &env.session,
@@ -626,14 +645,8 @@ fn dir_sync_resolves_same_time_different_size_files() {
         "UpdateDownload must not skip same-time diff-size file"
     );
 
-    let two_prev = preview_dir_sync(
-        &env.session,
-        &loc,
-        &rem_wire,
-        SyncDirectionMode::TwoWay,
-        &p,
-    )
-    .unwrap();
+    let two_prev =
+        preview_dir_sync(&env.session, &loc, &rem_wire, SyncDirectionMode::TwoWay, &p).unwrap();
     assert_eq!(
         two_prev.upload_count + two_prev.download_count,
         1,
@@ -684,7 +697,10 @@ fn dir_sync_protects_post_preview_local_edits_on_download_and_delete() {
         fs::read(loc.join("doc.txt")).unwrap(),
         b"precious user edit after preview"
     );
-    assert_eq!(fs::read(loc.join("sibling_ok.txt")).unwrap(), b"healthy sibling");
+    assert_eq!(
+        fs::read(loc.join("sibling_ok.txt")).unwrap(),
+        b"healthy sibling"
+    );
 
     // 2. Local-only file scheduled for DeleteLocal edited AFTER preview -> must refuse delete,
     //    while healthy sibling deletion STILL succeeds!
@@ -739,7 +755,10 @@ fn cancel_scan_tree_preserves_session_for_subsequent_operations() {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     });
-    assert!(cancel_res.is_err(), "cancelled ScanTree should return error");
+    assert!(
+        cancel_res.is_err(),
+        "cancelled ScanTree should return error"
+    );
 
     // Session MUST stay alive via ResumeControl replacement and execute further RPCs cleanly!
     let probe = env
@@ -820,8 +839,12 @@ fn twoway_sync_with_mixed_small_and_large_files_runs_concurrently() {
     fs::create_dir_all(&rem).unwrap();
 
     // Local has 15 small files + two 3 MiB large files; remote has 15 small files + two 3 MiB large files
-    let big_up: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| ((i * 17) ^ (i >> 5)) as u8).collect();
-    let big_dl: Vec<u8> = (0..(3 * 1024 * 1024)).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+    let big_up: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 17) ^ (i >> 5)) as u8)
+        .collect();
+    let big_dl: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 31) ^ (i >> 3)) as u8)
+        .collect();
     for i in 0..15 {
         fs::write(loc.join(format!("up_s_{i}.txt")), format!("up-small-{i}")).unwrap();
         fs::write(rem.join(format!("dl_s_{i}.txt")), format!("dl-small-{i}")).unwrap();
@@ -833,7 +856,8 @@ fn twoway_sync_with_mixed_small_and_large_files_runs_concurrently() {
 
     let rem_wire = rem.to_string_lossy().into_owned();
     let p = SimpleProgress::new();
-    let prev = preview_dir_sync(&env.session, &loc, &rem_wire, SyncDirectionMode::TwoWay, &p).unwrap();
+    let prev =
+        preview_dir_sync(&env.session, &loc, &rem_wire, SyncDirectionMode::TwoWay, &p).unwrap();
     assert_eq!(prev.upload_count, 17);
     assert_eq!(prev.download_count, 17);
 
@@ -1060,10 +1084,18 @@ fn per_file_errors_on_small_and_large_upload_download_never_interrupt_sync() {
 
     // Two-way sync with small + large uploads and small + large downloads; we then remove one
     // small & one large source file on each side after preview to simulate vanished/unreadable files!
-    let big_ok_up: Vec<u8> = (0usize..(2 * 1024 * 1024 + 50_000)).map(|i| (i * 7) as u8).collect();
-    let big_bad_up: Vec<u8> = (0usize..(2 * 1024 * 1024 + 60_000)).map(|i| (i * 11) as u8).collect();
-    let big_ok_dl: Vec<u8> = (0usize..(2 * 1024 * 1024 + 70_000)).map(|i| (i * 13) as u8).collect();
-    let big_bad_dl: Vec<u8> = (0usize..(2 * 1024 * 1024 + 80_000)).map(|i| (i * 17) as u8).collect();
+    let big_ok_up: Vec<u8> = (0usize..(2 * 1024 * 1024 + 50_000))
+        .map(|i| (i * 7) as u8)
+        .collect();
+    let big_bad_up: Vec<u8> = (0usize..(2 * 1024 * 1024 + 60_000))
+        .map(|i| (i * 11) as u8)
+        .collect();
+    let big_ok_dl: Vec<u8> = (0usize..(2 * 1024 * 1024 + 70_000))
+        .map(|i| (i * 13) as u8)
+        .collect();
+    let big_bad_dl: Vec<u8> = (0usize..(2 * 1024 * 1024 + 80_000))
+        .map(|i| (i * 17) as u8)
+        .collect();
 
     fs::write(loc.join("up_small_ok.txt"), b"up-ok").unwrap();
     fs::write(loc.join("up_small_vanish.txt"), b"up-vanish").unwrap();
@@ -1135,7 +1167,11 @@ fn unreadable_permission_denied_subdir_is_skipped_and_protected_in_mirror_sync()
     fs::create_dir_all(rem.join("locked_remote")).unwrap();
     fs::write(loc.join("locked_local/secret.txt"), b"local-secret").unwrap();
     fs::write(rem.join("locked_local/precious.txt"), b"must-not-delete").unwrap();
-    fs::write(rem.join("locked_remote/remote_secret.txt"), b"remote-secret").unwrap();
+    fs::write(
+        rem.join("locked_remote/remote_secret.txt"),
+        b"remote-secret",
+    )
+    .unwrap();
     fs::write(loc.join("ok_dir/good.txt"), b"sync-me").unwrap();
 
     fs::set_permissions(loc.join("locked_local"), fs::Permissions::from_mode(0o000)).unwrap();
@@ -1155,7 +1191,10 @@ fn unreadable_permission_denied_subdir_is_skipped_and_protected_in_mirror_sync()
     // Both locked dirs skipped cleanly without aborting preview!
     assert_eq!(prev.skipped_count, 2);
     assert_eq!(prev.upload_count, 1);
-    assert_eq!(prev.delete_count, 0, "must NEVER schedule deletion inside unreadable subdirs");
+    assert_eq!(
+        prev.delete_count, 0,
+        "must NEVER schedule deletion inside unreadable subdirs"
+    );
 
     let summary = execute_dir_sync(&env.session, &prev, &host, &SimpleProgress::new()).unwrap();
     assert_eq!(summary.files_transferred, 1);
@@ -1181,8 +1220,16 @@ fn resilient_small_upload_first_file_skip_and_remote_conflict_never_abort_siblin
     fs::write(loc.join("00_vanish_first.txt"), b"vanish-0").unwrap();
     // Tricky filename containing old fatal substrings ("只读模式" / "No space left") collides with remote dir!
     fs::write(loc.join("01_只读模式_No space left.txt"), b"collide-1").unwrap();
-    fs::write(loc.join("02_healthy_a.txt"), b"good-a-compressible-aaaaaaaaaaaa").unwrap();
-    fs::write(loc.join("03_healthy_b.txt"), b"good-b-compressible-bbbbbbbbbbbb").unwrap();
+    fs::write(
+        loc.join("02_healthy_a.txt"),
+        b"good-a-compressible-aaaaaaaaaaaa",
+    )
+    .unwrap();
+    fs::write(
+        loc.join("03_healthy_b.txt"),
+        b"good-b-compressible-bbbbbbbbbbbb",
+    )
+    .unwrap();
 
     let rem_wire = rem.to_string_lossy().into_owned();
     let prev = preview_dir_sync(
@@ -1249,8 +1296,12 @@ fn large_file_resilient_and_strict_upload_resume_when_disconnect_hits_prefetch_b
     // Force a tiny 4 MiB buffer (1 MiB prefetch window) so a 6 MiB file guarantees Producer
     // blocks inside `read_buf_pool.prefetch_until` when the injected `FileChunk` disconnect fires!
     env.session.budget.resize(4);
-    let data_a: Vec<u8> = (0usize..(6 * 1024 * 1024)).map(|i| (i * 31) as u8).collect();
-    let data_b: Vec<u8> = (0usize..(6 * 1024 * 1024)).map(|i| (i * 37) as u8).collect();
+    let data_a: Vec<u8> = (0usize..(6 * 1024 * 1024))
+        .map(|i| (i * 31) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0usize..(6 * 1024 * 1024))
+        .map(|i| (i * 37) as u8)
+        .collect();
 
     for (resilient, name, data) in [
         (true, "resume_resilient.bin", &data_a),
@@ -1312,7 +1363,11 @@ fn large_file_resilient_and_strict_upload_resume_when_disconnect_hits_prefetch_b
                 .unwrap();
         }
         assert_eq!(outcomes.len(), 1);
-        assert!(outcomes[0].1, "resilient={resilient} failed: {:?}", outcomes[0]);
+        assert!(
+            outcomes[0].1,
+            "resilient={resilient} failed: {:?}",
+            outcomes[0]
+        );
         assert_eq!(fs::read(env.server_root.join(name)).unwrap(), *data);
     }
 }
@@ -1479,13 +1534,19 @@ fn strict_pipelined_upload_drains_committed_receipt_before_local_file_b_error() 
         progress.as_ref(),
         &mut |idx, o, _| receipts.push((idx, o.ok)),
     );
-    assert!(res.is_err(), "missing file B must return Err in strict mode");
+    assert!(
+        res.is_err(),
+        "missing file B must return Err in strict mode"
+    );
     assert!(
         receipts.contains(&(0, true)),
         "committed FileReceipt for A must still be delivered before reporting local error on B; got {:?}",
         receipts
     );
-    assert_eq!(fs::read(env.server_root.join("good_a.bin")).unwrap(), data_a);
+    assert_eq!(
+        fs::read(env.server_root.join("good_a.bin")).unwrap(),
+        data_a
+    );
 }
 
 #[test]
@@ -1534,7 +1595,10 @@ fn stat_and_batch_validate_accept_unix_symlinks_with_name_check() {
         .unwrap();
     assert!(st.exists && st.is_symlink);
     assert_eq!(st.size, 0, "stat_path must report size 0 for symlinks");
-    assert_eq!(st.file_id, 0, "stat_path must report file_id 0 for symlinks");
+    assert_eq!(
+        st.file_id, 0,
+        "stat_path must report file_id 0 for symlinks"
+    );
 
     let meta = fs::symlink_metadata(&link_path).unwrap();
     let (sec, nsec) = fs_ops::system_time_to_sec_nsec(meta.modified().unwrap());
@@ -1731,9 +1795,7 @@ fn resilient_pipelined_large_upload_fails_fast_on_read_only_scope_revocation() {
 
 #[test]
 fn offline_local_dir_sync_supports_twoway_mirror_overlap_guard_and_post_preview_protection() {
-    use sfs_peer::transfer::{
-        SyncDirectionMode, execute_local_dir_sync, preview_local_dir_sync,
-    };
+    use sfs_peer::transfer::{SyncDirectionMode, execute_local_dir_sync, preview_local_dir_sync};
 
     let tmp = tempfile::tempdir().unwrap();
     let left = tmp.path().join("left");
@@ -1776,9 +1838,13 @@ fn offline_local_dir_sync_supports_twoway_mirror_overlap_guard_and_post_preview_
     );
 
     // Re-preview after two-way sync should report zero differences
-    let prev_clean =
-        preview_local_dir_sync(&left, &right, SyncDirectionMode::TwoWay, &SimpleProgress::new())
-            .unwrap();
+    let prev_clean = preview_local_dir_sync(
+        &left,
+        &right,
+        SyncDirectionMode::TwoWay,
+        &SimpleProgress::new(),
+    )
+    .unwrap();
     assert!(prev_clean.items.is_empty());
 
     // 2. Mirror left -> right deletes extra right files, while protecting post-preview edits
@@ -1795,7 +1861,11 @@ fn offline_local_dir_sync_supports_twoway_mirror_overlap_guard_and_post_preview_
     assert_eq!(prev2.delete_count, 2);
 
     // Simulate user modifying one right-side file after preview: must NOT be deleted!
-    fs::write(right.join("extra_edited.txt"), b"modified-after-preview-keep-me").unwrap();
+    fs::write(
+        right.join("extra_edited.txt"),
+        b"modified-after-preview-keep-me",
+    )
+    .unwrap();
 
     let sum2 = execute_local_dir_sync(&prev2, &DefaultPeerHost, &SimpleProgress::new()).unwrap();
     assert_eq!(sum2.items_deleted, 1);
@@ -1970,7 +2040,11 @@ fn ignore_files_and_cache_tag_filter_both_local_and_remote_sync_with_mirror_prot
     fs::write(left.join("cache_bad/CACHEDIR.TAG"), b"not-a-valid-tag").unwrap();
     fs::write(left.join("cache_bad/keep.txt"), b"must-sync").unwrap();
     fs::write(right.join("remote_cache/CACHEDIR.TAG"), CACHE_SIGNATURE).unwrap();
-    fs::write(right.join("remote_cache/preserve.bin"), b"protected-on-right").unwrap();
+    fs::write(
+        right.join("remote_cache/preserve.bin"),
+        b"protected-on-right",
+    )
+    .unwrap();
 
     // .gitignore excludes *.log & build/, .rgignore re-includes build/
     fs::write(left.join(".gitignore"), b"*.log\nbuild/\n").unwrap();
@@ -1992,17 +2066,38 @@ fn ignore_files_and_cache_tag_filter_both_local_and_remote_sync_with_mirror_prot
     let p_loc =
         preview_local_dir_sync_with_options(&left, &right, opts.clone(), None, &prog).unwrap();
     assert!(prog.local_scanned.load(Relaxed) > 0);
-    assert!(p_loc.items.iter().all(|i| !i.rel_path.starts_with("cache_ok")));
-    assert!(p_loc.items.iter().all(|i| !i.rel_path.starts_with("remote_cache")));
+    assert!(
+        p_loc
+            .items
+            .iter()
+            .all(|i| !i.rel_path.starts_with("cache_ok"))
+    );
+    assert!(
+        p_loc
+            .items
+            .iter()
+            .all(|i| !i.rel_path.starts_with("remote_cache"))
+    );
     assert!(p_loc.items.iter().all(|i| i.rel_path != "debug.log"));
     assert!(p_loc.items.iter().any(|i| i.rel_path == "build/out.txt"));
-    assert!(p_loc.items.iter().any(|i| i.rel_path == "cache_bad/keep.txt"));
+    assert!(
+        p_loc
+            .items
+            .iter()
+            .any(|i| i.rel_path == "cache_bad/keep.txt")
+    );
     assert!(p_loc.items.iter().any(|i| i.rel_path == "app.rs"));
 
     execute_local_dir_sync_with_options(&p_loc, &DefaultPeerHost, None, &SimpleProgress::new())
         .unwrap();
-    assert!(!right.join("cache_ok").exists(), "local cache dir must not be copied");
-    assert!(!right.join("debug.log").exists(), ".gitignore'd file must not be copied");
+    assert!(
+        !right.join("cache_ok").exists(),
+        "local cache dir must not be copied"
+    );
+    assert!(
+        !right.join("debug.log").exists(),
+        ".gitignore'd file must not be copied"
+    );
     assert!(
         right.join("remote_cache/preserve.bin").exists(),
         "remote CACHEDIR.TAG dir must be protected from Mirror deletion"
@@ -2038,14 +2133,35 @@ fn ignore_files_and_cache_tag_filter_both_local_and_remote_sync_with_mirror_prot
     .unwrap();
     assert!(prog_rem.local_scanned.load(Relaxed) > 0);
     assert!(prog_rem.remote_scanned.load(Relaxed) > 0);
-    assert!(p_rem.items.iter().all(|i| !i.rel_path.starts_with("peer_cache")));
-    assert!(p_rem.items.iter().all(|i| !i.rel_path.starts_with("cache_ok")));
-    assert!(p_rem.items.iter().all(|i| !i.rel_path.starts_with("secret")));
+    assert!(
+        p_rem
+            .items
+            .iter()
+            .all(|i| !i.rel_path.starts_with("peer_cache"))
+    );
+    assert!(
+        p_rem
+            .items
+            .iter()
+            .all(|i| !i.rel_path.starts_with("cache_ok"))
+    );
+    assert!(
+        p_rem
+            .items
+            .iter()
+            .all(|i| !i.rel_path.starts_with("secret"))
+    );
     assert!(p_rem.items.iter().all(|i| i.rel_path != "debug.log"));
     assert!(p_rem.items.iter().any(|i| i.rel_path == "app.rs"));
 
-    execute_dir_sync_with_options(&env.session, &p_rem, &DefaultPeerHost, None, &SimpleProgress::new())
-        .unwrap();
+    execute_dir_sync_with_options(
+        &env.session,
+        &p_rem,
+        &DefaultPeerHost,
+        None,
+        &SimpleProgress::new(),
+    )
+    .unwrap();
     assert!(
         remote_root.join("peer_cache/keep.dat").exists(),
         "remote peer CACHEDIR.TAG dir must survive MirrorUpload"
@@ -2054,7 +2170,10 @@ fn ignore_files_and_cache_tag_filter_both_local_and_remote_sync_with_mirror_prot
         !remote_root.join("secret/key.pem").exists(),
         "remote .dockerignore must protect BOTH sides and prevent upload"
     );
-    assert_eq!(fs::read(remote_root.join("app.rs")).unwrap(), b"fn main() {}");
+    assert_eq!(
+        fs::read(remote_root.join("app.rs")).unwrap(),
+        b"fn main() {}"
+    );
 }
 
 #[test]
@@ -2125,8 +2244,14 @@ fn asymmetric_trust_removal_and_identity_reset_auto_repair_seamlessly() {
         })
         .unwrap();
 
-    let sess1 = h.join().unwrap().expect("re-pair should succeed seamlessly");
-    assert!(saw_repair.load(Relaxed), "expected re_pair == true when A removed B");
+    let sess1 = h
+        .join()
+        .unwrap()
+        .expect("re-pair should succeed seamlessly");
+    assert!(
+        saw_repair.load(Relaxed),
+        "expected re_pair == true when A removed B"
+    );
     assert_eq!(*client_sas.lock().unwrap(), server_sas);
     sess1.disconnect();
     drop(server_a);
@@ -2157,7 +2282,10 @@ fn asymmetric_trust_removal_and_identity_reset_auto_repair_seamlessly() {
         Arc::new(|_| {}),
     )
     .unwrap();
-    let addr_a2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server_a2.listen_addr.port());
+    let addr_a2 = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        server_a2.listen_addr.port(),
+    );
 
     let err = PeerSession::connect(
         &[addr_a2],
@@ -2301,7 +2429,10 @@ fn repair_while_remote_actively_serving_surfaces_prompt_without_stall() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(saw_prompt, "A must surface re-pair prompt even while serving B");
+    assert!(
+        saw_prompt,
+        "A must surface re-pair prompt even while serving B"
+    );
     assert!(repaired, "re-pair must complete cleanly");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(4),
@@ -2383,4 +2514,603 @@ fn remote_deletion_versions_and_dir_include_filter_work_end_to_end() {
         b"to-archive"
     );
     session.disconnect();
+}
+
+#[test]
+fn cancelled_pairing_expires_prompt_promptly_and_never_persists_trust() {
+    use sfs_peer::server::UserPairReply;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sdata = tmp.path().join("sdata");
+    let cdata = tmp.path().join("cdata");
+    fs::create_dir_all(&sdata).unwrap();
+    fs::create_dir_all(&cdata).unwrap();
+
+    let sid = LocalIdentity::load_or_create(&sdata).unwrap();
+    let cid = LocalIdentity::load_or_create(&cdata).unwrap();
+    let store = Arc::new(RwLock::new(PeerStore {
+        device_name: "PairServer".into(),
+        access_scope: AccessScope::FullAccess,
+        auto_accept_trusted: true,
+        read_only: true,
+        ..Default::default()
+    }));
+    store.read().unwrap().save(&sdata).unwrap();
+
+    let (ptx, prx) = crossbeam_channel::bounded::<IncomingPairPrompt>(4);
+    let mut server = PeerServerHandle::start(
+        0,
+        sid.clone(),
+        store.clone(),
+        sdata.clone(),
+        Arc::new(DefaultPeerHost),
+        ptx,
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_addr.port());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_sock: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::new(Mutex::new(None));
+    let cancel_bg = cancel.clone();
+    let cancel_sock_bg = cancel_sock.clone();
+    let cid_bg = cid.clone();
+    let client_handle = std::thread::spawn(move || {
+        PeerSession::connect_cancellable(
+            &[addr],
+            cid_bg,
+            "PairClient".into(),
+            0,
+            None,
+            |_, _| false,
+            Some(cancel_bg),
+            Some(cancel_sock_bg),
+            Arc::new(sfs_peer::flow::Budget::new(sfs_peer::flow::DEFAULT_MIB)),
+            Arc::new(DefaultPeerHost),
+            |_| {},
+        )
+    });
+
+    let prompt = prx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server must enqueue pairing prompt");
+    assert!(!prompt.expired.load(Relaxed));
+
+    // Client cancels pairing and closes socket.
+    cancel.store(true, Relaxed);
+    if let Some(sock) = cancel_sock.lock().unwrap().take() {
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+    }
+    assert!(client_handle.join().unwrap().is_err());
+
+    // Server pairing poll loop must detect socket EOF and expire the prompt promptly (<< 60s).
+    let start = Instant::now();
+    while !prompt.expired.load(Relaxed) && start.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        prompt.expired.load(Relaxed),
+        "cancelled pairing prompt must expire promptly upon client disconnect"
+    );
+
+    // Even if UI races and sends an accept reply with remember_trust=true, trust and policy
+    // changes must NOT be persisted.
+    let _ = prompt.respond.send(UserPairReply {
+        accepted: true,
+        remember_trust: true,
+        read_only: false,
+        access_scope: AccessScope::FullAccess,
+    });
+    std::thread::sleep(Duration::from_millis(100));
+
+    assert!(
+        !store.read().unwrap().trusted.contains_key(&cid.device_id),
+        "disconnected pairing must never persist trust in memory"
+    );
+    assert!(
+        store.read().unwrap().read_only,
+        "disconnected pairing must not mutate read_only policy"
+    );
+    let on_disk = PeerStore::load(&sdata);
+    assert!(
+        !on_disk.trusted.contains_key(&cid.device_id),
+        "disconnected pairing must never persist trust on disk"
+    );
+    server.stop_all();
+}
+
+#[test]
+fn server_live_activity_resets_after_download_and_rpc_error() {
+    let env = TestEnv::new();
+    fs::write(env.server_root.join("note.txt"), b"hello-download").unwrap();
+
+    let prog = SimpleProgress::new();
+    receive_remote_paths(
+        &env.session,
+        &env.server_root.to_string_lossy(),
+        &["note.txt".to_owned()],
+        &env.client_root,
+        &DefaultPeerHost,
+        &prog,
+    )
+    .unwrap();
+    // Allow data-lane FetchOpen ActivityGuard to drop after sending EOS.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        env.server.state.snapshot_status().current_activity,
+        "已连接，等待主控端操作"
+    );
+
+    // Trigger an RPC error (scanning a nonexistent directory) and verify activity still resets.
+    let missing_root = env.server_root.join("does_not_exist_dir");
+    let err = env.session.scan_tree::<()>(
+        &sfs_protocol::wire::ScanTreeReq {
+            root_path: missing_root.to_string_lossy().into_owned(),
+            link_mode: sfs_protocol::types::LinkMode::Exclude,
+            filters: sfs_protocol::types::Filters::default(),
+            sub_path: String::new(),
+            need_file_id: false,
+            non_recursive: false,
+        },
+        prog.as_ref(),
+        |_, _| Ok(()),
+    );
+    assert!(err.is_err());
+    assert_eq!(
+        env.server.state.snapshot_status().current_activity,
+        "已连接，等待主控端操作"
+    );
+}
+
+#[test]
+fn pub_worker_rejects_upload_when_writer_lock_is_lost_mid_session() {
+    use sfs_peer::host::PeerHost;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    struct DeleteLockAfterFirstPublish {
+        lock_path: std::path::PathBuf,
+        deleted: AtomicBool,
+    }
+    impl PeerHost for DeleteLockAfterFirstPublish {
+        fn on_file_published(&self, _path: &Path) {
+            if !self.deleted.swap(true, Relaxed) {
+                let _ = fs::remove_file(&self.lock_path);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sdata = tmp.path().join("sdata");
+    let cdata = tmp.path().join("cdata");
+    let server_root = tmp.path().join("sroot");
+    let client_root = tmp.path().join("croot");
+    fs::create_dir_all(&sdata).unwrap();
+    fs::create_dir_all(&cdata).unwrap();
+    fs::create_dir_all(&server_root).unwrap();
+    fs::create_dir_all(&client_root).unwrap();
+
+    let sid = LocalIdentity::load_or_create(&sdata).unwrap();
+    let cid = LocalIdentity::load_or_create(&cdata).unwrap();
+    let mut store = PeerStore {
+        device_name: "LockServer".into(),
+        access_scope: AccessScope::FullAccess,
+        auto_accept_trusted: true,
+        ..Default::default()
+    };
+    store.trust_peer(
+        cid.device_id.clone(),
+        &cid.pubkey,
+        "LockClient".into(),
+        PeerOs::current(),
+        None,
+    );
+    store.save(&sdata).unwrap();
+
+    let lock_path = server_root.join(".shadowfilesync/writer.lock");
+    let host = Arc::new(DeleteLockAfterFirstPublish {
+        lock_path: lock_path.clone(),
+        deleted: AtomicBool::new(false),
+    });
+    let (ptx, _prx) = crossbeam_channel::bounded::<IncomingPairPrompt>(4);
+    let mut server = PeerServerHandle::start(
+        0,
+        sid.clone(),
+        Arc::new(RwLock::new(store)),
+        sdata,
+        host,
+        ptx,
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_addr.port());
+    let session = PeerSession::connect(&[addr], cid, "LockClient".into(), Some(sid.pubkey), |_| {
+        panic!("trusted peer should auto-authorize")
+    })
+    .unwrap();
+
+    let root_str = server_root.to_string_lossy().into_owned();
+    let lock_id = session.acquire_lock(&root_str).unwrap();
+    assert!(lock_path.exists());
+
+    let src1 = client_root.join("first.txt");
+    let src2 = client_root.join("second.txt");
+    fs::write(&src1, b"first-payload").unwrap();
+    fs::write(&src2, b"second-must-not-publish").unwrap();
+    let m1 = fs::metadata(&src1).unwrap();
+    let (s1, ns1) = system_time_to_sec_nsec(m1.modified().unwrap());
+    let m2 = fs::metadata(&src2).unwrap();
+    let (s2, ns2) = system_time_to_sec_nsec(m2.modified().unwrap());
+
+    let prog = SimpleProgress::new();
+    let outcomes = std::sync::Mutex::new(Vec::new());
+    let _ = session.stream_put_small_files(
+        &root_str,
+        &[
+            UploadFile {
+                op_id: 1,
+                rel: "first.txt".into(),
+                path: src1,
+                staged: false,
+                source: FileExpectation {
+                    size: m1.len(),
+                    mtime_sec: s1,
+                    mtime_nsec: ns1,
+                    file_id: meta_file_id(&m1),
+                    hash: None,
+                },
+                target: None,
+            },
+            UploadFile {
+                op_id: 2,
+                rel: "second.txt".into(),
+                path: src2,
+                staged: false,
+                source: FileExpectation {
+                    size: m2.len(),
+                    mtime_sec: s2,
+                    mtime_nsec: ns2,
+                    file_id: meta_file_id(&m2),
+                    hash: None,
+                },
+                target: None,
+            },
+        ],
+        false,
+        Deletion::Permanent,
+        "",
+        Style::Folder,
+        "2026-01-01 000000",
+        false,
+        sfs_peer::client::BatchLanes::only(1),
+        prog.as_ref(),
+        &|o| outcomes.lock().unwrap().push(o),
+    );
+    let outcomes = outcomes.into_inner().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().any(|o| o.op_id == 1 && o.ok));
+    let second = outcomes
+        .iter()
+        .find(|o| o.op_id == 2)
+        .expect("second file must receive failure receipt");
+    assert!(!second.ok);
+    assert!(
+        second.error.contains("ERR_LOCK:"),
+        "pub_worker must reject publish with ERR_LOCK when writer.lock was lost mid-batch, got: {}",
+        second.error
+    );
+    assert!(server_root.join("first.txt").exists());
+    assert!(!server_root.join("second.txt").exists());
+
+    session.release_lock(lock_id);
+    session.disconnect();
+    server.stop_all();
+}
+
+#[cfg(unix)]
+#[test]
+fn pub_worker_aborts_queued_publish_when_disk_worker_emits_error() {
+    use sfs_peer::host::PeerHost;
+    use std::path::Path;
+    use std::sync::{Condvar, Mutex};
+
+    struct HoldAfterFirstPublish {
+        first_published: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl PeerHost for HoldAfterFirstPublish {
+        fn on_file_published(&self, path: &Path) {
+            if path.file_name().and_then(|n| n.to_str()) == Some("a.bin") {
+                let (m, cv) = &*self.first_published;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+                let (rm, rcv) = &*self.release;
+                let g = rm.lock().unwrap();
+                let (g, _) = rcv
+                    .wait_timeout_while(g, std::time::Duration::from_secs(5), |done| !*done)
+                    .unwrap();
+                drop(g);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sdata = tmp.path().join("sdata");
+    let cdata = tmp.path().join("cdata");
+    let server_root = tmp.path().join("sroot");
+    let client_root = tmp.path().join("croot");
+    fs::create_dir_all(&sdata).unwrap();
+    fs::create_dir_all(&cdata).unwrap();
+    fs::create_dir_all(&server_root).unwrap();
+    fs::create_dir_all(&client_root).unwrap();
+
+    // Symlink at `c.bin` causes `disk_worker` `resolve_child_in_dir(..., false)` to fail and emit
+    // `UploadTxMsg::Error` on the third pipelined file while `b.bin` is queued in `pub_rx`.
+    std::os::unix::fs::symlink(server_root.join("nonexistent"), server_root.join("c.bin")).unwrap();
+
+    let sid = LocalIdentity::load_or_create(&sdata).unwrap();
+    let cid = LocalIdentity::load_or_create(&cdata).unwrap();
+    let mut store = PeerStore {
+        device_name: "DiskErrServer".into(),
+        access_scope: AccessScope::FullAccess,
+        auto_accept_trusted: true,
+        ..Default::default()
+    };
+    store.trust_peer(
+        cid.device_id.clone(),
+        &cid.pubkey,
+        "DiskErrClient".into(),
+        PeerOs::current(),
+        None,
+    );
+    store.save(&sdata).unwrap();
+
+    let first_published = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let host = Arc::new(HoldAfterFirstPublish {
+        first_published: first_published.clone(),
+        release: release.clone(),
+    });
+    let (ptx, _prx) = crossbeam_channel::bounded::<IncomingPairPrompt>(4);
+    let mut server = PeerServerHandle::start(
+        0,
+        sid.clone(),
+        Arc::new(RwLock::new(store)),
+        sdata,
+        host,
+        ptx,
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.listen_addr.port());
+    let session = PeerSession::connect(
+        &[addr],
+        cid,
+        "DiskErrClient".into(),
+        Some(sid.pubkey),
+        |_| panic!("trusted peer should auto-authorize"),
+    )
+    .unwrap();
+
+    let make_file = |op_id: u32, name: &str, seed: u8| -> (UploadFile, String) {
+        let p = client_root.join(name);
+        let data: Vec<u8> = (0usize..(1024 * 1024))
+            .map(|i| ((i as u8).wrapping_mul(17)) ^ seed)
+            .collect();
+        fs::write(&p, &data).unwrap();
+        let meta = fs::metadata(&p).unwrap();
+        let (sec, nsec) = system_time_to_sec_nsec(meta.modified().unwrap());
+        (
+            UploadFile {
+                op_id,
+                rel: name.into(),
+                path: p,
+                staged: false,
+                source: FileExpectation {
+                    size: meta.len(),
+                    mtime_sec: sec,
+                    mtime_nsec: nsec,
+                    file_id: meta_file_id(&meta),
+                    hash: None,
+                },
+                target: None,
+            },
+            format!("tok-disk-err-{op_id}"),
+        )
+    };
+    let f1 = make_file(1, "a.bin", 1);
+    let f2 = make_file(2, "b.bin", 2);
+    let f3 = make_file(3, "c.bin", 3);
+    let batch = vec![
+        (&f1.0, f1.1.clone()),
+        (&f2.0, f2.1.clone()),
+        (&f3.0, f3.1.clone()),
+    ];
+
+    let prog = SimpleProgress::new();
+    let res = session.put_large_files_pipelined(
+        &server_root.to_string_lossy(),
+        &batch,
+        Deletion::Permanent,
+        "",
+        Style::Folder,
+        "",
+        true,
+        1,
+        false,
+        prog.as_ref(),
+        &mut |_, _, _| {},
+    );
+    // Client MUST observe `UploadTxMsg::Error` from `disk_worker` while `pub_worker` is paused on `a.bin`.
+    assert!(
+        res.is_err(),
+        "upload must fail when disk_worker hits symlink target on c.bin"
+    );
+
+    // Release `pub_worker` AFTER `UploadTxMsg::Error` has already been received by the client.
+    {
+        let (rm, rcv) = &*release;
+        *rm.lock().unwrap() = true;
+        rcv.notify_all();
+    }
+
+    session.disconnect();
+    server.stop_all();
+
+    assert!(
+        *first_published.0.lock().unwrap(),
+        "a.bin should have published before disk_worker failed on c.bin"
+    );
+    assert!(server_root.join("a.bin").exists());
+    assert!(
+        !server_root.join("b.bin").exists(),
+        "queued b.bin must NOT be published after disk_worker emitted UploadTxMsg::Error"
+    );
+    let remaining: Vec<String> = fs::read_dir(&server_root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        remaining.iter().all(|n| n == "a.bin" || n == "c.bin"),
+        "all queued PeerStage temp files must be unlinked on disk_failed abort, found: {remaining:?}"
+    );
+}
+
+#[test]
+fn preview_dir_sync_mid_scan_retry_does_not_double_count_scanned_or_warnings() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let env = TestEnv::new();
+    let loc = env.client_root.join("scan_retry_loc");
+    let rem = env.server_root.join("scan_retry_rem");
+    fs::create_dir_all(&loc).unwrap();
+    fs::create_dir_all(rem.join("sub")).unwrap();
+    fs::write(rem.join("a.txt"), b"alpha").unwrap();
+    fs::write(rem.join("b.txt"), b"beta").unwrap();
+    fs::write(rem.join("c.txt"), b"gamma").unwrap();
+    fs::write(rem.join("sub/d.txt"), b"delta").unwrap();
+    fs::write(rem.join("sub/e.txt"), b"epsilon").unwrap();
+
+    #[cfg(unix)]
+    let _perm_guard = {
+        use std::os::unix::fs::PermissionsExt;
+        struct RestorePerm(std::path::PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = rem.join("locked_rem");
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(locked.join("secret.txt"), b"no-read").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            Some(RestorePerm(locked))
+        } else {
+            None
+        }
+    };
+
+    let rem_wire = rem.to_string_lossy().into_owned();
+    let baseline_prog = SimpleProgress::new();
+    let baseline = preview_dir_sync(
+        &env.session,
+        &loc,
+        &rem_wire,
+        SyncDirectionMode::MirrorDownload,
+        &baseline_prog,
+    )
+    .unwrap();
+    let baseline_scanned = baseline_prog.remote_scanned.load(Relaxed);
+    assert!(baseline_scanned >= 6);
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(baseline.skipped_count, 1);
+        assert_eq!(baseline.warnings.len(), 1);
+    }
+
+    // Inject mid-scan disconnect right after chunk 1 is written so client processes chunk 1,
+    // recovers via ResumeControl, and retries ScanTree from scratch.
+    env.server.state.set_drop_frame(Some(MsgType::ScanChunk));
+    let retry_prog = SimpleProgress::new();
+    let retried = preview_dir_sync(
+        &env.session,
+        &loc,
+        &rem_wire,
+        SyncDirectionMode::MirrorDownload,
+        &retry_prog,
+    )
+    .unwrap();
+
+    assert_eq!(
+        env.server.state.drop_frame.load(Relaxed),
+        0,
+        "injected ScanChunk disconnect must have fired"
+    );
+    assert_eq!(
+        retry_prog.remote_scanned.load(Relaxed),
+        baseline_scanned,
+        "remote_scanned must not double-count across mid-scan ResumeControl retry"
+    );
+    assert_eq!(
+        retried.skipped_count, baseline.skipped_count,
+        "skipped_count must not double-count across mid-scan ResumeControl retry"
+    );
+    assert_eq!(
+        retried.warnings.len(),
+        baseline.warnings.len(),
+        "warnings must not duplicate across mid-scan ResumeControl retry"
+    );
+    assert_eq!(retried.items.len(), baseline.items.len());
+}
+
+#[test]
+fn remote_and_local_scans_skip_internal_sync_files_in_mirror_mode() {
+    let env = TestEnv::new();
+    let loc = env.client_root.join("internal_skip_loc");
+    let rem = env.server_root.join("internal_skip_rem");
+    fs::create_dir_all(loc.join("sub")).unwrap();
+    fs::create_dir_all(rem.join("sub")).unwrap();
+
+    fs::write(loc.join("doc.txt"), b"same").unwrap();
+    fs::write(rem.join("doc.txt"), b"same").unwrap();
+
+    let internal_files = [
+        "sync.ffs_db",
+        ".sync.ffs_db",
+        "foo.ffs_tmp",
+        ".shadow-abc.sfs_tmp",
+        "sync.ffs_lock",
+        "sub/sync.ffs_db",
+        "sub/.shadow-nested.sfs_tmp",
+    ];
+    for rel in &internal_files {
+        fs::write(loc.join(rel), b"local-meta").unwrap();
+        fs::write(rem.join(rel), b"remote-meta").unwrap();
+    }
+    // Also place one-sided internal files so Mirror mode would delete or copy them if not skipped.
+    fs::write(loc.join("only_local.ffs_tmp"), b"tmp").unwrap();
+    fs::write(rem.join("only_remote.ffs_db"), b"db").unwrap();
+    fs::write(rem.join(".shadow-only-remote.sfs_tmp"), b"stage").unwrap();
+
+    let rem_wire = rem.to_string_lossy().into_owned();
+    for mode in [
+        SyncDirectionMode::MirrorUpload,
+        SyncDirectionMode::MirrorDownload,
+    ] {
+        let prog = SimpleProgress::new();
+        let preview = preview_dir_sync(&env.session, &loc, &rem_wire, mode, &prog).unwrap();
+        assert!(
+            preview.items.is_empty(),
+            "mode {mode:?} must not schedule copy or Mirror deletion for internal sync files, got: {:?}",
+            preview
+                .items
+                .iter()
+                .map(|i| (&i.rel_path, i.action))
+                .collect::<Vec<_>>()
+        );
+    }
 }

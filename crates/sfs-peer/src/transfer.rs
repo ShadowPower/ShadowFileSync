@@ -131,8 +131,12 @@ pub fn apply_preview_overrides(
                 SyncActionKind::Download => !item.is_dir && item.remote_exists,
                 SyncActionKind::DeleteLocal => item.local_exists,
                 SyncActionKind::DeleteRemote => item.remote_exists,
-                SyncActionKind::MkdirRemote => item.is_dir && item.local_exists && !item.remote_exists,
-                SyncActionKind::MkdirLocal => item.is_dir && item.remote_exists && !item.local_exists,
+                SyncActionKind::MkdirRemote => {
+                    item.is_dir && item.local_exists && !item.remote_exists
+                }
+                SyncActionKind::MkdirLocal => {
+                    item.is_dir && item.remote_exists && !item.local_exists
+                }
                 SyncActionKind::Conflict => false,
             };
             if valid {
@@ -261,13 +265,13 @@ impl SyncExecPolicy {
         {
             return;
         }
-        let items = std::mem::take(
-            &mut *self.archived_rels.lock().unwrap_or_else(|p| p.into_inner()),
-        );
+        let items =
+            std::mem::take(&mut *self.archived_rels.lock().unwrap_or_else(|p| p.into_inner()));
         if items.is_empty() {
             return;
         }
-        let _ = prune_local_versions_batch(&items, self.version_style, self.version_retain as usize);
+        let _ =
+            prune_local_versions_batch(&items, self.version_style, self.version_retain as usize);
     }
 }
 
@@ -314,6 +318,13 @@ impl IssueCollector {
         if guard.1.len() < MAX_SUMMARY_WARNINGS {
             guard.1.push(msg);
         }
+    }
+
+    fn merge_counts(&self, skipped: u64, warnings: Vec<String>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.0 = guard.0.saturating_add(skipped);
+        let rem = MAX_SUMMARY_WARNINGS.saturating_sub(guard.1.len());
+        guard.1.extend(warnings.into_iter().take(rem));
     }
 
     fn into_parts(self) -> (u64, Vec<String>) {
@@ -425,7 +436,10 @@ pub fn send_local_paths(
                     |acc: &mut HashMap<String, ScanEntry>, batches| {
                         for b in batches {
                             for e in b.entries {
-                                if e.flags & (SCAN_FLAG_SCAN_ERROR | SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL) != 0 {
+                                if e.flags
+                                    & (SCAN_FLAG_SCAN_ERROR | SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL)
+                                    != 0
+                                {
                                     continue;
                                 }
                                 acc.insert(key_of(&e.name), e);
@@ -512,13 +526,7 @@ pub fn send_local_paths(
                 let mut sub_remote = HashMap::new();
                 let (loc_res, rem_res) = std::thread::scope(|s| {
                     let lh = s.spawn(|| {
-                        walk_local_dir_parallel(
-                            src,
-                            &base_name,
-                            false,
-                            progress.as_ref(),
-                            &issues,
-                        )
+                        walk_local_dir_parallel(src, &base_name, false, progress.as_ref(), &issues)
                     });
                     let rh = s.spawn(|| {
                         scan_remote_sub_map(
@@ -664,7 +672,10 @@ pub fn receive_remote_paths(
     host: &dyn PeerHost,
     progress: &Arc<SimpleProgress>,
 ) -> Result<TransferSummary> {
-    ensure!(!remote_rel_paths.is_empty(), "请选择要下载的远程文件或文件夹");
+    ensure!(
+        !remote_rel_paths.is_empty(),
+        "请选择要下载的远程文件或文件夹"
+    );
     let init_policy_epoch = session.policy_epoch.load(Relaxed);
     let probe = session.probe_root(remote_root)?;
     ensure!(
@@ -730,8 +741,7 @@ pub fn receive_remote_paths(
             |acc: &mut HashMap<String, ScanEntry>, batches| {
                 for b in batches {
                     for e in b.entries {
-                        if e.flags
-                            & (SCAN_FLAG_SCAN_ERROR | SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL)
+                        if e.flags & (SCAN_FLAG_SCAN_ERROR | SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL)
                             != 0
                         {
                             continue;
@@ -759,7 +769,12 @@ pub fn receive_remote_paths(
             })
         })
         .collect();
-    normalized_inputs.sort_by(|a, b| a.0.matches('/').count().cmp(&b.0.matches('/').count()).then_with(|| a.0.cmp(&b.0)));
+    normalized_inputs.sort_by(|a, b| {
+        a.0.matches('/')
+            .count()
+            .cmp(&b.0.matches('/').count())
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let mut deduped_rel_paths: Vec<String> = Vec::with_capacity(normalized_inputs.len());
     let mut seen_input_keys: HashSet<String> = HashSet::new();
     for (k, clean) in normalized_inputs {
@@ -791,10 +806,7 @@ pub fn receive_remote_paths(
                     if session.policy_epoch.load(Relaxed) != init_policy_epoch {
                         let _ = session.probe_root(remote_root)?;
                     }
-                    if !progress.stopping()
-                        && session.is_alive()
-                        && !is_fatal_remote_msg(&msg)
-                    {
+                    if !progress.stopping() && session.is_alive() && !is_fatal_remote_msg(&msg) {
                         issues.record(format!("跳过不可读远程项 {clean_rel}：{msg}"));
                         continue;
                     }
@@ -823,63 +835,64 @@ pub fn receive_remote_paths(
                 large: Vec<LargeDownloadItem>,
                 total_bytes: u64,
             }
-            let acc: ScanAcc = session.scan_tree(&req, progress.as_ref(), |acc: &mut ScanAcc, batches| {
-                for b in batches {
-                    for e in b.entries {
-                        let full_rel = if b.rel_path.is_empty() {
-                            e.name
-                        } else if e.name.is_empty() {
-                            b.rel_path.clone()
-                        } else {
-                            format!("{}/{}", b.rel_path, e.name)
-                        };
-                        if e.flags & SCAN_FLAG_SCAN_ERROR != 0 {
-                            let label = if full_rel.is_empty() {
-                                clean_rel.as_str()
+            let acc: ScanAcc =
+                session.scan_tree(&req, progress.as_ref(), |acc: &mut ScanAcc, batches| {
+                    for b in batches {
+                        for e in b.entries {
+                            let full_rel = if b.rel_path.is_empty() {
+                                e.name
+                            } else if e.name.is_empty() {
+                                b.rel_path.clone()
                             } else {
-                                full_rel.as_str()
+                                format!("{}/{}", b.rel_path, e.name)
                             };
-                            issues.record(format!(
-                                "跳过不可读远程项 {label}（{}）",
-                                e.reason.as_deref().unwrap_or("无读取权限或 I/O 错误")
-                            ));
-                            continue;
-                        }
-                        if e.flags & (SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL) != 0 {
-                            continue;
-                        }
-                        if e.flags & SCAN_FLAG_DIR != 0 {
-                            acc.dirs.push(full_rel);
-                        } else {
-                            acc.total_bytes = acc.total_bytes.saturating_add(e.size);
-                            if e.size <= SMALL_FILE_THRESHOLD {
-                                acc.small.push((
-                                    full_rel,
-                                    e.size,
-                                    e.mtime_sec,
-                                    e.mtime_nsec,
-                                    e.file_id,
+                            if e.flags & SCAN_FLAG_SCAN_ERROR != 0 {
+                                let label = if full_rel.is_empty() {
+                                    clean_rel.as_str()
+                                } else {
+                                    full_rel.as_str()
+                                };
+                                issues.record(format!(
+                                    "跳过不可读远程项 {label}（{}）",
+                                    e.reason.as_deref().unwrap_or("无读取权限或 I/O 错误")
                                 ));
+                                continue;
+                            }
+                            if e.flags & (SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL) != 0 {
+                                continue;
+                            }
+                            if e.flags & SCAN_FLAG_DIR != 0 {
+                                acc.dirs.push(full_rel);
                             } else {
-                                acc.large.push(LargeDownloadItem {
-                                    remote_rel: full_rel.clone(),
-                                    local_rel: full_rel,
-                                    size: e.size,
-                                    expected_remote: FileExpectation {
+                                acc.total_bytes = acc.total_bytes.saturating_add(e.size);
+                                if e.size <= SMALL_FILE_THRESHOLD {
+                                    acc.small.push((
+                                        full_rel,
+                                        e.size,
+                                        e.mtime_sec,
+                                        e.mtime_nsec,
+                                        e.file_id,
+                                    ));
+                                } else {
+                                    acc.large.push(LargeDownloadItem {
+                                        remote_rel: full_rel.clone(),
+                                        local_rel: full_rel,
                                         size: e.size,
-                                        mtime_sec: e.mtime_sec,
-                                        mtime_nsec: e.mtime_nsec,
-                                        file_id: e.file_id,
-                                        hash: None,
-                                    },
-                                    expected_local: None,
-                                });
+                                        expected_remote: FileExpectation {
+                                            size: e.size,
+                                            mtime_sec: e.mtime_sec,
+                                            mtime_nsec: e.mtime_nsec,
+                                            file_id: e.file_id,
+                                            hash: None,
+                                        },
+                                        expected_local: None,
+                                    });
+                                }
                             }
                         }
                     }
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                })?;
             for d in &acc.dirs {
                 check_local_collision(d)?;
             }
@@ -1011,7 +1024,11 @@ pub fn preview_dir_sync_with_options(
     history_dir: Option<&Path>,
     progress: &Arc<SimpleProgress>,
 ) -> Result<SyncPreview> {
-    ensure!(local_dir.is_dir(), "本地目录不存在：{}", local_dir.display());
+    ensure!(
+        local_dir.is_dir(),
+        "本地目录不存在：{}",
+        local_dir.display()
+    );
     let probe = session.probe_root(remote_dir)?;
     let local_caps = crate::fs_ops::detect_root_capabilities(local_dir);
     let case_insensitive = !probe.case_sensitive || !local_caps.case_sensitive;
@@ -1040,18 +1057,32 @@ pub fn preview_dir_sync_with_options(
 
     let norm_key = |rel: &str| -> String {
         if case_insensitive {
-            rel.split('/').map(canonical_name).collect::<Vec<_>>().join("/")
+            rel.split('/')
+                .map(canonical_name)
+                .collect::<Vec<_>>()
+                .join("/")
         } else {
             rel.to_owned()
         }
     };
 
+    #[derive(Default)]
+    struct RemoteScanAcc {
+        map: BTreeMap<String, SyncLocalEntry>,
+        scanned: u64,
+        dir_tick: u64,
+        cache_dirs: Vec<String>,
+        rule_files: Vec<RemoteRuleCandidate>,
+        unreadable_prefixes: HashSet<String>,
+        unreadable_keys: HashSet<String>,
+        skipped_count: u64,
+        warnings: Vec<String>,
+    }
+
     let scan_issues = IssueCollector::new();
     let unreadable_prefixes: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::default();
     let unreadable_keys: std::sync::Mutex<HashSet<String>> = std::sync::Mutex::default();
     let local_ignores = std::sync::Mutex::new(CollectedLocalIgnores::default());
-    let remote_cache_dirs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::default();
-    let remote_rule_files: std::sync::Mutex<Vec<RemoteRuleCandidate>> = std::sync::Mutex::default();
     let scan_abort = std::sync::atomic::AtomicBool::new(false);
 
     let (local_res, remote_res) = std::thread::scope(|s| {
@@ -1085,17 +1116,12 @@ pub fn preview_dir_sync_with_options(
             res?;
             Ok(map)
         });
-        let issues_rem = &scan_issues;
-        let prefixes_rem = &unreadable_prefixes;
-        let keys_rem = &unreadable_keys;
-        let cache_dirs_rem = &remote_cache_dirs;
-        let rule_files_rem = &remote_rule_files;
         let enabled_rem = &enabled_ignores;
         let abort_rem = &scan_abort;
         let req_filters = options.filters.clone();
-        let remote_h = s.spawn(move || -> Result<BTreeMap<String, SyncLocalEntry>> {
+        let remote_h = s.spawn(move || -> Result<RemoteScanAcc> {
             if !probe.exists {
-                return Ok(BTreeMap::new());
+                return Ok(RemoteScanAcc::default());
             }
             let req = ScanTreeReq {
                 root_path: remote_dir.to_owned(),
@@ -1106,17 +1132,15 @@ pub fn preview_dir_sync_with_options(
                 non_recursive: false,
             };
             let gp = crate::host::GroupAbortProgress::new(progress.as_ref(), abort_rem);
-            let mut dir_tick: u64 = 0;
-            let res: Result<BTreeMap<String, SyncLocalEntry>> = session.scan_tree(
+            let res: Result<RemoteScanAcc> = session.scan_tree(
                 &req,
                 &gp,
-                |map: &mut BTreeMap<String, SyncLocalEntry>, batches| {
+                |acc: &mut RemoteScanAcc, batches| {
                     for b in batches {
-                        dir_tick += 1;
-                        progress
-                            .remote_scanned
-                            .fetch_add(b.entries.len() as u64, Relaxed);
-                        if dir_tick % 16 == 1 && !b.rel_path.is_empty() {
+                        acc.dir_tick += 1;
+                        acc.scanned += b.entries.len() as u64;
+                        progress.remote_scanned.store(acc.scanned, Relaxed);
+                        if acc.dir_tick % 16 == 1 && !b.rel_path.is_empty() {
                             progress.set_current(b.rel_path.clone());
                         }
                         if !enabled_rem.is_empty() {
@@ -1125,10 +1149,7 @@ pub fn preview_dir_sync_with_options(
                                 if rule_name == CACHE_TAG && enabled_rem.cache_tag {
                                     seen_rule_names.insert(CACHE_TAG);
                                     if *rule_hash == cache_sig_sha {
-                                        cache_dirs_rem
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .push(b.rel_path.clone());
+                                        acc.cache_dirs.push(b.rel_path.clone());
                                     }
                                 } else if let Some((spec_name, format)) =
                                     enabled_rem.lookup_ignore(rule_name)
@@ -1143,16 +1164,13 @@ pub fn preview_dir_sync_with_options(
                                     // Record even when `file_size == 0` here because a chunked
                                     // directory may emit the rule file entry in another chunk;
                                     // final size lookup & bounds check run after `scan_tree`.
-                                    rule_files_rem
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .push(RemoteRuleCandidate {
-                                            dir_rel: b.rel_path.clone(),
-                                            name: spec_name,
-                                            format: Some(format),
-                                            sha256: Some(*rule_hash),
-                                            size: file_size,
-                                        });
+                                    acc.rule_files.push(RemoteRuleCandidate {
+                                        dir_rel: b.rel_path.clone(),
+                                        name: spec_name,
+                                        format: Some(format),
+                                        sha256: Some(*rule_hash),
+                                        size: file_size,
+                                    });
                                 }
                             }
                             // Inspect entries directly for any rule file omitted from `b.rules`
@@ -1174,31 +1192,25 @@ pub fn preview_dir_sync_with_options(
                                     && e.size >= 43
                                     && !seen_rule_names.contains(CACHE_TAG)
                                 {
-                                    rule_files_rem
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .push(RemoteRuleCandidate {
-                                            dir_rel: b.rel_path.clone(),
-                                            name: CACHE_TAG,
-                                            format: None,
-                                            sha256: None,
-                                            size: e.size,
-                                        });
+                                    acc.rule_files.push(RemoteRuleCandidate {
+                                        dir_rel: b.rel_path.clone(),
+                                        name: CACHE_TAG,
+                                        format: None,
+                                        sha256: None,
+                                        size: e.size,
+                                    });
                                 } else if let Some((spec_name, format)) =
                                     enabled_rem.lookup_ignore(&e.name)
                                     && e.size > 0
                                     && !seen_rule_names.contains(spec_name)
                                 {
-                                    rule_files_rem
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .push(RemoteRuleCandidate {
-                                            dir_rel: b.rel_path.clone(),
-                                            name: spec_name,
-                                            format: Some(format),
-                                            sha256: None,
-                                            size: e.size,
-                                        });
+                                    acc.rule_files.push(RemoteRuleCandidate {
+                                        dir_rel: b.rel_path.clone(),
+                                        name: spec_name,
+                                        format: Some(format),
+                                        sha256: None,
+                                        size: e.size,
+                                    });
                                 }
                             }
                         }
@@ -1222,35 +1234,30 @@ pub fn preview_dir_sync_with_options(
                                 } else {
                                     rel.as_str()
                                 };
-                                if let Some(f) = filter_opt
-                                    && f.is_dir_excluded(target_rel)
+                                if target_rel
+                                    .split('/')
+                                    .any(crate::fs_ops::is_internal_sync_name)
+                                    || filter_opt.is_some_and(|f| f.is_dir_excluded(target_rel))
                                 {
                                     continue;
                                 }
                                 let key = norm_key(target_rel);
                                 // Protect BOTH the item itself and any subtree underneath from
                                 // partial upload/download or destructive Mirror deletions!
-                                prefixes_rem
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(key.clone());
-                                keys_rem
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(key);
-                                issues_rem.record(format!(
-                                    "远程跳过不可读项目 {target_rel}：{reason}"
-                                ));
+                                acc.unreadable_prefixes.insert(key.clone());
+                                acc.unreadable_keys.insert(key);
+                                acc.skipped_count += 1;
+                                if acc.warnings.len() < MAX_SUMMARY_WARNINGS {
+                                    acc.warnings.push(format!(
+                                        "远程跳过不可读项目 {target_rel}：{reason}"
+                                    ));
+                                }
                                 continue;
                             }
                             if e.flags & (SCAN_FLAG_SYMLINK | SCAN_FLAG_SPECIAL) != 0 {
                                 continue;
                             }
-                            if rel
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(".shadowfilesync"))
-                            {
+                            if rel.split('/').any(crate::fs_ops::is_internal_sync_name) {
                                 continue;
                             }
                             let is_dir = e.flags & SCAN_FLAG_DIR != 0;
@@ -1264,14 +1271,14 @@ pub fn preview_dir_sync_with_options(
                                 }
                             }
                             let key = norm_key(&rel);
-                            if let Some(prev) = map.get(&key) {
+                            if let Some(prev) = acc.map.get(&key) {
                                 bail!(
                                     "远程目录存在大小写同名冲突：「{}」与「{}」，当前文件系统不区分大小写，请先重命名后再同步",
                                     prev.rel,
                                     rel
                                 );
                             }
-                            map.insert(
+                            acc.map.insert(
                                 key,
                                 SyncLocalEntry {
                                     rel,
@@ -1287,8 +1294,9 @@ pub fn preview_dir_sync_with_options(
                     Ok(())
                 },
             );
-            if res.is_err() {
-                abort_rem.store(true, std::sync::atomic::Ordering::Release);
+            match &res {
+                Ok(acc) => progress.remote_scanned.store(acc.scanned, Relaxed),
+                Err(_) => abort_rem.store(true, std::sync::atomic::Ordering::Release),
             }
             res
         });
@@ -1305,7 +1313,23 @@ pub fn preview_dir_sync_with_options(
     });
 
     let mut local_map = local_res?;
-    let mut remote_map = remote_res?;
+    let remote_acc = remote_res?;
+    let mut remote_map = remote_acc.map;
+    if !remote_acc.unreadable_prefixes.is_empty() {
+        unreadable_prefixes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(remote_acc.unreadable_prefixes);
+    }
+    if !remote_acc.unreadable_keys.is_empty() {
+        unreadable_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(remote_acc.unreadable_keys);
+    }
+    if remote_acc.skipped_count > 0 || !remote_acc.warnings.is_empty() {
+        scan_issues.merge_counts(remote_acc.skipped_count, remote_acc.warnings);
+    }
 
     let protect_rule_dir = |dir_rel: &str, msg: String| -> Result<()> {
         if dir_rel.is_empty() {
@@ -1328,12 +1352,8 @@ pub fn preview_dir_sync_with_options(
         let local_collected = local_ignores
             .into_inner()
             .unwrap_or_else(|p| p.into_inner());
-        let rem_cache = remote_cache_dirs
-            .into_inner()
-            .unwrap_or_else(|p| p.into_inner());
-        let rem_candidates = remote_rule_files
-            .into_inner()
-            .unwrap_or_else(|p| p.into_inner());
+        let rem_cache = remote_acc.cache_dirs;
+        let rem_candidates = remote_acc.rule_files;
 
         let mut left_tree = IgnoreRuleTree::new(case_insensitive);
         let mut local_by_hash: HashMap<(String, &'static str, [u8; 32]), &[u8]> = HashMap::new();
@@ -1346,7 +1366,10 @@ pub fn preview_dir_sync_with_options(
             {
                 protect_rule_dir(
                     &entry.dir_rel,
-                    format!("本地忽略文件 {}/{} 解析失败：{e:#}", entry.dir_rel, entry.name),
+                    format!(
+                        "本地忽略文件 {}/{} 解析失败：{e:#}",
+                        entry.dir_rel, entry.name
+                    ),
                 )?;
                 continue;
             }
@@ -1440,11 +1463,17 @@ pub fn preview_dir_sync_with_options(
                     Ok(())
                 },
             )?;
-            for (op_id, err) in failed_fetches.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            for (op_id, err) in failed_fetches
+                .into_inner()
+                .unwrap_or_else(|p| p.into_inner())
+            {
                 if let Some(cand) = need_fetch.get(op_id as usize) {
                     protect_rule_dir(
                         &cand.dir_rel,
-                        format!("读取远程忽略文件 {}/{} 失败：{err}", cand.dir_rel, cand.name),
+                        format!(
+                            "读取远程忽略文件 {}/{} 失败：{err}",
+                            cand.dir_rel, cand.name
+                        ),
                     )?;
                 }
             }
@@ -1456,7 +1485,10 @@ pub fn preview_dir_sync_with_options(
                         {
                             protect_rule_dir(
                                 &cand.dir_rel,
-                                format!("远程忽略文件 {}/{} 解析失败：{e:#}", cand.dir_rel, cand.name),
+                                format!(
+                                    "远程忽略文件 {}/{} 解析失败：{e:#}",
+                                    cand.dir_rel, cand.name
+                                ),
                             )?;
                         }
                     } else if cand.name == CACHE_TAG && is_valid_cache_tag_bytes(&bytes) {
@@ -1530,7 +1562,11 @@ pub fn preview_dir_sync_with_options(
 
 fn validate_distinct_non_overlapping_dirs(left_dir: &Path, right_dir: &Path) -> Result<()> {
     ensure!(left_dir.is_dir(), "左侧目录不存在：{}", left_dir.display());
-    ensure!(right_dir.is_dir(), "右侧目录不存在：{}", right_dir.display());
+    ensure!(
+        right_dir.is_dir(),
+        "右侧目录不存在：{}",
+        right_dir.display()
+    );
     let left_canon = fs::canonicalize(left_dir)
         .with_context(|| format!("无法解析左侧目录路径：{}", left_dir.display()))?;
     let right_canon = fs::canonicalize(right_dir)
@@ -1710,9 +1746,7 @@ pub fn preview_local_dir_sync_with_options(
     };
     if !enabled_ignores.is_empty() {
         let mut left_tree = IgnoreRuleTree::new(case_insensitive);
-        let l_col = left_ignores
-            .into_inner()
-            .unwrap_or_else(|p| p.into_inner());
+        let l_col = left_ignores.into_inner().unwrap_or_else(|p| p.into_inner());
         for d in l_col.cache_tagged_dirs {
             left_tree.mark_cache_tagged_dir(&d);
         }
@@ -1722,7 +1756,10 @@ pub fn preview_local_dir_sync_with_options(
             {
                 protect_rule_dir(
                     &entry.dir_rel,
-                    format!("左侧忽略文件 {}/{} 解析失败：{e:#}", entry.dir_rel, entry.name),
+                    format!(
+                        "左侧忽略文件 {}/{} 解析失败：{e:#}",
+                        entry.dir_rel, entry.name
+                    ),
                 )?;
             }
         }
@@ -1739,7 +1776,10 @@ pub fn preview_local_dir_sync_with_options(
             {
                 protect_rule_dir(
                     &entry.dir_rel,
-                    format!("右侧忽略文件 {}/{} 解析失败：{e:#}", entry.dir_rel, entry.name),
+                    format!(
+                        "右侧忽略文件 {}/{} 解析失败：{e:#}",
+                        entry.dir_rel, entry.name
+                    ),
                 )?;
             }
         }
@@ -1780,7 +1820,8 @@ pub fn preview_local_dir_sync_with_options(
     let history_scope = "__local__".to_owned();
     let history_db = if options.mode == SyncDirectionMode::TwoWay && options.use_history {
         history_dir.map(|dir| {
-            let p = SyncHistoryDb::pair_file_path(dir, &history_scope, &left_root_str, &right_root_str);
+            let p =
+                SyncHistoryDb::pair_file_path(dir, &history_scope, &left_root_str, &right_root_str);
             SyncHistoryDb::load(&p)
         })
     } else {
@@ -1977,76 +2018,80 @@ fn compare_content_remote(
     let (local_hashes, remote_hashes) = std::thread::scope(|s| {
         let cands_l = &candidates;
         let abort_l = &hash_abort;
-        let loc_h = s.spawn(move || -> Result<Vec<std::result::Result<[u8; 16], String>>> {
-            let gp = crate::host::GroupAbortProgress::new(progress, abort_l);
-            use rayon::prelude::*;
-            let res: Result<Vec<std::result::Result<[u8; 16], String>>> =
-                run_content_hash_pool(|| {
-                    cands_l
-                        .par_iter()
-                        .map(|&(_, l, _)| {
-                            gp.check()?;
-                            let h = hash_local_file_xxh3(local_dir, &l.rel, l.size, &gp);
-                            gp.check()?;
-                            Ok(h.map_err(|e| format!("{e:#}")))
-                        })
-                        .collect()
-                });
-            if res.is_err() {
-                abort_l.store(true, std::sync::atomic::Ordering::Release);
-            }
-            res
-        });
+        let loc_h = s.spawn(
+            move || -> Result<Vec<std::result::Result<[u8; 16], String>>> {
+                let gp = crate::host::GroupAbortProgress::new(progress, abort_l);
+                use rayon::prelude::*;
+                let res: Result<Vec<std::result::Result<[u8; 16], String>>> =
+                    run_content_hash_pool(|| {
+                        cands_l
+                            .par_iter()
+                            .map(|&(_, l, _)| {
+                                gp.check()?;
+                                let h = hash_local_file_xxh3(local_dir, &l.rel, l.size, &gp);
+                                gp.check()?;
+                                Ok(h.map_err(|e| format!("{e:#}")))
+                            })
+                            .collect()
+                    });
+                if res.is_err() {
+                    abort_l.store(true, std::sync::atomic::Ordering::Release);
+                }
+                res
+            },
+        );
         let cands_r = &candidates;
         let abort_r = &hash_abort;
-        let rem_h = s.spawn(move || -> Result<HashMap<u32, std::result::Result<[u8; 16], String>>> {
-            let gp = crate::host::GroupAbortProgress::new(progress, abort_r);
-            let mut out = HashMap::with_capacity(cands_r.len());
-            let mut idx = 0usize;
-            while idx < cands_r.len() {
-                if let Err(e) = gp.check() {
-                    abort_r.store(true, std::sync::atomic::Ordering::Release);
-                    return Err(e);
-                }
-                let end = (idx + 2048).min(cands_r.len());
-                let items: Vec<HashItemReq> = (idx..end)
-                    .map(|i| {
-                        let r = cands_r[i].2;
-                        HashItemReq {
-                            item_id: i as u32,
-                            rel_path: r.rel.clone(),
-                            expected_size: r.size,
-                            expected_mtime_sec: r.mtime_sec,
-                            expected_mtime_nsec: r.mtime_nsec,
-                            expected_file_id: r.file_id,
-                        }
-                    })
-                    .collect();
-                let res = match session.batch_hash(
-                    &BatchHashReq {
-                        root_path: remote_dir.to_owned(),
-                        dual_hash: false,
-                        items,
-                    },
-                    &gp,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
+        let rem_h = s.spawn(
+            move || -> Result<HashMap<u32, std::result::Result<[u8; 16], String>>> {
+                let gp = crate::host::GroupAbortProgress::new(progress, abort_r);
+                let mut out = HashMap::with_capacity(cands_r.len());
+                let mut idx = 0usize;
+                while idx < cands_r.len() {
+                    if let Err(e) = gp.check() {
                         abort_r.store(true, std::sync::atomic::Ordering::Release);
                         return Err(e);
                     }
-                };
-                for item in res {
-                    if item.ok {
-                        out.insert(item.item_id, Ok(item.xxh3_128));
-                    } else {
-                        out.insert(item.item_id, Err(item.error));
+                    let end = (idx + 2048).min(cands_r.len());
+                    let items: Vec<HashItemReq> = (idx..end)
+                        .map(|i| {
+                            let r = cands_r[i].2;
+                            HashItemReq {
+                                item_id: i as u32,
+                                rel_path: r.rel.clone(),
+                                expected_size: r.size,
+                                expected_mtime_sec: r.mtime_sec,
+                                expected_mtime_nsec: r.mtime_nsec,
+                                expected_file_id: r.file_id,
+                            }
+                        })
+                        .collect();
+                    let res = match session.batch_hash(
+                        &BatchHashReq {
+                            root_path: remote_dir.to_owned(),
+                            dual_hash: false,
+                            items,
+                        },
+                        &gp,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            abort_r.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(e);
+                        }
+                    };
+                    for item in res {
+                        if item.ok {
+                            out.insert(item.item_id, Ok(item.xxh3_128));
+                        } else {
+                            out.insert(item.item_id, Err(item.error));
+                        }
                     }
+                    idx = end;
                 }
-                idx = end;
-            }
-            Ok(out)
-        });
+                Ok(out)
+            },
+        );
         (
             loc_h
                 .join()
@@ -2710,7 +2755,11 @@ pub fn execute_dir_sync_with_options(
         .items
         .iter()
         .filter(|i| i.action == SyncActionKind::MkdirRemote)
-        .map(|i| i.remote_rel_path.clone().unwrap_or_else(|| i.rel_path.clone()))
+        .map(|i| {
+            i.remote_rel_path
+                .clone()
+                .unwrap_or_else(|| i.rel_path.clone())
+        })
         .collect();
     remote_dirs.sort_by_key(|d| (d.matches('/').count(), d.clone()));
     remote_dirs.dedup();
@@ -2959,8 +3008,12 @@ pub fn execute_dir_sync_with_options(
                     Ok(())
                 });
                 (
-                    up_h.join().map_err(|_| anyhow::anyhow!("上传线程中断")).and_then(|r| r),
-                    dl_h.join().map_err(|_| anyhow::anyhow!("下载线程中断")).and_then(|r| r),
+                    up_h.join()
+                        .map_err(|_| anyhow::anyhow!("上传线程中断"))
+                        .and_then(|r| r),
+                    dl_h.join()
+                        .map_err(|_| anyhow::anyhow!("下载线程中断"))
+                        .and_then(|r| r),
                 )
             });
             if let Some(err) = root_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
@@ -2968,8 +3021,10 @@ pub fn execute_dir_sync_with_options(
             }
             up_res?;
             dl_res?;
-            summary.files_transferred += up_summary.files_transferred + dl_summary.files_transferred;
-            summary.bytes_transferred += up_summary.bytes_transferred + dl_summary.bytes_transferred;
+            summary.files_transferred +=
+                up_summary.files_transferred + dl_summary.files_transferred;
+            summary.bytes_transferred +=
+                up_summary.bytes_transferred + dl_summary.bytes_transferred;
         } else {
             let mut run_err: Option<anyhow::Error> = None;
             if has_up
@@ -3020,8 +3075,14 @@ pub fn execute_dir_sync_with_options(
         }
 
         // 3. Process deletions (files first, deepest dirs last; chunked <= 4096 items / 2 MiB)
-        summary.items_deleted +=
-            chunked_batch_delete(session, remote_root, &del_remote, &policy, progress, &issues)?;
+        summary.items_deleted += chunked_batch_delete(
+            session,
+            remote_root,
+            &del_remote,
+            &policy,
+            progress,
+            &issues,
+        )?;
 
         let mut verified_del_dirs: HashSet<String> = HashSet::new();
         let mut last_del_ui = Instant::now() - Duration::from_secs(1);
@@ -3047,7 +3108,11 @@ pub fn execute_dir_sync_with_options(
             match del_one {
                 Ok(true) => summary.items_deleted += 1,
                 Ok(false) => {}
-                Err(e) if policy.continue_on_error && !progress.stopping() => {
+                Err(e)
+                    if policy.continue_on_error
+                        && !progress.stopping()
+                        && !crate::platform::is_disk_full_error(&e) =>
+                {
                     issues.record_failed_rel(
                         &it.rel_path,
                         format!("跳过删除本地项 {}：{e:#}", it.rel_path),
@@ -3088,13 +3153,20 @@ fn save_post_sync_history(
     } else {
         preview.history_scope.as_str()
     };
-    let path =
-        SyncHistoryDb::pair_file_path(history_dir, scope, &preview.local_root, &preview.remote_root);
+    let path = SyncHistoryDb::pair_file_path(
+        history_dir,
+        scope,
+        &preview.local_root,
+        &preview.remote_root,
+    );
     let mut db = SyncHistoryDb::load(&path);
     let case_insensitive = preview.case_insensitive;
     let key_of = |rel: &str| -> String {
         if case_insensitive {
-            rel.split('/').map(canonical_name).collect::<Vec<_>>().join("/")
+            rel.split('/')
+                .map(canonical_name)
+                .collect::<Vec<_>>()
+                .join("/")
         } else {
             rel.to_owned()
         }
@@ -3152,8 +3224,8 @@ fn save_post_sync_history(
                     mtime_sec: item.local_mtime_sec,
                     mtime_nsec: item.local_mtime_nsec,
                 };
-                let (r_sec, r_nsec) = lookup_pub()
-                    .unwrap_or((item.local_mtime_sec, item.local_mtime_nsec));
+                let (r_sec, r_nsec) =
+                    lookup_pub().unwrap_or((item.local_mtime_sec, item.local_mtime_nsec));
                 let right_st = HistoryStamp {
                     is_dir: item.is_dir,
                     size: item.local_size,
@@ -3175,8 +3247,8 @@ fn save_post_sync_history(
                     mtime_sec: item.remote_mtime_sec,
                     mtime_nsec: item.remote_mtime_nsec,
                 };
-                let (l_sec, l_nsec) = lookup_pub()
-                    .unwrap_or((item.remote_mtime_sec, item.remote_mtime_nsec));
+                let (l_sec, l_nsec) =
+                    lookup_pub().unwrap_or((item.remote_mtime_sec, item.remote_mtime_nsec));
                 let left_st = HistoryStamp {
                     is_dir: item.is_dir,
                     size: item.remote_size,
@@ -3297,7 +3369,10 @@ fn prune_local_versions_batch(
         Style::Folder => {
             let mut by_root: HashMap<&Path, HashSet<&str>> = HashMap::new();
             for (root, rel) in archived {
-                by_root.entry(root.as_path()).or_default().insert(rel.as_str());
+                by_root
+                    .entry(root.as_path())
+                    .or_default()
+                    .insert(rel.as_str());
             }
             for (root, rels) in by_root {
                 let versions_root = root.join(".shadowfilesync").join("versions");
@@ -3338,29 +3413,58 @@ fn prune_local_versions_batch(
             }
         }
         Style::File => {
-            // Group by `versions_subdir`, then parse trailing timestamp tags in ONE O(E) pass
-            // into a HashMap keyed by `(stem_prefix, ext_suffix)` for O(1) lookup per archived file!
-            let mut by_dir: HashMap<PathBuf, HashSet<(String, String)>> = HashMap::new();
+            type VersionTagKey = ([u8; 17], u32);
+            // Collect versions per `(root, rel)` from BOTH:
+            // 1. `.shadowfilesync/versions/.shadowfilesync/files/<parent>/<file_name> <stamp><ext>`
+            //    (matching `sfs_protocol::types::remote_archive` exact grammar using `file_name` and `rfind('.')`)
+            // 2. `.shadowfilesync/versions/<stamp>/<rel>` (Style::Folder fallback for >255-byte
+            //    stamped names or `AncestorNotDir` conflicts).
+            let mut unique_items: Vec<(&Path, &str)> = Vec::new();
+            let mut seen_items: HashSet<(&Path, &str)> = HashSet::new();
+            let mut by_files_dir: HashMap<PathBuf, HashMap<(String, String), usize>> =
+                HashMap::new();
+            let mut by_root: HashMap<&Path, Vec<(usize, &str)>> = HashMap::new();
+
             for (root, rel) in archived {
-                let versions_root = root.join(".shadowfilesync").join("versions");
-                let rel_p = Path::new(rel);
-                let dir = match rel_p.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => versions_root.join(p),
-                    _ => versions_root,
+                let clean_rel = rel.trim_start_matches('/');
+                if clean_rel.is_empty() || !seen_items.insert((root.as_path(), clean_rel)) {
+                    continue;
+                }
+                let item_idx = unique_items.len();
+                unique_items.push((root.as_path(), clean_rel));
+                by_root
+                    .entry(root.as_path())
+                    .or_default()
+                    .push((item_idx, clean_rel));
+
+                let rel_p = Path::new(clean_rel);
+                let Some(file_name) = rel_p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
                 };
-                let stem = rel_p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                let ext = rel_p.extension().and_then(|s| s.to_str());
-                let prefix = format!("{stem} ");
-                let suffix = ext.map(|e| format!(".{e}")).unwrap_or_default();
-                by_dir.entry(dir).or_default().insert((prefix, suffix));
+                let files_root = root
+                    .join(".shadowfilesync")
+                    .join("versions")
+                    .join(".shadowfilesync")
+                    .join("files");
+                let dir = match rel_p.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => files_root.join(p),
+                    _ => files_root,
+                };
+                let ext = file_name.rfind('.').map_or("", |i| &file_name[i..]);
+                let prefix = format!("{file_name} ");
+                by_files_dir
+                    .entry(dir)
+                    .or_default()
+                    .insert((prefix, ext.to_owned()), item_idx);
             }
-            for (dir, patterns) in by_dir {
+
+            let mut copies_by_item: Vec<Vec<(VersionTagKey, PathBuf)>> =
+                vec![Vec::new(); unique_items.len()];
+
+            for (dir, patterns) in by_files_dir {
                 if !is_real_dir_nofollow(&dir) {
                     continue;
                 }
-                type VersionTagKey = ([u8; 17], u32);
-                type VersionGroupMap = HashMap<(String, String), Vec<(VersionTagKey, PathBuf)>>;
-                let mut grouped: VersionGroupMap = HashMap::new();
                 if let Ok(rd) = fs::read_dir(&dir) {
                     for entry in rd.flatten() {
                         let p = entry.path();
@@ -3370,16 +3474,10 @@ fn prune_local_versions_batch(
                         if !is_real_file_nofollow(&p) {
                             continue;
                         }
-                        // Split off optional `.ext` (matching `Path::extension` semantics)
-                        let (base, suffix) = match Path::new(&name).extension().and_then(|e| e.to_str()) {
-                            Some(ext) => {
-                                let suf = format!(".{ext}");
-                                (&name[..name.len() - suf.len()], suf)
-                            }
-                            None => (name.as_str(), String::new()),
+                        let (base, suffix) = match name.rfind('.') {
+                            Some(i) => (&name[..i], &name[i..]),
+                            None => (name.as_str(), ""),
                         };
-                        // Find timestamp tag at the tail of `base` preceded by a space:
-                        // `<stem> YYYY-MM-DD HHMMSS` or `<stem> YYYY-MM-DD HHMMSS (N)`.
                         let mut tag_start = None;
                         for (idx, ch) in base.match_indices(' ') {
                             let cand = &base[idx + ch.len()..];
@@ -3389,20 +3487,51 @@ fn prune_local_versions_batch(
                             }
                         }
                         if let Some((prefix_end, parsed)) = tag_start {
-                            let key = (base[..prefix_end].to_owned(), suffix);
-                            if patterns.contains(&key) {
-                                grouped.entry(key).or_default().push((parsed, p));
+                            let key = (base[..prefix_end].to_owned(), suffix.to_owned());
+                            if let Some(&item_idx) = patterns.get(&key) {
+                                copies_by_item[item_idx].push((parsed, p));
                             }
                         }
                     }
                 }
-                for (_, mut copies) in grouped {
-                    if copies.len() > retain {
-                        copies.sort_by_key(|(k, _)| *k);
-                        for (_, p) in copies.iter().take(copies.len() - retain) {
-                            clear_readonly_windows(p);
-                            let _ = fs::remove_file(p);
+            }
+
+            for (root, items) in by_root {
+                let versions_root = root.join(".shadowfilesync").join("versions");
+                if !is_real_dir_nofollow(&versions_root) {
+                    continue;
+                }
+                let mut tags: Vec<(VersionTagKey, PathBuf)> = Vec::new();
+                if let Ok(rd) = fs::read_dir(&versions_root) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if let Ok(tag) = entry.file_name().into_string()
+                            && let Some(key) = parse_version_timestamp_tag(&tag)
+                            && is_real_dir_nofollow(&p)
+                        {
+                            tags.push((key, p));
                         }
+                    }
+                }
+                if tags.is_empty() {
+                    continue;
+                }
+                for (item_idx, rel) in items {
+                    for (key, tag_dir) in &tags {
+                        let candidate = tag_dir.join(rel);
+                        if is_real_file_nofollow(&candidate) {
+                            copies_by_item[item_idx].push((*key, candidate));
+                        }
+                    }
+                }
+            }
+
+            for mut copies in copies_by_item {
+                if copies.len() > retain {
+                    copies.sort_by_key(|(k, _)| *k);
+                    for (_, p) in copies.iter().take(copies.len() - retain) {
+                        clear_readonly_windows(p);
+                        let _ = fs::remove_file(p);
                     }
                 }
             }
@@ -3432,7 +3561,10 @@ fn delete_local_sync_item(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    ensure!(!meta.file_type().is_symlink(), "拒绝删除符号链接：{rel_path}");
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "拒绝删除符号链接：{rel_path}"
+    );
     if is_dir {
         ensure!(meta.is_dir(), "本地路径类型在预览后发生变化：{rel_path}");
         match fs::remove_dir(&full) {
@@ -3494,7 +3626,11 @@ pub fn execute_local_dir_sync_with_options(
         .items
         .iter()
         .filter(|i| i.action == SyncActionKind::MkdirRemote)
-        .map(|i| i.remote_rel_path.clone().unwrap_or_else(|| i.rel_path.clone()))
+        .map(|i| {
+            i.remote_rel_path
+                .clone()
+                .unwrap_or_else(|| i.rel_path.clone())
+        })
         .collect();
     right_dirs.sort_by_key(|d| (d.matches('/').count(), d.clone()));
     right_dirs.dedup();
@@ -3534,9 +3670,8 @@ pub fn execute_local_dir_sync_with_options(
         dst_expected: LocalExpectation,
     }
 
-    let mut copies: Vec<LocalCopyTask<'_>> = Vec::with_capacity(
-        preview.upload_count.saturating_add(preview.download_count),
-    );
+    let mut copies: Vec<LocalCopyTask<'_>> =
+        Vec::with_capacity(preview.upload_count.saturating_add(preview.download_count));
     for item in &preview.items {
         let right_rel = item
             .remote_rel_path
@@ -3593,11 +3728,9 @@ pub fn execute_local_dir_sync_with_options(
         }
     }
 
-    let total_items = (copies.len()
-        + right_dirs.len()
-        + left_dirs.len()
-        + del_right.len()
-        + del_left.len()) as u64;
+    let total_items =
+        (copies.len() + right_dirs.len() + left_dirs.len() + del_right.len() + del_left.len())
+            as u64;
     progress.items_total.store(total_items, Relaxed);
     progress.bytes_total.store(preview.total_bytes, Relaxed);
 
@@ -3637,6 +3770,8 @@ pub fn execute_local_dir_sync_with_options(
 
     // 2. Copy files in parallel across up to 2 workers (keeps UFS/eMMC flash saturated with low RAM)
     if !copies.is_empty() {
+        let left_supports_syncfs = crate::fs_ops::supports_volume_syncfs(left_root);
+        let right_supports_syncfs = crate::fs_ops::supports_volume_syncfs(right_root);
         let workers = copies.len().min(2);
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let files_ok = std::sync::atomic::AtomicU64::new(0);
@@ -3769,6 +3904,8 @@ pub fn execute_local_dir_sync_with_options(
                                     "源文件在复制期间发生变化：{}",
                                     task.src_rel
                                 );
+                                apply_modified(tmp.as_file(), sec, nsec)?;
+                                let _ = apply_unix_mode(tmp.as_file(), mode);
                                 if let Some(h) = hasher {
                                     let expected_digest = h.finish_128().to_le_bytes();
                                     crate::platform::sync_file_durable(tmp.as_file(), true)?;
@@ -3783,9 +3920,23 @@ pub fn execute_local_dir_sync_with_options(
                                                     .load(std::sync::atomic::Ordering::Acquire)
                                         },
                                     )?;
+                                } else {
+                                    let dst_supports_syncfs = if task.dst_root == left_root {
+                                        left_supports_syncfs
+                                    } else {
+                                        right_supports_syncfs
+                                    };
+                                    if matches!(
+                                        task.dst_expected,
+                                        LocalExpectation::MustMatch { .. }
+                                    ) || !dst_supports_syncfs
+                                    {
+                                        crate::platform::sync_file_durable(
+                                            tmp.as_file(),
+                                            !cfg!(any(target_os = "linux", target_os = "android")),
+                                        )?;
+                                    }
                                 }
-                                apply_modified(tmp.as_file(), sec, nsec)?;
-                                let _ = apply_unix_mode(tmp.as_file(), mode);
                                 if task.size >= 4 * 1024 * 1024 {
                                     drop_page_cache(&src_file);
                                     drop_page_cache(tmp.as_file());
@@ -3816,7 +3967,8 @@ pub fn execute_local_dir_sync_with_options(
                                     }
                                     if !policy_ref.continue_on_error
                                         || progress.stopping()
-                                        || fatal_abort_ref.load(std::sync::atomic::Ordering::Acquire)
+                                        || fatal_abort_ref
+                                            .load(std::sync::atomic::Ordering::Acquire)
                                         || crate::platform::is_disk_full_error(&e)
                                     {
                                         record_first_err(fatal_abort_ref, fatal_err_ref, e);
@@ -3841,6 +3993,13 @@ pub fn execute_local_dir_sync_with_options(
         summary.bytes_transferred += bytes_ok.load(Relaxed);
     }
 
+    if !left_dirs.is_empty() || copies.iter().any(|c| c.dst_root == left_root) {
+        flush_local_volume(left_root)?;
+    }
+    if !right_dirs.is_empty() || copies.iter().any(|c| c.dst_root == right_root) {
+        flush_local_volume(right_root)?;
+    }
+
     // 3. Process deletions on both sides (files before dirs, deepest-first)
     let mut verified_del_left: HashSet<String> = HashSet::new();
     let mut verified_del_right: HashSet<String> = HashSet::new();
@@ -3848,7 +4007,10 @@ pub fn execute_local_dir_sync_with_options(
 
     for it in &del_right {
         progress.check()?;
-        let rel = it.remote_rel_path.as_deref().unwrap_or(it.rel_path.as_str());
+        let rel = it
+            .remote_rel_path
+            .as_deref()
+            .unwrap_or(it.rel_path.as_str());
         if last_del_ui.elapsed() >= Duration::from_millis(50) {
             progress.set_current(rel.to_owned());
             last_del_ui = Instant::now();
@@ -3868,7 +4030,11 @@ pub fn execute_local_dir_sync_with_options(
         ) {
             Ok(true) => summary.items_deleted += 1,
             Ok(false) => {}
-            Err(e) if policy.continue_on_error && !progress.stopping() => {
+            Err(e)
+                if policy.continue_on_error
+                    && !progress.stopping()
+                    && !crate::platform::is_disk_full_error(&e) =>
+            {
                 issues.record_failed_rel(rel, format!("跳过删除右侧项 {rel}：{e:#}"));
             }
             Err(e) => return Err(e),
@@ -3897,7 +4063,11 @@ pub fn execute_local_dir_sync_with_options(
         ) {
             Ok(true) => summary.items_deleted += 1,
             Ok(false) => {}
-            Err(e) if policy.continue_on_error && !progress.stopping() => {
+            Err(e)
+                if policy.continue_on_error
+                    && !progress.stopping()
+                    && !crate::platform::is_disk_full_error(&e) =>
+            {
                 issues.record_failed_rel(
                     &it.rel_path,
                     format!("跳过删除左侧项 {}：{e:#}", it.rel_path),
@@ -3980,7 +4150,10 @@ fn chunked_batch_mkdir(
                     .get(start + o.op_id as usize)
                     .map(String::as_str)
                     .unwrap_or("");
-                issues.record_failed_rel(dir_name, format!("跳过创建远程目录 {dir_name}：{}", o.error));
+                issues.record_failed_rel(
+                    dir_name,
+                    format!("跳过创建远程目录 {dir_name}：{}", o.error),
+                );
             }
         }
         progress.items_done.fetch_add(chunk_count, Relaxed);
@@ -4263,7 +4436,8 @@ fn upload_batches(
                 );
             }
             for h in handles {
-                h.join().map_err(|_| anyhow::anyhow!("大文件上传线程中断"))??;
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("大文件上传线程中断"))??;
             }
             Ok(())
         })?;
@@ -4295,8 +4469,12 @@ fn upload_batches(
                 r
             });
             (
-                sh.join().map_err(|_| anyhow::anyhow!("小文件上传线程中断")).and_then(|r| r),
-                lh.join().map_err(|_| anyhow::anyhow!("大文件上传线程中断")).and_then(|r| r),
+                sh.join()
+                    .map_err(|_| anyhow::anyhow!("小文件上传线程中断"))
+                    .and_then(|r| r),
+                lh.join()
+                    .map_err(|_| anyhow::anyhow!("大文件上传线程中断"))
+                    .and_then(|r| r),
             )
         });
         let (sf, sb) = sr?;
@@ -4367,6 +4545,7 @@ fn persist_downloaded_stage_with_policy(
         .map(system_time_to_sec_nsec);
     match expected_local {
         None => {
+            stage.check()?;
             clear_readonly_windows(dst);
             stage.persist(dst, true)?;
         }
@@ -4396,9 +4575,27 @@ fn persist_downloaded_stage_with_policy(
                     && (file_id == 0 || fid == 0 || fid == file_id),
                 "本地文件在预览后被修改，已中止覆盖：{local_rel}"
             );
+            stage.check()?;
             if policy.deletion == Deletion::Versions {
-                archive_local_existing(root, dst, local_rel, policy, host, cancel)?;
-                stage.persist(dst, false)?;
+                let sec_pol = SecurityPolicy::new(
+                    PathBuf::from("/__sfs_local_archive_sentinel__"),
+                    AccessScope::FullAccess,
+                    false,
+                );
+                let ok_pol = || Ok(());
+                crate::fs_ops::archive_and_commit(
+                    &sec_pol,
+                    root,
+                    local_rel,
+                    None,
+                    policy.version_style,
+                    &policy.timestamp_tag,
+                    false,
+                    cancel,
+                    &ok_pol,
+                    |target| stage.persist(target, false),
+                )?;
+                policy.record_archived(root, local_rel);
             } else if policy.deletion == Deletion::Recycle && host.supports_recycle_bin() {
                 let mut stage_slot = Some(stage);
                 let handled = host.try_atomic_recycle_replace(dst, &mut |p| {
@@ -4407,8 +4604,21 @@ fn persist_downloaded_stage_with_policy(
                 })?;
                 if !handled {
                     let s = stage_slot.take().context("缺少待提交临时文件")?;
-                    archive_local_existing(root, dst, local_rel, policy, host, cancel)?;
-                    s.persist(dst, false)?;
+                    let dir = tempfile::Builder::new()
+                        .prefix(".shadow-")
+                        .suffix(".sfs_tmp")
+                        .tempdir_in(dst.parent().context("目标缺少父目录")?)?;
+                    let backup = dir.path().join(dst.file_name().context("目标缺少文件名")?);
+                    let dir = dir.keep();
+                    clear_readonly_windows(dst);
+                    let result = crate::fs_ops::move_and_commit(dst, &backup, |target| {
+                        s.persist(target, false)
+                    });
+                    if result.is_ok() {
+                        let _ = host.recycle_file(&backup);
+                    }
+                    let _ = fs::remove_dir(dir);
+                    result?;
                 }
             } else {
                 clear_readonly_windows(dst);
@@ -4421,6 +4631,52 @@ fn persist_downloaded_stage_with_policy(
     }
     crate::fs_ops::sync_parent_dir_macos(dst);
     Ok(())
+}
+
+fn flush_local_volume(dir_path: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Ok(dir) = fs::File::open(dir_path) {
+        rustix::fs::syncfs(&dir).context("同步落盘失败")?;
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(dir) = fs::File::open(dir_path) {
+        match rustix::fs::syncfs(&dir) {
+            Ok(()) => {}
+            Err(
+                rustix::io::Errno::NOSYS
+                | rustix::io::Errno::PERM
+                | rustix::io::Errno::ACCESS
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::OPNOTSUPP,
+            ) => {
+                let _ = dir.sync_all();
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("同步落盘失败")),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(dir) = fs::File::open(dir_path) {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let _ = dir_path;
+    Ok(())
+}
+
+fn small_download_needs_flush(
+    verify: bool,
+    can_defer_new_small: bool,
+    exp: Option<LocalExpectation>,
+    dst: &Path,
+) -> bool {
+    if verify || !can_defer_new_small {
+        return true;
+    }
+    match exp {
+        Some(LocalExpectation::MustBeAbsent) => false,
+        None => fs::symlink_metadata(dst).is_ok(),
+        Some(LocalExpectation::MustMatch { .. }) => true,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4440,7 +4696,10 @@ fn download_batches(
     issues: &IssueCollector,
     summary: &mut TransferSummary,
 ) -> Result<()> {
-    let run_small = |small: &[SmallDownloadItem], cap: usize, sibling: usize| -> Result<(u64, u64)> {
+    let run_small = |small: &[SmallDownloadItem],
+                     cap: usize,
+                     sibling: usize|
+     -> Result<(u64, u64)> {
         if small.is_empty() {
             return Ok((0, 0));
         }
@@ -4474,182 +4733,118 @@ fn download_batches(
             }
         };
         let on_ready = |rx: crate::client::IncomingFiles| -> Result<()> {
-                let mut verified_dirs: HashSet<String> = HashSet::new();
-                let mut last_ui = Instant::now() - Duration::from_secs(1);
-                type StagedSmall<'a> = (
-                    PathBuf,
-                    &'a str,
-                    Option<LocalExpectation>,
-                    PeerStage,
-                    u64,
-                    [u8; 16],
-                );
-                let mut staged_batch: Vec<StagedSmall<'_>> = Vec::with_capacity(handle_budget);
-                let flush_batch = |batch: &mut Vec<StagedSmall<'_>>| -> Result<()> {
-                    if batch.is_empty() {
-                        return Ok(());
-                    }
-                    // Defer brand-new small-file flush to the final volume barrier ONLY when the
-                    // local filesystem supports durable `syncfs()` (Linux, or non-FUSE Android)
-                    // and post-write verification is not enabled.
-                    let file_needs_flush = |exp: Option<LocalExpectation>| {
-                        policy.verify
-                            || !can_defer_new_small
-                            || !matches!(exp, Some(LocalExpectation::MustBeAbsent))
-                    };
-                    let any_flush = batch
-                        .iter()
-                        .any(|(_, _, exp, _, _, _)| file_needs_flush(*exp));
-                    let mut synced_volume = !any_flush;
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    if can_defer_new_small && any_flush && batch.len() > 1 {
-                        use std::os::unix::fs::MetadataExt;
-                        let mut volumes = HashSet::new();
-                        #[allow(unused_mut)]
-                        let mut ok = true;
-                        for (_, _, _, stage, _, _) in batch.iter() {
-                            if volumes.insert(stage.metadata().dev()) {
-                                match rustix::fs::syncfs(stage.file()) {
-                                    Ok(()) => {}
-                                    #[cfg(target_os = "android")]
-                                    Err(
-                                        rustix::io::Errno::NOSYS
-                                        | rustix::io::Errno::PERM
-                                        | rustix::io::Errno::ACCESS
-                                        | rustix::io::Errno::INVAL
-                                        | rustix::io::Errno::OPNOTSUPP,
-                                    ) => {
-                                        ok = false;
-                                        break;
-                                    }
-                                    Err(e) => return Err(e.into()),
+            let mut verified_dirs: HashSet<String> = HashSet::new();
+            let mut last_ui = Instant::now() - Duration::from_secs(1);
+            type StagedSmall<'a> = (
+                PathBuf,
+                &'a str,
+                Option<LocalExpectation>,
+                PeerStage,
+                u64,
+                [u8; 16],
+            );
+            let mut staged_batch: Vec<StagedSmall<'_>> = Vec::with_capacity(handle_budget);
+            let flush_batch = |batch: &mut Vec<StagedSmall<'_>>| -> Result<()> {
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                // Defer brand-new small-file flush to the final volume barrier ONLY when the
+                // local filesystem supports durable `syncfs()` (Linux, or non-FUSE Android)
+                // and post-write verification is not enabled. For quick-receive (`None`),
+                // check whether `dst` already exists so brand-new files defer to the end barrier.
+                let needs_flush: Vec<bool> = batch
+                    .iter()
+                    .map(|(dst, _, exp, _, _, _)| {
+                        small_download_needs_flush(policy.verify, can_defer_new_small, *exp, dst)
+                    })
+                    .collect();
+                let any_flush = needs_flush.iter().any(|&v| v);
+                let mut synced_volume = !any_flush;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if can_defer_new_small && any_flush && batch.len() > 1 {
+                    use std::os::unix::fs::MetadataExt;
+                    let mut volumes = HashSet::new();
+                    #[allow(unused_mut)]
+                    let mut ok = true;
+                    for (_, _, _, stage, _, _) in batch.iter() {
+                        if volumes.insert(stage.metadata().dev()) {
+                            match rustix::fs::syncfs(stage.file()) {
+                                Ok(()) => {}
+                                #[cfg(target_os = "android")]
+                                Err(
+                                    rustix::io::Errno::NOSYS
+                                    | rustix::io::Errno::PERM
+                                    | rustix::io::Errno::ACCESS
+                                    | rustix::io::Errno::INVAL
+                                    | rustix::io::Errno::OPNOTSUPP,
+                                ) => {
+                                    ok = false;
+                                    break;
                                 }
+                                Err(e) => return Err(e.into()),
                             }
                         }
-                        synced_volume = ok;
                     }
-                    let full_sync = !cfg!(any(target_os = "linux", target_os = "android"));
-                    let mut sync_iter = if !synced_volume && batch.len() > 1 {
-                        use rayon::prelude::*;
-                        let results: Vec<Result<()>> = batch
-                            .par_iter()
-                            .map(|(_, _, exp, stage, _, _)| -> Result<()> {
-                                if file_needs_flush(*exp) {
-                                    crate::platform::sync_file_durable(stage.file(), full_sync)?;
-                                }
-                                Ok(())
-                            })
-                            .collect();
-                        synced_volume = true;
-                        results.into_iter()
-                    } else {
-                        Vec::new().into_iter()
-                    };
-                    for (dst, local_rel, expected_local, stage, len, expected_digest) in
-                        batch.drain(..)
-                    {
-                        let sync_res = sync_iter.next();
-                        let pub_res: Result<()> = (|| {
-                            if let Some(sr) = sync_res {
-                                sr?;
-                            } else if !synced_volume && file_needs_flush(expected_local) {
+                    synced_volume = ok;
+                }
+                let full_sync = !cfg!(any(target_os = "linux", target_os = "android"));
+                let mut sync_iter = if !synced_volume && batch.len() > 1 {
+                    use rayon::prelude::*;
+                    let results: Vec<Result<()>> = batch
+                        .par_iter()
+                        .enumerate()
+                        .map(|(i, (_, _, _, stage, _, _))| -> Result<()> {
+                            if needs_flush[i] {
                                 crate::platform::sync_file_durable(stage.file(), full_sync)?;
                             }
-                            if policy.verify {
-                                let mut f = stage.file().try_clone()?;
-                                drop_page_cache(&f);
-                                crate::fs_ops::verify_file_stage_until(
-                                    &mut f,
-                                    len,
-                                    expected_digest,
-                                    || gp.stopping(),
-                                )?;
-                            }
-                            persist_downloaded_stage_with_policy(
-                                stage,
-                                local_dir,
-                                &dst,
-                                local_rel,
-                                expected_local,
-                                policy,
-                                host,
-                                &progress.cancel,
-                            )
-                        })();
-                        match pub_res {
-                            Ok(()) => {
-                                host.on_file_published(&dst);
-                                done_files.fetch_add(1, Relaxed);
-                                done_bytes.fetch_add(len, Relaxed);
-                                progress.add_bytes(len);
-                                progress.items_done.fetch_add(1, Relaxed);
-                            }
-                            Err(e)
-                                if policy.continue_on_error
-                                    && !progress.stopping()
-                                    && !crate::platform::is_disk_full_error(&e) =>
-                            {
-                                issues.record_failed_rel(
-                                    local_rel,
-                                    format!("跳过保存 {local_rel}：{e:#}"),
-                                );
-                                progress.items_done.fetch_add(1, Relaxed);
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    Ok(())
+                            Ok(())
+                        })
+                        .collect();
+                    synced_volume = true;
+                    results.into_iter()
+                } else {
+                    Vec::new().into_iter()
                 };
-
-                for (space, file) in rx {
-                    gp.check()?;
-                    let item = *item_by_op.get(&file.op_id).context("未知下载编号")?;
-                    if last_ui.elapsed() >= Duration::from_millis(50) {
-                        progress.set_current(file.name.clone());
-                        last_ui = Instant::now();
-                    }
-                    let expected_digest = file.xxh3_128;
-                    let staged = (|| -> Result<(PathBuf, PeerStage, u64)> {
-                        ensure!(
-                            file.data().len() as u64 == item.size
-                                && (!item.check_remote_mtime
-                                    || (file.mtime_sec == item.remote_mtime_sec
-                                        && file.mtime_nsec == item.remote_mtime_nsec)),
-                            "远程文件在预览后发生变化，请重新比较：{}",
-                            item.remote_rel
-                        );
-                        let dst = ensure_parent_nofollow_cached(
-                            local_dir,
-                            &item.local_rel,
-                            &mut verified_dirs,
-                        )?;
-                        ensure!(
-                            XxHash3_128::oneshot(file.data()).to_le_bytes() == expected_digest,
-                            "小文件下载摘要校验不匹配：{}",
-                            file.name
-                        );
-                        let mut tmp = StageFile::in_dir(dst.parent().context("缺少父目录")?)?;
-                        tmp.write_all(file.data())?;
-                        apply_modified(tmp.as_file(), file.mtime_sec, file.mtime_nsec)?;
-                        apply_unix_mode(tmp.as_file(), file.mode)?;
-                        let len = file.data().len() as u64;
-                        let stage = PeerStage::seal(tmp, len)?;
-                        Ok((dst, stage, len))
-                    })();
-                    drop(space);
-                    match staged {
-                        Ok((dst, stage, len)) => {
-                            staged_batch.push((
-                                dst,
-                                item.local_rel.as_str(),
-                                item.expected_local,
-                                stage,
+                for (
+                    (dst, local_rel, expected_local, stage, len, expected_digest),
+                    item_needs_flush,
+                ) in batch.drain(..).zip(needs_flush)
+                {
+                    let sync_res = sync_iter.next();
+                    let pub_res: Result<()> = (|| {
+                        if let Some(sr) = sync_res {
+                            sr?;
+                        } else if !synced_volume && item_needs_flush {
+                            crate::platform::sync_file_durable(stage.file(), full_sync)?;
+                        }
+                        if policy.verify {
+                            let mut f = stage.file().try_clone()?;
+                            drop_page_cache(&f);
+                            crate::fs_ops::verify_file_stage_until(
+                                &mut f,
                                 len,
                                 expected_digest,
-                            ));
-                            if staged_batch.len() >= handle_budget {
-                                flush_batch(&mut staged_batch)?;
-                            }
+                                || gp.stopping(),
+                            )?;
+                        }
+                        persist_downloaded_stage_with_policy(
+                            stage,
+                            local_dir,
+                            &dst,
+                            local_rel,
+                            expected_local,
+                            policy,
+                            host,
+                            &progress.cancel,
+                        )
+                    })();
+                    match pub_res {
+                        Ok(()) => {
+                            host.on_file_published(&dst);
+                            done_files.fetch_add(1, Relaxed);
+                            done_bytes.fetch_add(len, Relaxed);
+                            progress.add_bytes(len);
+                            progress.items_done.fetch_add(1, Relaxed);
                         }
                         Err(e)
                             if policy.continue_on_error
@@ -4657,16 +4852,83 @@ fn download_batches(
                                 && !crate::platform::is_disk_full_error(&e) =>
                         {
                             issues.record_failed_rel(
-                                &item.local_rel,
-                                format!("跳过写入 {}：{e:#}", item.local_rel),
+                                local_rel,
+                                format!("跳过保存 {local_rel}：{e:#}"),
                             );
                             progress.items_done.fetch_add(1, Relaxed);
                         }
                         Err(e) => return Err(e),
                     }
                 }
-                flush_batch(&mut staged_batch)
+                Ok(())
             };
+
+            for (space, file) in rx {
+                gp.check()?;
+                let item = *item_by_op.get(&file.op_id).context("未知下载编号")?;
+                if last_ui.elapsed() >= Duration::from_millis(50) {
+                    progress.set_current(file.name.clone());
+                    last_ui = Instant::now();
+                }
+                let expected_digest = file.xxh3_128;
+                let staged = (|| -> Result<(PathBuf, PeerStage, u64)> {
+                    ensure!(
+                        file.data().len() as u64 == item.size
+                            && (!item.check_remote_mtime
+                                || (file.mtime_sec == item.remote_mtime_sec
+                                    && file.mtime_nsec == item.remote_mtime_nsec)),
+                        "远程文件在预览后发生变化，请重新比较：{}",
+                        item.remote_rel
+                    );
+                    let dst = ensure_parent_nofollow_cached(
+                        local_dir,
+                        &item.local_rel,
+                        &mut verified_dirs,
+                    )?;
+                    ensure!(
+                        XxHash3_128::oneshot(file.data()).to_le_bytes() == expected_digest,
+                        "小文件下载摘要校验不匹配：{}",
+                        file.name
+                    );
+                    let mut tmp = StageFile::in_dir(dst.parent().context("缺少父目录")?)?;
+                    tmp.write_all(file.data())?;
+                    apply_modified(tmp.as_file(), file.mtime_sec, file.mtime_nsec)?;
+                    apply_unix_mode(tmp.as_file(), file.mode)?;
+                    let len = file.data().len() as u64;
+                    let stage = PeerStage::seal(tmp, len)?;
+                    Ok((dst, stage, len))
+                })();
+                drop(space);
+                match staged {
+                    Ok((dst, stage, len)) => {
+                        staged_batch.push((
+                            dst,
+                            item.local_rel.as_str(),
+                            item.expected_local,
+                            stage,
+                            len,
+                            expected_digest,
+                        ));
+                        if staged_batch.len() >= handle_budget {
+                            flush_batch(&mut staged_batch)?;
+                        }
+                    }
+                    Err(e)
+                        if policy.continue_on_error
+                            && !progress.stopping()
+                            && !crate::platform::is_disk_full_error(&e) =>
+                    {
+                        issues.record_failed_rel(
+                            &item.local_rel,
+                            format!("跳过写入 {}：{e:#}", item.local_rel),
+                        );
+                        progress.items_done.fetch_add(1, Relaxed);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            flush_batch(&mut staged_batch)
+        };
         let lanes = BatchLanes {
             limit: cap,
             other: sibling,
@@ -4688,34 +4950,14 @@ fn download_batches(
         }
         stream_res?;
         // Final local volume durability barrier once after all brand-new small files finish!
-        #[cfg(target_os = "linux")]
-        if let Ok(dir) = fs::File::open(local_dir) {
-            rustix::fs::syncfs(&dir).context("同步落盘失败")?;
-        }
-        #[cfg(target_os = "android")]
-        if let Ok(dir) = fs::File::open(local_dir) {
-            match rustix::fs::syncfs(&dir) {
-                Ok(()) => {}
-                Err(
-                    rustix::io::Errno::NOSYS
-                    | rustix::io::Errno::PERM
-                    | rustix::io::Errno::ACCESS
-                    | rustix::io::Errno::INVAL
-                    | rustix::io::Errno::OPNOTSUPP,
-                ) => {
-                    let _ = dir.sync_all();
-                }
-                Err(e) => return Err(anyhow::Error::new(e).context("同步落盘失败")),
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if let Ok(dir) = fs::File::open(local_dir) {
-            let _ = dir.sync_all();
-        }
+        flush_local_volume(local_dir)?;
         Ok((done_files.load(Relaxed), done_bytes.load(Relaxed)))
     };
 
-    let run_large = |large: &[LargeDownloadItem], cap: usize, sibling: usize| -> Result<(u64, u64)> {
+    let run_large = |large: &[LargeDownloadItem],
+                     cap: usize,
+                     sibling: usize|
+     -> Result<(u64, u64)> {
         if large.is_empty() {
             return Ok((0, 0));
         }
@@ -4784,9 +5026,8 @@ fn download_batches(
                                         .to_owned(),
                                 );
                                 let dst = {
-                                    let mut guard = verified_dirs
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut guard =
+                                        verified_dirs.lock().unwrap_or_else(|e| e.into_inner());
                                     ensure_parent_nofollow_cached(
                                         local_dir,
                                         &item.local_rel,
@@ -4878,7 +5119,8 @@ fn download_batches(
                 );
             }
             for h in handles {
-                h.join().map_err(|_| anyhow::anyhow!("大文件下载线程中断"))??;
+                h.join()
+                    .map_err(|_| anyhow::anyhow!("大文件下载线程中断"))??;
             }
             Ok(())
         })?;
@@ -4909,8 +5151,12 @@ fn download_batches(
                 r
             });
             (
-                sh.join().map_err(|_| anyhow::anyhow!("小文件下载线程中断")).and_then(|r| r),
-                lh.join().map_err(|_| anyhow::anyhow!("大文件下载线程中断")).and_then(|r| r),
+                sh.join()
+                    .map_err(|_| anyhow::anyhow!("小文件下载线程中断"))
+                    .and_then(|r| r),
+                lh.join()
+                    .map_err(|_| anyhow::anyhow!("大文件下载线程中断"))
+                    .and_then(|r| r),
             )
         });
         let (sf, sb) = sr?;
@@ -5061,20 +5307,18 @@ fn create_dir_all_nofollow(root: &Path, rel_dir: &str) -> Result<PathBuf> {
                     cur.display()
                 );
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match fs::create_dir(&cur) {
-                    Ok(()) => {}
-                    Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let m = fs::symlink_metadata(&cur)?;
-                        ensure!(
-                            !m.file_type().is_symlink() && m.is_dir(),
-                            "本地路径不是普通目录或包含符号链接：{}",
-                            cur.display()
-                        );
-                    }
-                    Err(e2) => return Err(e2.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let m = fs::symlink_metadata(&cur)?;
+                    ensure!(
+                        !m.file_type().is_symlink() && m.is_dir(),
+                        "本地路径不是普通目录或包含符号链接：{}",
+                        cur.display()
+                    );
                 }
-            }
+                Err(e2) => return Err(e2.into()),
+            },
             Err(e) => return Err(e.into()),
         }
     }
@@ -5155,59 +5399,60 @@ fn walk_local_dir_parallel(
         }
         raw.push((entry, name));
     }
-    let stat_one = |(entry, name): (fs::DirEntry, String)| -> Result<Option<(RawLocalEntry, bool)>> {
-        progress.check()?;
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(e) => {
-                issues.record(format!("跳过不可读项目 {rel}：{e}"));
+    let stat_one =
+        |(entry, name): (fs::DirEntry, String)| -> Result<Option<(RawLocalEntry, bool)>> {
+            progress.check()?;
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    issues.record(format!("跳过不可读项目 {rel}：{e}"));
+                    return Ok(None);
+                }
+            };
+            if meta.file_type().is_symlink() {
                 return Ok(None);
             }
+            let (sec, nsec) = meta
+                .modified()
+                .ok()
+                .map(system_time_to_sec_nsec)
+                .unwrap_or((0, 0));
+            let path = entry.path();
+            if meta.is_dir() {
+                Ok(Some((
+                    RawLocalEntry {
+                        rel,
+                        abs: path,
+                        is_dir: true,
+                        size: 0,
+                        mtime_sec: sec,
+                        mtime_nsec: nsec,
+                        file_id: meta_file_id(&meta),
+                    },
+                    true,
+                )))
+            } else if meta.is_file() {
+                Ok(Some((
+                    RawLocalEntry {
+                        rel,
+                        abs: path,
+                        is_dir: false,
+                        size: meta.len(),
+                        mtime_sec: sec,
+                        mtime_nsec: nsec,
+                        file_id: meta_file_id(&meta),
+                    },
+                    false,
+                )))
+            } else {
+                Ok(None)
+            }
         };
-        if meta.file_type().is_symlink() {
-            return Ok(None);
-        }
-        let (sec, nsec) = meta
-            .modified()
-            .ok()
-            .map(system_time_to_sec_nsec)
-            .unwrap_or((0, 0));
-        let path = entry.path();
-        if meta.is_dir() {
-            Ok(Some((
-                RawLocalEntry {
-                    rel,
-                    abs: path,
-                    is_dir: true,
-                    size: 0,
-                    mtime_sec: sec,
-                    mtime_nsec: nsec,
-                    file_id: meta_file_id(&meta),
-                },
-                true,
-            )))
-        } else if meta.is_file() {
-            Ok(Some((
-                RawLocalEntry {
-                    rel,
-                    abs: path,
-                    is_dir: false,
-                    size: meta.len(),
-                    mtime_sec: sec,
-                    mtime_nsec: nsec,
-                    file_id: meta_file_id(&meta),
-                },
-                false,
-            )))
-        } else {
-            Ok(None)
-        }
-    };
     // Parallelize wide directories (e.g. Android DCIM/Camera with 20k photos!) as well as subdirs.
     let par_threshold = if cfg!(target_os = "android") { 64 } else { 256 };
     let stated: Vec<Option<(RawLocalEntry, bool)>> = if raw.len() > par_threshold {
@@ -5283,40 +5528,16 @@ fn apply_two_sided_ignores(
     if left_tree.is_empty() && right_tree.is_empty() {
         return;
     }
+    // Drop both `ExcludedPrune` and `ExcludedDescend` entries symmetrically from both sides
+    // (matching Desktop `src/engine/mod.rs:2125-2145`). Excluded-but-descended directories are
+    // never emitted as sync rows; re-included children remain in the maps and rely on implicit
+    // parent creation when synced.
     let filter_one = |map: &mut BTreeMap<String, SyncLocalEntry>| {
-        let mut descend_dirs: HashSet<String> = HashSet::new();
-        map.retain(|k, e| {
+        map.retain(|_, e| {
             let lm = left_tree.classify_with_ancestors(&e.rel, e.is_dir);
             let rm = right_tree.classify_with_ancestors(&e.rel, e.is_dir);
-            if lm == IgnoreMatch::ExcludedPrune || rm == IgnoreMatch::ExcludedPrune {
-                return false;
-            }
-            if lm == IgnoreMatch::ExcludedDescend || rm == IgnoreMatch::ExcludedDescend {
-                if !e.is_dir {
-                    return false;
-                }
-                descend_dirs.insert(k.clone());
-            }
-            true
+            lm == IgnoreMatch::None && rm == IgnoreMatch::None
         });
-        if !descend_dirs.is_empty() {
-            // Keep a descend-only excluded directory ONLY if at least one non-excluded descendant
-            // (a file or non-descend-excluded dir) survived inside it!
-            let mut has_child: HashSet<String> = HashSet::new();
-            for k in map.keys() {
-                if descend_dirs.contains(k) {
-                    continue;
-                }
-                let mut cur = k.as_str();
-                while let Some((parent, _)) = cur.rsplit_once('/') {
-                    if descend_dirs.contains(parent) && !has_child.insert(parent.to_owned()) {
-                        break;
-                    }
-                    cur = parent;
-                }
-            }
-            map.retain(|k, _| !descend_dirs.contains(k) || has_child.contains(k));
-        }
     };
     filter_one(left_map);
     filter_one(right_map);
@@ -5439,10 +5660,8 @@ fn walk_local_sync_into_map(
                 Ok(e) => e,
                 Err(e) => {
                     if prefix.is_empty() {
-                        let _ = tx.send(Err(anyhow::Error::new(e).context(format!(
-                            "无法完整读取本地根目录：{}",
-                            dir.display()
-                        ))));
+                        let _ = tx.send(Err(anyhow::Error::new(e)
+                            .context(format!("无法完整读取本地根目录：{}", dir.display()))));
                         return;
                     }
                     let key = norm_key(&prefix);
@@ -5457,9 +5676,7 @@ fn walk_local_sync_into_map(
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name.eq_ignore_ascii_case(".shadowfilesync")
-                || crate::fs_ops::is_internal_lock_name(&name)
-            {
+            if crate::fs_ops::is_internal_sync_name(&name) {
                 continue;
             }
             let ft = entry.file_type().ok();
@@ -5537,9 +5754,7 @@ fn walk_local_sync_into_map(
                 local_layer
             } else {
                 {
-                    let mut g = collected_ignores
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let mut g = collected_ignores.lock().unwrap_or_else(|p| p.into_inner());
                     for (spec_name, format, sha, bytes) in new_entries {
                         g.ignore_files.push(LocalIgnoreEntry {
                             dir_rel: prefix.clone(),
@@ -5654,7 +5869,9 @@ fn walk_local_sync_into_map(
         let par_threshold = if cfg!(target_os = "android") { 64 } else { 256 };
         let stated = if raw.len() > par_threshold {
             use rayon::prelude::*;
-            raw.into_par_iter().map(stat_one).collect::<Result<Vec<_>>>()
+            raw.into_par_iter()
+                .map(stat_one)
+                .collect::<Result<Vec<_>>>()
         } else {
             raw.into_iter().map(stat_one).collect::<Result<Vec<_>>>()
         };
@@ -5766,12 +5983,13 @@ fn walk_local_sync_into_map(
                     for e in batch {
                         let key = norm_key(&e.rel);
                         if let Some(prev) = out.get(&key) {
-                            *walk_err.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(anyhow::anyhow!(
+                            *walk_err.lock().unwrap_or_else(|p| p.into_inner()) = Some(
+                                anyhow::anyhow!(
                                     "本地目录存在大小写同名冲突：「{}」与「{}」，目标文件系统不区分大小写，请先重命名后再同步",
                                     prev.rel,
                                     e.rel
-                                ));
+                                ),
+                            );
                             return;
                         }
                         out.insert(key, e);
@@ -5848,12 +6066,514 @@ fn verify_existing_parents_nofollow_cached(
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("无法访问路径：{}", cur.display()));
+                        return Err(e).with_context(|| format!("无法访问路径：{}", cur.display()));
                     }
                 }
             }
         }
     }
     Ok(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_receive_brand_new_small_file_defers_syncfs_to_end_barrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("brand_new.bin");
+        let existing = tmp.path().join("already_there.bin");
+        fs::write(&existing, b"old").unwrap();
+
+        // Quick receive (`None`): brand-new file defers flush; existing file flushes before replace.
+        assert!(!small_download_needs_flush(false, true, None, &missing));
+        assert!(small_download_needs_flush(false, true, None, &existing));
+
+        // Verify mode or non-syncfs volume always flushes immediately.
+        assert!(small_download_needs_flush(true, true, None, &missing));
+        assert!(small_download_needs_flush(false, false, None, &missing));
+
+        // Explicit expectations keep exact behavior.
+        assert!(!small_download_needs_flush(
+            false,
+            true,
+            Some(LocalExpectation::MustBeAbsent),
+            &missing
+        ));
+        assert!(small_download_needs_flush(
+            false,
+            true,
+            Some(LocalExpectation::MustMatch {
+                size: 3,
+                mtime_sec: 0,
+                mtime_nsec: 0,
+                file_id: 0,
+            }),
+            &existing
+        ));
+    }
+
+    #[test]
+    fn local_scan_and_filters_skip_internal_sync_files_in_mirror_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+
+        let internal_names = [
+            "sync.ffs_db",
+            ".sync.ffs_db",
+            "foo.ffs_tmp",
+            ".shadow-abc.sfs_tmp",
+            "sync.ffs_lock",
+            "sub/SYNC.FFS_DB",
+            "sub/bar.SFS_TMP",
+        ];
+
+        // Put internal sync files on left (must never be copied to right) and different ones on
+        // right (must never be scheduled for Mirror deletion).
+        fs::write(left.join("keep.txt"), b"hello").unwrap();
+        fs::write(right.join("keep.txt"), b"hello").unwrap();
+        for rel in &internal_names {
+            fs::write(left.join(rel), b"left-internal").unwrap();
+        }
+        for rel in [
+            "sync.ffs_db",
+            ".sync.ffs_db",
+            "foo.ffs_tmp",
+            ".shadow-abc.sfs_tmp",
+            "sync.ffs_lock",
+            "sub/extra.ffs_tmp",
+        ] {
+            fs::write(right.join(rel), b"right-internal").unwrap();
+        }
+
+        // Verify SyncFilterMatcher and PortableScanFilter enforce internal sync exclusion even
+        // when no user filter rules are configured.
+        let empty_filters = Filters {
+            groups: [false; sfs_protocol::types::GROUPS.len()],
+            ..Filters::default()
+        };
+        let matcher = SyncFilterMatcher::from_filters(&empty_filters, false);
+        for rel in &internal_names {
+            assert!(
+                !matcher.accepts_file(rel, 10, 0),
+                "SyncFilterMatcher must reject internal sync file {rel}"
+            );
+        }
+        assert!(matcher.is_dir_excluded(".shadowfilesync"));
+        assert!(matcher.is_dir_excluded("sub/.shadowfilesync"));
+        assert!(matcher.is_dir_excluded("staging.sfs_tmp"));
+        let scan_filter = crate::ignore_engine::PortableScanFilter::new(&empty_filters);
+        assert!(crate::host::ScanFilter::prune(
+            &scan_filter,
+            Path::new(".shadowfilesync")
+        ));
+        assert!(crate::host::ScanFilter::prune(
+            &scan_filter,
+            Path::new("sub/tmp.ffs_tmp")
+        ));
+
+        // Mirror Left -> Right: internal files on left must not be copied, internal files on right
+        // must not be deleted.
+        let opts = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+        let prog = SimpleProgress::new();
+        let preview =
+            preview_local_dir_sync_with_options(&left, &right, opts, None, &prog).unwrap();
+        assert!(
+            preview.items.is_empty(),
+            "internal sync files must never be copied or Mirror-deleted, got: {:?}",
+            preview
+                .items
+                .iter()
+                .map(|i| (&i.rel_path, i.action))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn prune_local_versions_style_file_handles_normal_dotfile_and_long_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        let policy = SecurityPolicy::new(tmp.path().join("sdata"), AccessScope::FullAccess, false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let host = crate::host::DefaultPeerHost;
+
+        let long_name = format!("{}.txt", "a".repeat(240));
+        let stamps = [
+            "2026-01-01 100000",
+            "2026-01-01 110000",
+            "2026-01-01 120000",
+            "2026-01-01 130000",
+        ];
+
+        for (i, stamp) in stamps.iter().enumerate() {
+            for rel in ["notes/todo.md", ".env", long_name.as_str()] {
+                let target = root.join(rel);
+                fs::write(&target, format!("v{i}").as_bytes()).unwrap();
+                let moved = archive_or_trash_file(
+                    &policy,
+                    &root,
+                    &target,
+                    rel,
+                    Deletion::Versions,
+                    "",
+                    Style::File,
+                    stamp,
+                    &host,
+                    &cancel,
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert!(moved);
+            }
+        }
+
+        let archived = vec![
+            (root.clone(), "notes/todo.md".to_owned()),
+            (root.clone(), ".env".to_owned()),
+            (root.clone(), long_name.clone()),
+        ];
+        prune_local_versions_batch(&archived, Style::File, 2).unwrap();
+
+        let files_root = root.join(".shadowfilesync/versions/.shadowfilesync/files");
+        let todo_versions: Vec<String> = fs::read_dir(files_root.join("notes"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            todo_versions.len(),
+            2,
+            "todo.md versions: {todo_versions:?}"
+        );
+        assert!(
+            todo_versions
+                .iter()
+                .any(|n| n == "todo.md 2026-01-01 120000.md")
+        );
+        assert!(
+            todo_versions
+                .iter()
+                .any(|n| n == "todo.md 2026-01-01 130000.md")
+        );
+
+        let env_versions: Vec<String> = fs::read_dir(&files_root)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.unwrap();
+                e.file_type()
+                    .unwrap()
+                    .is_file()
+                    .then(|| e.file_name().into_string().unwrap())
+            })
+            .collect();
+        assert_eq!(env_versions.len(), 2, ".env versions: {env_versions:?}");
+        assert!(
+            env_versions
+                .iter()
+                .any(|n| n == ".env 2026-01-01 120000.env")
+        );
+        assert!(
+            env_versions
+                .iter()
+                .any(|n| n == ".env 2026-01-01 130000.env")
+        );
+
+        let versions_root = root.join(".shadowfilesync/versions");
+        assert!(
+            !versions_root
+                .join("2026-01-01 100000")
+                .join(&long_name)
+                .exists()
+        );
+        assert!(
+            !versions_root
+                .join("2026-01-01 110000")
+                .join(&long_name)
+                .exists()
+        );
+        assert!(
+            versions_root
+                .join("2026-01-01 120000")
+                .join(&long_name)
+                .exists()
+        );
+        assert!(
+            versions_root
+                .join("2026-01-01 130000")
+                .join(&long_name)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn apply_two_sided_ignores_drops_excluded_descend_dirs_symmetrically() {
+        let mut left_tree = IgnoreRuleTree::new(false);
+        left_tree
+            .add_ignore_bytes(
+                "",
+                ".dockerignore",
+                IgnoreFormat::Docker,
+                b"build/\n!build/keep.txt\n",
+            )
+            .unwrap();
+        let right_tree = IgnoreRuleTree::new(false);
+
+        let mk = |rel: &str, is_dir: bool| SyncLocalEntry {
+            rel: rel.into(),
+            is_dir,
+            size: if is_dir { 0 } else { 4 },
+            mtime_sec: 100,
+            mtime_nsec: 0,
+            file_id: 0,
+        };
+
+        let mut left_map = BTreeMap::new();
+        left_map.insert("build".into(), mk("build", true));
+        left_map.insert("build/ignored.o".into(), mk("build/ignored.o", false));
+
+        let mut right_map = BTreeMap::new();
+        right_map.insert("build".into(), mk("build", true));
+        right_map.insert("build/keep.txt".into(), mk("build/keep.txt", false));
+        right_map.insert("build/ignored.o".into(), mk("build/ignored.o", false));
+
+        apply_two_sided_ignores(&mut left_map, &mut right_map, &left_tree, &right_tree);
+
+        assert!(
+            !left_map.contains_key("build") && !right_map.contains_key("build"),
+            "ExcludedDescend dir `build` must be dropped from both sides"
+        );
+        assert!(!left_map.contains_key("build/ignored.o"));
+        assert!(!right_map.contains_key("build/ignored.o"));
+        assert!(
+            right_map.contains_key("build/keep.txt"),
+            "re-included child must survive for syncing with implicit parent creation"
+        );
+    }
+
+    struct FallbackRecycleHost {
+        recycle_calls: std::sync::atomic::AtomicUsize,
+        fail_disk_full: bool,
+    }
+
+    impl PeerHost for FallbackRecycleHost {
+        fn supports_recycle_bin(&self) -> bool {
+            true
+        }
+
+        fn recycle_file(&self, path: &Path) -> Result<()> {
+            self.recycle_calls.fetch_add(1, Relaxed);
+            if self.fail_disk_full {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+            }
+            fs::remove_file(path)?;
+            Ok(())
+        }
+    }
+
+    fn has_sfs_tmp_entries(dir: &Path) -> bool {
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".sfs_tmp"))
+            })
+        })
+    }
+
+    fn expect_matching(path: &Path) -> LocalExpectation {
+        let meta = fs::symlink_metadata(path).unwrap();
+        let (mtime_sec, mtime_nsec) = system_time_to_sec_nsec(meta.modified().unwrap());
+        LocalExpectation::MustMatch {
+            size: meta.len(),
+            mtime_sec,
+            mtime_nsec,
+            file_id: meta_file_id(&meta),
+        }
+    }
+
+    #[test]
+    fn persist_downloaded_stage_with_policy_rolls_back_on_versions_and_recycle_fallback_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let stage_dir = tmp.path().join("stage_dir");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let rel = "doc.txt";
+        let dst = root.join(rel);
+        fs::write(&dst, b"current-dst").unwrap();
+        let prior_archive = root.join(".shadowfilesync/versions").join(rel);
+        fs::create_dir_all(prior_archive.parent().unwrap()).unwrap();
+        fs::write(&prior_archive, b"prior-archive").unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let versions_policy = SyncExecPolicy {
+            deletion: Deletion::Versions,
+            version_style: Style::Replace,
+            version_retain: 3,
+            timestamp_tag: "2026-01-01 120000".into(),
+            verify: false,
+            continue_on_error: false,
+            archived_rels: Arc::default(),
+            skipped_dir_dels: Arc::default(),
+            published_mtimes: Arc::default(),
+        };
+        let recycle_policy = SyncExecPolicy {
+            deletion: Deletion::Recycle,
+            version_style: Style::Replace,
+            version_retain: 0,
+            timestamp_tag: "2026-01-01 120000".into(),
+            verify: false,
+            continue_on_error: false,
+            archived_rels: Arc::default(),
+            skipped_dir_dels: Arc::default(),
+            published_mtimes: Arc::default(),
+        };
+        let host = FallbackRecycleHost {
+            recycle_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_disk_full: false,
+        };
+
+        // 1. Tampered stage must fail `stage.check()?` before mutating `dst` or prior archive.
+        for pol in [&versions_policy, &recycle_policy] {
+            let mut st = StageFile::in_dir(&stage_dir).unwrap();
+            st.as_file_mut().write_all(b"new-version").unwrap();
+            let mut stage = PeerStage::seal(st, 11).unwrap();
+            stage.file_mut().write_all(b"!").unwrap();
+            let err = persist_downloaded_stage_with_policy(
+                stage,
+                &root,
+                &dst,
+                rel,
+                Some(expect_matching(&dst)),
+                pol,
+                &host,
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(!err.to_string().is_empty());
+            assert_eq!(fs::read(&dst).unwrap(), b"current-dst");
+            assert_eq!(fs::read(&prior_archive).unwrap(), b"prior-archive");
+            assert_eq!(host.recycle_calls.load(Relaxed), 0);
+            assert!(!has_sfs_tmp_entries(&root));
+            assert!(!has_sfs_tmp_entries(prior_archive.parent().unwrap()));
+        }
+
+        // 2. Genuine `stage.persist` failure after `stage.check()` succeeds (Unix non-root):
+        //    locking `stage_dir` to 0o555 lets `stage.check()` pass (`+x`) while making
+        //    `rename_noreplace(stage -> dst)` fail with EACCES so rollback runs!
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            struct RestoreDirMode(PathBuf);
+            impl Drop for RestoreDirMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            // 2a. Deletion::Versions (Style::Replace) rolls back both `dst` and prior archive.
+            let mut st_v = StageFile::in_dir(&stage_dir).unwrap();
+            st_v.as_file_mut().write_all(b"new-version").unwrap();
+            let stage_v = PeerStage::seal(st_v, 11).unwrap();
+
+            let mut st_r = StageFile::in_dir(&stage_dir).unwrap();
+            st_r.as_file_mut().write_all(b"new-version").unwrap();
+            let stage_r = PeerStage::seal(st_r, 11).unwrap();
+
+            fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let _guard = RestoreDirMode(stage_dir.clone());
+
+            stage_v.check().unwrap();
+            assert!(
+                persist_downloaded_stage_with_policy(
+                    stage_v,
+                    &root,
+                    &dst,
+                    rel,
+                    Some(expect_matching(&dst)),
+                    &versions_policy,
+                    &host,
+                    &cancel,
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&dst).unwrap(), b"current-dst");
+            assert_eq!(fs::read(&prior_archive).unwrap(), b"prior-archive");
+            assert!(versions_policy.archived_rels.lock().unwrap().is_empty());
+            assert!(!has_sfs_tmp_entries(&root));
+            assert!(!has_sfs_tmp_entries(prior_archive.parent().unwrap()));
+
+            // 2b. Deletion::Recycle fallback rolls back `dst`, skips `recycle_file`, cleans temp dir.
+            stage_r.check().unwrap();
+            assert!(
+                persist_downloaded_stage_with_policy(
+                    stage_r,
+                    &root,
+                    &dst,
+                    rel,
+                    Some(expect_matching(&dst)),
+                    &recycle_policy,
+                    &host,
+                    &cancel,
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&dst).unwrap(), b"current-dst");
+            assert_eq!(host.recycle_calls.load(Relaxed), 0);
+            assert!(!has_sfs_tmp_entries(&root));
+            drop(_guard);
+        }
+
+        // 3. Happy-path Deletion::Recycle fallback commits `dst`, calls `recycle_file` once,
+        //    and cleans up the temporary sibling directory.
+        let mut st_ok = StageFile::in_dir(&stage_dir).unwrap();
+        st_ok.as_file_mut().write_all(b"committed-ok").unwrap();
+        let stage_ok = PeerStage::seal(st_ok, 12).unwrap();
+        persist_downloaded_stage_with_policy(
+            stage_ok,
+            &root,
+            &dst,
+            rel,
+            Some(expect_matching(&dst)),
+            &recycle_policy,
+            &host,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"committed-ok");
+        assert_eq!(host.recycle_calls.load(Relaxed), 1);
+        assert!(!has_sfs_tmp_entries(&root));
+    }
+
+    #[test]
+    fn local_dir_sync_deletion_propagates_disk_full_even_with_continue_on_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(right.join("stale.txt"), b"to-delete").unwrap();
+
+        let mut opts = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+        opts.deletion = Deletion::Recycle;
+        opts.continue_on_error = true;
+
+        let prog = SimpleProgress::new();
+        let preview =
+            preview_local_dir_sync_with_options(&left, &right, opts, None, &prog).unwrap();
+        let host = FallbackRecycleHost {
+            recycle_calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_disk_full: true,
+        };
+        let err = execute_local_dir_sync_with_options(&preview, &host, None, &prog).unwrap_err();
+        assert!(
+            crate::platform::is_disk_full_error(&err),
+            "expected disk-full error to propagate instead of being swallowed: {err:#}"
+        );
+    }
 }

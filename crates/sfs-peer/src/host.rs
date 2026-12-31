@@ -187,10 +187,7 @@ impl SimpleProgress {
     }
 
     pub fn set_current(&self, label: impl Into<String>) {
-        *self
-            .current_file
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = label.into();
+        *self.current_file.lock().unwrap_or_else(|e| e.into_inner()) = label.into();
     }
 
     pub fn current(&self) -> String {
@@ -205,10 +202,7 @@ impl SimpleProgress {
     }
 
     pub fn stage(&self) -> String {
-        self.stage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.stage.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 

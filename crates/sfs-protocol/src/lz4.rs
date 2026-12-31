@@ -69,12 +69,7 @@ pub fn compress(src: &[u8]) -> Vec<u8> {
 /// Compress `src` into `out` reserving `prefix` leading zero bytes.
 /// Returns `false` and aborts early if the output reaches `max_out` bytes,
 /// avoiding wasted CPU and allocations on incompressible data.
-fn compress_with_prefix_into(
-    src: &[u8],
-    prefix: usize,
-    max_out: usize,
-    out: &mut Vec<u8>,
-) -> bool {
+fn compress_with_prefix_into(src: &[u8], prefix: usize, max_out: usize, out: &mut Vec<u8>) -> bool {
     out.clear();
     if src.is_empty() {
         return prefix <= max_out;

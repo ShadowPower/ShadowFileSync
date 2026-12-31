@@ -2122,20 +2122,29 @@ mod tests {
         let mut chunk_buf = Vec::new();
         encode_file_chunk_into(&mut chunk_buf, 42, 1024 * 1024, b"payload-bytes");
         let (op_id, offset, data) = decode_file_chunk(&chunk_buf).unwrap();
-        assert_eq!((op_id, offset, data), (42, 1024 * 1024, b"payload-bytes".as_slice()));
+        assert_eq!(
+            (op_id, offset, data),
+            (42, 1024 * 1024, b"payload-bytes".as_slice())
+        );
 
         let commit = FileCommitRecord {
             op_id: 42,
             total_size: 500_000_000,
             xxh3_128: [0xAB; 16],
         };
-        assert_eq!(decode_file_commit(&encode_file_commit(&commit)).unwrap(), commit);
+        assert_eq!(
+            decode_file_commit(&encode_file_commit(&commit)).unwrap(),
+            commit
+        );
 
         let grant = CreditGrantRecord {
             bytes_delta: 4 * 1024 * 1024,
             window_ceiling: 32 * 1024 * 1024,
         };
-        assert_eq!(decode_credit_grant(&encode_credit_grant(grant)).unwrap(), grant);
+        assert_eq!(
+            decode_credit_grant(&encode_credit_grant(grant)).unwrap(),
+            grant
+        );
     }
 
     #[test]

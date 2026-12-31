@@ -7,7 +7,9 @@
 //! - Full-duplex overlapped downloads (`FetchOpen`) where network recv and disk write run
 //!   concurrently with asynchronous `CreditGrant` flow control.
 use crate::flow::{self, Budget, CreditPool};
-use crate::fs_ops::{self, DELTA_MIN_FILE_SIZE, check_expectation_digest, check_expectation_metadata};
+use crate::fs_ops::{
+    self, DELTA_MIN_FILE_SIZE, check_expectation_digest, check_expectation_metadata,
+};
 use crate::host::{DefaultPeerHost, PeerHost, TransferProgress};
 use crate::platform::{MutexExt, open_read_with_meta};
 use crate::stream;
@@ -293,10 +295,13 @@ pub struct PeerSession {
     data_pool: Mutex<Vec<(PeerStream, Instant)>>,
     in_flight_warm: AtomicUsize,
     pub budget: Arc<Budget>,
+    budget_scope: u64,
     next_stream_id: AtomicU32,
     dir_cache: Mutex<DirCache>,
     listing: Mutex<()>,
 }
+
+static NEXT_BUDGET_SCOPE: AtomicU64 = AtomicU64::new(1);
 
 type DirCacheKey = (String, bool, bool);
 const LISTING_TTL: Duration = Duration::from_secs(10);
@@ -432,7 +437,9 @@ impl PeerSession {
             false,
         )?;
 
-        let ack_frame = read_frame(&mut hs.stream)?;
+        let ack_frame =
+            hs.stream
+                .read_frame_capped_deadline(64 * 1024, 64 * 1024, Duration::from_secs(15))?;
         let rtt = rtt.max(hello_start.elapsed());
         ensure!(
             ack_frame.msg_type == MsgType::HelloAck && ack_frame.stream_id == 1,
@@ -474,14 +481,20 @@ impl PeerSession {
                 &Frame::json(MsgType::PairRequest, 2, &pair_req)?,
                 false,
             )?;
-            hs.stream.set_read_timeout(Some(Duration::from_secs(65)))?;
-            let dec_frame = read_frame(&mut hs.stream).map_err(|e| {
-                if cancel_flag.as_ref().is_some_and(|c| c.load(Relaxed)) {
-                    anyhow::anyhow!("已取消配对请求")
-                } else {
-                    e
-                }
-            })?;
+            let dec_frame = hs
+                .stream
+                .read_frame_capped_deadline(64 * 1024, 64 * 1024, Duration::from_secs(65))
+                .map_err(|e| {
+                    if cancel_flag.as_ref().is_some_and(|c| c.load(Relaxed)) {
+                        anyhow::anyhow!("已取消配对请求")
+                    } else {
+                        e
+                    }
+                })?;
+            ensure!(
+                dec_frame.msg_type == MsgType::PairDecision && dec_frame.stream_id == 2,
+                "联机配对响应不匹配"
+            );
             let dec: PairDecisionMsg = dec_frame.decode_json()?;
             ensure!(dec.accepted, "{}", dec.reason);
             (dec.session_token, dec.read_only, dec.restricted)
@@ -549,6 +562,7 @@ impl PeerSession {
             data_pool: Mutex::new(Vec::new()),
             in_flight_warm: AtomicUsize::new(0),
             budget,
+            budget_scope: NEXT_BUDGET_SCOPE.fetch_add(1, Relaxed),
             next_stream_id: AtomicU32::new(10),
             dir_cache: Mutex::default(),
             listing: Mutex::new(()),
@@ -683,12 +697,14 @@ impl PeerSession {
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.alive.load(Relaxed) && Instant::now() < deadline {
             match self.open_lane(LaneKind::ResumeControl, true) {
-                Ok(next) => {
+                Ok(mut next) => {
                     let Ok(raw) = next.try_clone_socket() else {
+                        next.shutdown();
                         return false;
                     };
                     let mut slot = self.control_raw.lock_ok();
                     if !self.alive.load(Relaxed) {
+                        next.shutdown();
                         return false;
                     }
                     *slot = Some(raw);
@@ -996,7 +1012,7 @@ impl PeerSession {
             let mut out = T::default();
             let mut last = Instant::now();
             loop {
-                if p.cancel_flag().load(Relaxed) {
+                if p.soft_stopping() {
                     // Recover control stream cleanly via ResumeControl instead of killing the entire session!
                     if !self.replace_control(ctrl) {
                         self.mark_dead_locked(ctrl);
@@ -1090,8 +1106,10 @@ impl PeerSession {
         let mut ids: HashSet<_> = req.items.iter().map(|i| i.item_id).collect();
         ensure!(
             results.len() == req.items.len()
-                && results.iter().all(|h| ids.remove(&h.item_id)
-                    && (!h.ok || !req.dual_hash || h.sha256.is_some())),
+                && results
+                    .iter()
+                    .all(|h| ids.remove(&h.item_id)
+                        && (!h.ok || !req.dual_hash || h.sha256.is_some())),
             "远程摘要缺失、重复或编号不匹配"
         );
         Ok(results)
@@ -1111,7 +1129,10 @@ impl PeerSession {
             capture: capture.is_some(),
         };
         let reservation = if req.capture {
-            Some(self.budget.reserve_capped(6, self.peer_max_buffer_bytes, p)?)
+            Some(
+                self.budget
+                    .reserve_scoped(self.budget_scope, 6, self.peer_max_buffer_bytes, p)?,
+            )
         } else {
             None
         };
@@ -1304,14 +1325,20 @@ impl PeerSession {
 
     // --- v2 Data Lane Pool (TLS 1.3 Session Resumption + 0-RTT Pipelined Auth) ---
 
-    fn retry_lane<T>(&self, p: &dyn TransferProgress, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    fn retry_lane<T>(
+        &self,
+        p: &dyn TransferProgress,
+        mut f: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
         let mut retries = 0;
         let mut waited_reconnect = false;
         loop {
             p.check()?;
             ensure!(self.alive.load(Relaxed), "与远程设备的连接已断开");
             match f() {
-                Err(e) if interrupted(&e) && self.reconnecting.load(Relaxed) && !waited_reconnect => {
+                Err(e)
+                    if interrupted(&e) && self.reconnecting.load(Relaxed) && !waited_reconnect =>
+                {
                     // Control plane is actively recovering (up to 10s); wait without burning retry slots!
                     waited_reconnect = true;
                     let deadline = Instant::now() + Duration::from_secs(12);
@@ -1559,9 +1586,12 @@ impl PeerSession {
             |f| f.source.size,
             |f| f.rel.len(),
             |slice, count, progress| -> Result<()> {
-                let mut reservation =
-                    self.budget
-                        .reserve_capped(count, self.peer_max_buffer_bytes, progress)?;
+                let mut reservation = self.budget.reserve_scoped(
+                    self.budget_scope,
+                    count,
+                    self.peer_max_buffer_bytes,
+                    progress,
+                )?;
                 let mut dir_index = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert("", 0);
@@ -1620,13 +1650,16 @@ impl PeerSession {
                                 break;
                             }
                             let cost = usize::try_from(file.source.size)? + name.len() + 64;
-                            let prefetch = ahead.prefetch_until(cost, stopped, || progress.stopping())?;
-                            let space = buffer.reserve_until(cost, stopped, || progress.stopping())?;
+                            let prefetch =
+                                ahead.prefetch_until(cost, stopped, || progress.stopping())?;
+                            let space =
+                                buffer.reserve_until(cost, stopped, || progress.stopping())?;
                             let abs = &file.path;
                             let read_res: Result<SmallWireFrame> = (|| {
-                                let (mut f, meta) = open_read_with_meta(abs).with_context(|| {
-                                    format!("读取本地文件失败：{}", abs.display())
-                                })?;
+                                let (mut f, meta) =
+                                    open_read_with_meta(abs).with_context(|| {
+                                        format!("读取本地文件失败：{}", abs.display())
+                                    })?;
                                 let _meta =
                                     file.check_source(Some((&f, meta)), self.host.as_ref())?;
                                 #[cfg(unix)]
@@ -1654,20 +1687,19 @@ impl PeerSession {
                                 // Pre-frame LZ4 on Producer thread so Writer never stalls TLS/TCP I/O
                                 // AND reconnect replay never re-compresses!
                                 let credit_cost = payload.len();
-                                let (data, preframed) =
-                                    if !lz4::is_precompressed_name(&file.rel) {
-                                        match try_build_lz4_frame(
-                                            MsgType::FileInline,
-                                            0,
-                                            sid,
-                                            &payload,
-                                        )? {
-                                            Some(wire) => (wire, true),
-                                            None => (payload, false),
-                                        }
-                                    } else {
-                                        (payload, false)
-                                    };
+                                let (data, preframed) = if !lz4::is_precompressed_name(&file.rel) {
+                                    match try_build_lz4_frame(
+                                        MsgType::FileInline,
+                                        0,
+                                        sid,
+                                        &payload,
+                                    )? {
+                                        Some(wire) => (wire, true),
+                                        None => (payload, false),
+                                    }
+                                } else {
+                                    (payload, false)
+                                };
                                 Ok(SmallWireFrame {
                                     slice_idx,
                                     data,
@@ -1703,7 +1735,7 @@ impl PeerSession {
                     |rx| {
                         let mut next = 0usize;
                         self.retry_lane(progress, || {
-                            if failure.lock_ok().is_some() {
+                            if failure.lock_ok().is_some() && pending.lock_ok().is_empty() {
                                 return Ok(());
                             }
                             let mut lane = self.checkout_data_lane()?;
@@ -2132,9 +2164,12 @@ impl PeerSession {
         progress: &dyn TransferProgress,
         on_done: &mut impl FnMut(usize, BatchOpOutcome, [u8; 16]),
     ) -> Result<()> {
-        let mut reservation =
-            self.budget
-                .reserve_capped(lanes, self.peer_max_buffer_bytes, progress)?;
+        let mut reservation = self.budget.reserve_scoped(
+            self.budget_scope,
+            lanes,
+            self.peer_max_buffer_bytes,
+            progress,
+        )?;
 
         // Per-file state preserved across lane retries (enables 0-re-read resume via 8 MiB checkpoints)
         struct LargeState {
@@ -2197,6 +2232,9 @@ impl PeerSession {
             if attempt_retry {
                 for &idx in &remaining_indices {
                     progress.check()?;
+                    if resume_saw_err && states[idx].digest.is_none() {
+                        break;
+                    }
                     let (file, token) = &files[idx];
                     let qsid = self.next_id();
                     write_frame(
@@ -2240,10 +2278,13 @@ impl PeerSession {
                         let digest = states[idx].digest.unwrap_or([0; 16]);
                         on_done(idx, done_outcome, digest);
                         if fatal || (failed && !continue_on_error) {
-                            // Fail-fast on first fatal or strict remote FileReceipt error.
+                            // Fail-fast on first fatal or strict remote FileReceipt error,
+                            // while still draining ResumeQuery receipts for subsequent files
+                            // that already sent FileCommit (`states[idx].digest.is_some()`).
                             resume_saw_err = true;
-                            break;
                         }
+                    } else if resume_saw_err {
+                        break;
                     } else if !skip_resume && info.resume_offset > 0 {
                         resume_map.insert(idx, (info.resume_offset, info.resume_tail_hash));
                         break; // Only the interrupted in-flight file has a partial stage
@@ -2540,11 +2581,22 @@ impl PeerSession {
 
                             let (total_size, xxh3_128) = if let Some(sig) = delta_sig {
                                 let use_lz4 = !lz4::is_precompressed_name(&file.rel);
-                                let (total, hash, _) = fs_ops::build_delta_ops(
+                                let (total, hash, _) = fs_ops::build_delta_ops_with_checkpoints(
                                     &mut src,
                                     size,
                                     &sig,
                                     progress.cancel_flag(),
+                                    CHECKPOINT_STRIDE,
+                                    |off, h| {
+                                        let snap = (off, h.clone());
+                                        let mut guard = live_checkpoints.lock_ok();
+                                        let list = guard.entry(idx).or_default();
+                                        list.push(snap);
+                                        let cutoff = off.saturating_sub(ckpt_keep_window);
+                                        if list.len() > 8 && cutoff > 0 {
+                                            list.retain(|(o, _)| *o >= cutoff);
+                                        }
+                                    },
                                     |ops| {
                                         if stopped.load(std::sync::atomic::Ordering::Acquire)
                                             || remote_failed_prod.load(Relaxed)
@@ -3043,15 +3095,24 @@ impl PeerSession {
             for (idx, cnt) in live_counted.iter().enumerate() {
                 states[idx].counted = cnt.load(Relaxed);
             }
-            for (idx, digest) in computed_digests.into_inner().unwrap() {
+            for (idx, digest) in computed_digests
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 states[idx].digest = Some(digest);
             }
-            for (idx, ckpts) in live_checkpoints.into_inner().unwrap() {
+            for (idx, ckpts) in live_checkpoints
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 states[idx].checkpoints = ckpts;
             }
             let mut saw_remote_err = false;
             let mut saw_fatal_remote_err = false;
-            for (idx, outcome) in received_outcomes.into_inner().unwrap() {
+            for (idx, outcome) in received_outcomes
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 states[idx].done = true;
                 states[idx].checkpoints.clear();
                 if !outcome.ok {
@@ -3067,7 +3128,10 @@ impl PeerSession {
                 let digest = states[idx].digest.unwrap_or([0; 16]);
                 on_done(idx, outcome, digest);
             }
-            for (idx, err) in local_skipped.into_inner().unwrap() {
+            for (idx, err) in local_skipped
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 if !states[idx].done {
                     states[idx].done = true;
                     states[idx].checkpoints.clear();
@@ -3091,7 +3155,10 @@ impl PeerSession {
                     );
                 }
             }
-            if let Some((idx, err)) = local_mid_err.into_inner().unwrap() {
+            if let Some((idx, err)) = local_mid_err
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 if !states[idx].done {
                     states[idx].done = true;
                     states[idx].checkpoints.clear();
@@ -3117,7 +3184,10 @@ impl PeerSession {
                 continue_next_round = states.iter().any(|s| !s.done);
             }
 
-            if let Some(local_err) = producer_err.into_inner().unwrap() {
+            if let Some(local_err) = producer_err
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 if let Some(io_err) = local_err.downcast_ref::<std::io::Error>() {
                     return Err(anyhow::Error::new(crate::platform::LocalIoError::new(
                         "读取本地源文件失败",
@@ -3236,9 +3306,7 @@ impl PeerSession {
             let started = Instant::now();
             let resp = loop {
                 progress.check()?;
-                if let Some(frame) =
-                    read_frame_poll(lane, Duration::from_millis(100), timeout)?
-                {
+                if let Some(frame) = read_frame_poll(lane, Duration::from_millis(100), timeout)? {
                     break frame;
                 }
                 if started.elapsed() >= timeout {
@@ -3318,9 +3386,12 @@ impl PeerSession {
             |f| f.2,
             |f| f.1.len(),
             |slice, count, progress| -> Result<()> {
-                let mut reservation =
-                    self.budget
-                        .reserve_capped(count, self.peer_max_buffer_bytes, progress)?;
+                let mut reservation = self.budget.reserve_scoped(
+                    self.budget_scope,
+                    count,
+                    self.peer_max_buffer_bytes,
+                    progress,
+                )?;
                 let mut dir_index = HashMap::new();
                 let mut dirs: Vec<String> = vec![String::new()];
                 dir_index.insert("", 0u32);
@@ -3388,10 +3459,9 @@ impl PeerSession {
                                                 "下载错误确认编号不匹配"
                                             );
                                             received += 1;
-                                            let is_fatal = crate::platform::fatal_error_prefix(
-                                                &outcome.error,
-                                            )
-                                            .is_some();
+                                            let is_fatal =
+                                                crate::platform::fatal_error_prefix(&outcome.error)
+                                                    .is_some();
                                             if let Some(cb) = on_item_error {
                                                 cb(outcome.op_id, outcome.error.clone());
                                             }
@@ -3415,14 +3485,12 @@ impl PeerSession {
                                             break;
                                         }
                                         let payload_len = frame.payload.len();
-                                        let space = buffer.reserve_until(
-                                            payload_len,
-                                            rx_stop,
-                                            || progress.soft_stopping() || stopped.load(Relaxed),
-                                        )?;
+                                        let space =
+                                            buffer.reserve_until(payload_len, rx_stop, || {
+                                                progress.soft_stopping() || stopped.load(Relaxed)
+                                            })?;
                                         let file = decode_stream_file(frame.payload)?;
-                                        let item =
-                                            items.get(received).context("下载流文件过多")?;
+                                        let item = items.get(received).context("下载流文件过多")?;
                                         ensure!(
                                             file.op_id == item.op_id
                                                 && file.name == item.name
@@ -3577,218 +3645,223 @@ impl PeerSession {
         let mut hasher = XxHash3_128::new();
         let mut total = 0u64;
         let run_dl = (|| -> Result<([u8; 16], DownloadedFileMeta)> {
-        let mut reservation =
-            self.budget
-                .reserve_capped(lanes, self.peer_max_buffer_bytes, progress)?;
-        let buffer = stream::Buffer::new(reservation.bytes);
-        let mut original: Option<DownloadedFileMeta> = None;
-        let mut server_digest: Option<[u8; 16]> = None;
-        let mut resumed = false;
+            let mut reservation = self.budget.reserve_scoped(
+                self.budget_scope,
+                lanes,
+                self.peer_max_buffer_bytes,
+                progress,
+            )?;
+            let buffer = stream::Buffer::new(reservation.bytes);
+            let mut original: Option<DownloadedFileMeta> = None;
+            let mut server_digest: Option<[u8; 16]> = None;
+            let mut resumed = false;
 
-        while total < expected_size || original.is_none() {
-            enum RecvPiece {
-                Meta(DownloadedFileMeta),
-                Data(CreditSpace, Vec<u8>, usize),
-                Commit([u8; 16]),
-            }
+            while total < expected_size || original.is_none() {
+                enum RecvPiece {
+                    Meta(DownloadedFileMeta),
+                    Data(CreditSpace, Vec<u8>, usize),
+                    Commit([u8; 16]),
+                }
 
-            let before_total = total;
-            let had_meta = original.is_some();
-            let mut attempt_lane_ok = false;
-            let mut completed_stream = false;
+                let before_total = total;
+                let had_meta = original.is_some();
+                let mut attempt_lane_ok = false;
+                let mut completed_stream = false;
 
-            let attempt_res = self.retry_lane(progress, || {
-                let mut lane = self.checkout_data_lane()?;
-                let sid = self.next_id();
-                let init = FetchOpenReq {
-                    window_bytes: reservation.bytes as u32,
-                    root_path: root_path.to_owned(),
-                    dirs: dirs.clone(),
-                    files: vec![FetchItem {
-                        op_id: 0,
-                        dir_id,
-                        name: name.to_owned(),
-                        offset: total,
-                        expected_file_id: 0,
-                        source: source.clone(),
-                    }],
-                    allow_lz4: true,
-                    continue_on_error: false,
-                };
-                let (credit_tx, credit_rx) = crossbeam_channel::unbounded::<CreditSignal>();
-                let (piece_tx, piece_rx) = crossbeam_channel::unbounded::<RecvPiece>();
-                let (chunk_pool_tx, chunk_pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
-                let cancel_sock = lane.try_clone_socket().ok();
-                let start_offset = total;
+                let attempt_res = self.retry_lane(progress, || {
+                    let mut lane = self.checkout_data_lane()?;
+                    let sid = self.next_id();
+                    let init = FetchOpenReq {
+                        window_bytes: reservation.bytes as u32,
+                        root_path: root_path.to_owned(),
+                        dirs: dirs.clone(),
+                        files: vec![FetchItem {
+                            op_id: 0,
+                            dir_id,
+                            name: name.to_owned(),
+                            offset: total,
+                            expected_file_id: 0,
+                            source: source.clone(),
+                        }],
+                        allow_lz4: true,
+                        continue_on_error: false,
+                    };
+                    let (credit_tx, credit_rx) = crossbeam_channel::unbounded::<CreditSignal>();
+                    let (piece_tx, piece_rx) = crossbeam_channel::unbounded::<RecvPiece>();
+                    let (chunk_pool_tx, chunk_pool_rx) = crossbeam_channel::bounded::<Vec<u8>>(16);
+                    let cancel_sock = lane.try_clone_socket().ok();
+                    let start_offset = total;
 
-                let net_and_write = std::thread::scope(|scope| {
-                    // Concurrent Network Duplex Thread: receives chunks & grants credits asynchronously
-                    let net_handle = std::thread::Builder::new()
-                        .name("peer-v2-get-net".into())
-                        .spawn_scoped(scope, || -> Result<()> {
-                            stream::duplex(
-                                &mut lane,
-                                |mut input, rx_stop| {
-                                    let mut guard = CreditWriterGuard {
-                                        tx: credit_tx,
-                                        armed: true,
-                                    };
-                                    let piece_tx = piece_tx;
-                                    let mut expected_chunk_off = start_offset;
-                                    loop {
-                                        let frame = read_frame_with_pool(&mut input, |len| {
-                                            (len >= 64 * 1024)
-                                                .then(|| chunk_pool_rx.try_recv().ok())
-                                                .flatten()
-                                        })?;
-                                        frame.check_error()?;
-                                        ensure!(frame.stream_id == sid, "下载文件流编号不匹配");
-                                        match frame.msg_type {
-                                            MsgType::CreditGrant => continue, // Server-to-client keepalive heartbeat
-                                            MsgType::FileInline => {
-                                                if frame.is_eos() {
+                    let net_and_write = std::thread::scope(|scope| {
+                        // Concurrent Network Duplex Thread: receives chunks & grants credits asynchronously
+                        let net_handle = std::thread::Builder::new()
+                            .name("peer-v2-get-net".into())
+                            .spawn_scoped(scope, || -> Result<()> {
+                                stream::duplex(
+                                    &mut lane,
+                                    |mut input, rx_stop| {
+                                        let mut guard = CreditWriterGuard {
+                                            tx: credit_tx,
+                                            armed: true,
+                                        };
+                                        let piece_tx = piece_tx;
+                                        let mut expected_chunk_off = start_offset;
+                                        loop {
+                                            let frame = read_frame_with_pool(&mut input, |len| {
+                                                (len >= 64 * 1024)
+                                                    .then(|| chunk_pool_rx.try_recv().ok())
+                                                    .flatten()
+                                            })?;
+                                            frame.check_error()?;
+                                            ensure!(frame.stream_id == sid, "下载文件流编号不匹配");
+                                            match frame.msg_type {
+                                                MsgType::CreditGrant => continue, // Server-to-client keepalive heartbeat
+                                                MsgType::FileInline => {
+                                                    if frame.is_eos() {
+                                                        ensure!(
+                                                            frame.payload.is_empty()
+                                                                && expected_chunk_off
+                                                                    == expected_size,
+                                                            "下载文件流提前结束"
+                                                        );
+                                                        guard.armed = false;
+                                                        let _ = guard.tx.send(CreditSignal::Eos);
+                                                        break;
+                                                    }
+                                                    let len = frame.payload.len();
+                                                    let space = buffer.reserve_until(
+                                                        len,
+                                                        rx_stop,
+                                                        || progress.soft_stopping(),
+                                                    )?;
+                                                    let f = decode_stream_file(frame.payload)?;
+                                                    let f_len = f.data().len() as u64;
                                                     ensure!(
-                                                        frame.payload.is_empty()
-                                                            && expected_chunk_off == expected_size,
-                                                        "下载文件流提前结束"
+                                                        start_offset == 0
+                                                            && expected_chunk_off == 0
+                                                            && f_len == expected_size,
+                                                        "内联下载文件大小与预览不一致"
                                                     );
-                                                    guard.armed = false;
-                                                    let _ = guard.tx.send(CreditSignal::Eos);
-                                                    break;
+                                                    expected_chunk_off = f_len;
+                                                    let meta = DownloadedFileMeta {
+                                                        file_id: 0,
+                                                        size: f_len,
+                                                        mtime_sec: f.mtime_sec,
+                                                        mtime_nsec: f.mtime_nsec,
+                                                        mode: f.mode,
+                                                    };
+                                                    let digest = f.xxh3_128;
+                                                    let (data, data_start) = f.into_parts();
+                                                    let cspace = CreditSpace {
+                                                        _space: space,
+                                                        bytes: len,
+                                                        credit_tx: Some(guard.tx.clone()),
+                                                    };
+                                                    if piece_tx.send(RecvPiece::Meta(meta)).is_err()
+                                                        || piece_tx
+                                                            .send(RecvPiece::Data(
+                                                                cspace, data, data_start,
+                                                            ))
+                                                            .is_err()
+                                                        || piece_tx
+                                                            .send(RecvPiece::Commit(digest))
+                                                            .is_err()
+                                                    {
+                                                        bail!("本地下载写入已停止");
+                                                    }
                                                 }
-                                                let len = frame.payload.len();
-                                                let space = buffer.reserve_until(
-                                                    len,
-                                                    rx_stop,
-                                                    || progress.soft_stopping(),
-                                                )?;
-                                                let f = decode_stream_file(frame.payload)?;
-                                                let f_len = f.data().len() as u64;
-                                                ensure!(
-                                                    start_offset == 0
-                                                        && expected_chunk_off == 0
-                                                        && f_len == expected_size,
-                                                    "内联下载文件大小与预览不一致"
-                                                );
-                                                expected_chunk_off = f_len;
-                                                let meta = DownloadedFileMeta {
-                                                    file_id: 0,
-                                                    size: f_len,
-                                                    mtime_sec: f.mtime_sec,
-                                                    mtime_nsec: f.mtime_nsec,
-                                                    mode: f.mode,
-                                                };
-                                                let digest = f.xxh3_128;
-                                                let (data, data_start) = f.into_parts();
-                                                let cspace = CreditSpace {
-                                                    _space: space,
-                                                    bytes: len,
-                                                    credit_tx: Some(guard.tx.clone()),
-                                                };
-                                                if piece_tx.send(RecvPiece::Meta(meta)).is_err()
-                                                    || piece_tx
+                                                MsgType::FileBegin => {
+                                                    let b = decode_file_begin(&frame.payload)?;
+                                                    ensure!(
+                                                        b.size == expected_size,
+                                                        "远程文件大小与预览不一致"
+                                                    );
+                                                    let meta = DownloadedFileMeta {
+                                                        file_id: b.file_id,
+                                                        size: b.size,
+                                                        mtime_sec: b.mtime_sec,
+                                                        mtime_nsec: b.mtime_nsec,
+                                                        mode: b.mode,
+                                                    };
+                                                    if piece_tx.send(RecvPiece::Meta(meta)).is_err()
+                                                    {
+                                                        bail!("本地下载写入已停止");
+                                                    }
+                                                }
+                                                MsgType::FileChunk => {
+                                                    let len = frame.payload.len();
+                                                    let space = buffer.reserve_until(
+                                                        len,
+                                                        rx_stop,
+                                                        || progress.soft_stopping(),
+                                                    )?;
+                                                    let (chunk_op_id, chunk_off, chunk_data) =
+                                                        decode_file_chunk(&frame.payload)?;
+                                                    ensure!(
+                                                        chunk_op_id == 0
+                                                            && chunk_off == expected_chunk_off,
+                                                        "下载块偏移或编号不连续"
+                                                    );
+                                                    expected_chunk_off = expected_chunk_off
+                                                        .saturating_add(chunk_data.len() as u64);
+                                                    let cspace = CreditSpace {
+                                                        _space: space,
+                                                        bytes: len,
+                                                        credit_tx: Some(guard.tx.clone()),
+                                                    };
+                                                    if piece_tx
                                                         .send(RecvPiece::Data(
                                                             cspace,
-                                                            data,
-                                                            data_start,
+                                                            frame.payload,
+                                                            FILE_CHUNK_HDR_LEN,
                                                         ))
                                                         .is_err()
-                                                    || piece_tx
-                                                        .send(RecvPiece::Commit(digest))
+                                                    {
+                                                        bail!("本地下载写入已停止");
+                                                    }
+                                                }
+                                                MsgType::FileCommit => {
+                                                    let c = decode_file_commit(&frame.payload)?;
+                                                    ensure!(
+                                                        c.total_size == expected_size,
+                                                        "远程文件提交大小不匹配"
+                                                    );
+                                                    if piece_tx
+                                                        .send(RecvPiece::Commit(c.xxh3_128))
                                                         .is_err()
-                                                {
-                                                    bail!("本地下载写入已停止");
+                                                    {
+                                                        bail!("本地下载写入已停止");
+                                                    }
                                                 }
+                                                other => bail!("大文件下载收到意外帧：{other:?}"),
                                             }
-                                            MsgType::FileBegin => {
-                                                let b = decode_file_begin(&frame.payload)?;
-                                                ensure!(
-                                                    b.size == expected_size,
-                                                    "远程文件大小与预览不一致"
-                                                );
-                                                let meta = DownloadedFileMeta {
-                                                    file_id: b.file_id,
-                                                    size: b.size,
-                                                    mtime_sec: b.mtime_sec,
-                                                    mtime_nsec: b.mtime_nsec,
-                                                    mode: b.mode,
-                                                };
-                                                if piece_tx.send(RecvPiece::Meta(meta)).is_err() {
-                                                    bail!("本地下载写入已停止");
-                                                }
-                                            }
-                                            MsgType::FileChunk => {
-                                                let len = frame.payload.len();
-                                                let space = buffer.reserve_until(
-                                                    len,
-                                                    rx_stop,
-                                                    || progress.soft_stopping(),
-                                                )?;
-                                                let (chunk_op_id, chunk_off, chunk_data) =
-                                                    decode_file_chunk(&frame.payload)?;
-                                                ensure!(
-                                                    chunk_op_id == 0
-                                                        && chunk_off == expected_chunk_off,
-                                                    "下载块偏移或编号不连续"
-                                                );
-                                                expected_chunk_off = expected_chunk_off
-                                                    .saturating_add(chunk_data.len() as u64);
-                                                let cspace = CreditSpace {
-                                                    _space: space,
-                                                    bytes: len,
-                                                    credit_tx: Some(guard.tx.clone()),
-                                                };
-                                                if piece_tx
-                                                    .send(RecvPiece::Data(
-                                                        cspace,
-                                                        frame.payload,
-                                                        FILE_CHUNK_HDR_LEN,
-                                                    ))
-                                                    .is_err()
-                                                {
-                                                    bail!("本地下载写入已停止");
-                                                }
-                                            }
-                                            MsgType::FileCommit => {
-                                                let c = decode_file_commit(&frame.payload)?;
-                                                ensure!(
-                                                    c.total_size == expected_size,
-                                                    "远程文件提交大小不匹配"
-                                                );
-                                                if piece_tx
-                                                    .send(RecvPiece::Commit(c.xxh3_128))
-                                                    .is_err()
-                                                {
-                                                    bail!("本地下载写入已停止");
-                                                }
-                                            }
-                                            other => bail!("大文件下载收到意外帧：{other:?}"),
                                         }
-                                    }
-                                    drop(piece_tx);
-                                    Ok(())
-                                },
-                                |output, tx_stop| {
-                                    let mut output = BufWriter::with_capacity(16 * 1024, output);
-                                    let open = Frame::json(MsgType::FetchOpen, sid, &init)?;
-                                    write_frame(&mut output, &open, true)?;
-                                    let mut pending_credit = 0usize;
-                                    let mut last_tx = Instant::now();
-                                    let credit_coalesce =
-                                        (reservation.bytes / 8).clamp(256 * 1024, 4 * 1024 * 1024);
-                                    loop {
-                                        if tx_stop.load(Relaxed) {
-                                            break;
-                                        }
-                                        if progress.soft_stopping() {
-                                            bail!("操作已取消");
-                                        }
-                                        let wait = Duration::from_millis(if pending_credit > 0 {
-                                            15
-                                        } else {
-                                            50
-                                        });
-                                        let sig = match credit_rx.recv_timeout(wait) {
+                                        drop(piece_tx);
+                                        Ok(())
+                                    },
+                                    |output, tx_stop| {
+                                        let mut output =
+                                            BufWriter::with_capacity(16 * 1024, output);
+                                        let open = Frame::json(MsgType::FetchOpen, sid, &init)?;
+                                        write_frame(&mut output, &open, true)?;
+                                        let mut pending_credit = 0usize;
+                                        let mut last_tx = Instant::now();
+                                        let credit_coalesce = (reservation.bytes / 8)
+                                            .clamp(256 * 1024, 4 * 1024 * 1024);
+                                        loop {
+                                            if tx_stop.load(Relaxed) {
+                                                break;
+                                            }
+                                            if progress.soft_stopping() {
+                                                bail!("操作已取消");
+                                            }
+                                            let wait =
+                                                Duration::from_millis(if pending_credit > 0 {
+                                                    15
+                                                } else {
+                                                    50
+                                                });
+                                            let sig = match credit_rx.recv_timeout(wait) {
                                             Ok(sig) => sig,
                                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                                                 if pending_credit > 0
@@ -3818,181 +3891,188 @@ impl PeerSession {
                                                 crossbeam_channel::RecvTimeoutError::Disconnected,
                                             ) => break,
                                         };
-                                        match sig {
-                                            CreditSignal::Abort => break,
-                                            CreditSignal::Eos => {
-                                                write_payload(
-                                                    &mut output,
-                                                    MsgType::CreditGrant,
-                                                    FLAG_EOS,
-                                                    sid,
-                                                    &[],
-                                                    false,
-                                                )?;
-                                                return Ok(());
-                                            }
-                                            CreditSignal::Add(delta) => {
-                                                pending_credit =
-                                                    pending_credit.saturating_add(delta);
-                                                let new_ceiling = reservation.grow().unwrap_or(0);
-                                                if new_ceiling != 0 {
-                                                    buffer.resize(new_ceiling);
-                                                }
-                                                if pending_credit >= credit_coalesce
-                                                    || new_ceiling != 0
-                                                {
-                                                    let grant =
-                                                        encode_credit_grant(CreditGrantRecord {
-                                                            bytes_delta: pending_credit
-                                                                .min(u32::MAX as usize)
-                                                                as u32,
-                                                            window_ceiling: new_ceiling as u32,
-                                                        });
-                                                    pending_credit = 0;
+                                            match sig {
+                                                CreditSignal::Abort => break,
+                                                CreditSignal::Eos => {
                                                     write_payload(
                                                         &mut output,
                                                         MsgType::CreditGrant,
-                                                        0,
+                                                        FLAG_EOS,
                                                         sid,
-                                                        &grant,
+                                                        &[],
                                                         false,
                                                     )?;
-                                                    last_tx = Instant::now();
+                                                    return Ok(());
+                                                }
+                                                CreditSignal::Add(delta) => {
+                                                    pending_credit =
+                                                        pending_credit.saturating_add(delta);
+                                                    let new_ceiling =
+                                                        reservation.grow().unwrap_or(0);
+                                                    if new_ceiling != 0 {
+                                                        buffer.resize(new_ceiling);
+                                                    }
+                                                    if pending_credit >= credit_coalesce
+                                                        || new_ceiling != 0
+                                                    {
+                                                        let grant = encode_credit_grant(
+                                                            CreditGrantRecord {
+                                                                bytes_delta: pending_credit
+                                                                    .min(u32::MAX as usize)
+                                                                    as u32,
+                                                                window_ceiling: new_ceiling as u32,
+                                                            },
+                                                        );
+                                                        pending_credit = 0;
+                                                        write_payload(
+                                                            &mut output,
+                                                            MsgType::CreditGrant,
+                                                            0,
+                                                            sid,
+                                                            &grant,
+                                                            false,
+                                                        )?;
+                                                        last_tx = Instant::now();
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    Ok(())
-                                },
-                            )
-                        })?;
+                                        Ok(())
+                                    },
+                                )
+                            })?;
 
-                    // Overlapped Disk Write + Streaming XxHash3_128 on calling thread!
-                    let write_res: Result<()> = (|| {
-                        for piece in &piece_rx {
-                            progress.check()?;
-                            match piece {
-                                RecvPiece::Meta(meta) => {
-                                    if let DownloadSource::Preview(expected) = &source {
+                        // Overlapped Disk Write + Streaming XxHash3_128 on calling thread!
+                        let write_res: Result<()> = (|| {
+                            for piece in &piece_rx {
+                                progress.check()?;
+                                match piece {
+                                    RecvPiece::Meta(meta) => {
+                                        if let DownloadSource::Preview(expected) = &source {
+                                            ensure!(
+                                                expected.mtime_sec == meta.mtime_sec
+                                                    && expected.mtime_nsec == meta.mtime_nsec
+                                                    && (expected.file_id == 0
+                                                        || meta.file_id == 0
+                                                        || expected.file_id == meta.file_id),
+                                                "远程来源文件已改变，请重新比较"
+                                            );
+                                        }
+                                        if let Some(old) = &original {
+                                            ensure!(
+                                                old.mtime_sec == meta.mtime_sec
+                                                    && old.mtime_nsec == meta.mtime_nsec
+                                                    && (old.file_id == 0
+                                                        || meta.file_id == 0
+                                                        || old.file_id == meta.file_id),
+                                                "续传时远程来源已改变"
+                                            );
+                                            resumed |= total > 0;
+                                        } else {
+                                            original = Some(meta);
+                                        }
+                                    }
+                                    RecvPiece::Data(cspace, buf, start) => {
+                                        let data = &buf[start..];
+                                        let len = data.len() as u64;
                                         ensure!(
-                                            expected.mtime_sec == meta.mtime_sec
-                                                && expected.mtime_nsec == meta.mtime_nsec
-                                                && (expected.file_id == 0
-                                                    || meta.file_id == 0
-                                                    || expected.file_id == meta.file_id),
-                                            "远程来源文件已改变，请重新比较"
+                                            len <= expected_size - total,
+                                            "下载文件超出预览大小"
                                         );
+                                        if len != 0 {
+                                            dst.write_all(data).map_err(|e| {
+                                                anyhow::Error::new(
+                                                    crate::platform::LocalIoError::new(
+                                                        "写入本地文件失败",
+                                                        e,
+                                                    ),
+                                                )
+                                            })?;
+                                            hasher.write(data);
+                                            total += len;
+                                            self.bytes_recv.fetch_add(len, Relaxed);
+                                            progress.add_read(len);
+                                        }
+                                        // Dropping cspace IMMEDIATELY grants credit back to server,
+                                        // and recycling `buf` avoids 1 MiB memset(0) on the next chunk!
+                                        drop(cspace);
+                                        if buf.capacity() >= 64 * 1024 {
+                                            let _ = chunk_pool_tx.try_send(buf);
+                                        }
                                     }
-                                    if let Some(old) = &original {
-                                        ensure!(
-                                            old.mtime_sec == meta.mtime_sec
-                                                && old.mtime_nsec == meta.mtime_nsec
-                                                && (old.file_id == 0
-                                                    || meta.file_id == 0
-                                                    || old.file_id == meta.file_id),
-                                            "续传时远程来源已改变"
-                                        );
-                                        resumed |= total > 0;
-                                    } else {
-                                        original = Some(meta);
+                                    RecvPiece::Commit(digest) => {
+                                        if !resumed && digest != [0; 16] {
+                                            server_digest = Some(digest);
+                                        }
+                                        completed_stream = true;
                                     }
-                                }
-                                RecvPiece::Data(cspace, buf, start) => {
-                                    let data = &buf[start..];
-                                    let len = data.len() as u64;
-                                    ensure!(len <= expected_size - total, "下载文件超出预览大小");
-                                    if len != 0 {
-                                        dst.write_all(data).map_err(|e| {
-                                            anyhow::Error::new(crate::platform::LocalIoError::new(
-                                                "写入本地文件失败",
-                                                e,
-                                            ))
-                                        })?;
-                                        hasher.write(data);
-                                        total += len;
-                                        self.bytes_recv.fetch_add(len, Relaxed);
-                                        progress.add_read(len);
-                                    }
-                                    // Dropping cspace IMMEDIATELY grants credit back to server,
-                                    // and recycling `buf` avoids 1 MiB memset(0) on the next chunk!
-                                    drop(cspace);
-                                    if buf.capacity() >= 64 * 1024 {
-                                        let _ = chunk_pool_tx.try_send(buf);
-                                    }
-                                }
-                                RecvPiece::Commit(digest) => {
-                                    if !resumed && digest != [0; 16] {
-                                        server_digest = Some(digest);
-                                    }
-                                    completed_stream = true;
                                 }
                             }
+                            Ok(())
+                        })();
+                        drop(piece_rx);
+                        if write_res.is_err()
+                            && let Some(sock) = &cancel_sock
+                        {
+                            let _ = sock.shutdown(std::net::Shutdown::Both);
                         }
-                        Ok(())
-                    })();
-                    drop(piece_rx);
-                    if write_res.is_err()
-                        && let Some(sock) = &cancel_sock
-                    {
-                        let _ = sock.shutdown(std::net::Shutdown::Both);
-                    }
 
-                    let net_res = net_handle
-                        .join()
-                        .map_err(|_| anyhow::anyhow!("下载网络线程中断"))?;
-                    write_res.and(net_res)
+                        let net_res = net_handle
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("下载网络线程中断"))?;
+                        write_res.and(net_res)
+                    });
+
+                    net_and_write?;
+                    attempt_lane_ok = true;
+                    self.checkin_data_lane(lane);
+                    Ok(())
                 });
 
-                net_and_write?;
-                attempt_lane_ok = true;
-                self.checkin_data_lane(lane);
-                Ok(())
-            });
-
-            attempt_res?;
-            if completed_stream || (attempt_lane_ok && total == expected_size) {
-                break;
+                attempt_res?;
+                if completed_stream || (attempt_lane_ok && total == expected_size) {
+                    break;
+                }
+                ensure!(
+                    total > before_total || (!had_meta && original.is_some()),
+                    "下载远程文件未取得进展，连接提前结束"
+                );
             }
-            ensure!(
-                total > before_total || (!had_meta && original.is_some()),
-                "下载远程文件未取得进展，连接提前结束"
-            );
-        }
 
-        ensure!(total == expected_size, "下载远程文件不完整");
-        let digest = hasher.finish_128().to_le_bytes();
-        if let Some(expected_wire_digest) = server_digest {
-            ensure!(
-                digest == expected_wire_digest,
-                "下载文件传输后端到端摘要校验不匹配"
-            );
-        }
-        if let DownloadSource::Preview(expected) = source {
-            check_expectation_digest(&expected, digest)?;
-        }
-        let meta = original.context("缺少来源文件信息")?;
-        if resumed {
-            let check = self.batch_hash(
-                &BatchHashReq {
-                    root_path: root_path.to_owned(),
-                    dual_hash: false,
-                    items: vec![HashItemReq {
-                        expected_file_id: meta.file_id,
-                        item_id: 0,
-                        rel_path: rel_path.to_owned(),
-                        expected_size,
-                        expected_mtime_sec: meta.mtime_sec,
-                        expected_mtime_nsec: meta.mtime_nsec,
-                    }],
-                },
-                progress,
-            )?;
-            ensure!(
-                check[0].ok && check[0].xxh3_128 == digest,
-                "续传文件校验失败"
-            );
-        }
-        Ok((digest, meta))
+            ensure!(total == expected_size, "下载远程文件不完整");
+            let digest = hasher.finish_128().to_le_bytes();
+            if let Some(expected_wire_digest) = server_digest {
+                ensure!(
+                    digest == expected_wire_digest,
+                    "下载文件传输后端到端摘要校验不匹配"
+                );
+            }
+            if let DownloadSource::Preview(expected) = source {
+                check_expectation_digest(&expected, digest)?;
+            }
+            let meta = original.context("缺少来源文件信息")?;
+            if resumed {
+                let check = self.batch_hash(
+                    &BatchHashReq {
+                        root_path: root_path.to_owned(),
+                        dual_hash: false,
+                        items: vec![HashItemReq {
+                            expected_file_id: meta.file_id,
+                            item_id: 0,
+                            rel_path: rel_path.to_owned(),
+                            expected_size,
+                            expected_mtime_sec: meta.mtime_sec,
+                            expected_mtime_nsec: meta.mtime_nsec,
+                        }],
+                    },
+                    progress,
+                )?;
+                ensure!(
+                    check[0].ok && check[0].xxh3_128 == digest,
+                    "续传文件校验失败"
+                );
+            }
+            Ok((digest, meta))
         })();
         if run_dl.is_err() && total > 0 {
             progress.sub_read(total);
@@ -4093,9 +4173,12 @@ impl PeerSession {
         on_file_error: Option<&(impl Fn(usize, String) + Send + Sync)>,
     ) -> Result<()> {
         let continue_on_error = on_file_error.is_some();
-        let mut reservation =
-            self.budget
-                .reserve_capped(lanes, self.peer_max_buffer_bytes, progress)?;
+        let mut reservation = self.budget.reserve_scoped(
+            self.budget_scope,
+            lanes,
+            self.peer_max_buffer_bytes,
+            progress,
+        )?;
         let buffer = stream::Buffer::new(reservation.bytes);
 
         let mut next_idx = 0usize;
@@ -4830,7 +4913,15 @@ impl PeerSession {
                         // already-advanced `next_idx`!).
                         if let Err(e) = pub_res {
                             progress.check()?;
-                            return Err(anyhow::anyhow!("发布下载文件失败：{e:#}"));
+                            if let Some(io_err) = e.downcast_ref::<std::io::Error>() {
+                                return Err(anyhow::Error::new(
+                                    crate::platform::LocalIoError::new(
+                                        "发布下载文件失败",
+                                        crate::platform::clone_io_error(io_err),
+                                    ),
+                                ));
+                            }
+                            return Err(e.context("发布下载文件失败"));
                         }
                         write_res?;
                         completed_stream = net_res?;
@@ -4874,5 +4965,28 @@ pub struct PipelinedDownloadSpec {
 impl Drop for PeerSession {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_io_error_wrapper_preserves_disk_full_without_triggering_network_retry() {
+        let raw_eof = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated");
+        let wrapped_eof = anyhow::Error::new(crate::platform::LocalIoError::new(
+            "发布下载文件失败",
+            crate::platform::clone_io_error(&raw_eof),
+        ));
+        assert!(!interrupted(&wrapped_eof));
+
+        let raw_full = std::io::Error::new(std::io::ErrorKind::StorageFull, "no space");
+        let wrapped_full = anyhow::Error::new(crate::platform::LocalIoError::new(
+            "发布下载文件失败",
+            crate::platform::clone_io_error(&raw_full),
+        ));
+        assert!(!interrupted(&wrapped_full));
+        assert!(crate::platform::is_disk_full_error(&wrapped_full));
     }
 }

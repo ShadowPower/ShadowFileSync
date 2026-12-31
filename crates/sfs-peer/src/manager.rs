@@ -7,7 +7,7 @@ use crate::platform::MutexExt;
 use crate::server::{IncomingPairPrompt, PeerServerHandle, ServerLiveStatus, UserPairReply};
 use anyhow::{Context, Result, ensure};
 use sfs_protocol::identity::{AccessScope, DeviceForm, LocalIdentity, PeerOs, PeerStore};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -89,6 +89,7 @@ pub struct PeerManager {
     /// (enabled on Android where the Connect screen stays open as the main hub; disabled on Desktop).
     pub keep_listening_while_connected: bool,
     pub pending_incoming: Option<IncomingPairPrompt>,
+    queued_incoming: VecDeque<IncomingPairPrompt>,
     pub incoming_prompt_fresh: bool,
     pub outgoing_connect: Option<OutgoingConnectJob>,
     pub last_error: String,
@@ -120,6 +121,7 @@ impl PeerManager {
             in_peer_view: false,
             keep_listening_while_connected: false,
             pending_incoming: None,
+            queued_incoming: VecDeque::new(),
             incoming_prompt_fresh: false,
             outgoing_connect: None,
             last_error: String::new(),
@@ -286,7 +288,12 @@ impl PeerManager {
             srv.stop_all();
         }
         self.pair_rx = None;
-        self.pending_incoming = None;
+        if let Some(old) = self.pending_incoming.take() {
+            reject_pair_prompt(old);
+        }
+        while let Some(old) = self.queued_incoming.pop_front() {
+            reject_pair_prompt(old);
+        }
         self.incoming_prompt_fresh = false;
         self.accepting_until = None;
     }
@@ -403,7 +410,12 @@ impl PeerManager {
 
     pub fn repair_peer(&mut self, device_id: &str, name: String, remote_addr: SocketAddr) {
         self.forget_trusted(device_id);
-        self.start_connect(name, Some(device_id.to_owned()), Some(vec![remote_addr]), None);
+        self.start_connect(
+            name,
+            Some(device_id.to_owned()),
+            Some(vec![remote_addr]),
+            None,
+        );
     }
 
     pub fn record_recent_dir(&mut self, device_id: &str, dir: &str) {
@@ -491,7 +503,12 @@ impl PeerManager {
             !addrs.is_empty(),
             "没有可用的历史地址，请先在局域网发现或手动输入 IP"
         );
-        self.start_connect(tp.name, Some(device_id.to_owned()), Some(addrs), Some(pubkey));
+        self.start_connect(
+            tp.name,
+            Some(device_id.to_owned()),
+            Some(addrs),
+            Some(pubkey),
+        );
         Ok(())
     }
 
@@ -618,10 +635,34 @@ impl PeerManager {
             self.accepting_until = None;
         }
         if let Some(p) = &self.pending_incoming
-            && (p.expired.load(Relaxed) || p.created.elapsed() > Duration::from_secs(62))
+            && is_prompt_stale(p)
         {
             self.pending_incoming = None;
             self.incoming_prompt_fresh = false;
+        }
+
+        // Always drain `pair_rx` even when `pending_incoming.is_some()` so a newer retry from the
+        // same peer immediately supersedes a stale prompt and cannot fill the bounded channel.
+        self.queued_incoming.retain(|p| !is_prompt_stale(p));
+        if let Some(rx) = &self.pair_rx {
+            while let Ok(prompt) = rx.try_recv() {
+                if is_prompt_stale(&prompt) {
+                    continue;
+                }
+                if let Some(pos) = self
+                    .queued_incoming
+                    .iter()
+                    .position(|q| q.peer_device_id == prompt.peer_device_id)
+                    && let Some(old) = self.queued_incoming.remove(pos)
+                {
+                    reject_pair_prompt(old);
+                }
+                if self.queued_incoming.len() >= 8 {
+                    reject_pair_prompt(prompt);
+                } else {
+                    self.queued_incoming.push_back(prompt);
+                }
+            }
         }
 
         if let Some(cur_serving_id) = self
@@ -634,46 +675,49 @@ impl PeerManager {
                     self.pending_incoming = Some(prompt);
                 } else {
                     self.incoming_prompt_fresh = false;
-                    let _ = prompt.respond.send(UserPairReply {
-                        accepted: false,
-                        remember_trust: false,
-                        read_only: true,
-                        access_scope: AccessScope::FullAccess,
-                    });
+                    reject_pair_prompt(prompt);
                 }
             }
             let mut same_peer_repair: Option<IncomingPairPrompt> = None;
-            if let Some(rx) = &self.pair_rx {
-                while let Ok(prompt) = rx.try_recv() {
-                    // Allow the currently serving peer (same mTLS-authenticated device_id) to
-                    // re-pair seamlessly instead of auto-rejecting when `repair_peer` races teardown.
-                    if same_peer_repair.is_none()
-                        && self.pending_incoming.is_none()
-                        && !cur_serving_id.is_empty()
-                        && prompt.peer_device_id == cur_serving_id
-                    {
-                        same_peer_repair = Some(prompt);
-                    } else {
-                        let _ = prompt.respond.send(UserPairReply {
-                            accepted: false,
-                            remember_trust: false,
-                            read_only: true,
-                            access_scope: AccessScope::FullAccess,
-                        });
+            while let Some(prompt) = self.queued_incoming.pop_front() {
+                // Allow the currently serving peer (same mTLS-authenticated device_id) to
+                // re-pair seamlessly, superseding any older pending prompt from that peer.
+                if !cur_serving_id.is_empty() && prompt.peer_device_id == cur_serving_id {
+                    if let Some(old) = same_peer_repair.replace(prompt) {
+                        reject_pair_prompt(old);
                     }
+                } else {
+                    reject_pair_prompt(prompt);
                 }
             }
             if let Some(prompt) = same_peer_repair {
+                if let Some(old) = self.pending_incoming.take() {
+                    reject_pair_prompt(old);
+                }
                 if let Some(srv) = &self.server {
                     srv.disconnect_controller_if(&cur_serving_id);
                 }
                 self.pending_incoming = Some(prompt);
                 self.incoming_prompt_fresh = true;
             }
-        } else if self.pending_incoming.is_none()
-            && let Some(rx) = &self.pair_rx
-            && let Ok(prompt) = rx.try_recv()
+        } else if let Some(cur_id) = self
+            .pending_incoming
+            .as_ref()
+            .map(|p| p.peer_device_id.clone())
         {
+            if let Some(pos) = self
+                .queued_incoming
+                .iter()
+                .position(|q| q.peer_device_id == cur_id)
+                && let Some(newer) = self.queued_incoming.remove(pos)
+            {
+                if let Some(old) = self.pending_incoming.take() {
+                    reject_pair_prompt(old);
+                }
+                self.pending_incoming = Some(newer);
+                self.incoming_prompt_fresh = true;
+            }
+        } else if let Some(prompt) = self.queued_incoming.pop_front() {
             self.pending_incoming = Some(prompt);
             self.incoming_prompt_fresh = true;
         }
@@ -766,6 +810,20 @@ impl PeerManager {
     }
 }
 
+fn reject_pair_prompt(prompt: IncomingPairPrompt) {
+    prompt.expired.store(true, Relaxed);
+    let _ = prompt.respond.send(UserPairReply {
+        accepted: false,
+        remember_trust: false,
+        read_only: true,
+        access_scope: AccessScope::FullAccess,
+    });
+}
+
+fn is_prompt_stale(p: &IncomingPairPrompt) -> bool {
+    p.expired.load(Relaxed) || p.created.elapsed() > Duration::from_secs(62)
+}
+
 impl Drop for PeerManager {
     fn drop(&mut self) {
         self.disconnect_all();
@@ -819,4 +877,70 @@ pub fn parse_peer_uri(uri: &str) -> Option<(String, String)> {
         return None;
     }
     Some((id.to_owned(), path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sfs_protocol::identity::SasCode;
+
+    fn make_prompt(
+        peer_id: &str,
+        sas_num: &str,
+    ) -> (
+        IncomingPairPrompt,
+        Arc<AtomicBool>,
+        crossbeam_channel::Receiver<UserPairReply>,
+    ) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let expired = Arc::new(AtomicBool::new(false));
+        let prompt = IncomingPairPrompt {
+            peer_device_id: peer_id.to_owned(),
+            peer_pubkey: [1u8; 32],
+            peer_name: "Phone".into(),
+            peer_os: PeerOs::Android,
+            peer_form: DeviceForm::Phone,
+            remote_addr: "127.0.0.1:45000".parse().unwrap(),
+            sas: SasCode {
+                digits: sas_num.to_owned(),
+                colors: [0, 1, 2],
+            },
+            created: Instant::now(),
+            expired: expired.clone(),
+            respond: tx,
+        };
+        (prompt, expired, rx)
+    }
+
+    #[test]
+    fn poll_replaces_stale_pending_prompt_from_same_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = PeerManager::new(tmp.path().to_path_buf());
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        mgr.pair_rx = Some(rx);
+
+        let (p1, exp1, resp1) = make_prompt("peer-alpha", "111111");
+        tx.send(p1).unwrap();
+        mgr.poll();
+        assert_eq!(mgr.pending_incoming.as_ref().unwrap().sas.digits, "111111");
+        mgr.incoming_prompt_fresh = false;
+
+        // A second peer prompt queues cleanly while peer-alpha is pending, and a newer
+        // peer-alpha prompt supersedes the stale pending prompt immediately.
+        let (p_other, exp_other, _resp_other) = make_prompt("peer-beta", "999999");
+        let (p2, exp2, _resp2) = make_prompt("peer-alpha", "222222");
+        tx.send(p_other).unwrap();
+        tx.send(p2).unwrap();
+        mgr.poll();
+
+        assert!(exp1.load(Relaxed), "stale prompt must be marked expired");
+        let old_reply = resp1
+            .try_recv()
+            .expect("stale prompt must receive rejection");
+        assert!(!old_reply.accepted);
+        assert!(!exp2.load(Relaxed));
+        assert!(!exp_other.load(Relaxed));
+        assert_eq!(mgr.pending_incoming.as_ref().unwrap().sas.digits, "222222");
+        assert!(mgr.incoming_prompt_fresh);
+    }
 }

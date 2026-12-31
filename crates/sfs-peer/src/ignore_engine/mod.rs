@@ -6,8 +6,8 @@ mod javascript;
 mod npm;
 mod prettier;
 
-use crate::platform::open_read_with_meta;
 use crate::host::ScanFilter;
+use crate::platform::open_read_with_meta;
 use crate::sync_config::SyncFilterMatcher;
 use anyhow::{Context, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -47,7 +47,9 @@ pub fn check_cache_tag_in_dir(dir: &Path) -> CacheTagCheck {
     let path = dir.join(CACHE_TAG);
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CacheTagCheck::AbsentOrInvalid,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CacheTagCheck::AbsentOrInvalid;
+        }
         Err(e) => return CacheTagCheck::ReadError(format!("无法读取 CACHEDIR.TAG 属性：{e}")),
     };
     if !meta.file_type().is_file() || meta.len() < CACHE_SIGNATURE.len() as u64 {
@@ -196,7 +198,11 @@ impl CompiledIgnoreFile {
         match &self.matcher {
             Matcher::Git(search) => {
                 use gix_ignore::glob::pattern::Case;
-                match search.pattern_matching_relative_path(sub.into(), Some(is_dir), Case::Sensitive) {
+                match search.pattern_matching_relative_path(
+                    sub.into(),
+                    Some(is_dir),
+                    Case::Sensitive,
+                ) {
                     None => Decision::None,
                     Some(m) if m.pattern.is_negative() => Decision::Include,
                     Some(m) => Decision::Exclude(m.pattern.to_string().into()),
@@ -328,7 +334,13 @@ fn canonicalize_dir_key<'a>(dir_rel: &'a str, case_insensitive: bool) -> Cow<'a,
     if clean.is_empty() {
         return Cow::Borrowed("");
     }
-    Cow::Owned(clean.split('/').map(canonical_name).collect::<Vec<_>>().join("/"))
+    Cow::Owned(
+        clean
+            .split('/')
+            .map(canonical_name)
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
 }
 
 /// Hierarchical ignore-rule & `CACHEDIR.TAG` tree for one side.
@@ -597,12 +609,13 @@ impl PortableScanFilter {
         if self.cached {
             return true;
         }
+        if rel.split('/').any(crate::fs_ops::is_internal_sync_name) {
+            return true;
+        }
         if self.static_matcher.is_dir_excluded(rel) {
             return true;
         }
-        self.layer
-            .as_ref()
-            .is_some_and(|l| l.should_prune_dir(rel))
+        self.layer.as_ref().is_some_and(|l| l.should_prune_dir(rel))
     }
 }
 

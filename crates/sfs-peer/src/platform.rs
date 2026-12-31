@@ -350,12 +350,7 @@ impl StageFile {
         Ok(Self(Some(file)))
     }
 
-    pub fn persist_checked(
-        mut self,
-        dst: &Path,
-        replace: bool,
-        sealed: &Metadata,
-    ) -> Result<()> {
+    pub fn persist_checked(mut self, dst: &Path, replace: bool, sealed: &Metadata) -> Result<()> {
         self.check_sealed(sealed)?;
         let file = self.0.take().unwrap();
         #[cfg(windows)]
@@ -375,9 +370,7 @@ impl StageFile {
                 Err(error) => {
                     // Only allow TempPath Drop to unlink if it still looks like our sealed file.
                     let looks_ours = fs::symlink_metadata(&error.path).is_ok_and(|m| {
-                        m.is_file()
-                            && !m.file_type().is_symlink()
-                            && m.len() == sealed.len()
+                        m.is_file() && !m.file_type().is_symlink() && m.len() == sealed.len()
                     });
                     if !looks_ours {
                         let _ = error.path.keep();
@@ -510,11 +503,15 @@ pub fn peer_hash(
 }
 
 /// Check for FreeFileSync active write locks (`sync.ffs_lock` / `.sync.ffs_lock`).
+/// Fail-closed via `symlink_metadata`: allows `Ok(())` ONLY on `ErrorKind::NotFound`,
+/// rejects existing lock files (including dangling symlinks), and propagates I/O errors.
 pub fn check_ffs_lock(root: &Path) -> Result<()> {
     for name in ["sync.ffs_lock", ".sync.ffs_lock"] {
         let path = root.join(name);
-        if path.exists() {
-            anyhow::bail!("目标目录存在活跃的外部同步锁：{}", path.display());
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("无法检查目录锁：{}", path.display())),
+            Ok(_) => anyhow::bail!("目标目录存在活跃的外部同步锁：{}", path.display()),
         }
     }
     Ok(())
@@ -680,5 +677,28 @@ mod tests {
         // A user filename containing "ERR_AUTH:" in the middle must NOT be misclassified.
         let benign = anyhow::anyhow!("无法读取文件：docs/ERR_AUTH:notes.txt");
         assert!(fatal_error_prefix(&format_item_error(&benign, false)).is_none());
+    }
+
+    #[test]
+    fn check_ffs_lock_fails_closed_on_dangling_symlink_and_lock_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(check_ffs_lock(tmp.path()).is_ok());
+
+        let hidden_lock = tmp.path().join(".sync.ffs_lock");
+        fs::write(&hidden_lock, b"lock").unwrap();
+        assert!(check_ffs_lock(tmp.path()).is_err());
+        fs::remove_file(&hidden_lock).unwrap();
+        assert!(check_ffs_lock(tmp.path()).is_ok());
+
+        #[cfg(unix)]
+        {
+            let dangling = tmp.path().join("sync.ffs_lock");
+            std::os::unix::fs::symlink(tmp.path().join("nonexistent-target"), &dangling).unwrap();
+            assert!(!dangling.exists());
+            assert!(
+                check_ffs_lock(tmp.path()).is_err(),
+                "dangling sync.ffs_lock symlink must fail closed"
+            );
+        }
     }
 }

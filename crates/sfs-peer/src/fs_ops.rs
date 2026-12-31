@@ -3,12 +3,11 @@
 //! tree scanning, batch hashing, atomic staging & publication, block-level delta sync,
 //! remote trash/versioning, and volume flush.
 use crate::host::PeerHost;
+pub use crate::platform::clear_readonly_windows;
+use crate::platform::sync_file_durable;
 use crate::platform::{
     MutexExt, StageFile, drop_page_cache, open_read_with_meta, peer_hash, rename_noreplace,
 };
-#[cfg(not(target_os = "linux"))]
-use crate::platform::sync_file_durable;
-pub use crate::platform::clear_readonly_windows;
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use sfs_protocol::identity::{AccessScope, DeviceForm, PeerOs};
@@ -24,7 +23,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use twox_hash::XxHash3_128;
 
 pub const DELTA_BLOCK_SIZE: u32 = 128 * 1024;
@@ -37,6 +36,24 @@ pub fn is_internal_lock_name(name: &str) -> bool {
         || name.eq_ignore_ascii_case(".shadowfilesync-peer.lock")
         || name.eq_ignore_ascii_case("sync.ffs_lock")
         || name.eq_ignore_ascii_case(".sync.ffs_lock")
+}
+
+/// Unified predicate for ShadowFileSync / FreeFileSync internal sync metadata, lock, and
+/// staging files/directories (`.shadowfilesync`, `.shadowfilesync-peer.lock`, `*.ffs_db`,
+/// `*.ffs_lock`, `*.ffs_tmp`, `*.sfs_tmp`, case-insensitive) matching Desktop
+/// `src/engine/filter.rs::internal`.
+pub(crate) fn is_internal_sync_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".shadowfilesync")
+        || is_internal_lock_name(name)
+        || Path::new(name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ffs_db")
+                    || ext.eq_ignore_ascii_case("ffs_lock")
+                    || ext.eq_ignore_ascii_case("ffs_tmp")
+                    || ext.eq_ignore_ascii_case("sfs_tmp")
+            })
 }
 
 /// Security guard encapsulating data_dir exclusion, AccessScope, and read-only mode.
@@ -53,9 +70,7 @@ pub struct SecurityPolicy {
 
 impl SecurityPolicy {
     pub fn new(data_dir: PathBuf, access_scope: AccessScope, read_only: bool) -> Self {
-        let data_dir_canon = data_dir
-            .canonicalize()
-            .unwrap_or_else(|_| data_dir.clone());
+        let data_dir_canon = data_dir.canonicalize().unwrap_or_else(|_| data_dir.clone());
         let restricted_roots_canon = match &access_scope {
             AccessScope::RestrictedRoots { roots } => roots
                 .iter()
@@ -192,8 +207,7 @@ impl SecurityPolicy {
         let data_canon = &self.data_dir_canon;
         let path_canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         ensure!(
-            !path_starts_with_os(data_canon, &path_canon)
-                && !path_starts_with_os(data_canon, path),
+            !path_starts_with_os(data_canon, &path_canon) && !path_starts_with_os(data_canon, path),
             "禁止移动或删除包含程序配置与密钥目录的上级路径"
         );
         Ok(())
@@ -208,7 +222,10 @@ impl SecurityPolicy {
             let allowed = self.restricted_roots_canon.iter().any(|r_canon| {
                 path_starts_with_os(resolved, r_canon) && path_starts_with_os(canon_anc, r_canon)
             });
-            ensure!(allowed, "ERR_AUTH: 目标目录不在远程设备允许访问的共享范围内");
+            ensure!(
+                allowed,
+                "ERR_AUTH: 目标目录不在远程设备允许访问的共享范围内"
+            );
         }
         Ok(())
     }
@@ -216,11 +233,7 @@ impl SecurityPolicy {
     /// Fast O(1)-syscall leaf resolution inside a pre-validated canonical parent directory
     /// for callers that immediately open with `open_read_with_meta` (`O_NOFOLLOW`), skipping
     /// the redundant `symlink_metadata` syscall on every downloaded file.
-    pub fn resolve_child_for_nofollow_open(
-        &self,
-        canon_dir: &Path,
-        name: &str,
-    ) -> Result<PathBuf> {
+    pub fn resolve_child_for_nofollow_open(&self, canon_dir: &Path, name: &str) -> Result<PathBuf> {
         ensure!(valid_name(name), "非法的文件名：{name}");
         let cur = canon_dir.join(name);
         self.check_forbidden(&cur, &cur)?;
@@ -376,9 +389,7 @@ impl SecurityPolicy {
         // segment was verified non-symlink, so `cur` has zero symlink components except possibly leaf.
         self.check_forbidden(&cur, &cur)?;
         self.check_scope(&cur, &cur)?;
-        if leaf_is_symlink
-            && let Ok(canon) = cur.canonicalize()
-        {
+        if leaf_is_symlink && let Ok(canon) = cur.canonicalize() {
             self.check_forbidden(&canon, &canon)?;
             self.check_scope(&canon, &canon)?;
         }
@@ -464,7 +475,9 @@ impl SecurityPolicy {
                     }
                     Err(e2) => return Err(e2.into()),
                 },
-                Err(e) => return Err(e).with_context(|| format!("无法访问路径：{}", cur.display())),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("无法访问路径：{}", cur.display()));
+                }
             }
         }
         Ok(cur)
@@ -567,7 +580,11 @@ fn split_existing_ancestor(abs: &Path) -> Result<(&Path, Vec<String>, Metadata)>
 
 // --- OS Quick Locations & Volumes ---
 
-pub fn collect_roots(policy: &SecurityPolicy, device_name: &str, host: &dyn PeerHost) -> GetRootsResp {
+pub fn collect_roots(
+    policy: &SecurityPolicy,
+    device_name: &str,
+    host: &dyn PeerHost,
+) -> GetRootsResp {
     let restricted = matches!(policy.access_scope, AccessScope::RestrictedRoots { .. });
     if let AccessScope::RestrictedRoots { roots } = &policy.access_scope {
         let mut quick = Vec::new();
@@ -949,8 +966,8 @@ pub fn list_directory(policy: &SecurityPolicy, req: &ListDirReq) -> Result<ListD
         fs::read_dir(&auth).ok().map(|_| p_wire)
     });
 
-    let rd = fs::read_dir(&dir)
-        .with_context(|| format!("无权限或无法读取目录：{}", dir.display()))?;
+    let rd =
+        fs::read_dir(&dir).with_context(|| format!("无权限或无法读取目录：{}", dir.display()))?;
 
     let max_entries = if req.unlimited {
         usize::MAX
@@ -1108,7 +1125,10 @@ pub fn create_directory(policy: &SecurityPolicy, req: &MkdirReq) -> Result<Mkdir
     let parent = policy.authorize_root(&req.parent_path, true)?;
     ensure!(parent.is_dir(), "父路径不是目录");
     let name = req.name.as_str();
-    ensure!(!name.trim().is_empty() && valid_name(name), "文件夹名称无效：{name}");
+    ensure!(
+        !name.trim().is_empty() && valid_name(name),
+        "文件夹名称无效：{name}"
+    );
     // Validate through SecurityPolicy so forbidden lock names, data_dir, and scope are enforced.
     let target = policy.resolve_child_in_dir(&parent, name, false)?;
     fs::create_dir(&target).with_context(|| format!("创建远程目录失败：{}", target.display()))?;
@@ -1184,7 +1204,8 @@ pub fn detect_root_capabilities(dir: &Path) -> RootCapabilities {
                         caps.supports_unix_mode = false;
                     }
                     _ => {
-                        let cs = unsafe { libc::pathconf(cpath.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+                        let cs =
+                            unsafe { libc::pathconf(cpath.as_ptr(), libc::_PC_CASE_SENSITIVE) };
                         if cs >= 0 {
                             caps.case_sensitive = cs == 1;
                         }
@@ -1221,7 +1242,10 @@ pub fn detect_root_capabilities(dir: &Path) -> RootCapabilities {
                 )
             } != 0
             {
-                let end = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+                let end = fs_name
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(fs_name.len());
                 let fs_str = String::from_utf16_lossy(&fs_name[..end]).to_ascii_uppercase();
                 match fs_str.as_str() {
                     "FAT" | "FAT32" => {
@@ -1613,12 +1637,24 @@ fn walk_dir_task<'scope>(
             if cancel.load(Relaxed) || op_cancel.load(Relaxed) {
                 return;
             }
-            let Ok(name) = entry.file_name().into_string() else {
-                let _ = tx.send(Err(anyhow::anyhow!(
-                    "远程文件名无法用 UTF-8 表示：{}",
-                    entry.path().display()
-                )));
-                return;
+            let name = match entry.file_name().into_string() {
+                Ok(n) => n,
+                Err(os_name) => {
+                    entries.push(ScanEntry {
+                        name: os_name.to_string_lossy().into_owned(),
+                        flags: SCAN_FLAG_SCAN_ERROR,
+                        size: 0,
+                        mtime_sec: 0,
+                        mtime_nsec: 0,
+                        file_id: 0,
+                        link_target: None,
+                        reason: Some(format!(
+                            "远程文件名无法用 UTF-8 表示：{}",
+                            entry.path().display()
+                        )),
+                    });
+                    continue;
+                }
             };
             if is_internal_lock_name(&name) {
                 continue;
@@ -1714,8 +1750,7 @@ fn walk_dir_task<'scope>(
                             reason: None,
                         });
                     } else if ft.is_file() {
-                        if !non_recursive
-                            && let Some(limit) = filter.read_limit(&name, meta.len())
+                        if !non_recursive && let Some(limit) = filter.read_limit(&name, meta.len())
                         {
                             let read = || -> Result<Vec<u8>> {
                                 let rel = if rel_path.is_empty() {
@@ -1735,7 +1770,10 @@ fn walk_dir_task<'scope>(
                                 check_expectation_metadata(&expected, &opened)?;
                                 let mut bytes = vec![0; limit];
                                 f.read_exact(&mut bytes)?;
-                                check_expectation_metadata(&expected, &fs::symlink_metadata(path)?)?;
+                                check_expectation_metadata(
+                                    &expected,
+                                    &fs::symlink_metadata(path)?,
+                                )?;
                                 Ok(bytes)
                             };
                             if let Ok(bytes) = read() {
@@ -1978,7 +2016,10 @@ fn hash_one_file(
         };
         check_expectation_metadata(&expected, &meta)?;
         let result = peer_hash(&mut f, item.expected_size, dual_hash, |_| {
-            ensure!(!cancel.load(Relaxed) && !op_cancel.load(Relaxed), "操作已取消");
+            ensure!(
+                !cancel.load(Relaxed) && !op_cancel.load(Relaxed),
+                "操作已取消"
+            );
             if let Err(e) = check_policy() {
                 policy_failed = true;
                 return Err(e);
@@ -2225,7 +2266,9 @@ fn verify_siblings(
                 ensure!(!cancel.load(Relaxed), "操作已取消");
                 let entry = entry?;
                 let name = entry.file_name();
-                let name = name.to_str().context("远程文件名不是有效 UTF-8")?;
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
                 if let Some((original, exists, expect_symlink, found)) =
                     wanted.get_mut(&canonical_name(name))
                 {
@@ -2259,6 +2302,79 @@ fn verify_siblings(
     Ok(())
 }
 
+enum BatchParentState {
+    Exists(PathBuf),
+    Missing(PathBuf),
+    Invalid(String),
+}
+
+fn resolve_batch_parent_dir(
+    policy: &SecurityPolicy,
+    root: &Path,
+    parent_rel: &str,
+) -> BatchParentState {
+    if parent_rel.chars().any(char::is_control) {
+        return BatchParentState::Invalid("相对路径包含控制字符".into());
+    }
+    if parent_rel.is_empty() {
+        return BatchParentState::Exists(root.to_owned());
+    }
+    let near_data_dir = path_starts_with_os(&policy.data_dir_canon, root);
+    let mut cur = PathBuf::with_capacity(root.as_os_str().len() + 1 + parent_rel.len());
+    cur.push(root);
+    let mut missing = false;
+    for part in parent_rel.split('/') {
+        if !valid_name(part) {
+            return BatchParentState::Invalid(format!("非法的相对路径段：{part}"));
+        }
+        cur.push(part);
+        if !missing {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        return BatchParentState::Invalid(format!(
+                            "中间路径不是真实目录（拒绝符号链接穿越）：{}",
+                            cur.display()
+                        ));
+                    }
+                    if near_data_dir {
+                        if is_same_fs_object(&cur, &policy.data_dir_canon) {
+                            return BatchParentState::Invalid(
+                                "拒绝访问 ShadowFileSync 内部配置目录".into(),
+                            );
+                        }
+                        if let Ok(canon) = cur.canonicalize()
+                            && let Err(e) = policy.check_forbidden(&canon, &canon)
+                        {
+                            return BatchParentState::Invalid(format!("{e:#}"));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing = true;
+                }
+                Err(e) => {
+                    return BatchParentState::Invalid(format!(
+                        "无法访问路径：{}：{e}",
+                        cur.display()
+                    ));
+                }
+            }
+        }
+    }
+    if let Err(e) = policy
+        .check_forbidden(&cur, &cur)
+        .and_then(|()| policy.check_scope(&cur, &cur))
+    {
+        return BatchParentState::Invalid(format!("{e:#}"));
+    }
+    if missing {
+        BatchParentState::Missing(cur)
+    } else {
+        BatchParentState::Exists(cur)
+    }
+}
+
 pub fn batch_validate(
     policy: &SecurityPolicy,
     req: &BatchValidateReq,
@@ -2267,6 +2383,27 @@ pub fn batch_validate(
 ) -> Result<BatchValidateResp> {
     check_policy()?;
     let root = policy.authorize_root(&req.root_path, true)?;
+    let near_data_dir = path_starts_with_os(&policy.data_dir_canon, &root);
+
+    // Pre-validate every unique parent directory once per batch (matching TransferOpen's
+    // `resolved_dirs` cache) so parallel leaf checks perform at most one `symlink_metadata`.
+    let mut resolved_parents: HashMap<&str, BatchParentState> = HashMap::new();
+    for item in &req.items {
+        if cancel.load(Relaxed) {
+            break;
+        }
+        if item.rel_path.is_empty() {
+            continue;
+        }
+        let parent_rel = match item.rel_path.rsplit_once('/') {
+            Some((p, _)) => p,
+            None => "",
+        };
+        resolved_parents
+            .entry(parent_rel)
+            .or_insert_with(|| resolve_batch_parent_dir(policy, &root, parent_rel));
+    }
+
     let policy_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     let mismatches: Vec<ValidateMismatch> = req
         .items
@@ -2282,16 +2419,92 @@ pub fn batch_validate(
                 }
                 return None;
             }
-            let full = match policy.resolve_rel(&root, &item.rel_path, true) {
-                Ok(p) => p,
-                Err(e) => {
+            if item.rel_path.chars().any(char::is_control) {
+                return Some(ValidateMismatch {
+                    op_id: item.op_id,
+                    reason: "相对路径包含控制字符".into(),
+                });
+            }
+            let (full, parent_missing) = if item.rel_path.is_empty() {
+                (root.clone(), false)
+            } else {
+                let (parent_rel, leaf) = match item.rel_path.rsplit_once('/') {
+                    Some((p, f)) => (p, f),
+                    None => ("", item.rel_path.as_str()),
+                };
+                if !valid_name(leaf) {
                     return Some(ValidateMismatch {
                         op_id: item.op_id,
-                        reason: format!("{e:#}"),
+                        reason: format!("非法的相对路径段：{leaf}"),
                     });
+                }
+                match resolved_parents.get(parent_rel) {
+                    Some(BatchParentState::Exists(dir)) => {
+                        let candidate = dir.join(leaf);
+                        if let Err(e) = policy
+                            .check_forbidden(&candidate, &candidate)
+                            .and_then(|()| policy.check_scope(&candidate, &candidate))
+                        {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: format!("{e:#}"),
+                            });
+                        }
+                        (candidate, false)
+                    }
+                    Some(BatchParentState::Missing(dir)) => {
+                        let candidate = dir.join(leaf);
+                        if let Err(e) = policy
+                            .check_forbidden(&candidate, &candidate)
+                            .and_then(|()| policy.check_scope(&candidate, &candidate))
+                        {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: format!("{e:#}"),
+                            });
+                        }
+                        (candidate, true)
+                    }
+                    Some(BatchParentState::Invalid(reason)) => {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: reason.clone(),
+                        });
+                    }
+                    None => match policy.resolve_rel(&root, &item.rel_path, true) {
+                        Ok(p) => (p, false),
+                        Err(e) => {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: format!("{e:#}"),
+                            });
+                        }
+                    },
                 }
             };
             if let Some(hash) = item.expected_hash {
+                if parent_missing {
+                    return Some(ValidateMismatch {
+                        op_id: item.op_id,
+                        reason: "远程文件已改变或无法读取，请重新比较：路径不存在".into(),
+                    });
+                }
+                if near_data_dir {
+                    if is_same_fs_object(&full, &policy.data_dir_canon) {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: "拒绝访问 ShadowFileSync 内部配置目录".into(),
+                        });
+                    }
+                    if let Ok(canon) = full.canonicalize()
+                        && let Err(e) = policy.check_forbidden(&canon, &canon)
+                    {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: format!("{e:#}"),
+                        });
+                    }
+                }
                 let file = FileExpectation {
                     size: item.expect_size,
                     mtime_sec: item.expect_mtime_sec,
@@ -2299,8 +2512,12 @@ pub fn batch_validate(
                     file_id: item.expected_file_id,
                     hash: Some(hash),
                 };
-                return match check_expectation_path_cancel_policy(&file, &full, cancel, check_policy)
-                {
+                return match check_expectation_path_cancel_policy(
+                    &file,
+                    &full,
+                    cancel,
+                    check_policy,
+                ) {
                     Ok(()) => None,
                     Err(e) if format!("{e:#}").starts_with("ERR_AUTH:") => {
                         let mut slot = policy_err.lock_ok();
@@ -2315,8 +2532,45 @@ pub fn batch_validate(
                     }),
                 };
             }
+            if parent_missing {
+                return if item.expect_exists {
+                    Some(ValidateMismatch {
+                        op_id: item.op_id,
+                        reason: "远程文件或目录已消失，请重新比较".into(),
+                    })
+                } else {
+                    None
+                };
+            }
             match fs::symlink_metadata(&full) {
                 Ok(m) => {
+                    if near_data_dir {
+                        if is_same_fs_object(&full, &policy.data_dir_canon) {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: "拒绝访问 ShadowFileSync 内部配置目录".into(),
+                            });
+                        }
+                        if let Ok(canon) = full.canonicalize()
+                            && let Err(e) = policy.check_forbidden(&canon, &canon)
+                        {
+                            return Some(ValidateMismatch {
+                                op_id: item.op_id,
+                                reason: format!("{e:#}"),
+                            });
+                        }
+                    }
+                    if m.file_type().is_symlink()
+                        && let Ok(canon) = full.canonicalize()
+                        && let Err(e) = policy
+                            .check_forbidden(&canon, &canon)
+                            .and_then(|()| policy.check_scope(&canon, &canon))
+                    {
+                        return Some(ValidateMismatch {
+                            op_id: item.op_id,
+                            reason: format!("{e:#}"),
+                        });
+                    }
                     if !item.expect_exists {
                         return Some(ValidateMismatch {
                             op_id: item.op_id,
@@ -2341,8 +2595,7 @@ pub fn batch_validate(
                         });
                     }
                     if !item.expect_dir {
-                        if (!item.expect_symlink
-                            && (!m.is_file() || m.len() != item.expect_size))
+                        if (!item.expect_symlink && (!m.is_file() || m.len() != item.expect_size))
                             || (item.expected_file_id != 0
                                 && item.expected_file_id != meta_file_id(&m))
                         {
@@ -2408,8 +2661,39 @@ pub fn batch_mkdir(
     };
     let mut out = Vec::with_capacity(req.rel_dirs.len());
     let mut stopped = false;
+    let mut fatal_error: Option<String> = None;
     for (op_id, rel) in &req.rel_dirs {
-        check_policy()?;
+        if let Some(err) = &fatal_error {
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: *op_id,
+                ok: false,
+                skipped: false,
+                error: err.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            continue;
+        }
+        if let Err(e) = check_policy() {
+            if out.is_empty() {
+                return Err(e);
+            }
+            let formatted = crate::platform::format_item_error(&e, false);
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: *op_id,
+                ok: false,
+                skipped: false,
+                error: formatted.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            fatal_error = Some(formatted);
+            continue;
+        }
         let res = (|| -> Result<()> {
             ensure!(!stopped, "前一个目录创建失败，已停止本批操作");
             let full = policy.resolve_rel_nonempty(&root, rel, false)?;
@@ -2433,11 +2717,11 @@ pub fn batch_mkdir(
         }
         if let Err(ref e) = res {
             let formatted = crate::platform::format_item_error(e, false);
-            if matches!(
-                crate::platform::fatal_error_prefix(&formatted),
-                Some("ERR_READ_ONLY:" | "ERR_AUTH:")
-            ) {
-                return Err(anyhow::anyhow!("{formatted}"));
+            if let Some(prefix) = crate::platform::fatal_error_prefix(&formatted) {
+                if out.is_empty() && matches!(prefix, "ERR_READ_ONLY:" | "ERR_AUTH:") {
+                    return Err(anyhow::anyhow!("{formatted}"));
+                }
+                fatal_error = Some(formatted);
             }
         }
         out.push(match res {
@@ -2475,9 +2759,57 @@ pub fn batch_move(
     policy.require_writable()?;
     let root = policy.authorize_root(&req.root_path, true)?;
     let mut out = Vec::with_capacity(req.items.len());
+    let mut fatal_error: Option<String> = None;
     for item in &req.items {
-        ensure!(!cancel.load(Relaxed), "会话已取消");
-        check_policy()?;
+        if let Some(err) = &fatal_error {
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: err.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            continue;
+        }
+        if cancel.load(Relaxed) {
+            if out.is_empty() {
+                bail!("会话已取消");
+            }
+            let formatted = "ERR_CANCELLED: 会话已取消".to_owned();
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: formatted.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            fatal_error = Some(formatted);
+            continue;
+        }
+        if let Err(e) = check_policy() {
+            if out.is_empty() {
+                return Err(e);
+            }
+            let formatted = crate::platform::format_item_error(&e, cancel.load(Relaxed));
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: formatted.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            fatal_error = Some(formatted);
+            continue;
+        }
         let res = (|| -> Result<(i64, u32, u64)> {
             let src = policy.resolve_rel_nonempty(&root, &item.from_rel, true)?;
             let dst = policy.resolve_rel_nonempty(&root, &item.to_rel, true)?;
@@ -2560,11 +2892,16 @@ pub fn batch_move(
             }
             if same_icase && dst_exists && src != dst {
                 let parent = dst.parent().context("目标缺少父目录")?;
-                for entry in fs::read_dir(parent)? {
-                    ensure!(
-                        Some(entry?.file_name().as_os_str()) != dst.file_name(),
-                        "移动目标已存在"
-                    );
+                // Only check leaf directory entries when the leaf filename itself changed;
+                // a case-only parent directory rename (e.g. `Dir/a.txt` -> `dir/a.txt`) on a
+                // case-insensitive volume shares the identical leaf name and must not reject itself.
+                if src.file_name() != dst.file_name() {
+                    for entry in fs::read_dir(parent)? {
+                        ensure!(
+                            Some(entry?.file_name().as_os_str()) != dst.file_name(),
+                            "移动目标已存在"
+                        );
+                    }
                 }
                 let hop_dir = tempfile::Builder::new()
                     .prefix(".shadow-")
@@ -2594,13 +2931,14 @@ pub fn batch_move(
                 .unwrap_or((0, 0));
             Ok((sec, nsec, meta_file_id(&meta)))
         })();
+        let cancelled = cancel.load(Relaxed);
         if let Err(ref e) = res {
-            let formatted = crate::platform::format_item_error(e, cancel.load(Relaxed));
-            if matches!(
-                crate::platform::fatal_error_prefix(&formatted),
-                Some("ERR_READ_ONLY:" | "ERR_AUTH:")
-            ) {
-                return Err(anyhow::anyhow!("{formatted}"));
+            let formatted = crate::platform::format_item_error(e, cancelled);
+            if let Some(prefix) = crate::platform::fatal_error_prefix(&formatted) {
+                if out.is_empty() && matches!(prefix, "ERR_READ_ONLY:" | "ERR_AUTH:") {
+                    return Err(anyhow::anyhow!("{formatted}"));
+                }
+                fatal_error = Some(formatted);
             }
         }
         out.push(match res {
@@ -2619,7 +2957,7 @@ pub fn batch_move(
                 op_id: item.op_id,
                 ok: false,
                 skipped: false,
-                error: crate::platform::format_item_error(&e, false),
+                error: crate::platform::format_item_error(&e, cancelled),
                 published_mtime_sec: 0,
                 published_mtime_nsec: 0,
                 published_file_id: 0,
@@ -2627,6 +2965,173 @@ pub fn batch_move(
         });
     }
     Ok(out)
+}
+
+fn parse_archive_timestamp(tag: &str) -> Result<chrono::NaiveDateTime> {
+    let clean = validate_timestamp_tag(tag)?;
+    chrono::NaiveDateTime::parse_from_str(clean, "%Y-%m-%d %H%M%S")
+        .with_context(|| format!("版本时间戳格式无效（需 YYYY-MM-DD HHMMSS）：{tag}"))
+}
+
+fn format_offset_timestamp(base: chrono::NaiveDateTime, offset: u16) -> Result<String> {
+    Ok(base
+        .checked_add_signed(chrono::Duration::seconds(offset.into()))
+        .context("版本时间无效")?
+        .format("%Y-%m-%d %H%M%S")
+        .to_string())
+}
+
+enum CandidateConflict {
+    Available,
+    LeafFile,
+    LeafNonFile,
+    AncestorNotDir,
+}
+
+/// Inspect each component of an archive candidate path top-down under `base_root` via
+/// `SecurityPolicy`, rejecting symlinks/out-of-scope paths while classifying leaf collisions
+/// and intermediate file-vs-dir (`NotADirectory`) conflicts cleanly.
+fn inspect_archive_candidate(
+    policy: &SecurityPolicy,
+    base_root: &Path,
+    rel_wire: &str,
+) -> Result<CandidateConflict> {
+    let mut prefix = String::with_capacity(rel_wire.len());
+    let mut parts = rel_wire.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        ensure!(valid_name(seg), "非法的存档路径段：{seg}");
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let is_leaf = parts.peek().is_none();
+        let part_path = policy.resolve_rel_nonempty(base_root, &prefix, false)?;
+        match fs::symlink_metadata(&part_path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "存档路径包含符号链接：{}",
+                    part_path.display()
+                );
+                if is_leaf {
+                    return Ok(if meta.is_file() {
+                        CandidateConflict::LeafFile
+                    } else {
+                        CandidateConflict::LeafNonFile
+                    });
+                } else if !meta.is_dir() {
+                    return Ok(CandidateConflict::AncestorNotDir);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = policy.resolve_rel_nonempty(base_root, rel_wire, false)?;
+                return Ok(CandidateConflict::Available);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("存档路径不能为空")
+}
+
+/// Build the relative path inside a custom version folder matching FreeFileSync / Desktop
+/// `legacy::stamped_name_parts` and `replace_path` grammar.
+fn custom_archive_rel(clean_rel: &str, style: Style, stamp: &str, scoped: bool) -> Result<String> {
+    let rel = Path::new(clean_rel);
+    match style {
+        Style::Replace => {
+            if scoped {
+                Ok(replace_path(rel, true).to_string_lossy().replace('\\', "/"))
+            } else {
+                Ok(clean_rel.to_owned())
+            }
+        }
+        Style::Folder => Ok(format!("{stamp}/{clean_rel}")),
+        Style::File => {
+            let (parent_rel, file_name) = match clean_rel.rsplit_once('/') {
+                Some((p, n)) => (p, n),
+                None => ("", clean_rel),
+            };
+            ensure!(!file_name.is_empty(), "文件名无效");
+            // FreeFileSync `{name} {stamp}{ext}` grammar (leading dot counts as extension, e.g.
+            // `.env 2026-01-01 120000.env`), with >255-byte fallback to `Style::Folder`.
+            let ext = file_name.rfind('.').map_or("", |i| &file_name[i..]);
+            let stamped = format!("{file_name} {stamp}{ext}");
+            if stamped.len() > 255 {
+                Ok(format!("{stamp}/{clean_rel}"))
+            } else if parent_rel.is_empty() {
+                Ok(stamped)
+            } else {
+                Ok(format!("{parent_rel}/{stamped}"))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_builtin_archive_dest(
+    policy: &SecurityPolicy,
+    root: &Path,
+    rel_p: &Path,
+    style: Style,
+    base_date: Option<chrono::NaiveDateTime>,
+    start_offset: u16,
+    cancel: &AtomicBool,
+    check_policy: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<(PathBuf, u16)> {
+    if style == Style::Replace {
+        ensure!(!cancel.load(Relaxed), "会话已取消");
+        check_policy()?;
+        let mut candidate = remote_archive(rel_p, Style::Replace, "")?;
+        let mut cand_wire = candidate.to_string_lossy().replace('\\', "/");
+        match inspect_archive_candidate(policy, root, &cand_wire)? {
+            CandidateConflict::Available | CandidateConflict::LeafFile => {}
+            CandidateConflict::LeafNonFile | CandidateConflict::AncestorNotDir => {
+                candidate = Path::new(".shadowfilesync/versions/.shadowfilesync")
+                    .join(replace_path(rel_p, true));
+                cand_wire = candidate.to_string_lossy().replace('\\', "/");
+                match inspect_archive_candidate(policy, root, &cand_wire)? {
+                    CandidateConflict::Available | CandidateConflict::LeafFile => {}
+                    CandidateConflict::LeafNonFile | CandidateConflict::AncestorNotDir => {
+                        bail!("版本位置不是普通文件");
+                    }
+                }
+            }
+        }
+        if let Some((parent_rel, _)) = cand_wire.rsplit_once('/') {
+            policy.create_dir_all_nofollow(root, parent_rel)?;
+        }
+        let dest = policy.resolve_rel_nonempty(root, &cand_wire, false)?;
+        return Ok((dest, 0));
+    }
+
+    let date = base_date.context("缺少版本时间戳")?;
+    let mut offset = start_offset;
+    let mut effective_style = style;
+    while offset < 3600 {
+        ensure!(!cancel.load(Relaxed), "会话已取消");
+        check_policy()?;
+        let time = format_offset_timestamp(date, offset)?;
+        let candidate = remote_archive(rel_p, effective_style, &time)?;
+        let cand_wire = candidate.to_string_lossy().replace('\\', "/");
+        match inspect_archive_candidate(policy, root, &cand_wire)? {
+            CandidateConflict::Available => {
+                if let Some((parent_rel, _)) = cand_wire.rsplit_once('/') {
+                    policy.create_dir_all_nofollow(root, parent_rel)?;
+                }
+                let dest = policy.resolve_rel_nonempty(root, &cand_wire, false)?;
+                return Ok((dest, offset));
+            }
+            CandidateConflict::AncestorNotDir if effective_style == Style::File => {
+                effective_style = Style::Folder;
+            }
+            CandidateConflict::LeafFile
+            | CandidateConflict::LeafNonFile
+            | CandidateConflict::AncestorNotDir => {
+                offset += 1;
+            }
+        }
+    }
+    bail!("找不到可用的远程版本名称")
 }
 
 fn validate_timestamp_tag(tag: &str) -> Result<&str> {
@@ -2731,86 +3236,24 @@ pub fn archive_or_trash_file(
                 )?;
                 return Ok(true);
             }
-            let vault_base = root.join(".shadowfilesync").join("versions");
             let _ = policy.resolve_rel_nonempty(root, rel_path, true)?;
-            let dest_rel = match version_style {
-                Style::Replace => rel_path.to_owned(),
-                Style::Folder => {
-                    let tag = validate_timestamp_tag(timestamp_tag)?;
-                    format!("{tag}/{rel_path}")
-                }
-                Style::File => {
-                    let tag = validate_timestamp_tag(timestamp_tag)?;
-                    let (par, leaf) = match rel_path.rsplit_once('/') {
-                        Some((p, f)) => (Some(p), f),
-                        None => (None, rel_path),
-                    };
-                    let new_name = match leaf.rsplit_once('.') {
-                        Some((stem, ext)) if !stem.is_empty() => format!("{stem} {tag}.{ext}"),
-                        _ => format!("{leaf} {tag}"),
-                    };
-                    match par {
-                        Some(p) => format!("{p}/{new_name}"),
-                        None => new_name,
-                    }
-                }
-            };
-            let full_rel = format!(".shadowfilesync/versions/{dest_rel}");
-            let mut dest = policy.resolve_rel_nonempty(root, &full_rel, false)?;
-            if let Some((parent_rel, _)) = full_rel.rsplit_once('/') {
-                let mut cur = root.to_path_buf();
-                for seg in parent_rel.split('/') {
-                    ensure!(valid_name(seg), "非法的存档目录段：{seg}");
-                    cur.push(seg);
-                    match fs::symlink_metadata(&cur) {
-                        Ok(m) => ensure!(
-                            m.is_dir() && !m.file_type().is_symlink(),
-                            "存档中间路径不是真实目录（拒绝符号链接穿越）：{}",
-                            cur.display()
-                        ),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            policy.check_forbidden(&cur, &cur)?;
-                            policy.check_scope(&cur, &cur)?;
-                            match fs::create_dir(&cur) {
-                                Ok(()) => {}
-                                Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
-                                    let m = fs::symlink_metadata(&cur)?;
-                                    ensure!(
-                                        m.is_dir() && !m.file_type().is_symlink(),
-                                        "存档中间路径不是真实目录（拒绝符号链接穿越）：{}",
-                                        cur.display()
-                                    );
-                                }
-                                Err(e2) => return Err(e2.into()),
-                            }
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                dest = policy.resolve_rel_nonempty(root, &full_rel, false)?;
-            }
-            let _ = vault_base;
-            let dest = if fs::symlink_metadata(&dest).is_ok() && version_style != Style::Replace {
-                let par = dest.parent().context("版本目标缺少父目录")?;
-                let stem = dest.file_stem().and_then(|s| s.to_str()).unwrap_or("ver");
-                let ext = dest.extension().and_then(|s| s.to_str());
-                let mut chosen = None;
-                for n in 2..=999u32 {
-                    let name = match ext {
-                        Some(e) => format!("{stem} ({n}).{e}"),
-                        None => format!("{stem} ({n})"),
-                    };
-                    let cand = policy.resolve_child_in_dir(par, &name, false)?;
-                    if fs::symlink_metadata(&cand).is_err() {
-                        chosen = Some(cand);
-                        break;
-                    }
-                }
-                chosen.context("同一秒内历史版本重名次数过多")?
+            let rel_p = Path::new(rel_path);
+            let base_date = if version_style == Style::Replace {
+                None
             } else {
-                dest
+                Some(parse_archive_timestamp(timestamp_tag)?)
             };
             if version_style == Style::Replace {
+                let (dest, _) = probe_builtin_archive_dest(
+                    policy,
+                    root,
+                    rel_p,
+                    version_style,
+                    base_date,
+                    0,
+                    cancel,
+                    check_policy,
+                )?;
                 if let Ok(dm) = fs::symlink_metadata(&dest) {
                     ensure!(
                         dm.is_file() && !dm.file_type().is_symlink(),
@@ -2820,11 +3263,34 @@ pub fn archive_or_trash_file(
                 clear_readonly_windows(&dest);
                 clear_readonly_windows(target);
                 fs::rename(target, &dest)?;
+                sync_parent_dir_macos(&dest);
             } else {
                 clear_readonly_windows(target);
-                rename_noreplace(target, &dest)?;
+                let mut offset = 0u16;
+                loop {
+                    let (dest, actual_offset) = probe_builtin_archive_dest(
+                        policy,
+                        root,
+                        rel_p,
+                        version_style,
+                        base_date,
+                        offset,
+                        cancel,
+                        check_policy,
+                    )?;
+                    match rename_noreplace(target, &dest) {
+                        Ok(()) => {
+                            sync_parent_dir_macos(&dest);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            offset = actual_offset + 1;
+                            ensure!(offset < 3600, "找不到可用的远程版本名称");
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
             }
-            sync_parent_dir_macos(&dest);
             Ok(true)
         }
     }
@@ -2955,95 +3421,115 @@ fn archive_custom_and_commit(
         vroot = policy.authorize_root(version_folder, true)?;
     }
     let clean_rel = rel.trim_start_matches('/');
-    let dest_rel = match version_style {
-        Style::Replace => clean_rel.to_owned(),
-        Style::Folder => {
-            let tag = validate_timestamp_tag(timestamp_tag)?;
-            format!("{tag}/{clean_rel}")
-        }
-        Style::File => {
-            let tag = validate_timestamp_tag(timestamp_tag)?;
-            let (parent_rel, file_name) = match clean_rel.rsplit_once('/') {
-                Some((p, n)) => (p, n),
-                None => ("", clean_rel),
-            };
-            let p_name = Path::new(file_name);
-            let stem = p_name
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file");
-            let ext = p_name.extension().and_then(|s| s.to_str());
-            let name = match ext {
-                Some(e) => format!("{stem} {tag}.{e}"),
-                None => format!("{stem} {tag}"),
-            };
-            if parent_rel.is_empty() {
-                name
-            } else {
-                format!("{parent_rel}/{name}")
+    if version_style != Style::Replace {
+        let date = parse_archive_timestamp(timestamp_tag)?;
+        let mut commit = Some(commit);
+        let mut offset = 0u16;
+        let mut effective_style = version_style;
+        while offset < 3600 {
+            ensure!(!cancel.load(Relaxed), "会话已取消");
+            check_policy()?;
+            let time = format_offset_timestamp(date, offset)?;
+            let dest_rel = custom_archive_rel(clean_rel, effective_style, &time, false)?;
+            match inspect_archive_candidate(policy, &vroot, &dest_rel)? {
+                CandidateConflict::Available => {}
+                CandidateConflict::AncestorNotDir if effective_style == Style::File => {
+                    effective_style = Style::Folder;
+                    continue;
+                }
+                CandidateConflict::LeafFile
+                | CandidateConflict::LeafNonFile
+                | CandidateConflict::AncestorNotDir => {
+                    offset += 1;
+                    continue;
+                }
             }
-        }
-    };
-    // Strictly authorize through SecurityPolicy (blocks data_dir overwrite, RestrictedRoots escape,
-    // symlink traversal, reserved Windows names, and internal lock collisions).
-    let mut dest = policy.resolve_rel_nonempty(&vroot, &dest_rel, false)?;
-    if let Some((parent_rel, _)) = dest_rel.rsplit_once('/') {
-        let mut cur = vroot.clone();
-        for seg in parent_rel.split('/') {
-            ensure!(valid_name(seg), "非法的存档目录段：{seg}");
-            cur.push(seg);
-            match fs::symlink_metadata(&cur) {
-                Ok(m) => ensure!(
-                    m.is_dir() && !m.file_type().is_symlink(),
-                    "存档中间路径不是真实目录（拒绝符号链接穿越）：{}",
-                    cur.display()
-                ),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    policy.check_forbidden(&cur, &cur)?;
-                    policy.check_scope(&cur, &cur)?;
-                    match fs::create_dir(&cur) {
-                        Ok(()) => {}
-                        Err(e2) if e2.kind() == std::io::ErrorKind::AlreadyExists => {
-                            let m = fs::symlink_metadata(&cur)?;
-                            ensure!(
-                                m.is_dir() && !m.file_type().is_symlink(),
-                                "存档中间路径不是真实目录（拒绝符号链接穿越）：{}",
-                                cur.display()
-                            );
+            if let Some((parent_rel, _)) = dest_rel.rsplit_once('/') {
+                policy.create_dir_all_nofollow(&vroot, parent_rel)?;
+            }
+            let cand = policy.resolve_rel_nonempty(&vroot, &dest_rel, false)?;
+            clear_readonly_windows(target);
+            match rename_noreplace(target, &cand) {
+                Ok(()) => {
+                    sync_parent_dir_macos(&cand);
+                    let run_commit = commit.take().context("内部提交闭包丢失")?;
+                    if let Err(error) = run_commit(target, false) {
+                        rename_noreplace(&cand, target).with_context(|| {
+                            format!("提交失败，原件保存在 {}：{error:#}", cand.display())
+                        })?;
+                        return Err(error);
+                    }
+                    return Ok(ArchiveOutcome::default());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    offset += 1;
+                    continue;
+                }
+                Err(e) if is_cross_device(&e) => {
+                    if fs::symlink_metadata(&cand).is_ok() {
+                        offset += 1;
+                        continue;
+                    }
+                    match copy_file_to_archive_stage(target, &cand, cancel, check_policy) {
+                        Ok(()) => {
+                            let post = (|| -> Result<()> {
+                                ensure!(!cancel.load(Relaxed), "会话已取消");
+                                check_policy()?;
+                                clear_readonly_windows(target);
+                                let run_commit = commit.take().context("内部提交闭包丢失")?;
+                                run_commit(target, true)
+                            })();
+                            if let Err(error) = post {
+                                clear_readonly_windows(&cand);
+                                let _ = fs::remove_file(&cand);
+                                return Err(error);
+                            }
+                            return Ok(ArchiveOutcome::default());
                         }
-                        Err(e2) => return Err(e2.into()),
+                        Err(err)
+                            if err.chain().any(|c| {
+                                c.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                    io.kind() == std::io::ErrorKind::AlreadyExists
+                                })
+                            }) =>
+                        {
+                            offset += 1;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        dest = policy.resolve_rel_nonempty(&vroot, &dest_rel, false)?;
+        bail!("找不到可用的历史版本名称");
     }
-    let parent = dest.parent().context("无效的存档路径")?.to_path_buf();
-    if version_style != Style::Replace && fs::symlink_metadata(&dest).is_ok() {
-        let stem = dest
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
-        let ext = dest.extension().and_then(|s| s.to_str());
-        let mut chosen = None;
-        for n in 1u32..=999 {
-            let name = match ext {
-                Some(e) => format!("{stem} ({n}).{e}"),
-                None => format!("{stem} ({n})"),
-            };
-            let cand = policy.resolve_child_in_dir(&parent, &name, false)?;
-            if fs::symlink_metadata(&cand).is_err() {
-                chosen = Some(cand);
-                break;
+
+    // Style::Replace in a custom version folder: keep `<rel>` when conflict-free, and fall back
+    // to depth-scoped `latest-<depth>/<rel>` (matching `replace_path`) when a previously archived
+    // file collides with a new directory ancestor (or vice versa).
+    let mut dest_rel = custom_archive_rel(clean_rel, Style::Replace, "", false)?;
+    match inspect_archive_candidate(policy, &vroot, &dest_rel)? {
+        CandidateConflict::Available | CandidateConflict::LeafFile => {}
+        CandidateConflict::LeafNonFile | CandidateConflict::AncestorNotDir => {
+            dest_rel = custom_archive_rel(clean_rel, Style::Replace, "", true)?;
+            match inspect_archive_candidate(policy, &vroot, &dest_rel)? {
+                CandidateConflict::Available | CandidateConflict::LeafFile => {}
+                CandidateConflict::LeafNonFile | CandidateConflict::AncestorNotDir => {
+                    bail!("版本位置不是普通文件");
+                }
             }
         }
-        dest = chosen.context("同一秒内历史版本重名次数过多")?;
     }
+    if let Some((parent_rel, _)) = dest_rel.rsplit_once('/') {
+        policy.create_dir_all_nofollow(&vroot, parent_rel)?;
+    }
+    let dest = policy.resolve_rel_nonempty(&vroot, &dest_rel, false)?;
+    let parent = dest.parent().context("无效的存档路径")?.to_path_buf();
 
     ensure!(!cancel.load(Relaxed), "会话已取消");
     check_policy()?;
-    let previous = if version_style == Style::Replace && dest.try_exists()? {
+    let previous = if dest.try_exists()? {
         ensure!(
             fs::symlink_metadata(&dest)?.is_file(),
             "版本位置不是普通文件"
@@ -3077,10 +3563,13 @@ fn archive_custom_and_commit(
             // Cross-volume version folder: stage durable copy to archive first, then atomically replace target!
             // Wrapped in IIFE so any copy error still falls through to restore `previous` on Style::Replace!
             copy_file_to_archive_stage(target, &dest, cancel, check_policy)?;
-            ensure!(!cancel.load(Relaxed), "会话已取消");
-            check_policy()?;
-            clear_readonly_windows(target);
-            if let Err(error) = commit(target, true) {
+            let post = (|| -> Result<()> {
+                ensure!(!cancel.load(Relaxed), "会话已取消");
+                check_policy()?;
+                clear_readonly_windows(target);
+                commit(target, true)
+            })();
+            if let Err(error) = post {
                 clear_readonly_windows(&dest);
                 let _ = fs::remove_file(&dest);
                 return Err(error);
@@ -3113,7 +3602,7 @@ pub struct ArchiveOutcome {
     pub warning: String,
 }
 
-fn move_and_commit(
+pub(crate) fn move_and_commit(
     target: &Path,
     backup: &Path,
     commit: impl FnOnce(&Path) -> Result<()>,
@@ -3128,11 +3617,11 @@ fn move_and_commit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn archive_and_commit(
+pub(crate) fn archive_and_commit(
     policy: &SecurityPolicy,
     root: &Path,
     rel: &str,
-    expected: &FileExpectation,
+    expected: Option<&FileExpectation>,
     style: Style,
     tag: &str,
     retain: bool,
@@ -3142,96 +3631,133 @@ fn archive_and_commit(
 ) -> Result<ArchiveOutcome> {
     let target = policy.resolve_rel_nonempty(root, rel, false)?;
     let path = Path::new(rel);
-    let date =
-        chrono::NaiveDateTime::parse_from_str(validate_timestamp_tag(tag)?, "%Y-%m-%d %H%M%S")?;
-    let mut offset = 0u16;
-    let backup = loop {
-        let time = date
-            .checked_add_signed(chrono::Duration::seconds(offset.into()))
-            .context("版本时间无效")?
-            .format("%Y-%m-%d %H%M%S")
-            .to_string();
-        let mut candidate = remote_archive(path, style, &time)?;
-        if style == Style::Replace {
-            let mut prefix = PathBuf::new();
-            for part in candidate.components() {
-                prefix.push(part);
-                let wire = prefix.to_string_lossy().replace('\\', "/");
-                let part = policy.resolve_rel_nonempty(root, &wire, false)?;
-                match fs::symlink_metadata(part) {
-                    Ok(meta) if meta.is_dir() == (prefix == candidate) => {
-                        candidate = Path::new(".shadowfilesync/versions/.shadowfilesync")
-                            .join(replace_path(path, true));
-                        break;
-                    }
-                    Ok(_) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        let dest = policy.resolve_rel_nonempty(
-            root,
-            &candidate.to_string_lossy().replace('\\', "/"),
-            false,
-        )?;
-        if style == Style::Replace || !dest.try_exists()? {
-            break dest;
-        }
-        offset += 1;
-        ensure!(offset < 3600, "找不到可用的远程版本名称");
+    let base_date = if style == Style::Replace {
+        None
+    } else {
+        Some(parse_archive_timestamp(tag)?)
     };
-    let parent = backup.parent().context("无效的存档路径")?;
-    let parent_rel = parent
-        .strip_prefix(root)
-        .context("无效的存档相对路径")?
-        .to_string_lossy()
-        .replace('\\', "/");
-    policy.create_dir_all_nofollow(root, &parent_rel)?;
-    let digest = check_expectation_for_archive(
-        expected,
-        &target,
-        retain && style != Style::Replace,
-        Some(cancel),
-        Some(check_policy),
-    )?;
+    let digest = if let Some(expected) = expected {
+        check_expectation_for_archive(
+            expected,
+            &target,
+            retain && style != Style::Replace,
+            Some(cancel),
+            Some(check_policy),
+        )?
+    } else {
+        let meta = fs::symlink_metadata(&target)?;
+        ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "待存档目标不是普通文件：{}",
+            target.display()
+        );
+        if retain && style != Style::Replace {
+            let (mut f, opened) = open_read_with_meta(&target)?;
+            let (xxh3, _) = peer_hash(&mut f, opened.len(), false, |_| {
+                ensure!(!cancel.load(Relaxed), "操作已取消");
+                check_policy()?;
+                Ok(())
+            })?;
+            Some(xxh3)
+        } else {
+            None
+        }
+    };
     ensure!(!cancel.load(Relaxed), "操作已取消");
     check_policy()?;
-    let previous = if style == Style::Replace && backup.try_exists()? {
-        ensure!(
-            fs::symlink_metadata(&backup)?.is_file(),
-            "版本位置不是普通文件"
-        );
-        let dir = tempfile::Builder::new()
-            .prefix(".shadow-")
-            .suffix(".sfs_tmp")
-            .tempdir_in(parent)?;
-        let old = dir.path().join("previous");
-        rename_noreplace(&backup, &old)?;
-        Some((dir.keep(), old))
-    } else {
-        None
-    };
-    let result = move_and_commit(&target, &backup, commit);
-    let mut outcome = ArchiveOutcome {
-        receipt: digest.map(|hash| ArchiveReceipt { offset, hash }),
-        ..Default::default()
-    };
-    if let Some((dir, old)) = previous {
-        if result.is_err() {
-            clear_readonly_windows(&old);
-            rename_noreplace(&old, &backup)
-                .with_context(|| format!("回滚失败，旧版本保存在 {}", old.display()))?;
+    if style == Style::Replace {
+        let (backup, _) = probe_builtin_archive_dest(
+            policy,
+            root,
+            path,
+            style,
+            base_date,
+            0,
+            cancel,
+            check_policy,
+        )?;
+        let parent = backup.parent().context("无效的存档路径")?;
+        let previous = if backup.try_exists()? {
+            ensure!(
+                fs::symlink_metadata(&backup)?.is_file(),
+                "版本位置不是普通文件"
+            );
+            let dir = tempfile::Builder::new()
+                .prefix(".shadow-")
+                .suffix(".sfs_tmp")
+                .tempdir_in(parent)?;
+            let old = dir.path().join("previous");
+            clear_readonly_windows(&backup);
+            rename_noreplace(&backup, &old)?;
+            Some((dir.keep(), old))
         } else {
-            clear_readonly_windows(&old);
-            if let Err(e) = fs::remove_file(&old) {
-                outcome.warning = format!("清理旧版本失败 {}：{e}", old.display());
-            }
+            None
+        };
+        clear_readonly_windows(&target);
+        let result = move_and_commit(&target, &backup, commit);
+        if result.is_ok() {
+            sync_parent_dir_macos(&backup);
         }
-        let _ = fs::remove_dir(dir);
+        let mut outcome = ArchiveOutcome {
+            receipt: digest.map(|hash| ArchiveReceipt { offset: 0, hash }),
+            ..Default::default()
+        };
+        if let Some((dir, old)) = previous {
+            if result.is_err() {
+                clear_readonly_windows(&old);
+                rename_noreplace(&old, &backup)
+                    .with_context(|| format!("回滚失败，旧版本保存在 {}", old.display()))?;
+            } else {
+                clear_readonly_windows(&old);
+                if let Err(e) = fs::remove_file(&old) {
+                    outcome.warning = format!("清理旧版本失败 {}：{e}", old.display());
+                }
+            }
+            let _ = fs::remove_dir(dir);
+        }
+        result?;
+        return Ok(outcome);
     }
-    result?;
-    Ok(outcome)
+
+    let mut commit = Some(commit);
+    let mut offset = 0u16;
+    loop {
+        let (backup, actual_offset) = probe_builtin_archive_dest(
+            policy,
+            root,
+            path,
+            style,
+            base_date,
+            offset,
+            cancel,
+            check_policy,
+        )?;
+        clear_readonly_windows(&target);
+        match rename_noreplace(&target, &backup) {
+            Ok(()) => {
+                sync_parent_dir_macos(&backup);
+                let run_commit = commit.take().context("内部提交闭包丢失")?;
+                if let Err(error) = run_commit(&target) {
+                    rename_noreplace(&backup, &target).with_context(|| {
+                        format!("提交失败，原件保存在 {}：{error:#}", backup.display())
+                    })?;
+                    return Err(error);
+                }
+                return Ok(ArchiveOutcome {
+                    receipt: digest.map(|hash| ArchiveReceipt {
+                        offset: actual_offset,
+                        hash,
+                    }),
+                    warning: String::new(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                offset = actual_offset + 1;
+                ensure!(offset < 3600, "找不到可用的远程版本名称");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 pub fn batch_delete(
@@ -3246,9 +3772,60 @@ pub fn batch_delete(
     let mut live_policy: Option<Arc<SecurityPolicy>> = None;
     let mut out = Vec::with_capacity(req.items.len());
     let mut stopped = false;
+    let mut fatal_error: Option<String> = None;
     for item in &req.items {
-        if let Some(updated) = refresh_policy()? {
-            live_policy = Some(updated);
+        if let Some(err) = &fatal_error {
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: err.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            continue;
+        }
+        if cancel.load(Relaxed) {
+            if out.is_empty() {
+                bail!("会话已取消");
+            }
+            let formatted = "ERR_CANCELLED: 会话已取消".to_owned();
+            out.push(BatchOpOutcome {
+                archive: None,
+                op_id: item.op_id,
+                ok: false,
+                skipped: false,
+                error: formatted.clone(),
+                published_mtime_sec: 0,
+                published_mtime_nsec: 0,
+                published_file_id: 0,
+            });
+            fatal_error = Some(formatted);
+            continue;
+        }
+        match refresh_policy() {
+            Ok(Some(updated)) => live_policy = Some(updated),
+            Ok(None) => {}
+            Err(e) => {
+                if out.is_empty() {
+                    return Err(e);
+                }
+                let formatted = crate::platform::format_item_error(&e, cancel.load(Relaxed));
+                out.push(BatchOpOutcome {
+                    archive: None,
+                    op_id: item.op_id,
+                    ok: false,
+                    skipped: false,
+                    error: formatted.clone(),
+                    published_mtime_sec: 0,
+                    published_mtime_nsec: 0,
+                    published_file_id: 0,
+                });
+                fatal_error = Some(formatted);
+                continue;
+            }
         }
         let cur_policy = live_policy.as_deref().unwrap_or(policy);
         let mut archive = ArchiveOutcome::default();
@@ -3287,7 +3864,7 @@ pub fn batch_delete(
                         cur_policy,
                         &root,
                         &item.rel_path,
-                        &expected,
+                        Some(&expected),
                         req.version_style,
                         &req.timestamp_tag,
                         req.retain,
@@ -3317,16 +3894,17 @@ pub fn batch_delete(
                 &check_pol_ok,
             )
         })();
+        let cancelled = cancel.load(Relaxed);
         if let Err(ref e) = res {
-            let formatted = crate::platform::format_item_error(e, cancel.load(Relaxed));
-            if matches!(
-                crate::platform::fatal_error_prefix(&formatted),
-                Some("ERR_READ_ONLY:" | "ERR_AUTH:")
-            ) {
-                return Err(anyhow::anyhow!("{formatted}"));
+            let formatted = crate::platform::format_item_error(e, cancelled);
+            if let Some(prefix) = crate::platform::fatal_error_prefix(&formatted) {
+                if out.is_empty() && matches!(prefix, "ERR_READ_ONLY:" | "ERR_AUTH:") {
+                    return Err(anyhow::anyhow!("{formatted}"));
+                }
+                fatal_error = Some(formatted);
             }
         }
-        if !req.continue_on_error || cancel.load(Relaxed) {
+        if !req.continue_on_error || cancelled {
             stopped |= res.is_err();
         }
         out.push(match res {
@@ -3345,7 +3923,7 @@ pub fn batch_delete(
                 op_id: item.op_id,
                 ok: false,
                 skipped: false,
-                error: crate::platform::format_item_error(&e, cancel.load(Relaxed)),
+                error: crate::platform::format_item_error(&e, cancelled),
                 published_mtime_sec: 0,
                 published_mtime_nsec: 0,
                 published_file_id: 0,
@@ -3538,10 +4116,27 @@ pub fn stage_stream<T: Send>(
         let result = (move || {
             let _stop = stop;
             while let Ok(first) = rx.recv() {
-                let ready = std::iter::once(first)
-                    .chain(rx.try_iter())
-                    .take(handles)
-                    .collect();
+                let mut ready = Vec::with_capacity(handles);
+                ready.push(first);
+                // Short 2 ms coalescing window so small staged files batch together before
+                // durability flush (matching `server.rs`), avoiding single-file flush storms.
+                let coalesce_deadline = Instant::now() + Duration::from_millis(2);
+                while ready.len() < handles {
+                    match rx.try_recv() {
+                        Ok(item) => ready.push(item),
+                        Err(crossbeam_channel::TryRecvError::Empty) => {
+                            let rem = coalesce_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match rx.recv_timeout(rem) {
+                                Ok(item) => ready.push(item),
+                                Err(_) => break,
+                            }
+                        }
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                    }
+                }
                 commit(ready)?;
             }
             Ok(())
@@ -3601,9 +4196,11 @@ pub fn publish_ready<T: Send, R: Send>(
     publish: impl Fn(&StreamFile, PeerStage, T) -> Result<R> + Sync,
 ) -> Vec<(u32, Result<R>)> {
     #[cfg(target_os = "linux")]
-    let flushed: std::result::Result<(), std::io::Error> = (|| {
-        use std::os::unix::fs::MetadataExt;
-        if verify || flush_before_publish {
+    let use_volume_syncfs = files.len() > 1 && (verify || flush_before_publish);
+    #[cfg(target_os = "linux")]
+    let flushed: std::result::Result<(), std::io::Error> = if use_volume_syncfs {
+        (|| {
+            use std::os::unix::fs::MetadataExt;
             let mut volumes = std::collections::HashSet::new();
             for entry in &files {
                 if let Ok(Some((stage, _))) = &entry.stage
@@ -3612,9 +4209,11 @@ pub fn publish_ready<T: Send, R: Send>(
                     rustix::fs::syncfs(stage.tmp.as_file()).map_err(std::io::Error::from)?;
                 }
             }
-        }
+            Ok(())
+        })()
+    } else {
         Ok(())
-    })();
+    };
     #[cfg(target_os = "android")]
     let android_volume_synced = if files.len() > 1 && (verify || flush_before_publish) {
         use std::os::unix::fs::MetadataExt;
@@ -3642,9 +4241,13 @@ pub fn publish_ready<T: Send, R: Send>(
         };
         let outcome = (|| {
             #[cfg(target_os = "linux")]
-            if let Err(e) = &flushed {
-                return Err(anyhow::Error::new(crate::platform::clone_io_error(e))
-                    .context("落盘失败，未提交文件"));
+            if use_volume_syncfs {
+                if let Err(e) = &flushed {
+                    return Err(anyhow::Error::new(crate::platform::clone_io_error(e))
+                        .context("落盘失败，未提交文件"));
+                }
+            } else if verify || flush_before_publish {
+                sync_file_durable(stage.tmp.as_file(), verify)?;
             }
             #[cfg(target_os = "android")]
             if !android_volume_synced {
@@ -3765,7 +4368,7 @@ fn publish_stage_inner(
     policy.require_writable()?;
     check_policy()?;
     ensure!(
-        replace == expected.is_some(),
+        replace || expected.is_none(),
         "缺少覆盖目标的预览信息或上传方式不一致"
     );
     let (sec, nsec) = system_time_to_sec_nsec(tmp.meta.modified()?);
@@ -3776,10 +4379,7 @@ fn publish_stage_inner(
         tmp.check()?;
     }
     let custom_vf = version_folder.trim();
-    if let Some(expected) = expected
-        && deletion == Deletion::Versions
-        && custom_vf.is_empty()
-    {
+    if replace && deletion == Deletion::Versions && custom_vf.is_empty() {
         let outcome = archive_and_commit(
             policy,
             root,
@@ -3868,20 +4468,6 @@ fn publish_stage_inner(
     let overwrite = replace && deletion == Deletion::Permanent;
     if overwrite {
         clear_readonly_windows(&target);
-    } else if replace {
-        archive_or_trash_file(
-            policy,
-            root,
-            &target,
-            rel,
-            deletion,
-            version_folder,
-            version_style,
-            timestamp_tag,
-            host,
-            cancel,
-            check_policy,
-        )?;
     }
     tmp.persist(&target, overwrite)?;
     sync_parent_dir_macos(&target);
@@ -3996,6 +4582,18 @@ pub fn build_delta_ops(
     size: u64,
     sig: &DeltaSigResp,
     cancel: &AtomicBool,
+    emit: impl FnMut(Vec<DeltaOp<'static>>) -> Result<()>,
+) -> Result<(u64, [u8; 16], u64)> {
+    build_delta_ops_with_checkpoints(f, size, sig, cancel, 0, |_, _| {}, emit)
+}
+
+pub fn build_delta_ops_with_checkpoints(
+    f: &mut File,
+    size: u64,
+    sig: &DeltaSigResp,
+    cancel: &AtomicBool,
+    checkpoint_stride: u64,
+    mut on_checkpoint: impl FnMut(u64, &XxHash3_128),
     mut emit: impl FnMut(Vec<DeltaOp<'static>>) -> Result<()>,
 ) -> Result<(u64, [u8; 16], u64)> {
     let bs = sig.block_size as usize;
@@ -4010,6 +4608,7 @@ pub fn build_delta_ops(
     let mut matched_bytes = 0u64;
     let mut ops = Vec::new();
     let mut pending_lit_bytes = 0usize;
+    let mut next_ckpt = checkpoint_stride;
 
     while total_size < size {
         ensure!(!cancel.load(Relaxed), "操作已取消");
@@ -4018,6 +4617,10 @@ pub fn build_delta_ops(
         let block = &buf[..filled];
         full_hash.write(block);
         total_size += filled as u64;
+        if checkpoint_stride > 0 && total_size >= next_ckpt {
+            on_checkpoint(total_size, &full_hash);
+            next_ckpt = ((total_size / checkpoint_stride) + 1) * checkpoint_stride;
+        }
 
         let bh = XxHash3_128::oneshot(block).to_le_bytes();
         let position = total_size - filled as u64;
@@ -4173,5 +4776,802 @@ pub fn meta_file_id(meta: &Metadata) -> u64 {
     {
         let _ = meta;
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::DefaultPeerHost;
+
+    fn test_policy(tmp: &Path) -> SecurityPolicy {
+        SecurityPolicy::new(tmp.join("sdata"), AccessScope::FullAccess, false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_tree_emits_scan_error_for_non_utf8_filename_without_aborting() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("good.txt"), b"hello").unwrap();
+        let bad_name = OsStr::from_bytes(b"bad_\xff_name.txt");
+        fs::write(root.join(bad_name), b"non-utf8").unwrap();
+
+        let policy = test_policy(tmp.path());
+        let cancel = AtomicBool::new(false);
+        let req = ScanTreeReq {
+            root_path: root.to_string_lossy().into_owned(),
+            link_mode: LinkMode::Exclude,
+            filters: sfs_protocol::types::Filters::default(),
+            sub_path: String::new(),
+            need_file_id: false,
+            non_recursive: false,
+        };
+        let mut all_entries = Vec::new();
+        scan_tree_streaming(
+            &policy,
+            &req,
+            &DefaultPeerHost,
+            &cancel,
+            &|| Ok(()),
+            |batches| {
+                for b in batches {
+                    all_entries.extend(b.entries);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(
+            all_entries
+                .iter()
+                .any(|e| e.name == "good.txt" && e.flags & SCAN_FLAG_SCAN_ERROR == 0),
+            "valid sibling file must still be scanned"
+        );
+        let bad = all_entries
+            .iter()
+            .find(|e| e.flags & SCAN_FLAG_SCAN_ERROR != 0)
+            .expect("non-UTF-8 entry must emit SCAN_FLAG_SCAN_ERROR");
+        assert!(bad.name.contains("bad_") && bad.name.contains("_name.txt"));
+        assert!(bad.reason.as_deref().unwrap_or("").contains("UTF-8"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_names_and_validation_names_ignore_unrelated_non_utf8_sibling() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("good.txt"), b"hello").unwrap();
+        let bad_name = OsStr::from_bytes(b"unrelated_\xff_sibling.txt");
+        if fs::write(sub.join(bad_name), b"non-utf8").is_err() {
+            // Filesystems that forbid non-UTF-8 names (e.g. macOS APFS) cannot construct this case.
+            return;
+        }
+
+        let policy = test_policy(tmp.path());
+        let cancel = AtomicBool::new(false);
+
+        // 1. `check_names` must succeed when an unrelated non-UTF-8 sibling exists.
+        let mut w = BinWriter::with_capacity(64);
+        w.put_str(&root.to_string_lossy());
+        w.put_str("sub");
+        w.put_varu64(2);
+        w.put_u8(1);
+        w.put_bytes(b"good.txt");
+        w.put_u8(0);
+        w.put_bytes(b"new.txt");
+        check_names(&policy, &w.0, &cancel)
+            .expect("check_names must ignore unrelated non-UTF-8 siblings");
+
+        // 2. `check_validation_names` (called by `batch_validate(names=true)`) must also succeed.
+        let meta = fs::symlink_metadata(sub.join("good.txt")).unwrap();
+        let (sec, nsec) = system_time_to_sec_nsec(meta.modified().unwrap());
+        let req = BatchValidateReq {
+            root_path: root.to_string_lossy().into_owned(),
+            items: vec![
+                ValidateItemReq {
+                    op_id: 1,
+                    rel_path: "sub/good.txt".into(),
+                    expect_exists: true,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 5,
+                    expect_mtime_sec: sec,
+                    expect_mtime_nsec: nsec,
+                    seconds_only: false,
+                    expected_file_id: meta_file_id(&meta),
+                    expected_hash: None,
+                },
+                ValidateItemReq {
+                    op_id: 2,
+                    rel_path: "sub/new.txt".into(),
+                    expect_exists: false,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 0,
+                    expect_mtime_sec: 0,
+                    expect_mtime_nsec: 0,
+                    seconds_only: false,
+                    expected_file_id: 0,
+                    expected_hash: None,
+                },
+            ],
+        };
+        check_validation_names(&policy, &req, &cancel)
+            .expect("check_validation_names must ignore unrelated non-UTF-8 siblings");
+        let resp = batch_validate(&policy, &req, &cancel, &|| Ok(())).unwrap();
+        assert!(resp.mismatches.is_empty());
+    }
+
+    #[test]
+    fn batch_validate_caches_parents_and_handles_missing_and_existing_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a.txt"), b"abc").unwrap();
+        fs::write(root.join("sub/b.txt"), b"defg").unwrap();
+        let ma = fs::symlink_metadata(root.join("sub/a.txt")).unwrap();
+        let (sec_a, nsec_a) = system_time_to_sec_nsec(ma.modified().unwrap());
+        let mb = fs::symlink_metadata(root.join("sub/b.txt")).unwrap();
+        let (sec_b, nsec_b) = system_time_to_sec_nsec(mb.modified().unwrap());
+
+        let policy = test_policy(tmp.path());
+        let cancel = AtomicBool::new(false);
+        let req = BatchValidateReq {
+            root_path: root.to_string_lossy().into_owned(),
+            items: vec![
+                ValidateItemReq {
+                    op_id: 1,
+                    rel_path: "sub/a.txt".into(),
+                    expect_exists: true,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 3,
+                    expect_mtime_sec: sec_a,
+                    expect_mtime_nsec: nsec_a,
+                    seconds_only: false,
+                    expected_file_id: meta_file_id(&ma),
+                    expected_hash: None,
+                },
+                ValidateItemReq {
+                    op_id: 2,
+                    rel_path: "sub/b.txt".into(),
+                    expect_exists: true,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 4,
+                    expect_mtime_sec: sec_b,
+                    expect_mtime_nsec: nsec_b,
+                    seconds_only: false,
+                    expected_file_id: meta_file_id(&mb),
+                    expected_hash: None,
+                },
+                // Non-existent nested parent with expect_exists == false must succeed cleanly.
+                ValidateItemReq {
+                    op_id: 3,
+                    rel_path: "new_dir/deep/file.txt".into(),
+                    expect_exists: false,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 0,
+                    expect_mtime_sec: 0,
+                    expect_mtime_nsec: 0,
+                    seconds_only: false,
+                    expected_file_id: 0,
+                    expected_hash: None,
+                },
+                // Non-existent nested parent with expect_exists == true must report mismatch.
+                ValidateItemReq {
+                    op_id: 4,
+                    rel_path: "new_dir/deep/missing.txt".into(),
+                    expect_exists: true,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 10,
+                    expect_mtime_sec: 0,
+                    expect_mtime_nsec: 0,
+                    seconds_only: false,
+                    expected_file_id: 0,
+                    expected_hash: None,
+                },
+                // Regular file used as parent dir must report mismatch.
+                ValidateItemReq {
+                    op_id: 5,
+                    rel_path: "sub/a.txt/child.txt".into(),
+                    expect_exists: false,
+                    expect_dir: false,
+                    expect_symlink: false,
+                    expect_size: 0,
+                    expect_mtime_sec: 0,
+                    expect_mtime_nsec: 0,
+                    seconds_only: false,
+                    expected_file_id: 0,
+                    expected_hash: None,
+                },
+            ],
+        };
+        let resp = batch_validate(&policy, &req, &cancel, &|| Ok(())).unwrap();
+        let ids: Vec<u32> = resp.mismatches.iter().map(|m| m.op_id).collect();
+        assert_eq!(ids, vec![4, 5]);
+    }
+
+    #[test]
+    fn archive_or_trash_file_matches_shared_layout_and_retries_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let policy = test_policy(tmp.path());
+        let cancel = AtomicBool::new(false);
+        let ok_pol = || Ok(());
+
+        // 1. Style::Replace uses `.shadowfilesync/versions/latest/<rel>` and falls back to
+        //    `.shadowfilesync/versions/.shadowfilesync/latest-<depth>/<rel>` on file/dir conflict.
+        let f1 = root.join("item");
+        fs::write(&f1, b"file-v1").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &f1,
+            "item",
+            Deletion::Versions,
+            "",
+            Style::Replace,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/latest/item")).unwrap(),
+            b"file-v1"
+        );
+
+        // Now `item` becomes a directory containing `nested.txt`; `latest/item` is a file so it
+        // must fall back to `.shadowfilesync/versions/.shadowfilesync/latest-2/item/nested.txt`.
+        fs::create_dir_all(root.join("item")).unwrap();
+        let f2 = root.join("item/nested.txt");
+        fs::write(&f2, b"nested-v1").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &f2,
+            "item/nested.txt",
+            Deletion::Versions,
+            "",
+            Style::Replace,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(
+                root.join(".shadowfilesync/versions/.shadowfilesync/latest-2/item/nested.txt")
+            )
+            .unwrap(),
+            b"nested-v1"
+        );
+
+        // 2. Style::File uses `.shadowfilesync/versions/.shadowfilesync/files/...` and bumps
+        //    timestamp `+1s` on `AlreadyExists` instead of appending non-standard `(2)` suffixes.
+        let doc = root.join("sub/doc.txt");
+        fs::write(&doc, b"copy-1").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &doc,
+            "sub/doc.txt",
+            Deletion::Versions,
+            "",
+            Style::File,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        fs::write(&doc, b"copy-2").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &doc,
+            "sub/doc.txt",
+            Deletion::Versions,
+            "",
+            Style::File,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        let files_dir = root.join(".shadowfilesync/versions/.shadowfilesync/files/sub");
+        assert_eq!(
+            fs::read(files_dir.join("doc.txt 2026-01-01 120000.txt")).unwrap(),
+            b"copy-1"
+        );
+        assert_eq!(
+            fs::read(files_dir.join("doc.txt 2026-01-01 120001.txt")).unwrap(),
+            b"copy-2"
+        );
+
+        // 2b. Style::Folder intermediate file-vs-dir conflict bumps `+1s` cleanly.
+        let collision_file = root.join("clash");
+        fs::write(&collision_file, b"as-file").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &collision_file,
+            "clash",
+            Deletion::Versions,
+            "",
+            Style::Folder,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("clash")).unwrap();
+        let collision_child = root.join("clash/inside.txt");
+        fs::write(&collision_child, b"as-child").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &collision_child,
+            "clash/inside.txt",
+            Deletion::Versions,
+            "",
+            Style::Folder,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/2026-01-01 120000/clash")).unwrap(),
+            b"as-file"
+        );
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/2026-01-01 120001/clash/inside.txt"))
+                .unwrap(),
+            b"as-child"
+        );
+
+        // 3. Style::File with >255-byte stamped filename falls back to Style::Folder.
+        let long_name = format!("{}.txt", "a".repeat(240));
+        let long_path = root.join(&long_name);
+        fs::write(&long_path, b"long-file").unwrap();
+        archive_or_trash_file(
+            &policy,
+            &root,
+            &long_path,
+            &long_name,
+            Deletion::Versions,
+            "",
+            Style::File,
+            "2026-01-01 120000",
+            &DefaultPeerHost,
+            &cancel,
+            &ok_pol,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(
+                root.join(".shadowfilesync/versions/2026-01-01 120000")
+                    .join(&long_name)
+            )
+            .unwrap(),
+            b"long-file"
+        );
+
+        // 4. Custom version folder: Style::Folder bumps `+1s` on leaf & intermediate file-vs-dir
+        //    collisions; Style::File uses FreeFileSync `{name} {tag}{ext}` (including dotfiles &
+        //    >255-byte fallback to Style::Folder); Style::Replace falls back to `latest-<depth>/`.
+        let vroot = tmp.path().join("custom_versions");
+        let cfile = root.join("sub/c.txt");
+        fs::write(&cfile, b"custom-1").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &cfile,
+            "sub/c.txt",
+            &vroot.to_string_lossy(),
+            Style::Folder,
+            "2026-01-01 120000",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        fs::write(&cfile, b"custom-2").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &cfile,
+            "sub/c.txt",
+            &vroot.to_string_lossy(),
+            Style::Folder,
+            "2026-01-01 120000",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(vroot.join("2026-01-01 120000/sub/c.txt")).unwrap(),
+            b"custom-1"
+        );
+        assert_eq!(
+            fs::read(vroot.join("2026-01-01 120001/sub/c.txt")).unwrap(),
+            b"custom-2"
+        );
+
+        // Custom Style::File `{name} {tag}{ext}`, dotfile `.env`, `+1s` bump, and >255 fallback.
+        let vfile_root = tmp.path().join("custom_file_style");
+        let env_file = root.join(".env");
+        fs::write(&env_file, b"SECRET=1").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &env_file,
+            ".env",
+            &vfile_root.to_string_lossy(),
+            Style::File,
+            "2026-01-01 120000",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        fs::write(&env_file, b"SECRET=2").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &env_file,
+            ".env",
+            &vfile_root.to_string_lossy(),
+            Style::File,
+            "2026-01-01 120000",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(vfile_root.join(".env 2026-01-01 120000.env")).unwrap(),
+            b"SECRET=1"
+        );
+        assert_eq!(
+            fs::read(vfile_root.join(".env 2026-01-01 120001.env")).unwrap(),
+            b"SECRET=2"
+        );
+
+        let custom_doc = root.join("sub/report.txt");
+        fs::write(&custom_doc, b"rep-1").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &custom_doc,
+            "sub/report.txt",
+            &vfile_root.to_string_lossy(),
+            Style::File,
+            "2026-01-01 120000",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(vfile_root.join("sub/report.txt 2026-01-01 120000.txt")).unwrap(),
+            b"rep-1"
+        );
+
+        let long_custom = root.join(&long_name);
+        fs::write(&long_custom, b"long-custom").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &long_custom,
+            &long_name,
+            &vfile_root.to_string_lossy(),
+            Style::File,
+            "2026-01-01 120000",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(vfile_root.join("2026-01-01 120000").join(&long_name)).unwrap(),
+            b"long-custom"
+        );
+
+        // Custom Style::Replace depth-scoped fallback when an archived file collides with a dir.
+        let vrep_root = tmp.path().join("custom_replace");
+        let rep_file = root.join("node");
+        fs::write(&rep_file, b"node-file").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &rep_file,
+            "node",
+            &vrep_root.to_string_lossy(),
+            Style::Replace,
+            "",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(vrep_root.join("node")).unwrap(), b"node-file");
+        fs::create_dir_all(root.join("node")).unwrap();
+        let rep_child = root.join("node/leaf.txt");
+        fs::write(&rep_child, b"node-leaf").unwrap();
+        archive_custom_and_commit(
+            &policy,
+            &rep_child,
+            "node/leaf.txt",
+            &vrep_root.to_string_lossy(),
+            Style::Replace,
+            "",
+            &cancel,
+            &ok_pol,
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(vrep_root.join("latest-2/node/leaf.txt")).unwrap(),
+            b"node-leaf"
+        );
+    }
+
+    #[test]
+    fn batch_ops_preserve_committed_prefix_outcomes_on_mid_batch_revocation_or_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root_wire = SecurityPolicy::to_wire_path(&root);
+        let policy = test_policy(tmp.path());
+
+        // 1. batch_delete: item 0 archives with receipt, item 1 hits policy revocation (ERR_READ_ONLY),
+        //    item 2 must remain untouched on disk and outcome 0's ok+archive receipt is preserved!
+        let f0 = root.join("a.txt");
+        let f1 = root.join("b.txt");
+        let f2 = root.join("c.txt");
+        fs::write(&f0, b"alpha").unwrap();
+        fs::write(&f1, b"bravo").unwrap();
+        fs::write(&f2, b"charlie").unwrap();
+        let make_del_item = |op_id: u32, name: &str| {
+            let meta = fs::symlink_metadata(root.join(name)).unwrap();
+            let (sec, nsec) = system_time_to_sec_nsec(meta.modified().unwrap());
+            BatchDeleteItem {
+                op_id,
+                rel_path: name.to_owned(),
+                is_dir: false,
+                expected_size: meta.len(),
+                expected_mtime_sec: sec,
+                expected_mtime_nsec: nsec,
+                expected_file_id: meta_file_id(&meta),
+                expected_hash: None,
+            }
+        };
+        let del_req = BatchDeleteReq {
+            retain: true,
+            continue_on_error: true,
+            root_path: root_wire.clone(),
+            deletion: Deletion::Versions,
+            version_folder: String::new(),
+            version_style: Style::Folder,
+            timestamp_tag: "2026-01-01 120000".into(),
+            items: vec![
+                make_del_item(10, "a.txt"),
+                make_del_item(11, "b.txt"),
+                make_del_item(12, "c.txt"),
+            ],
+        };
+        let cancel = AtomicBool::new(false);
+        let calls = AtomicU32::new(0);
+        let del_out = batch_delete(&policy, &del_req, &DefaultPeerHost, &cancel, &|| {
+            // Item 0 calls refresh_policy once at loop top and inside archive_and_commit;
+            // revoke policy once item 0 has already been archived (after `a.txt` is gone).
+            calls.fetch_add(1, Relaxed);
+            if !f0.exists() {
+                bail!("ERR_READ_ONLY: 远程已切换为只读模式");
+            }
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(del_out.len(), 3);
+        assert_eq!(del_out[0].op_id, 10);
+        assert!(del_out[0].ok);
+        assert!(
+            del_out[0].archive.is_some(),
+            "committed ArchiveReceipt for item 0 must be preserved"
+        );
+        assert_eq!(del_out[1].op_id, 11);
+        assert!(!del_out[1].ok);
+        assert!(
+            del_out[1].error.starts_with("ERR_READ_ONLY:"),
+            "{}",
+            del_out[1].error
+        );
+        assert_eq!(del_out[2].op_id, 12);
+        assert!(!del_out[2].ok);
+        assert!(
+            f1.exists() && f2.exists(),
+            "items after revocation must not be deleted"
+        );
+
+        // 2. batch_move: item 0 succeeds, cancel flips before item 1 -> returns Ok(out) with
+        //    item 0 ok:true and item 1 ok:false (ERR_CANCELLED:).
+        let move_cancel = AtomicBool::new(false);
+        let move_req = BatchMoveReq {
+            root_path: root_wire.clone(),
+            items: vec![
+                BatchMoveItem {
+                    op_id: 20,
+                    from_rel: "b.txt".into(),
+                    to_rel: "b_moved.txt".into(),
+                    is_dir: false,
+                    expected: None,
+                },
+                BatchMoveItem {
+                    op_id: 21,
+                    from_rel: "c.txt".into(),
+                    to_rel: "c_moved.txt".into(),
+                    is_dir: false,
+                    expected: None,
+                },
+            ],
+        };
+        let move_out = batch_move(&policy, &move_req, &move_cancel, &|| {
+            if root.join("b_moved.txt").exists() {
+                move_cancel.store(true, Relaxed);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(move_out.len(), 2);
+        assert!(move_out[0].ok);
+        assert!(!move_out[1].ok);
+        assert!(
+            move_out[1].error.starts_with("ERR_CANCELLED:"),
+            "{}",
+            move_out[1].error
+        );
+        assert!(root.join("b_moved.txt").exists());
+        assert!(root.join("c.txt").exists() && !root.join("c_moved.txt").exists());
+
+        // 3. batch_mkdir: item 0 succeeds, policy revoked before item 1 -> returns Ok(out) with
+        //    item 0 ok:true and item 1 ok:false (ERR_AUTH:).
+        let mkdir_req = BatchMkdirReq {
+            require_absent: false,
+            continue_on_error: true,
+            root_path: root_wire,
+            rel_dirs: vec![(30, "d0".into()), (31, "d1".into())],
+        };
+        let mkdir_out = batch_mkdir(&policy, &mkdir_req, &|| {
+            if root.join("d0").exists() {
+                bail!("ERR_AUTH: 授权范围已收窄");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mkdir_out.len(), 2);
+        assert!(mkdir_out[0].ok);
+        assert!(!mkdir_out[1].ok);
+        assert!(
+            mkdir_out[1].error.starts_with("ERR_AUTH:"),
+            "{}",
+            mkdir_out[1].error
+        );
+        assert!(root.join("d0").is_dir());
+        assert!(!root.join("d1").exists());
+    }
+
+    #[test]
+    fn publish_stage_rolls_back_archived_target_when_expected_is_none_and_persist_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let policy = test_policy(tmp.path());
+        let cancel = AtomicBool::new(false);
+
+        let target = root.join("doc.txt");
+        fs::write(&target, b"original-data").unwrap();
+
+        let mut stage = StageFile::in_dir(&root).unwrap();
+        stage.write_all(b"new-v2").unwrap();
+        stage.flush().unwrap();
+        let tamper_handle = stage.as_file().try_clone().unwrap();
+        let sealed = PeerStage::seal(stage, 6).unwrap();
+
+        // First check_policy runs at start of `publish_stage_inner` (before `tmp.check()`).
+        // Second check_policy runs inside `archive_and_commit` right before `move_and_commit`,
+        // where mutating the sealed stage forces `tmp.persist(dst, false)` to fail AFTER
+        // `target` has already been moved into `.shadowfilesync/versions/...`.
+        let policy_calls = AtomicU32::new(0);
+        let tamper_mutex = Mutex::new(());
+        let res = publish_stage(
+            &policy,
+            &root,
+            "doc.txt",
+            sealed,
+            true,
+            None,
+            Deletion::Versions,
+            "",
+            Style::Folder,
+            "2026-01-01 120000",
+            false,
+            &DefaultPeerHost,
+            &cancel,
+            &|| {
+                let n = policy_calls.fetch_add(1, Relaxed);
+                if n == 1 {
+                    let _g = tamper_mutex.lock().unwrap();
+                    let mut h = tamper_handle.try_clone().unwrap();
+                    h.seek(SeekFrom::End(0)).unwrap();
+                    h.write_all(b"EXTRA").unwrap();
+                    h.flush().unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert!(res.is_err(), "tampered stage persist must fail");
+
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"original-data",
+            "failed persist must atomically restore original target when expected is None"
+        );
+        assert!(
+            !root
+                .join(".shadowfilesync/versions/2026-01-01 120000/doc.txt")
+                .exists(),
+            "rolled-back archive copy must not be left behind"
+        );
+    }
+
+    #[test]
+    fn build_delta_ops_with_checkpoints_records_exact_prefix_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("src.bin");
+        let data: Vec<u8> = (0..(200 * 1024u32)).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        let mut f = File::open(&path).unwrap();
+        let sig = DeltaSigResp {
+            file_size: 0,
+            block_size: 16 * 1024,
+            block_hashes: Vec::new(),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut ckpts = Vec::new();
+        let (total, full_hash, _) = build_delta_ops_with_checkpoints(
+            &mut f,
+            data.len() as u64,
+            &sig,
+            &cancel,
+            64 * 1024,
+            |off, h| ckpts.push((off, h.clone().finish_128().to_le_bytes())),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(total, data.len() as u64);
+        assert_eq!(full_hash, XxHash3_128::oneshot(&data).to_le_bytes());
+        assert_eq!(ckpts.len(), 3); // 64 KiB, 128 KiB, 192 KiB
+        for (off, hash) in ckpts {
+            assert_eq!(
+                hash,
+                XxHash3_128::oneshot(&data[..off as usize]).to_le_bytes()
+            );
+        }
     }
 }
