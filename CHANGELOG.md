@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- Native Android app built with Jetpack Compose and a shared Rust sync and peer engine (`sfs-protocol`, `sfs-peer`, `sfs-android-jni`) supporting Android ↔ Desktop, Android ↔ Android, and offline local folder sync.
+- Redesigned Device Link v2 protocol with full-duplex pipelined transfers, concurrent disk writes, inline checksum verification, adaptive LZ4 compression, resumable large-file and delta uploads, original-byte transfer rates, files-per-second metrics, and seamless automatic re-pairing after one-sided trust removal.
+- Desktop dual-side live scan progress cards in the main comparison view and Device Link sheet, including live item counts and current directories from connected peers.
+- Android GitHub Actions universal APK builds (`arm64-v8a` + `x86_64`) signed with a stable debug keystore and included in tagged GitHub Releases.
+
+### Changed
+- Android sync wizard matches desktop filtering capabilities including all seven built-in ignore files (`.gitignore`, `.ignore`, `.rgignore`, `.dockerignore`, `.npmignore`, `.prettierignore`, `.eslintignore`), `CACHEDIR.TAG`, preset groups, Pending/All review tabs, concrete source/target directory direction cards, inline peer pairing, and keep-screen-on during transfers.
+- Refreshed `README.md` with updated desktop and Android screenshots and documentation.
+
+### Fixed
+- Hardened peer filter parity, internal sync file exclusion (`*.ffs_db`, `*.ffs_tmp`, `*.sfs_tmp`, `*.ffs_lock`), version archiving layouts and atomic rollback, mid-batch revocation outcome preservation, controller registration lifecycle, and Linux `syncfs` coalescing.
+- Hardened desktop parent-directory cache invalidation across pause/prompt/retry waits (`wait_epoch`), Google Drive HTTP 401 refresh and stampede prevention across connect/stream/lock/bridge paths, async keyring deletion ordering, Windows WPD session pooling and MTP folder-cache recovery, Linux `usbfs` owned DMA buffers, Windows `StageDir` identity checks, and `PeerRemote::mkdir_exclusive` symlink/lock guards.
+- Hardened Android preview override/execution serialization, read-only peer mode normalization, IPv4-only NSD discovery with API 34+ `ServiceInfoCallback`, infinite-scroll pagination error handling, and 120Hz overlay recomposition isolation.
+
 ## [0.2.9] - 2026-12-25
 
 ### Changed
