@@ -11,8 +11,8 @@ android {
         applicationId = "io.shadowfilesync.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = System.getenv("SFS_VERSION_CODE")?.toIntOrNull() ?: 30
-        versionName = System.getenv("SFS_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.3.0"
+        versionCode = System.getenv("SFS_VERSION_CODE")?.toIntOrNull() ?: 31
+        versionName = System.getenv("SFS_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+### Changed
+- Added FastCopy-class local and peer file I/O optimizations: bounded decoupled producer-consumer read/hash/write pipelining with reusable thread-local buffers for solo large files (`>= 4 MiB`), single-pass source `XXH3-128` hashing with single-side destination read-back verification (cutting `--verify` disk reads in half while keeping Btrfs/XFS CoW reflinks), and `<= 64 MiB` sequential read/write burst batching for shared HDDs.
+- Enabled Linux small-file batching (`batch` and `verified_batch`) under `--continue-on-error`, cutting resilient small-file sync latency by ~3x, and reduced open file descriptors during verified batches by releasing source handles once hashed.
+- Reduced per-file Windows syscalls using handle-based `GetFileInformationByHandleEx(FileStreamInfo)` ADS enumeration, merged `created` + `modified` `SetFileTime` updates, `FILE_FLAG_SEQUENTIAL_SCAN` read hints, and zero-EOF-preserving extent preallocation (`FileAllocationInfo` on Windows NTFS, `F_PREALLOCATE` on macOS) across both local and Device Link transfers.
+- Accelerated macOS brand-new small-file writes (`<= 4 MiB`) on local APFS and journaled HFS+ volumes by using `F_BARRIERFSYNC` (with `fsync` fallback) sealed by directory `F_FULLFSYNC` barriers at commit time.
+- Added adaptive multi-worker local copying, lazy 256 KiB → 1 MiB buffer scaling, Linux `ioctl_ficlone` + chunked `copy_file_range`, and bounded large-file pipelining to `sfs-peer` and Android local folder sync.
+
+### Fixed
+- Hardened crash durability across untrusted and nested mounts (Linux/Android FUSE, legacy and modern `sdcardfs`, CIFS/SMB2/SMB/9P, macOS non-journaled FAT32/exFAT/FUSE, and nested submounts) with per-volume `syncfs` error latching, per-file `fsync` fallback, checked parent-directory flushing, and versioned archive subdirectory durability.
+- Hardened `FlushFailure` error-chain propagation so writeback errors abort immediately in both `--continue-on-error` and interactive GUI modes without losing root causes or updating sync history.
+- Bounded `CheckedParents` lifetimes with a 500 ms TTL, monotonic failure counters, and retry/pause invalidation across preflight, directory creation, batching, and peer downloads.
+- Kept Linux-only `ioctl_ficlone` and `copy_file_range` off Android builds to prevent Android 8–13 Zygote seccomp `SIGSYS` crashes.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

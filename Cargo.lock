@@ -3718,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "sfs-android-jni"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "sfs-peer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3761,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "sfs-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3802,7 +3802,7 @@ dependencies = [
 
 [[package]]
 name = "shadowfilesync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
