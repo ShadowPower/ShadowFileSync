@@ -40,16 +40,18 @@ fn component_overlap_icase(a: &Path, b: &Path) -> bool {
 #[cfg(target_os = "linux")]
 fn is_potentially_case_insensitive(dir: &Path) -> Option<bool> {
     let stat = rustix::fs::statfs(dir).ok()?;
-    const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
-    const EXFAT_SUPER_MAGIC: i64 = 0x2011_bab0;
-    const NTFS_SB_MAGIC: i64 = 0x5346_544e;
-    const NTFS3_SUPER_MAGIC: i64 = 0x7366_746e;
-    const SMB_SUPER_MAGIC: i64 = 0x517b;
-    const CIFS_SUPER_MAGIC: i64 = 0xff53_4d42;
-    const SMB2_SUPER_MAGIC: i64 = 0xfe53_4d42;
-    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+    const NTFS_SB_MAGIC: u64 = 0x5346_544e;
+    const NTFS3_SUPER_MAGIC: u64 = 0x7366_746e;
+    const SMB_SUPER_MAGIC: u64 = 0x517b;
+    const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+    const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    #[allow(clippy::unnecessary_cast)]
+    let f_type = (stat.f_type as u64) & 0xFFFF_FFFF;
     Some(matches!(
-        stat.f_type,
+        f_type,
         MSDOS_SUPER_MAGIC
             | EXFAT_SUPER_MAGIC
             | NTFS_SB_MAGIC
@@ -384,6 +386,11 @@ impl Anchor {
     }
     pub fn path(&self) -> &Path {
         &self.existing
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn unix_dev_ino(&self) -> Option<(u64, u64)> {
+        let identity = self.identity.as_ref()?;
+        Some((identity.dev(), identity.ino()))
     }
     #[cfg(unix)]
     pub(super) fn watch_identity(&self) -> Option<watch::Identity> {

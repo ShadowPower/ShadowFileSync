@@ -603,6 +603,7 @@ fn execute(mut args: Args, progress: &Arc<Progress>) -> Result<bool> {
     if !batch {
         return ui::run(data, jobs, history).map(|_| false);
     }
+    progress.set_track_active(false);
     let stop = progress.clone();
     let runner = std::thread::current();
     ctrlc::set_handler(move || {

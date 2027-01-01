@@ -171,6 +171,27 @@ pub(super) fn dir_at(path: &Path) -> FileId {
 }
 
 #[cfg(windows)]
+pub(super) fn entry_meta_and_id(path: &Path, is_dir: bool) -> std::io::Result<(Metadata, FileId)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = File::options()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let id = if special(&meta) || meta.is_dir() != is_dir {
+        None
+    } else if is_dir {
+        dir_handle(&file)
+    } else {
+        exact_handle(&file)
+    };
+    Ok((meta, id))
+}
+
+#[cfg(windows)]
 pub(super) fn at(path: &Path) -> FileId {
     handle(&open_entry(path).ok()?)
 }

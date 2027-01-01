@@ -73,7 +73,7 @@ impl Lease {
             _native: native,
         };
         lease.handle.as_file().write_all(&header)?;
-        lease.handle.as_file().sync_data()?;
+        crate::safety::sync_file_durable(lease.handle.as_file())?;
         crate::safety::sync_parent_dir(&lease.path);
         lease.header = header;
         Ok(lease)
@@ -101,7 +101,7 @@ impl Lease {
     fn heartbeat(&self) -> Result<()> {
         self.verify()?;
         self.handle.as_file().write_all(b" ")?;
-        self.handle.as_file().sync_data()?;
+        crate::safety::sync_file_durable(self.handle.as_file())?;
         Ok(())
     }
 }

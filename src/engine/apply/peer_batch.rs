@@ -248,12 +248,11 @@ fn validate_window_detail(
         }
     }
 
-    let parents = (!remote_only).then(|| {
-        let failed_before = p.decisions.failure_count.load(Acquire);
-        let retries_before = p.retries.load(Acquire);
-        CheckedParents::prepare_rows(&plan.pairs, group, p.wait_epoch())
-            .with_progress_baseline(failed_before, retries_before)
-    });
+    let parents = if !remote_only {
+        Some(CheckedParents::prepare_rows(&plan.pairs, group, p)?)
+    } else {
+        None
+    };
 
     let (remote_res, local_res) = rayon::join(
         || -> Result<Vec<usize>> {
@@ -762,6 +761,7 @@ fn run_mixed(
     limit: usize,
     small: usize,
     large: usize,
+    background: bool,
     p: &Progress,
     streams: impl FnOnce(BatchLanes, &dyn sfs_peer::host::TransferProgress) -> Result<()>,
     assets: impl FnOnce(usize, usize, &dyn sfs_peer::host::TransferProgress) -> Result<()> + Send,
@@ -777,9 +777,7 @@ fn run_mixed(
     let width = large.min(limit - reserved);
     let slots = small.min(limit - width);
     if slots == 0 {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(width)
-            .build()
+        let pool = crate::storage::build_pool(width, background, "peer-asset")
             .context("创建大文件传输线程池失败")?;
         pool.install(|| assets(width, width + slots, p))?;
         return if small == 0 {
@@ -797,9 +795,7 @@ fn run_mixed(
             .name("peer-assets".into())
             .spawn_scoped(scope, move || -> Result<()> {
                 let gp = sfs_peer::host::GroupAbortProgress::new(p, failed);
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(width)
-                    .build()
+                let pool = crate::storage::build_pool(width, background, "peer-asset")
                     .context("创建大文件传输线程池失败")?;
                 let r = pool.install(|| assets(width, width + slots, &gp));
                 if let Err(e) = r {
@@ -1218,6 +1214,7 @@ fn transfer_window(
             limit,
             batch.len(),
             large.len(),
+            plan.job.background_priority,
             p,
             |lanes, prog| {
                 if resilient {
@@ -1484,6 +1481,7 @@ fn transfer_window(
             limit,
             batch.len(),
             large.len(),
+            plan.job.background_priority,
             p,
             |lanes, prog| {
                 let target_root = &state.roots[target_side];
@@ -1564,9 +1562,9 @@ fn transfer_window(
                             if active.is_none()
                                 || last_track.elapsed() >= std::time::Duration::from_millis(50)
                             {
-                                active = Some(
-                                    p.track(plan.file_task(&group[files[0].file.op_id as usize])),
-                                );
+                                active = Some(p.track_with(|| {
+                                    plan.file_task(&group[files[0].file.op_id as usize])
+                                }));
                                 last_track = std::time::Instant::now();
                             }
                             let replace = files.iter().any(|entry| {
@@ -1809,10 +1807,16 @@ fn transfer_window(
                 std::thread::scope(|scope| -> Result<()> {
                     let dl_failed_pub = &dl_failed;
                     let resilient_failed_pub = &resilient_failed;
+                    let pub_workers = width.min(state.policy.workers.max(1)).max(1);
+                    let background_priority = plan.job.background_priority;
                     let publisher = std::thread::Builder::new()
                         .name("peer-publish".into())
                         .spawn_scoped(scope, move || -> Result<()> {
+                            if background_priority {
+                                crate::storage::lower_thread_priority();
+                            }
                             let res: Result<()> = (|| {
+                                let mut publish_pool: Option<rayon::ThreadPool> = None;
                                 for first in &rx {
                                     let mut staged = Vec::with_capacity(width);
                                     staged.push(first);
@@ -1840,8 +1844,8 @@ fn transfer_window(
                                             }
                                             _ => bail!("下载来源已改变，请重新比较"),
                                         };
-                                    staged.into_par_iter().try_for_each(
-                                        |mut item| -> Result<()> {
+                                    let commit_item =
+                                        |mut item: UncommittedStaged<'_>| -> Result<()> {
                                             if bad_set.contains(&item.idx) {
                                                 // Dropped here: UncommittedStaged rolls back progress!
                                                 return Ok(());
@@ -1875,8 +1879,25 @@ fn transfer_window(
                                                 }
                                                 Err(e) => Err(e),
                                             }
-                                        },
-                                    )?;
+                                        };
+                                    if staged.len() <= 1 || pub_workers <= 1 {
+                                        staged.into_iter().try_for_each(commit_item)?;
+                                    } else {
+                                        let pool = match publish_pool.as_ref() {
+                                            Some(pool) => pool,
+                                            None => publish_pool.insert(
+                                                crate::storage::build_pool(
+                                                    pub_workers,
+                                                    background_priority,
+                                                    "peer-pub",
+                                                )
+                                                .context("创建下载提交线程池失败")?,
+                                            ),
+                                        };
+                                        pool.install(|| {
+                                            staged.into_par_iter().try_for_each(commit_item)
+                                        })?;
+                                    }
                                 }
                                 Ok(())
                             })();
@@ -1889,9 +1910,10 @@ fn transfer_window(
                     let result = large.par_iter().try_for_each(|&idx| -> Result<()> {
                         sfs_peer::host::TransferProgress::check(&gp)?;
                         let op = &group[idx];
-                        let _file = p.track(plan.file_task(op));
+                        let _file = p.track_with(|| plan.file_task(op));
                         let step = (|| -> Result<UncommittedStaged<'_>> {
                             op.validate_side(state, target_side, p, false)?;
+                            let wait_before = p.wait_epoch();
                             check_parents(&state.roots[target_side], op.path(target_side), true)?;
                             let sz = op.sides[src_side].as_ref().unwrap().size;
                             let tmp = plan.prepare_with_progress(
@@ -1900,6 +1922,7 @@ fn transfer_window(
                                 false,
                                 total,
                                 Some(commit),
+                                wait_before,
                                 p,
                                 Some(&gp),
                             )?;
@@ -2048,8 +2071,8 @@ pub(super) fn peer_batch_deletes(
             // Recheck every shared component after the checks that reused it.
             // A late symlink or missing parent cannot prove source absence.
             let root = &state.roots[source];
-            if let Some(dirs) = parents.by_root.get(root) {
-                for rel in dirs.keys() {
+            if let Some(entry) = parents.by_root.get(root) {
+                for rel in entry.dirs.keys() {
                     p.check()?;
                     ensure!(
                         metadata(&root.join(rel))?.is_some_and(|m| m.is_dir()),
@@ -2080,7 +2103,7 @@ pub(super) fn peer_batch_deletes(
         .collect::<Result<_>>()?;
     p.check()?;
     server.check_writer()?;
-    let _file = p.track(plan.file_task(&group[0]));
+    let _file = p.track_with(|| plan.file_task(&group[0]));
     let outcomes = match peer.session()?.batch_delete(&BatchDeleteReq {
         retain: retain_versions(plan, pair),
         continue_on_error: false,

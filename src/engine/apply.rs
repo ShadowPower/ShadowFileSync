@@ -1,3 +1,4 @@
+mod delete;
 mod durability;
 mod export;
 mod peer_batch;
@@ -107,8 +108,15 @@ impl Staged {
                         return Err(err.into());
                     }
                     let _ = fs::remove_dir(&parked);
-                } else {
-                    fs::rename(self.path(), target)?;
+                } else if let Err(err) = fs::rename(self.path(), target) {
+                    if err.kind() == ErrorKind::PermissionDenied {
+                        transfer::clear_readonly(target);
+                        if fs::rename(self.path(), target).is_err() {
+                            return Err(err.into());
+                        }
+                    } else {
+                        return Err(err.into());
+                    }
                 }
             } else {
                 moves::rename(self.path(), target)?;
@@ -321,8 +329,10 @@ impl Staged {
 }
 
 const BATCH_SIZE: usize = 2048;
+const SLICE_WINDOW: usize = BATCH_SIZE;
 const DELETE_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
 const PARENT_CACHE_TTL: Duration = Duration::from_millis(500);
+const PARENT_CACHE_MAX_DIRS: usize = 4_096;
 const BATCH_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const BATCH_MIN: usize = 16;
 const HDD_BATCH_FILE_MAX: u64 = 4 * 1024 * 1024;
@@ -458,20 +468,88 @@ fn check_parents_with(
     Ok(true)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DirEntry {
+    pub(super) exists: bool,
+    #[cfg(target_os = "linux")]
+    dev: Option<u64>,
+}
+
+pub(super) struct RootParents {
+    #[cfg(target_os = "linux")]
+    root_dev: u64,
+    pub(super) dirs: HashMap<PathBuf, DirEntry>,
+}
+
+// Window-scoped freshness gate for remote `preflight_files` listings (<= SLICE_WINDOW rows).
+// Captured BEFORE listing so any pause, interactive prompt, failure, or retry during or after
+// the remote listing immediately invalidates it. Intentionally does NOT expire against the
+// 500 ms local-FS `PARENT_CACHE_TTL`, because WAN remote listings routinely exceed 500 ms.
+#[derive(Clone, Copy)]
+pub(super) struct ListedFreshness {
+    wait_epoch: u64,
+    failed: u64,
+    retries: u64,
+}
+
+impl ListedFreshness {
+    pub(super) fn capture(p: &Progress) -> Self {
+        Self {
+            wait_epoch: p.wait_epoch(),
+            failed: p.decisions.failure_count.load(Acquire),
+            retries: p.retries.load(Acquire),
+        }
+    }
+
+    pub(super) fn is_fresh(&self, p: &Progress) -> bool {
+        !p.waiting_for_input()
+            && p.wait_epoch() == self.wait_epoch
+            && p.decisions.failure_count.load(Acquire) == self.failed
+            && p.retries.load(Acquire) == self.retries
+    }
+}
+
+fn preflight_listed_window(
+    state: &PairState,
+    rows: &[&Row],
+    p: &Progress,
+) -> Result<([Vec<bool>; 2], Option<ListedFreshness>)> {
+    if rows.is_empty() || (state.server(0).is_none() && state.server(1).is_none()) {
+        return Ok(([Vec::new(), Vec::new()], None));
+    }
+    p.check()?;
+    let fresh = ListedFreshness::capture(p);
+    let listed = |side| -> Result<Vec<bool>> {
+        let mut flags = Vec::new();
+        if let Some(remote) = state.server(side) {
+            let ids = remote.preflight_files(rows, side, p)?;
+            if !ids.is_empty() {
+                flags.resize(rows.len(), false);
+                for i in ids {
+                    flags[i] = true;
+                }
+            }
+        }
+        Ok(flags)
+    };
+    let (left, right) = rayon::join(|| listed(0), || listed(1));
+    Ok(([left?, right?], Some(fresh)))
+}
+
 // Phase-scoped parent/root verification cache. Never shared across phases,
 // waits/pauses/prompts, or retries, and never caches errors: any unexpected
 // or invalid component falls back to uncached `check_parents` so error
 // handling and retries stay identical.
-struct CheckedParents {
+pub(super) struct CheckedParents {
     mtp: remote::mtp::Preview,
-    by_root: HashMap<PathBuf, HashMap<PathBuf, bool>>,
+    pub(super) by_root: HashMap<PathBuf, RootParents>,
     wait_epoch: u64,
     checked_at: std::time::Instant,
     progress_baseline: Option<(u64, u64)>,
 }
 
 impl CheckedParents {
-    fn new(wait_epoch: u64) -> Self {
+    pub(super) fn new(wait_epoch: u64) -> Self {
         Self {
             mtp: remote::mtp::Preview::default(),
             by_root: HashMap::new(),
@@ -481,13 +559,18 @@ impl CheckedParents {
         }
     }
 
-    fn with_progress_baseline(mut self, failures_before: u64, retries_before: u64) -> Self {
+    pub(super) fn with_progress_baseline(
+        mut self,
+        failures_before: u64,
+        retries_before: u64,
+    ) -> Self {
         self.progress_baseline = Some((failures_before, retries_before));
         self
     }
 
-    fn is_fresh(&self, p: &Progress) -> bool {
-        p.wait_epoch() == self.wait_epoch
+    pub(super) fn is_fresh(&self, p: &Progress) -> bool {
+        !p.waiting_for_input()
+            && p.wait_epoch() == self.wait_epoch
             && self.checked_at.elapsed() < PARENT_CACHE_TTL
             && self.progress_baseline.is_none_or(|(failures, retries)| {
                 p.decisions.failure_count.load(Acquire) == failures
@@ -495,7 +578,11 @@ impl CheckedParents {
             })
     }
 
-    fn refresh_if_stale(
+    pub(super) fn clear(&mut self) {
+        self.by_root.clear();
+    }
+
+    pub(super) fn refresh_if_stale(
         &mut self,
         p: &Progress,
         last_wait_epoch: &mut u64,
@@ -519,12 +606,26 @@ impl CheckedParents {
         false
     }
 
-    fn ensure_root(&mut self, root: &Path) -> Option<&mut HashMap<PathBuf, bool>> {
+    fn ensure_root(&mut self, root: &Path) -> Option<&mut RootParents> {
         if !self.by_root.contains_key(root) {
-            if metadata(root).ok().flatten().is_some_and(|m| m.is_dir())
+            if let Some(m) = metadata(root).ok().flatten().filter(Metadata::is_dir)
                 && root.canonicalize().ok().as_deref() == Some(root)
             {
-                self.by_root.insert(root.to_owned(), HashMap::new());
+                #[cfg(target_os = "linux")]
+                let root_dev = {
+                    use std::os::unix::fs::MetadataExt;
+                    m.dev()
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = m;
+                self.by_root.insert(
+                    root.to_owned(),
+                    RootParents {
+                        #[cfg(target_os = "linux")]
+                        root_dev,
+                        dirs: HashMap::new(),
+                    },
+                );
             } else {
                 return None;
             }
@@ -532,10 +633,25 @@ impl CheckedParents {
         self.by_root.get_mut(root)
     }
 
-    fn record(&mut self, root: &Path, rel: &Path, cache_missing: bool) {
-        let Some(dirs) = self.ensure_root(root) else {
+    fn dir_count(&self) -> usize {
+        self.by_root.values().map(|r| r.dirs.len()).sum()
+    }
+
+    pub(super) fn record(&mut self, root: &Path, rel: &Path, cache_missing: bool) {
+        self.record_capped(root, rel, cache_missing, usize::MAX);
+    }
+
+    fn record_capped(&mut self, root: &Path, rel: &Path, cache_missing: bool, max_dirs: usize) {
+        let current_total = self.dir_count();
+        if current_total >= max_dirs {
+            return;
+        }
+        let Some(root_entry) = self.ensure_root(root) else {
             return;
         };
+        let other_dirs = current_total - root_entry.dirs.len();
+        let root_limit = max_dirs.saturating_sub(other_dirs);
+        let dirs = &mut root_entry.dirs;
         let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return;
         };
@@ -547,23 +663,61 @@ impl CheckedParents {
         for part in parent.components() {
             rel_cur.push(part);
             full_cur.push(part);
-            if let Some(&exists) = dirs.get(&rel_cur) {
-                if exists {
+            if let Some(entry) = dirs.get(&rel_cur) {
+                if entry.exists {
                     continue;
                 }
-                if cache_missing {
-                    dirs.insert(parent.to_owned(), false);
+                if cache_missing && dirs.len() < root_limit {
+                    dirs.insert(
+                        parent.to_owned(),
+                        DirEntry {
+                            exists: false,
+                            #[cfg(target_os = "linux")]
+                            dev: None,
+                        },
+                    );
                 }
+                return;
+            }
+            if dirs.len() >= root_limit {
                 return;
             }
             match metadata(&full_cur) {
                 Ok(Some(m)) if m.is_dir() => {
-                    dirs.insert(rel_cur.clone(), true);
+                    #[cfg(target_os = "linux")]
+                    let dev = {
+                        use std::os::unix::fs::MetadataExt;
+                        Some(m.dev())
+                    };
+                    dirs.insert(
+                        rel_cur.clone(),
+                        DirEntry {
+                            exists: true,
+                            #[cfg(target_os = "linux")]
+                            dev,
+                        },
+                    );
                 }
                 Ok(None) => {
                     if cache_missing {
-                        dirs.insert(rel_cur, false);
-                        dirs.insert(parent.to_owned(), false);
+                        dirs.insert(
+                            rel_cur,
+                            DirEntry {
+                                exists: false,
+                                #[cfg(target_os = "linux")]
+                                dev: None,
+                            },
+                        );
+                        if dirs.len() < root_limit {
+                            dirs.insert(
+                                parent.to_owned(),
+                                DirEntry {
+                                    exists: false,
+                                    #[cfg(target_os = "linux")]
+                                    dev: None,
+                                },
+                            );
+                        }
                     }
                     return;
                 }
@@ -572,20 +726,93 @@ impl CheckedParents {
         }
     }
 
-    fn mark_existing(&mut self, root: &Path, rel_dir: &Path) {
-        if let Some(dirs) = self.by_root.get_mut(root) {
-            dirs.insert(rel_dir.to_owned(), true);
+    pub(super) fn mark_existing(&mut self, root: &Path, rel_dir: &Path) {
+        if let Some(root_entry) = self.by_root.get_mut(root) {
+            root_entry.dirs.insert(
+                rel_dir.to_owned(),
+                DirEntry {
+                    exists: true,
+                    #[cfg(target_os = "linux")]
+                    dev: None,
+                },
+            );
         }
     }
 
-    fn prepare_rows<T: std::ops::Deref<Target = Row>>(
+    /// Record `root` and every ancestor of `rel`'s parent as existing after an
+    /// uncached `check_parents(root, rel, true)` just succeeded.
+    pub(super) fn note_verified_parents(&mut self, root: &Path, rel: &Path) {
+        if !self.by_root.contains_key(root) {
+            #[cfg(target_os = "linux")]
+            let root_dev = {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(Some(m)) = metadata(root) else {
+                    return;
+                };
+                if !m.is_dir() {
+                    return;
+                }
+                m.dev()
+            };
+            self.by_root.insert(
+                root.to_owned(),
+                RootParents {
+                    #[cfg(target_os = "linux")]
+                    root_dev,
+                    dirs: HashMap::new(),
+                },
+            );
+        }
+        let Some(root_entry) = self.by_root.get_mut(root) else {
+            return;
+        };
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return;
+        };
+        let mut cur = PathBuf::new();
+        for part in parent.components() {
+            cur.push(part);
+            root_entry
+                .dirs
+                .entry(cur.clone())
+                .and_modify(|e| e.exists = true)
+                .or_insert(DirEntry {
+                    exists: true,
+                    #[cfg(target_os = "linux")]
+                    dev: None,
+                });
+        }
+    }
+
+    fn prepare_rows_with_budget<T: std::ops::Deref<Target = Row>>(
         pairs: &[PairState],
         rows: &[T],
-        wait_epoch: u64,
-    ) -> Self {
-        let mut cache = Self::new(wait_epoch);
+        p: &Progress,
+        cache_missing: bool,
+        max_dirs: usize,
+        max_build_time: Duration,
+    ) -> Result<Self> {
+        p.check()?;
+        let wait_epoch = p.wait_epoch();
+        let failed_before = p.decisions.failure_count.load(Acquire);
+        let retries_before = p.retries.load(Acquire);
+        // Capture `checked_at` BEFORE walking so entries are never treated as
+        // fresher than when they were stat'd; stop populating early at half the
+        // TTL so populated entries still retain usable cache life.
+        let mut cache = Self::new(wait_epoch).with_progress_baseline(failed_before, retries_before);
         let mut last = [None; 2];
-        for row in rows {
+        for (idx, row) in rows.iter().enumerate() {
+            if idx.is_multiple_of(64) {
+                if idx != 0 {
+                    p.check()?;
+                    if !cache.is_fresh(p) {
+                        break;
+                    }
+                }
+                if cache.dir_count() >= max_dirs || cache.checked_at.elapsed() >= max_build_time {
+                    break;
+                }
+            }
             let state = &pairs[row.pair];
             if row.follows_links() {
                 continue;
@@ -599,26 +826,84 @@ impl CheckedParents {
                 let path = row.path(side);
                 let key = (row.pair, path.parent().map(Path::as_os_str));
                 if *previous != Some(key) {
-                    cache.record(&state.roots[side], path, true);
+                    if cache.dir_count() >= max_dirs || cache.checked_at.elapsed() >= max_build_time
+                    {
+                        return Ok(cache);
+                    }
+                    cache.record_capped(&state.roots[side], path, cache_missing, max_dirs);
                     *previous = Some(key);
                 }
                 if row.diff == Diff::Moved {
-                    cache.record(&state.roots[side], row.path(1 - side), true);
+                    if cache.dir_count() >= max_dirs || cache.checked_at.elapsed() >= max_build_time
+                    {
+                        return Ok(cache);
+                    }
+                    cache.record_capped(
+                        &state.roots[side],
+                        row.path(1 - side),
+                        cache_missing,
+                        max_dirs,
+                    );
                 }
             }
         }
-        cache
+        Ok(cache)
     }
 
-    fn lookup(&self, root: &Path, rel: &Path) -> Option<bool> {
-        let dirs = self.by_root.get(root)?;
+    fn prepare_rows_with_missing<T: std::ops::Deref<Target = Row>>(
+        pairs: &[PairState],
+        rows: &[T],
+        p: &Progress,
+        cache_missing: bool,
+    ) -> Result<Self> {
+        Self::prepare_rows_with_budget(
+            pairs,
+            rows,
+            p,
+            cache_missing,
+            PARENT_CACHE_MAX_DIRS,
+            PARENT_CACHE_TTL / 2,
+        )
+    }
+
+    pub(super) fn prepare_rows<T: std::ops::Deref<Target = Row>>(
+        pairs: &[PairState],
+        rows: &[T],
+        p: &Progress,
+    ) -> Result<Self> {
+        Self::prepare_rows_with_missing(pairs, rows, p, true)
+    }
+
+    pub(super) fn prepare_existing_rows<T: std::ops::Deref<Target = Row>>(
+        pairs: &[PairState],
+        rows: &[T],
+        p: &Progress,
+    ) -> Result<Self> {
+        Self::prepare_rows_with_missing(pairs, rows, p, false)
+    }
+
+    pub(super) fn lookup(&self, root: &Path, rel: &Path) -> Option<bool> {
+        let root_entry = self.by_root.get(root)?;
         let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
             return Some(true);
         };
-        dirs.get(parent).copied()
+        root_entry.dirs.get(parent).map(|e| e.exists)
     }
 
-    fn check_parents(&self, root: &Path, rel: &Path, create: bool) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    fn parent_dev(&self, root: &Path, rel: &Path) -> Option<u64> {
+        let root_entry = self.by_root.get(root)?;
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Some(root_entry.root_dev);
+        };
+        root_entry
+            .dirs
+            .get(parent)
+            .filter(|e| e.exists)
+            .and_then(|e| e.dev)
+    }
+
+    pub(super) fn check_parents(&self, root: &Path, rel: &Path, create: bool) -> Result<bool> {
         if let Some(exists) = self.lookup(root, rel)
             && (exists || !create)
         {
@@ -626,6 +911,23 @@ impl CheckedParents {
         }
         check_parents(root, rel, create)
     }
+}
+
+fn note_if_untrusted(
+    commit: &Commit<'_>,
+    root: &Path,
+    rel: &Path,
+    full_path: &Path,
+    cache: Option<&CheckedParents>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(dev) = cache.and_then(|c| c.parent_dev(root, rel)) {
+        commit.note_if_untrusted_dev(dev);
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (root, rel, cache);
+    commit.note_if_untrusted_path(full_path);
 }
 
 pub(super) fn validate(
@@ -698,6 +1000,27 @@ fn validate_with_parents(
         return Ok(());
     }
     let path = root.join(rel);
+    #[cfg(windows)]
+    let (actual, preloaded_id) = if matches!(validation, Validation::Preview(_))
+        && let Some(stamp) = expected
+        && stamp.extra().link.is_none()
+        && stamp.file_id.or(stamp.extra().preview_id).is_some()
+    {
+        match file_id::entry_meta_and_id(&path, stamp.dir) {
+            Ok((m, id)) => {
+                ensure!(!special(&m), "路径含链接或特殊文件：{}", path.display());
+                (Some(m), Some(id))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => (None, None),
+            Err(_) => (leaf_metadata(&path, false)?, None),
+        }
+    } else {
+        (
+            leaf_metadata(&path, expected.is_some_and(|s| s.extra().link.is_some()))?,
+            None,
+        )
+    };
+    #[cfg(not(windows))]
     let actual = leaf_metadata(&path, expected.is_some_and(|s| s.extra().link.is_some()))?;
     let same = match (actual, expected) {
         (None, None) => true,
@@ -709,11 +1032,13 @@ fn validate_with_parents(
                 // Move detection excludes hard links. For a preview we must
                 // still compare the actual ID even if the link count changed.
                 #[cfg(windows)]
-                let current = if stamp.dir {
-                    file_id::dir_at(&path)
-                } else {
-                    file_id::exact_at(&path)
-                };
+                let current = preloaded_id.unwrap_or_else(|| {
+                    if stamp.dir {
+                        file_id::dir_at(&path)
+                    } else {
+                        file_id::exact_at(&path)
+                    }
+                });
                 #[cfg(unix)]
                 let current = {
                     use std::os::unix::fs::MetadataExt;
@@ -853,7 +1178,7 @@ impl Operation<'_> {
 
 impl Plan {
     pub(super) fn validate(&self, row: &Row, p: &Progress, hash: bool) -> Result<()> {
-        self.validate_with_parents(row, p, hash, None, [false; 2])
+        self.validate_with_parents(row, p, hash, None, [false; 2], None)
     }
 
     fn validate_side_with_parents(
@@ -904,6 +1229,7 @@ impl Plan {
         hash: bool,
         parents: Option<&CheckedParents>,
         listed: [bool; 2],
+        listed_fresh: Option<&ListedFreshness>,
     ) -> Result<()> {
         let state = &self.pairs[row.pair];
         if !row.moves_only()
@@ -944,11 +1270,12 @@ impl Plan {
         let policy = row.policy(state);
         let check = |i: usize| -> Result<()> {
             let root = &state.roots[i];
-            let validation = if listed[i] && parents.is_some() && hash {
-                state
-                    .server(i)
-                    .unwrap()
-                    .validate_contents(row.path(i), row.sides[i].as_ref(), p)
+            let validation = if listed[i]
+                && listed_fresh.is_some_and(|fresh| fresh.is_fresh(p))
+                && hash
+                && let Some(remote) = state.server(i)
+            {
+                remote.validate_contents(row.path(i), row.sides[i].as_ref(), p)
             } else {
                 Self::validate_side_with_parents(row, state, i, p, hash, parents)
             };
@@ -1234,6 +1561,11 @@ impl Plan {
         if parents.is_empty() {
             return Ok(());
         }
+        let mut last_wait_epoch = p.wait_epoch();
+        let mut last_failed = p.decisions.failure_count.load(Acquire);
+        let mut last_retries = p.retries.load(Acquire);
+        let mut cache =
+            CheckedParents::new(last_wait_epoch).with_progress_baseline(last_failed, last_retries);
         for row in &self.rows {
             p.check()?;
             if !row.is_dir() {
@@ -1246,7 +1578,22 @@ impl Plan {
                     .is_some_and(|s| s.extra().preview_id.is_some())
                     && parents.contains(&(row.pair, side, row.path(side)))
                 {
-                    row.validate_side(state, side, p, false)?;
+                    cache.refresh_if_stale(
+                        p,
+                        &mut last_wait_epoch,
+                        &mut last_failed,
+                        &mut last_retries,
+                    );
+                    if !row.follows_links() && cache.is_fresh(p) {
+                        cache.record(&state.roots[side], row.path(side), false);
+                    }
+                    Self::validate_side_with_parents(row, state, side, p, false, Some(&cache))?;
+                    if !row.follows_links()
+                        && row.sides[side].as_ref().is_some_and(|s| s.dir)
+                        && cache.is_fresh(p)
+                    {
+                        cache.mark_existing(&state.roots[side], row.path(side));
+                    }
                 }
             }
         }
@@ -1424,94 +1771,113 @@ impl Plan {
                             group = &peer_fallback;
                         }
                     }
-                    let parents_epoch = p.wait_epoch();
-                    let parents_failed = p.decisions.failure_count.load(Acquire);
-                    let parents_retries = p.retries.load(Acquire);
-                    let parents = if p.can_prompt() {
-                        CheckedParents::new(parents_epoch)
-                    } else {
-                        CheckedParents::prepare_rows(&self.pairs, group, parents_epoch)
-                    }
-                    .with_progress_baseline(parents_failed, parents_retries);
                     let state = &self.pairs[group[0].pair];
-                    let listed = |side| -> Result<Vec<bool>> {
-                        let mut flags = Vec::new();
-                        if let Some(remote) = state.server(side) {
-                            let ids = remote.preflight_files(group, side, p)?;
-                            if !ids.is_empty() {
-                                flags.resize(group.len(), false);
-                                for i in ids {
-                                    flags[i] = true;
-                                }
-                            }
-                        }
-                        Ok(flags)
-                    };
-                    let (left, right) = rayon::join(|| listed(0), || listed(1));
-                    let listed = [left?, right?];
-                    let check = |(idx, r): (usize, &&Row)| {
-                        let t = r.action.target().unwrap();
-                        let side = if r.action.deletes() || r.moves_only() {
-                            t
-                        } else {
-                            1 - t
-                        };
-                        let _file =
-                            p.track(FileTask::Check(r.physical(&self.pairs[r.pair], side, true)));
-                        self.file_step(r, p, |retry| {
-                            let mut first = !retry;
-                            retry::run(&self.job, p, || {
-                                let cache = (first && parents.is_fresh(p)).then_some(&parents);
-                                first = false;
-                                self.validate_with_parents(
-                                    r,
-                                    p,
-                                    true,
-                                    cache,
-                                    listed
-                                        .each_ref()
-                                        .map(|s| s.get(idx).copied().unwrap_or(false)),
-                                )
+                    let check_one =
+                        |idx: usize,
+                         r: &Row,
+                         parents: &CheckedParents,
+                         listed: &[Vec<bool>; 2],
+                         window_listed_fresh: Option<&ListedFreshness>| {
+                            let t = r.action.target().unwrap();
+                            let side = if r.action.deletes() || r.moves_only() {
+                                t
+                            } else {
+                                1 - t
+                            };
+                            let _file = p.track_with(|| {
+                                FileTask::Check(r.physical(&self.pairs[r.pair], side, true))
+                            });
+                            self.file_step(r, p, |retry| {
+                                let mut first = !retry;
+                                retry::run(&self.job, p, || {
+                                    let is_first = first;
+                                    first = false;
+                                    let cache =
+                                        (is_first && parents.is_fresh(p)).then_some(parents);
+                                    let listed_gate =
+                                        window_listed_fresh.filter(|f| is_first && f.is_fresh(p));
+                                    let row_listed = if listed_gate.is_some() {
+                                        listed
+                                            .each_ref()
+                                            .map(|s| s.get(idx).copied().unwrap_or(false))
+                                    } else {
+                                        [false; 2]
+                                    };
+                                    self.validate_with_parents(
+                                        r,
+                                        p,
+                                        true,
+                                        cache,
+                                        row_listed,
+                                        listed_gate,
+                                    )
+                                })
                             })
-                        })
-                        .map(|_| ())
-                    };
+                            .map(|_| ())
+                        };
                     if !self.job.continue_on_error && !p.can_prompt() {
-                        return group.par_iter().enumerate().try_for_each(check);
+                        for window in group.chunks(SLICE_WINDOW) {
+                            let (listed, listed_fresh) = preflight_listed_window(state, window, p)?;
+                            let parents = CheckedParents::prepare_rows(&self.pairs, window, p)?;
+                            let window_listed_fresh =
+                                listed_fresh.as_ref().filter(|f| f.is_fresh(p));
+                            window.par_iter().enumerate().try_for_each(|(i, r)| {
+                                check_one(i, r, &parents, &listed, window_listed_fresh)
+                            })?;
+                        }
+                        return Ok(());
                     }
-                    for row in group
+                    let (dirs, non_dirs): (Vec<&Row>, Vec<&Row>) = group
                         .iter()
-                        .enumerate()
-                        .filter(|(_, r)| r.is_dir() && !r.action.deletes() && !r.moves_only())
-                    {
-                        check(row)?;
+                        .copied()
+                        .partition(|r| r.is_dir() && !r.action.deletes() && !r.moves_only());
+                    let empty_listed = [Vec::new(), Vec::new()];
+                    for window in dirs.chunks(SLICE_WINDOW) {
+                        let parents = CheckedParents::prepare_rows(&self.pairs, window, p)?;
+                        for &r in window {
+                            check_one(0, r, &parents, &empty_listed, None)?;
+                        }
                     }
-                    group
-                        .par_iter()
-                        .enumerate()
-                        .filter(|(_, r)| !r.is_dir() || r.action.deletes() || r.moves_only())
-                        .try_for_each(check)
+                    for window in non_dirs.chunks(SLICE_WINDOW) {
+                        let (listed, listed_fresh) = preflight_listed_window(state, window, p)?;
+                        let parents = CheckedParents::prepare_rows(&self.pairs, window, p)?;
+                        let window_listed_fresh = listed_fresh.as_ref().filter(|f| f.is_fresh(p));
+                        window.par_iter().enumerate().try_for_each(|(i, r)| {
+                            check_one(i, r, &parents, &listed, window_listed_fresh)
+                        })?;
+                    }
+                    Ok(())
                 })
             },
         )?;
-        actions.sort_by_key(|r| {
+        actions.sort_by_cached_key(|r| {
             if r.is_dir() && r.moves_only() {
-                (3, usize::MAX - r.rel.components().count(), 0)
+                (3u8, usize::MAX - r.rel.components().count(), 0usize, None)
             } else if r.action.deletes() {
-                (2, usize::MAX - r.rel.components().count(), 0)
+                let t = r.action.target().unwrap();
+                let group = (r.pair << 2) | (t << 1) | usize::from(r.is_dir());
+                let parent = r.path(t).parent().map(Path::as_os_str);
+                (
+                    2u8,
+                    usize::MAX - r.path(t).components().count(),
+                    group,
+                    parent,
+                )
             } else if !r.is_dir() {
                 // Adjacent file names can have radically different sizes.
                 // Collect local small files without fragmenting the I/O pool.
                 (
-                    1,
+                    1u8,
                     r.pair,
                     (self.transfer_policy(r).workers << 1) | usize::from(!self.can_batch(r)),
+                    None,
                 )
             } else if self.copy_destination.is_some() {
                 (
-                    0,
+                    0u8,
                     0,
                     r.path(r.action.target().unwrap()).components().count(),
+                    None,
                 )
             } else {
                 // Keep parents ahead of descendants. At a given depth,
@@ -1523,7 +1889,7 @@ impl Plan {
                 } else {
                     depth
                 };
-                (0, r.pair, order)
+                (0u8, r.pair, order, None)
             }
         });
         let remaining;
@@ -2009,10 +2375,8 @@ impl Plan {
             |_, group| (group[0].pair, self.policy(group[0].pair)),
             |_, wave| {
                 wave.par_iter().try_for_each(|group| {
-                    // A user decision can leave directory creation waiting indefinitely.
-                    // Disable parent caching when interactive prompts are enabled, and
-                    // invalidate across any pause/wait or error decision.
-                    let allow_dir_cache = !p.can_prompt();
+                    // Phase-scoped parent cache; automatically invalidated on any
+                    // pause/prompt wait_epoch bump, failure, retry, or 500ms TTL.
                     let mut last_wait_epoch = p.wait_epoch();
                     let mut last_failed = p.decisions.failure_count.load(Acquire);
                     let mut last_retries = p.retries.load(Acquire);
@@ -2066,7 +2430,7 @@ impl Plan {
                                 );
                                 let t = row.action.target().unwrap();
                                 let state = &self.pairs[row.pair];
-                                if allow_dir_cache && !row.follows_links() {
+                                if !row.follows_links() && dir_parents.is_fresh(p) {
                                     for side in 0..2 {
                                         if state.server(side).is_none() {
                                             dir_parents.record(
@@ -2077,7 +2441,7 @@ impl Plan {
                                         }
                                     }
                                 }
-                                let _file = p.track(self.file_task(row));
+                                let _file = p.track_with(|| self.file_task(row));
                                 let created = self.file_step(row, p, |retry| {
                                     if retry {
                                         checked_at = None;
@@ -2086,10 +2450,8 @@ impl Plan {
                                     retry::run(&self.job, p, || {
                                         let is_first = first;
                                         first = false;
-                                        let cache = (allow_dir_cache
-                                            && is_first
-                                            && dir_parents.is_fresh(p))
-                                        .then_some(&dir_parents);
+                                        let cache = (is_first && dir_parents.is_fresh(p))
+                                            .then_some(&dir_parents);
                                         let reuse_source = is_first
                                             && checked_at
                                                 .is_some_and(|at| at.elapsed() < DELETE_RECHECK)
@@ -2103,7 +2465,7 @@ impl Plan {
                                         } else {
                                             checked_at = None;
                                             self.validate_with_parents(
-                                                row, p, false, cache, [false; 2],
+                                                row, p, false, cache, [false; 2], None,
                                             )?;
                                         }
                                         // copyToAlternateFolderFrom counts a selected directory
@@ -2131,7 +2493,7 @@ impl Plan {
                                             ensure_cache,
                                         )?;
                                         let path = target.join(rel);
-                                        commit.note_if_untrusted_path(&path);
+                                        note_if_untrusted(commit, target, rel, &path, ensure_cache);
                                         let source = row.physical(state, 1 - t, false);
                                         permissions::directory(
                                             &source,
@@ -2151,9 +2513,9 @@ impl Plan {
                                     &mut last_retries,
                                 );
                                 if created.is_some() {
-                                    if allow_dir_cache
-                                        && !row.follows_links()
+                                    if !row.follows_links()
                                         && state.server(t).is_none()
+                                        && dir_parents.is_fresh(p)
                                     {
                                         dir_parents.mark_existing(&state.roots[t], row.path(t));
                                     }
@@ -2179,7 +2541,7 @@ impl Plan {
                 let groups: Vec<_> = wave.chunk_by(|a, b| a.pair == b.pair).collect();
                 groups.into_par_iter().try_for_each(|group| -> Result<()> {
                     let transfer = |row: &Operation<'_>| {
-                        let _file = p.track(self.file_task(row));
+                        let _file = p.track_with(|| self.file_task(row));
                         if row.moves_only() {
                             return self.transfer_move(row, commit, p);
                         }
@@ -2270,30 +2632,42 @@ impl Plan {
                         .count()
                         <= 1;
                     let transfer_slice = |slice: &[Operation<'_>]| -> Result<()> {
-                        let slice_parents =
-                            (!state.remote() && !p.can_prompt() && slice.len() >= 2).then(|| {
-                                let failed_before = p.decisions.failure_count.load(Acquire);
-                                let retries_before = p.retries.load(Acquire);
-                                CheckedParents::prepare_rows(&self.pairs, slice, p.wait_epoch())
-                                    .with_progress_baseline(failed_before, retries_before)
-                            });
-                        slice.par_iter().try_for_each(|row| {
-                            let _file = p.track(self.file_task(row));
-                            if row.moves_only() {
-                                return self.transfer_move(row, commit, p);
-                            }
-                            let fresh_parents = slice_parents.as_ref().filter(|c| c.is_fresh(p));
-                            let Err(error) = self.transfer_file_with_parents(
-                                row,
-                                commit,
-                                p,
-                                fresh_parents,
-                                solo_large,
-                            ) else {
-                                return Ok(());
+                        for window in slice.chunks(SLICE_WINDOW) {
+                            p.check()?;
+                            let slice_parents = if !state.remote() && window.len() >= 2 {
+                                Some(CheckedParents::prepare_existing_rows(
+                                    &self.pairs,
+                                    window,
+                                    p,
+                                )?)
+                            } else {
+                                None
                             };
-                            self.publication_error(row, archives, writers, p, error)
-                        })
+                            window.par_iter().try_for_each(|row| {
+                                let _file = p.track_with(|| self.file_task(row));
+                                let fresh_parents =
+                                    slice_parents.as_ref().filter(|c| c.is_fresh(p));
+                                if row.moves_only() {
+                                    return self.transfer_move_with_parents(
+                                        row,
+                                        commit,
+                                        p,
+                                        fresh_parents,
+                                    );
+                                }
+                                let Err(error) = self.transfer_file_with_parents(
+                                    row,
+                                    commit,
+                                    p,
+                                    fresh_parents,
+                                    solo_large,
+                                ) else {
+                                    return Ok(());
+                                };
+                                self.publication_error(row, archives, writers, p, error)
+                            })?;
+                        }
+                        Ok(())
                     };
                     let hdd_shared = is_hdd_shared_policy(state, state.policy);
                     if hdd_shared
@@ -2405,6 +2779,20 @@ impl Plan {
                     continue;
                 }
                 // Retry only the failed operation, never the confirmed prefix.
+            } else if count == 0 {
+                let local_run = delete::run_len(self, rest, archives, preserved);
+                if local_run >= delete::LOCAL_DELETE_MIN {
+                    delete::delete_local_run(
+                        self,
+                        &rest[..local_run],
+                        commit,
+                        &mut totals,
+                        p,
+                        workers,
+                    )?;
+                    rest = &rest[local_run..];
+                    continue;
+                }
             } else if count > 1
                 && peer_batch::check_missing_sources(state, 1 - t, &rest[..count], p)?
             {
@@ -2418,7 +2806,7 @@ impl Plan {
                 if checked.is_some_and(|at| at.elapsed() >= DELETE_RECHECK) {
                     break;
                 }
-                let _file = p.track(self.file_task(row));
+                let _file = p.track_with(|| self.file_task(row));
                 match self.delete_one(row, commit, p, checked)? {
                     true => row.finish(p, None),
                     false => {
@@ -2458,7 +2846,7 @@ impl Plan {
                 skipped += 1;
                 continue;
             }
-            let _file = p.track(self.file_task(row));
+            let _file = p.track_with(|| self.file_task(row));
             self.transfer_move(row, commit, p)?;
             if row.completed.get().is_none() {
                 skipped += 1;
@@ -2513,6 +2901,68 @@ impl Plan {
         Ok(())
     }
 
+    fn recheck_delete_row(
+        &self,
+        row: &Row,
+        commit: &Commit<'_>,
+        p: &Progress,
+        after_failure: bool,
+    ) -> Result<()> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        p.check()?;
+        commit.writers.verify()?;
+        commit.archives.verify()?;
+        // The normal cross-vault path also revalidates after backup.
+        // Relist remote roots only on failure, never per archived item.
+        for (side, anchor) in state.anchors.iter().enumerate() {
+            if let Some(server) = &anchor.server {
+                if after_failure {
+                    server.check_root(p)?;
+                }
+            } else {
+                anchor.verify_local()?;
+                if self.job.lock_directories {
+                    commit.writers.verify_root(&state.roots[side])?;
+                }
+            }
+        }
+        if let Some(server) = state.server(t) {
+            server.check_writer()?;
+        }
+        self.validate(row, p, true)?;
+        Ok(())
+    }
+
+    fn handle_delete_unlink_error(
+        &self,
+        row: &Row,
+        commit: &Commit<'_>,
+        p: &Progress,
+        error: anyhow::Error,
+        is_dir: bool,
+    ) -> Result<bool> {
+        if row.follows_links() || !(p.can_prompt() || self.job.continue_on_error) {
+            return Err(error);
+        }
+        if let Err(changed) = self.recheck_delete_row(row, commit, p, true) {
+            return Err(error).context(format!("无法确认删除后的文件状态：{changed:#}"));
+        }
+        let why = format!("{error:#}");
+        let can_retry = is_dir;
+        let decision = self.retry_or_skip(p, row.pair, &row.rel, "删除或存档", error, can_retry)?;
+        if !decision {
+            bail!(
+                "已跳过 {}，后续删除和目录更名已停止：{why}",
+                row.rel.display()
+            );
+        }
+        // Re-verify all locks, anchors, and item state AFTER interactive user wait
+        // before handing off to `delete_one(first = true)`.
+        self.recheck_delete_row(row, commit, p, true)?;
+        self.delete_one(row, commit, p, None)
+    }
+
     fn delete_one(
         &self,
         row: &Row,
@@ -2521,7 +2971,6 @@ impl Plan {
         source_absence_checked: Option<std::time::Instant>,
     ) -> Result<bool> {
         let archives = commit.archives;
-        let writers = commit.writers;
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
         let stamp = row.entry_stamp(t);
@@ -2566,27 +3015,7 @@ impl Plan {
                 || stamp.hash.is_some()
                 || extra.is_some());
         let recheck = |after_failure: bool| -> Result<()> {
-            p.check()?;
-            writers.verify()?;
-            archives.verify()?;
-            // The normal cross-vault path also revalidates after backup.
-            // Relist remote roots only on failure, never per archived item.
-            for (side, anchor) in state.anchors.iter().enumerate() {
-                if let Some(server) = &anchor.server {
-                    if after_failure {
-                        server.check_root(p)?;
-                    }
-                } else {
-                    anchor.verify_local()?;
-                    if self.job.lock_directories {
-                        writers.verify_root(&state.roots[side])?;
-                    }
-                }
-            }
-            if let Some(server) = state.server(t) {
-                server.check_writer()?;
-            }
-            self.validate(row, p, true)?;
+            self.recheck_delete_row(row, commit, p, after_failure)?;
             if let Some(hash) = extra {
                 ensure!(
                     digest()? == hash,
@@ -2711,6 +3140,16 @@ impl Plan {
     // has appeared. A lost reply after a successful remote rename is
     // handled by publish_verified before reaching this recovery path.
     fn transfer_move(&self, row: &Operation<'_>, commit: &Commit<'_>, p: &Progress) -> Result<()> {
+        self.transfer_move_with_parents(row, commit, p, None)
+    }
+
+    fn transfer_move_with_parents(
+        &self,
+        row: &Operation<'_>,
+        commit: &Commit<'_>,
+        p: &Progress,
+        parents: Option<&CheckedParents>,
+    ) -> Result<()> {
         let writers = commit.writers;
         let state = &self.pairs[row.pair];
         let target = row.action.target().unwrap();
@@ -2811,23 +3250,37 @@ impl Plan {
             }
             writers.verify()
         };
-        let perform = || -> Result<()> {
+        let perform = |attempt_parents: Option<&CheckedParents>| -> Result<()> {
             p.check()?;
             if !row.is_dir() && p.decisions.failed.load(Relaxed) {
                 return Ok(());
             }
+            let fresh_parents = attempt_parents.filter(|c| c.is_fresh(p));
             let Some(remote) = state.server(target) else {
                 if row.is_dir() {
-                    self.validate(row, p, false)?;
+                    self.validate_with_parents(row, p, false, fresh_parents, [false; 2], None)?;
                     let from = row.physical(state, target, true);
                     let to = from.with_file_name(row.path(1 - target).file_name().unwrap());
-                    commit.note_if_untrusted_path(&from);
-                    commit.note_if_untrusted_path(&to);
+                    let dev_cache = fresh_parents.filter(|c| !row.follows_links() && c.is_fresh(p));
+                    note_if_untrusted(
+                        commit,
+                        &state.roots[target],
+                        row.path(target),
+                        &from,
+                        dev_cache,
+                    );
+                    note_if_untrusted(
+                        commit,
+                        &state.roots[target],
+                        row.path(target),
+                        &to,
+                        dev_cache,
+                    );
                     row.fix_name(&state.roots[target])?;
                     row.finish(p, None);
                     return Ok(());
                 }
-                return self.transfer_file(row, commit, p);
+                return self.transfer_file_with_parents(row, commit, p, fresh_parents, false);
             };
             self.validate(row, p, false)?;
             remote.check_writer()?;
@@ -2860,14 +3313,17 @@ impl Plan {
         loop {
             let result = if replay {
                 retry::run(&self.job, p, || {
-                    if !first {
+                    let is_first = first;
+                    if !is_first {
                         recheck()?;
                     }
                     first = false;
-                    perform()
+                    perform(is_first.then_some(parents).flatten())
                 })
             } else {
-                perform()
+                let is_first = first;
+                first = false;
+                perform(is_first.then_some(parents).flatten())
             };
             let Err(error) = result else { return Ok(()) };
             if !simple || !(self.job.continue_on_error || p.can_prompt()) {
@@ -2925,6 +3381,83 @@ impl Plan {
         self.transfer_file_with_parents(row, commit, p, None, false)
     }
 
+    fn finish_local_move(
+        &self,
+        row: &Operation<'_>,
+        commit: &Commit<'_>,
+        p: &Progress,
+        parents: Option<&CheckedParents>,
+        wait_before: u64,
+    ) -> Result<()> {
+        self.finish_local_move_with_hook(row, commit, p, parents, wait_before, || {})
+    }
+
+    fn finish_local_move_with_hook(
+        &self,
+        row: &Operation<'_>,
+        commit: &Commit<'_>,
+        p: &Progress,
+        parents: Option<&CheckedParents>,
+        wait_before: u64,
+        after_verify: impl FnOnce(),
+    ) -> Result<()> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let target = &state.roots[t];
+        let from = row.physical(state, t, false);
+        let to = target.join(row.path(1 - t));
+        let mut verified_bytes = false;
+        if self.job.verify
+            && state.server(1 - t).is_none()
+            && row.sides[t].as_ref().unwrap().extra().link.is_none()
+        {
+            transfer::verify_bytes(
+                &mut crate::safety::open_read_nofollow(&from)?,
+                &mut crate::safety::open_read_nofollow(&row.physical(state, 1 - t, false))?,
+                p,
+                self.policy(row.pair).buffer,
+            )?;
+            verified_bytes = true;
+        }
+        after_verify();
+        p.check()?;
+        if verified_bytes || p.wait_epoch() != wait_before {
+            for side in 0..2 {
+                if state.server(side).is_none() {
+                    state.anchors[side].verify_local()?;
+                }
+            }
+            self.validate(row, p, false)?;
+            if row.diff == Diff::Rename {
+                let (base, rel) = row.location(target, t, true);
+                ensure!(
+                    check_parents(base, rel, false)?,
+                    "目标父目录已改变：{}",
+                    base.join(rel).display()
+                );
+            } else if !row.follows_links() {
+                ensure!(
+                    check_parents(target, row.path(1 - t), false)?,
+                    "目标父目录已改变：{}",
+                    target.join(row.path(1 - t)).display()
+                );
+            }
+        }
+        let dev_cache = parents.filter(|c| !row.follows_links() && c.is_fresh(p));
+        if row.diff == Diff::Rename {
+            let renamed = row.physical(state, t, true);
+            note_if_untrusted(commit, target, row.path(t), &renamed, dev_cache);
+            row.fix_name(target)?;
+        } else {
+            note_if_untrusted(commit, target, row.path(t), &from, dev_cache);
+            note_if_untrusted(commit, target, row.path(1 - t), &to, dev_cache);
+            moves::rename(&from, &to)
+                .with_context(|| format!("无法移动 {} 至 {}", from.display(), to.display()))?;
+        }
+        row.finish(p, None);
+        Ok(())
+    }
+
     fn transfer_file_with_parents(
         &self,
         row: &Operation<'_>,
@@ -2953,55 +3486,32 @@ impl Plan {
         }
         let target = &self.pairs[row.pair].roots[t];
         let mut target_parent_cached = false;
+        let mut wait_after_parents = 0u64;
         if self
             .file_step(row, p, |retry| {
                 let cache = parents.filter(|c| !retry && c.is_fresh(p));
-                self.validate_with_parents(row, p, retry, cache, [false; 2])?;
+                self.validate_with_parents(row, p, retry, cache, [false; 2], None)?;
                 let (base, rel) = if row.diff == Diff::Moved {
                     (target.as_path(), row.path(1 - t))
                 } else {
                     row.location(target, t, row.moves_only())
                 };
                 let ensure_cache = cache.filter(|c| !row.follows_links() && c.is_fresh(p));
-                target_parent_cached = !row.moves_only()
-                    && ensure_cache.and_then(|c| c.lookup(base, rel)) == Some(true);
-                row.ensure_parents(self, commit.pending, base, rel, ensure_cache)
+                let cached_epoch = ensure_cache
+                    .filter(|c| c.lookup(base, rel) == Some(true))
+                    .map(|c| c.wait_epoch);
+                target_parent_cached = !row.moves_only() && cached_epoch.is_some();
+                let pre_wait = cached_epoch.unwrap_or_else(|| p.wait_epoch());
+                row.ensure_parents(self, commit.pending, base, rel, ensure_cache)?;
+                wait_after_parents = pre_wait;
+                Ok(())
             })?
             .is_none()
         {
             return Ok(());
         }
         if row.moves_only() {
-            let from = row.physical(&self.pairs[row.pair], t, false);
-            let to = target.join(row.path(1 - t));
-            if self.job.verify
-                && state.server(1 - t).is_none()
-                && row.sides[t].as_ref().unwrap().extra().link.is_none()
-            {
-                transfer::verify_bytes(
-                    &mut crate::safety::open_read_nofollow(&from)?,
-                    &mut crate::safety::open_read_nofollow(&row.physical(
-                        &self.pairs[row.pair],
-                        1 - t,
-                        false,
-                    ))?,
-                    p,
-                    self.policy(row.pair).buffer,
-                )?;
-            }
-            p.check()?;
-            if row.diff == Diff::Rename {
-                let renamed = row.physical(&self.pairs[row.pair], t, true);
-                commit.note_if_untrusted_path(&renamed);
-                row.fix_name(target)?;
-            } else {
-                commit.note_if_untrusted_path(&from);
-                commit.note_if_untrusted_path(&to);
-                moves::rename(&from, &to)
-                    .with_context(|| format!("无法移动 {} 至 {}", from.display(), to.display()))?;
-            }
-            row.finish(p, None);
-            return Ok(());
+            return self.finish_local_move(row, commit, p, parents, wait_after_parents);
         }
         if let Some(link) = &row.sides[1 - t].as_ref().unwrap().extra().link {
             let dst = target.join(row.path(t));
@@ -3014,11 +3524,11 @@ impl Plan {
                         .flatten()
                         .filter(|c| c.is_fresh(p) && target_parent_cached);
                     first = false;
-                    self.validate_with_parents(row, p, false, cache, [false; 2])?;
+                    self.validate_with_parents(row, p, false, cache, [false; 2], None)?;
                     let tmp = link.stage(&dst, row.sides[1 - t].as_ref().unwrap().modified)?;
                     permissions::link(&source, &tmp.path, self.job.metadata)?;
                     let cache = cache.filter(|c| c.is_fresh(p));
-                    self.validate_with_parents(row, p, false, cache, [false; 2])?;
+                    self.validate_with_parents(row, p, false, cache, [false; 2], None)?;
                     tmp.check(link)?;
                     Ok(tmp)
                 })
@@ -3027,7 +3537,8 @@ impl Plan {
                 return Ok(());
             };
             let time = tmp.modified;
-            commit.note_if_untrusted_path(&dst);
+            let dev_cache = parents.filter(|c| !row.follows_links() && c.is_fresh(p));
+            note_if_untrusted(commit, target, row.path(t), &dst, dev_cache);
             self.publish(row, archives, p, &dst, |replace| {
                 tmp.publish(&dst, row.sides[t].as_ref().filter(|_| replace), p)
             })?;
@@ -3049,7 +3560,17 @@ impl Plan {
             if retry {
                 prepared_retry = true;
             }
-            self.prepare_with_pipeline(row, flush, retry, 4, solo_large, Some(commit), p, None)
+            self.prepare_with_pipeline(
+                row,
+                flush,
+                retry,
+                4,
+                solo_large,
+                Some(commit),
+                wait_after_parents,
+                p,
+                None,
+            )
         })?
         else {
             return Ok(());
@@ -3179,20 +3700,15 @@ impl Plan {
 
         let archives = commit.archives;
         let writers = commit.writers;
-        let retries_before = p.retries.load(Acquire);
-        let failed_before = p.decisions.failure_count.load(Acquire);
-        let stage_parents = (!p.can_prompt()).then(|| {
-            CheckedParents::prepare_rows(&self.pairs, wave, p.wait_epoch())
-                .with_progress_baseline(failed_before, retries_before)
-        });
-        let fresh_stage_parents = || stage_parents.as_ref().filter(|c| c.is_fresh(p));
+        let stage_parents = CheckedParents::prepare_existing_rows(&self.pairs, wave, p)?;
+        let fresh_stage_parents = || stage_parents.is_fresh(p).then_some(&stage_parents);
 
         // Phase 1: Sequential reads into bounded RAM (<= 64 MiB) to avoid
         // interleaving read/write seeks on a shared spindle.
         let verify_source = cfg!(unix);
         let mut items = Vec::with_capacity(wave.len());
         for row in wave {
-            let _file = p.track(self.file_task(row));
+            let _file = p.track_with(|| self.file_task(row));
             let t = row.action.target().unwrap();
             let stamp = row.sides[1 - t].as_ref().unwrap();
             let read = self.file_step(row, p, |retry| {
@@ -3205,7 +3721,7 @@ impl Plan {
                     } else {
                         None
                     };
-                    self.validate_with_parents(row, p, !is_first, cache, [false; 2])?;
+                    self.validate_with_parents(row, p, !is_first, cache, [false; 2], None)?;
                     self.stage_source(row, p, |src| {
                         transfer::read_buffered_small(src, stamp, verify_source, p)
                     })
@@ -3234,7 +3750,7 @@ impl Plan {
                 staged_wave.push(None);
                 continue;
             };
-            let _file = p.track(self.file_task(row));
+            let _file = p.track_with(|| self.file_task(row));
             let t = row.action.target().unwrap();
             let state = &self.pairs[row.pair];
             let target = &state.roots[t];
@@ -3256,12 +3772,14 @@ impl Plan {
                     attempt += 1;
                     if cur == 0 {
                         let ensure_cache = fresh_stage_parents();
+                        let cached_epoch = ensure_cache
+                            .filter(|c| c.lookup(target, row.path(t)) == Some(true))
+                            .map(|c| c.wait_epoch);
                         #[cfg(not(target_os = "linux"))]
                         {
-                            item_parent_cached = ensure_cache
-                                .and_then(|c| c.lookup(target, row.path(t)))
-                                == Some(true);
+                            item_parent_cached = cached_epoch.is_some();
                         }
+                        let wait_before = cached_epoch.unwrap_or_else(|| p.wait_epoch());
                         row.ensure_parents(
                             self,
                             commit.pending,
@@ -3269,6 +3787,8 @@ impl Plan {
                             row.path(t),
                             ensure_cache,
                         )?;
+                        p.check()?;
+                        Self::recheck_stage_parents_if_waited(state, row, t, wait_before, p)?;
                         let mut tmp = transfer::stage(&dst)?;
                         #[cfg(target_os = "linux")]
                         let flush_attempt = false;
@@ -3311,12 +3831,13 @@ impl Plan {
                             item_parent_cached = false;
                         }
                         self.validate(row, p, true)?;
+                        let wait_before = p.wait_epoch();
                         row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
                         #[cfg(target_os = "linux")]
                         let retry_flush = false;
                         #[cfg(not(target_os = "linux"))]
                         let retry_flush = flush_item;
-                        self.stage_local_once(row, retry_flush, false, Some(commit), p)
+                        self.stage_local_once(row, retry_flush, false, Some(commit), wait_before, p)
                     }
                 })
             })?;
@@ -3329,7 +3850,7 @@ impl Plan {
             #[cfg(not(target_os = "linux"))]
             if let Some(tmp) = staged {
                 let published = tmp.published();
-                let _commit = p.track(FileTask::Commit(dst.clone()));
+                let _commit = p.track_with(|| FileTask::Commit(dst.clone()));
                 let commit_cache =
                     fresh_stage_parents().filter(|_| item_parent_cached && stamp.size < 256 * 1024);
                 if let Err(error) = self.commit_with_parents(row, tmp, archives, p, commit_cache) {
@@ -3351,12 +3872,7 @@ impl Plan {
                     commit.sync_dev(dev)?;
                 }
             }
-            let commit_retries_before = p.retries.load(Acquire);
-            let commit_failed_before = p.decisions.failure_count.load(Acquire);
-            let commit_parents = (!p.can_prompt()).then(|| {
-                CheckedParents::prepare_rows(&self.pairs, wave, p.wait_epoch())
-                    .with_progress_baseline(commit_failed_before, commit_retries_before)
-            });
+            let commit_parents = CheckedParents::prepare_existing_rows(&self.pairs, wave, p)?;
             for (row, tmp) in wave.iter().zip(staged_wave) {
                 let Some(tmp) = tmp else {
                     continue;
@@ -3365,13 +3881,13 @@ impl Plan {
                 let t = row.action.target().unwrap();
                 let target = &self.pairs[row.pair].roots[t];
                 let dst = row.physical(&self.pairs[row.pair], t, false);
-                let _commit = p.track(FileTask::Commit(dst.clone()));
+                let _commit = p.track_with(|| FileTask::Commit(dst.clone()));
                 if let Err(error) = self.commit_with_parents(
                     row,
                     tmp,
                     archives,
                     p,
-                    commit_parents.as_ref().filter(|c| c.is_fresh(p)),
+                    commit_parents.is_fresh(p).then_some(&commit_parents),
                 ) {
                     self.publication_error(row, archives, writers, p, error)?;
                     continue;
@@ -3382,7 +3898,7 @@ impl Plan {
         }
 
         for row in fallbacks {
-            let _file = p.track(self.file_task(row));
+            let _file = p.track_with(|| self.file_task(row));
             if let Err(error) = self.transfer_file_with_parents(row, commit, p, None, false) {
                 self.publication_error(row, archives, writers, p, error)?;
             }
@@ -3396,32 +3912,39 @@ impl Plan {
     fn batch(&self, rows: &[Operation<'_>], commit: &Commit<'_>, p: &Progress) -> Result<()> {
         let archives = commit.archives;
         let writers = commit.writers;
-        // A user decision can leave the phase waiting indefinitely.
-        // Never reuse a parent cache across that wait.
-        let cache = !p.can_prompt();
         let staged = if self.job.verify {
             self.verified_batch(rows, commit, p)?
         } else {
-            let stage_failed_before = p.decisions.failure_count.load(Acquire);
-            let stage_retries_before = p.retries.load(Acquire);
-            let stage_parents = cache.then(|| {
-                CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch())
-                    .with_progress_baseline(stage_failed_before, stage_retries_before)
-            });
+            let stage_parents = CheckedParents::prepare_existing_rows(&self.pairs, rows, p)?;
             let staged: Result<Vec<_>> = rows
                 .par_iter()
                 .map(|row| {
-                    let _file = p.track(self.file_task(row));
+                    let _file = p.track_with(|| self.file_task(row));
                     self.file_step(row, p, |retry| {
                         let t = row.action.target().unwrap();
                         let state = &self.pairs[row.pair];
                         let target = &state.roots[t];
                         let Some(stage_parents) =
-                            stage_parents.as_ref().filter(|c| !retry && c.is_fresh(p))
+                            (!retry && stage_parents.is_fresh(p)).then_some(&stage_parents)
                         else {
                             self.validate(row, p, retry)?;
+                            let wait_before = p.wait_epoch();
                             row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
-                            return self.prepare(row, false, false, 4, Some(commit), p);
+                            return self.prepare(
+                                row,
+                                false,
+                                false,
+                                4,
+                                Some(commit),
+                                wait_before,
+                                p,
+                            );
+                        };
+                        let wait_before = if stage_parents.lookup(target, row.path(t)) == Some(true)
+                        {
+                            stage_parents.wait_epoch
+                        } else {
+                            p.wait_epoch()
                         };
                         row.ensure_parents(
                             self,
@@ -3436,7 +3959,7 @@ impl Plan {
                         {
                             self.validate(row, p, false)?;
                         }
-                        self.prepare(row, false, false, 4, Some(commit), p)
+                        self.prepare(row, false, false, 4, Some(commit), wait_before, p)
                     })
                 })
                 .collect();
@@ -3451,12 +3974,7 @@ impl Plan {
             }
             staged
         };
-        let commit_failed_before = p.decisions.failure_count.load(Acquire);
-        let commit_retries_before = p.retries.load(Acquire);
-        let commit_parents = cache.then(|| {
-            CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch())
-                .with_progress_baseline(commit_failed_before, commit_retries_before)
-        });
+        let commit_parents = CheckedParents::prepare_existing_rows(&self.pairs, rows, p)?;
         rows.par_iter()
             .zip(staged)
             .try_for_each(|(row, tmp)| -> Result<()> {
@@ -3464,17 +3982,19 @@ impl Plan {
                     return Ok(());
                 };
                 let published = tmp.published();
-                let _file = p.track(FileTask::Commit(row.physical(
-                    &self.pairs[row.pair],
-                    row.action.target().unwrap(),
-                    false,
-                )));
+                let _file = p.track_with(|| {
+                    FileTask::Commit(row.physical(
+                        &self.pairs[row.pair],
+                        row.action.target().unwrap(),
+                        false,
+                    ))
+                });
                 if let Err(error) = self.commit_with_parents(
                     row,
                     tmp,
                     archives,
                     p,
-                    commit_parents.as_ref().filter(|c| c.is_fresh(p)),
+                    commit_parents.is_fresh(p).then_some(&commit_parents),
                 ) {
                     return self.publication_error(row, archives, writers, p, error);
                 }
@@ -3510,7 +4030,31 @@ impl Plan {
         result
     }
 
+    fn recheck_stage_parents_if_waited(
+        state: &PairState,
+        row: &Row,
+        t: usize,
+        wait_before: u64,
+        p: &Progress,
+    ) -> Result<()> {
+        if p.wait_epoch() != wait_before {
+            state.anchors[t].verify_local()?;
+            if state.server(1 - t).is_none() {
+                state.anchors[1 - t].verify_local()?;
+            }
+            row.verify_hop(&state.roots[t], t, p)?;
+            let (base, rel) = row.location(&state.roots[t], t, false);
+            ensure!(
+                check_parents(base, rel, false)?,
+                "目标父目录已改变：{}",
+                base.join(rel).display()
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
         row: &Row,
@@ -3518,9 +4062,20 @@ impl Plan {
         retry: bool,
         lanes: usize,
         commit: Option<&Commit<'_>>,
+        wait_before: u64,
         p: &Progress,
     ) -> Result<Staged> {
-        self.prepare_with_pipeline(row, flush, retry, lanes, false, commit, p, None)
+        self.prepare_with_pipeline(
+            row,
+            flush,
+            retry,
+            lanes,
+            false,
+            commit,
+            wait_before,
+            p,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3531,10 +4086,21 @@ impl Plan {
         retry: bool,
         lanes: usize,
         commit: Option<&Commit<'_>>,
+        wait_before: u64,
         p: &Progress,
         peer_prog: Option<&dyn sfs_peer::host::TransferProgress>,
     ) -> Result<Staged> {
-        self.prepare_with_pipeline(row, flush, retry, lanes, false, commit, p, peer_prog)
+        self.prepare_with_pipeline(
+            row,
+            flush,
+            retry,
+            lanes,
+            false,
+            commit,
+            wait_before,
+            p,
+            peer_prog,
+        )
     }
 
     fn stage_local_once(
@@ -3543,6 +4109,7 @@ impl Plan {
         flush: bool,
         solo_large: bool,
         commit: Option<&Commit<'_>>,
+        wait_before: u64,
         p: &Progress,
     ) -> Result<Staged> {
         let t = row.action.target().unwrap();
@@ -3556,6 +4123,7 @@ impl Plan {
         #[cfg(not(target_os = "linux"))]
         let _ = commit;
         self.stage_source(row, p, |src| {
+            Self::recheck_stage_parents_if_waited(state, row, t, wait_before, p)?;
             let mut tmp = transfer::stage(&dst)?;
             let options = transfer::Options {
                 verify: self.job.verify,
@@ -3613,6 +4181,7 @@ impl Plan {
         lanes: usize,
         solo_large: bool,
         commit: Option<&Commit<'_>>,
+        wait_before: u64,
         p: &Progress,
         peer_prog: Option<&dyn sfs_peer::host::TransferProgress>,
     ) -> Result<Staged> {
@@ -3632,6 +4201,7 @@ impl Plan {
             first = false;
             if let Some(remote) = state.server(1 - t) {
                 p.check()?;
+                Self::recheck_stage_parents_if_waited(state, row, t, wait_before, p)?;
                 let mut tmp = transfer::stage(&dst)?;
                 #[cfg(target_os = "linux")]
                 if let Some(c) = commit {
@@ -3660,7 +4230,7 @@ impl Plan {
                     "远程来源内容已改变，请重新比较"
                 );
                 tmp.as_file().set_modified(stamp.modified)?;
-                tmp.as_file().sync_all()?;
+                crate::safety::sync_file_durable(tmp.as_file())?;
                 if self.job.verify {
                     let _verify = p.verifying();
                     transfer::drop_page_cache(tmp.as_file());
@@ -3676,7 +4246,7 @@ impl Plan {
                 p.bytes.fetch_add(stamp.size, Relaxed);
                 return Staged::capture_copy(tmp, stamp.modified);
             }
-            self.stage_local_once(row, flush, solo_large, commit, p)
+            self.stage_local_once(row, flush, solo_large, commit, wait_before, p)
         })
     }
 
@@ -5034,11 +5604,7 @@ mod tests {
         let p = Progress::default();
         let plan = compare(job, &data, &p).unwrap();
         let group: Vec<&Row> = plan.rows.iter().filter(|r| r.active()).collect();
-        let parents = CheckedParents::prepare_rows(&plan.pairs, &group, p.wait_epoch())
-            .with_progress_baseline(
-                p.decisions.failure_count.load(Acquire),
-                p.retries.load(Acquire),
-            );
+        let parents = CheckedParents::prepare_rows(&plan.pairs, &group, &p).unwrap();
         assert!(parents.is_fresh(&p));
 
         p.retries.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -5047,16 +5613,1145 @@ mod tests {
             "preflight CheckedParents must invalidate when retries increments"
         );
 
-        let parents2 = CheckedParents::prepare_rows(&plan.pairs, &group, p.wait_epoch())
-            .with_progress_baseline(
-                p.decisions.failure_count.load(Acquire),
-                p.retries.load(Acquire),
-            );
+        let parents2 = CheckedParents::prepare_rows(&plan.pairs, &group, &p).unwrap();
         assert!(parents2.is_fresh(&p));
         p.decisions.record_failure();
         assert!(
             !parents2.is_fresh(&p),
             "preflight CheckedParents must invalidate when failure_count increments"
         );
+    }
+
+    #[test]
+    fn bulk_local_moves_with_checked_parents_and_verify_preview_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        for d in 0..3 {
+            fs::create_dir_all(left.join(format!("old_{d}"))).unwrap();
+            fs::create_dir_all(left.join(format!("new_{d}/deep"))).unwrap();
+            for f in 0..4 {
+                fs::write(
+                    left.join(format!("old_{d}/doc_{f}.txt")),
+                    format!("unique-move-body-{d}-{f}"),
+                )
+                .unwrap();
+            }
+        }
+
+        let mut job = Job {
+            mode: Mode::TwoWay,
+            detect_moves: true,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        let p = Progress::default();
+        compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+
+        // Move all 12 files on the left into `new_d/deep/`.
+        for d in 0..3 {
+            for f in 0..4 {
+                fs::rename(
+                    left.join(format!("old_{d}/doc_{f}.txt")),
+                    left.join(format!("new_{d}/deep/moved_{f}.txt")),
+                )
+                .unwrap();
+            }
+        }
+
+        let plan = compare(job.clone(), &data, &p).unwrap();
+        let moved_rows: Vec<&Row> = plan
+            .rows
+            .iter()
+            .filter(|r| r.active() && r.diff == Diff::Moved)
+            .collect();
+        assert_eq!(moved_rows.len(), 12);
+        plan.verify_preview_parents(moved_rows.iter().flat_map(|&row| [(row, 0), (row, 1)]), &p)
+            .unwrap();
+
+        let totals = plan.apply(&p).unwrap();
+        assert_eq!(totals.moved, 12);
+        for d in 0..3 {
+            for f in 0..4 {
+                assert!(!right.join(format!("old_{d}/doc_{f}.txt")).exists());
+                assert_eq!(
+                    fs::read_to_string(right.join(format!("new_{d}/deep/moved_{f}.txt"))).unwrap(),
+                    format!("unique-move-body-{d}-{f}")
+                );
+            }
+        }
+        let after = compare(job.clone(), &data, &p).unwrap();
+        assert_eq!(Totals::calculate(&after.rows).count, 0);
+
+        // Verify `verify_preview_parents` rejects a parent directory replaced with a new inode.
+        fs::rename(
+            left.join("new_0/deep/moved_0.txt"),
+            left.join("old_0/back_0.txt"),
+        )
+        .unwrap();
+        let plan2 = compare(job, &data, &p).unwrap();
+        let moved2: Vec<&Row> = plan2
+            .rows
+            .iter()
+            .filter(|r| r.active() && r.diff == Diff::Moved)
+            .collect();
+        assert_eq!(moved2.len(), 1);
+        let replaced = right.join("old_0");
+        let backup = tmp.path().join("old_0_orig_inode");
+        fs::rename(&replaced, &backup).unwrap();
+        fs::create_dir(&replaced).unwrap();
+        let err = plan2
+            .verify_preview_parents(moved2.iter().flat_map(|&row| [(row, 0), (row, 1)]), &p)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("已被替换") || format!("{err:#}").contains("路径已改变"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn desktop_can_prompt_mode_uses_checked_parents_and_invalidates_on_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        for d in 0..4 {
+            fs::create_dir_all(left.join(format!("dir_{d}/sub"))).unwrap();
+            for f in 0..6 {
+                fs::write(
+                    left.join(format!("dir_{d}/sub/f_{f}.txt")),
+                    format!("gui-payload-{d}-{f}"),
+                )
+                .unwrap();
+            }
+        }
+        fs::create_dir_all(right.join("stale/sub")).unwrap();
+        for f in 0..4 {
+            fs::write(right.join(format!("stale/sub/old_{f}.txt")), "stale").unwrap();
+        }
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.protection.deletion = Deletion::Permanent;
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        p.enable_questions();
+        assert!(p.can_prompt());
+        let plan = compare(job.clone(), &data, &p).unwrap();
+
+        // Verify `CheckedParents::is_fresh` works in interactive (`can_prompt`) mode,
+        // flips false while paused (`waiting_for_input`) or prompting (`asking`), and
+        // stays invalid after `wait_epoch` advances on resume / prompt answer.
+        let group: Vec<&Row> = plan.rows.iter().filter(|r| r.active()).collect();
+        let parents = CheckedParents::prepare_rows(&plan.pairs, &group, &p).unwrap();
+        assert!(parents.is_fresh(&p));
+
+        p.toggle_pause();
+        assert!(p.waiting_for_input());
+        assert!(
+            !parents.is_fresh(&p),
+            "CheckedParents must be stale while paused"
+        );
+        assert!(
+            !CheckedParents::new(p.wait_epoch()).is_fresh(&p),
+            "freshly constructed CheckedParents must stay non-fresh while paused"
+        );
+        p.toggle_pause();
+        assert!(!p.waiting_for_input());
+        assert!(
+            !parents.is_fresh(&p),
+            "CheckedParents must remain stale after resume bumped wait_epoch"
+        );
+
+        let parents_before_prompt = CheckedParents::prepare_rows(&plan.pairs, &group, &p).unwrap();
+        assert!(parents_before_prompt.is_fresh(&p));
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| {
+                plan.retry_or_skip(
+                    &p,
+                    0,
+                    Path::new("dir_0/sub/f_0.txt"),
+                    "写入",
+                    anyhow::anyhow!("transient"),
+                    true,
+                )
+                .unwrap()
+            });
+            let issue = loop {
+                if let Some(issue) = p.file_issue() {
+                    break issue;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(p.waiting_for_input());
+            assert!(
+                !parents_before_prompt.is_fresh(&p),
+                "CheckedParents must be stale while prompting"
+            );
+            assert!(
+                !CheckedParents::new(p.wait_epoch()).is_fresh(&p),
+                "freshly constructed CheckedParents must stay non-fresh while prompting"
+            );
+            issue.answer(Decision::Retry);
+            assert!(waiter.join().unwrap());
+        });
+        assert!(!p.waiting_for_input());
+        assert!(
+            !parents_before_prompt.is_fresh(&p),
+            "CheckedParents must remain stale after prompt finishes"
+        );
+        assert!(CheckedParents::new(p.wait_epoch()).is_fresh(&p));
+
+        p.start_pass();
+        assert!(p.can_prompt());
+        plan.apply(&p).unwrap();
+        assert!(!right.join("stale").exists());
+        for d in 0..4 {
+            for f in 0..6 {
+                assert_eq!(
+                    fs::read_to_string(right.join(format!("dir_{d}/sub/f_{f}.txt"))).unwrap(),
+                    format!("gui-payload-{d}-{f}")
+                );
+            }
+        }
+        let clean = compare(job, &data, &p).unwrap();
+        assert_eq!(Totals::calculate(&clean.rows).count, 0);
+    }
+
+    #[test]
+    fn checked_parents_note_verified_parents_flips_prior_missing_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let rel = Path::new("a/b/file.txt");
+        let mut cache = CheckedParents::new(0);
+        cache.record(&root, rel, true);
+        assert_eq!(cache.lookup(&root, rel), Some(false));
+
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        cache.note_verified_parents(&root, rel);
+        assert_eq!(cache.lookup(&root, rel), Some(true));
+        assert_eq!(cache.lookup(&root, Path::new("a/sibling.txt")), Some(true));
+    }
+
+    #[test]
+    fn checked_parents_prepare_rows_honors_cancel_and_caps_dirs_and_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        for i in 0..12 {
+            fs::create_dir_all(left.join(format!("dir_{i:02}/sub"))).unwrap();
+            fs::write(left.join(format!("dir_{i:02}/sub/f.txt")), format!("v{i}")).unwrap();
+        }
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let rows: Vec<&Row> = plan
+            .rows
+            .iter()
+            .filter(|r| r.active() && !r.is_dir())
+            .collect();
+        assert_eq!(rows.len(), 12);
+
+        // 1. Honors `p.cancel` immediately.
+        let cancelled = Progress::default();
+        cancelled.cancel.store(true, Relaxed);
+        assert!(
+            CheckedParents::prepare_rows_with_missing(&plan.pairs, &rows, &cancelled, true)
+                .is_err()
+        );
+
+        // 2. Honors `p.lock_lost` immediately.
+        let lost = Progress::default();
+        lost.lock_lost.store(true, Relaxed);
+        assert!(
+            CheckedParents::prepare_rows_with_missing(&plan.pairs, &rows, &lost, false).is_err()
+        );
+
+        // 3. Respects max_dirs cap strictly (never exceeds cap, leaves uncached entries as None).
+        let capped = CheckedParents::prepare_rows_with_budget(
+            &plan.pairs,
+            &rows,
+            &p,
+            true,
+            5,
+            PARENT_CACHE_TTL / 2,
+        )
+        .unwrap();
+        assert!(
+            capped.dir_count() <= 5,
+            "dir_count {} exceeded cap 5",
+            capped.dir_count()
+        );
+        assert!(capped.dir_count() > 0);
+        assert!(capped.is_fresh(&p));
+
+        // 4. Respects TTL build cutoff (`Duration::ZERO` stops immediately without walking all rows)
+        //    and preserves `checked_at` captured before walking.
+        let before = std::time::Instant::now();
+        let ttl_cut = CheckedParents::prepare_rows_with_budget(
+            &plan.pairs,
+            &rows,
+            &p,
+            true,
+            PARENT_CACHE_MAX_DIRS,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            ttl_cut.dir_count(),
+            0,
+            "zero build-time budget must stop populating immediately"
+        );
+        assert!(ttl_cut.checked_at >= before);
+
+        // 5. Normal bounded call populates within PARENT_CACHE_MAX_DIRS and stays fresh,
+        //    and handles > 64 rows exercising the periodic `p.check()` cadence.
+        let many_rows: Vec<&Row> = rows.iter().copied().cycle().take(150).collect();
+        let normal =
+            CheckedParents::prepare_rows_with_missing(&plan.pairs, &many_rows, &p, true).unwrap();
+        assert!(normal.dir_count() > 0 && normal.dir_count() <= PARENT_CACHE_MAX_DIRS);
+        assert!(normal.is_fresh(&p));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moves_only_revalidates_destination_parent_symlink_swap_after_pause_and_verify_bytes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        // Case 1: `verify = false`, pause (`wait_epoch` bump) + destination parent symlink swap
+        // after `ensure_parents` must refuse to move outside the sync root.
+        {
+            let left = root.join("m1_left");
+            let right = root.join("m1_right");
+            let outside = root.join("m1_outside");
+            let data = root.join("m1_data");
+            fs::create_dir_all(left.join("old")).unwrap();
+            fs::create_dir_all(left.join("dst")).unwrap();
+            fs::create_dir(&right).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(left.join("old/doc.txt"), "move-pause-payload").unwrap();
+
+            let mut job = Job {
+                mode: Mode::TwoWay,
+                detect_moves: true,
+                verify: false,
+                ..Default::default()
+            };
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            let p = Progress::default();
+            compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+
+            fs::rename(left.join("old/doc.txt"), left.join("dst/doc.txt")).unwrap();
+            let plan = compare(job, &data, &p).unwrap();
+            let row = plan
+                .rows
+                .iter()
+                .find(|r| r.active() && r.diff == Diff::Moved)
+                .expect("expected Diff::Moved row");
+            let op = Operation {
+                row,
+                completed: std::sync::OnceLock::new(),
+                partial: AtomicBool::new(false),
+            };
+            let archives = Archives::prepare(
+                &plan,
+                &[row],
+                &std::collections::HashSet::new(),
+                &mut remote::CreatedParents::default(),
+                &p,
+            )
+            .unwrap();
+            let pending = permissions::Directories::default();
+            let writers = dir_lock::Writers::default();
+            let commit = Commit::prepare(&plan, &[row], &archives, &pending, &writers).unwrap();
+
+            let wait_before = p.wait_epoch();
+            // Simulate a pause occurring right after `ensure_parents`: swap `right/dst` to a
+            // symlink pointing outside the sync root and advance `wait_epoch`.
+            let err = plan
+                .finish_local_move_with_hook(&op, &commit, &p, None, wait_before, || {
+                    fs::remove_dir(right.join("dst")).unwrap();
+                    symlink(&outside, right.join("dst")).unwrap();
+                    p.bump_wait_epoch();
+                })
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("链接"),
+                "expected symlink rejection after pause, got: {err:#}"
+            );
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+            assert_eq!(
+                fs::read_to_string(right.join("old/doc.txt")).unwrap(),
+                "move-pause-payload"
+            );
+        }
+
+        // Case 2: `verify = true`, destination parent swapped during `verify_bytes` even WITHOUT
+        // `wait_epoch` changing must still be caught by post-`verify_bytes` revalidation.
+        {
+            let left = root.join("m2_left");
+            let right = root.join("m2_right");
+            let outside = root.join("m2_outside");
+            let data = root.join("m2_data");
+            fs::create_dir_all(left.join("old")).unwrap();
+            fs::create_dir_all(left.join("dst")).unwrap();
+            fs::create_dir(&right).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(left.join("old/doc.txt"), "move-verify-payload").unwrap();
+
+            let mut job = Job {
+                mode: Mode::TwoWay,
+                detect_moves: true,
+                verify: true,
+                ..Default::default()
+            };
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            let p = Progress::default();
+            compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+
+            fs::rename(left.join("old/doc.txt"), left.join("dst/doc.txt")).unwrap();
+            let plan = compare(job, &data, &p).unwrap();
+            let row = plan
+                .rows
+                .iter()
+                .find(|r| r.active() && r.diff == Diff::Moved)
+                .expect("expected Diff::Moved row");
+            let op = Operation {
+                row,
+                completed: std::sync::OnceLock::new(),
+                partial: AtomicBool::new(false),
+            };
+            let archives = Archives::prepare(
+                &plan,
+                &[row],
+                &std::collections::HashSet::new(),
+                &mut remote::CreatedParents::default(),
+                &p,
+            )
+            .unwrap();
+            let pending = permissions::Directories::default();
+            let writers = dir_lock::Writers::default();
+            let commit = Commit::prepare(&plan, &[row], &archives, &pending, &writers).unwrap();
+
+            let wait_before = p.wait_epoch();
+            // Swap `right/dst` to an outside symlink right after `verify_bytes` without bumping
+            // `wait_epoch`.
+            let err = plan
+                .finish_local_move_with_hook(&op, &commit, &p, None, wait_before, || {
+                    fs::remove_dir(right.join("dst")).unwrap();
+                    symlink(&outside, right.join("dst")).unwrap();
+                })
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("链接"),
+                "expected symlink rejection after verify_bytes, got: {err:#}"
+            );
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+            assert_eq!(
+                fs::read_to_string(right.join("old/doc.txt")).unwrap(),
+                "move-verify-payload"
+            );
+        }
+
+        // Case 3: `Diff::Rename` (`fix_name`), parent swapped to symlink + `wait_epoch` bump
+        // after `ensure_parents` must refuse to rename outside the sync root.
+        {
+            let left = root.join("m3_left");
+            let right = root.join("m3_right");
+            let outside = root.join("m3_outside");
+            let data = root.join("m3_data");
+            fs::create_dir_all(left.join("sub")).unwrap();
+            fs::create_dir_all(right.join("sub")).unwrap();
+            fs::create_dir(&outside).unwrap();
+            fs::write(left.join("sub/Doc.txt"), "rename-payload").unwrap();
+            fs::write(right.join("sub/doc.txt"), "rename-payload").unwrap();
+            let ts = fs::metadata(left.join("sub/Doc.txt"))
+                .unwrap()
+                .modified()
+                .unwrap();
+            File::options()
+                .write(true)
+                .open(right.join("sub/doc.txt"))
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+            // Put a decoy file with the old name in `outside` so if `fix_name` wrongly followed
+            // the swapped symlink, it would rename `outside/doc.txt` -> `outside/Doc.txt`!
+            fs::write(outside.join("doc.txt"), "outside-decoy").unwrap();
+
+            let mut job = Job {
+                mode: Mode::Mirror,
+                ..Default::default()
+            };
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            let p = Progress::default();
+            let mut plan = compare(job, &data, &p).unwrap();
+            // Construct a `Diff::Rename` row matching case-insensitive spelling repair.
+            plan.rows.retain(|r| r.rel == Path::new("sub/Doc.txt"));
+            assert_eq!(plan.rows.len(), 1);
+            {
+                let rename_row = &mut plan.rows[0];
+                rename_row.diff = Diff::Rename;
+                rename_row.action = Action::ToRight;
+                rename_row.sides[1] = Some(
+                    Stamp::read_entry(
+                        &right.join("sub/doc.txt"),
+                        &fs::symlink_metadata(right.join("sub/doc.txt")).unwrap(),
+                    )
+                    .unwrap(),
+                );
+                rename_row.names = Some(RowNames::right(PathBuf::from("sub/doc.txt")));
+            }
+            let row = &plan.rows[0];
+            assert!(row.moves_only() && row.diff == Diff::Rename);
+
+            let op = Operation {
+                row,
+                completed: std::sync::OnceLock::new(),
+                partial: AtomicBool::new(false),
+            };
+            let archives = Archives::prepare(
+                &plan,
+                &[row],
+                &std::collections::HashSet::new(),
+                &mut remote::CreatedParents::default(),
+                &p,
+            )
+            .unwrap();
+            let pending = permissions::Directories::default();
+            let writers = dir_lock::Writers::default();
+            let commit = Commit::prepare(&plan, &[row], &archives, &pending, &writers).unwrap();
+
+            let moved_sub = root.join("m3_moved_sub");
+            let wait_before = p.wait_epoch();
+            let err = plan
+                .finish_local_move_with_hook(&op, &commit, &p, None, wait_before, || {
+                    fs::rename(right.join("sub"), &moved_sub).unwrap();
+                    symlink(&outside, right.join("sub")).unwrap();
+                    p.bump_wait_epoch();
+                })
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("链接"),
+                "expected symlink rejection before fix_name, got: {err:#}"
+            );
+            let outside_names: Vec<std::ffi::OsString> = fs::read_dir(&outside)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                outside_names,
+                vec![std::ffi::OsString::from("doc.txt")],
+                "outside decoy must never be renamed through a swapped symlink"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_local_once_rechecks_parents_after_pause_before_creating_tmp() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let left = root.join("left");
+        let right = root.join("right");
+        let outside = root.join("outside");
+        let data = root.join("data");
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(left.join("sub/file.txt"), "stage-payload").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let row = plan
+            .rows
+            .iter()
+            .find(|r| r.active() && !r.is_dir())
+            .expect("expected file row");
+        let wait_before = p.wait_epoch();
+
+        // Simulate pause occurring after `ensure_parents` and before `transfer::stage(&dst)`:
+        // replace `right/sub` with a symlink pointing outside the sync root and bump wait_epoch.
+        fs::remove_dir(right.join("sub")).unwrap();
+        symlink(&outside, right.join("sub")).unwrap();
+        p.bump_wait_epoch();
+
+        let err = plan
+            .stage_local_once(row, true, false, None, wait_before, &p)
+            .err()
+            .expect("expected symlink rejection before staging temp file");
+        assert!(
+            format!("{err:#}").contains("链接"),
+            "expected symlink rejection before staging, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "outside directory must never receive .sfs_tmp files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_local_once_rechecks_parents_when_pause_occurs_during_ensure_parents() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let left = root.join("left");
+        let right = root.join("right");
+        let outside = root.join("outside");
+        let parked = root.join("parked_a");
+        let data = root.join("data");
+        fs::create_dir_all(left.join("a/b")).unwrap();
+        fs::create_dir_all(right.join("a")).unwrap();
+        fs::create_dir_all(outside.join("b")).unwrap();
+        fs::write(left.join("a/b/file.txt"), "mid-ensure-payload").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let row = plan
+            .rows
+            .iter()
+            .find(|r| r.active() && !r.is_dir())
+            .expect("expected file row");
+
+        // Sample `wait_before` BEFORE uncached `ensure_parents` (`check_parents_with`),
+        // then simulate a full pause+resume cycle + ancestor symlink swap occurring
+        // mid-`ensure_parents` after `right/a` was already verified.
+        let wait_before = p.wait_epoch();
+        let ok = check_parents_with(&right, row.path(1), true, |dir| {
+            fs::create_dir(dir)?;
+            fs::rename(right.join("a"), &parked)?;
+            symlink(&outside, right.join("a"))?;
+            p.toggle_pause();
+            p.toggle_pause();
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            ok,
+            "check_parents_with already checked `right/a` before mkdir on `right/a/b`"
+        );
+        let wait_after = p.wait_epoch();
+        assert_ne!(wait_before, wait_after);
+
+        // Using `wait_before` (sampled BEFORE `ensure_parents`) must reject the swapped
+        // ancestor symlink before creating any `.sfs_tmp` file under `outside/b`.
+        let err = plan
+            .stage_local_once(row, true, false, None, wait_before, &p)
+            .err()
+            .expect("expected symlink rejection when pause occurred during ensure_parents");
+        assert!(
+            format!("{err:#}").contains("链接"),
+            "expected symlink rejection before staging, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_dir(outside.join("b")).unwrap().count(),
+            0,
+            "outside/b must never receive .sfs_tmp files"
+        );
+    }
+
+    #[test]
+    fn listed_freshness_invalidates_windowed_preflight_across_fresh_checked_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("file.txt"), "payload").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        let mut plan = compare(job, &data, &p).unwrap();
+
+        // Four fallback validations must hit the remote server (`GET /drive/v3/files?`),
+        // while both the baseline and post-`PARENT_CACHE_TTL` fresh validations take
+        // `validate_contents` with zero requests.
+        let unexpected_remote = serde_json::json!({
+            "incompleteSearch": false,
+            "files": [remote::workspace_entry("unexpected", "file.txt")]
+        })
+        .to_string();
+        let (server, worker) = remote::workspace_server(vec![
+            ("GET /drive/v3/files?", unexpected_remote.clone()),
+            ("GET /drive/v3/files?", unexpected_remote.clone()),
+            ("GET /drive/v3/files?", unexpected_remote.clone()),
+            ("GET /drive/v3/files?", unexpected_remote),
+        ]);
+        plan.pairs[0].anchors[1].server = Some(std::sync::Arc::new(server));
+
+        let row = plan
+            .rows
+            .iter()
+            .find(|r| r.active() && !r.is_dir())
+            .expect("expected active file row");
+        assert!(row.sides[1].is_none());
+
+        // 0. Baseline: fresh `ListedFreshness` trusts `listed[1] = true` (uses `validate_contents`
+        //    and makes zero HTTP calls to the mock server).
+        let listed_fresh = ListedFreshness::capture(&p);
+        let parents_w0 = CheckedParents::prepare_rows(&plan.pairs, &[row], &p).unwrap();
+        assert!(listed_fresh.is_fresh(&p));
+        assert!(parents_w0.is_fresh(&p));
+        plan.validate_with_parents(
+            row,
+            &p,
+            true,
+            Some(&parents_w0),
+            [false, true],
+            Some(&listed_fresh),
+        )
+        .expect("fresh listed_fresh should take validate_contents fast path");
+
+        // 1. Remote `ListedFreshness` MUST stay valid even after > 500 ms (`PARENT_CACHE_TTL`)
+        //    has elapsed so slow WAN remote listings are never invalidated by the local-FS TTL.
+        std::thread::sleep(PARENT_CACHE_TTL + Duration::from_millis(20));
+        assert!(
+            !parents_w0.is_fresh(&p),
+            "local CheckedParents should expire after PARENT_CACHE_TTL"
+        );
+        let parents_after_ttl = CheckedParents::prepare_rows(&plan.pairs, &[row], &p).unwrap();
+        assert!(parents_after_ttl.is_fresh(&p));
+        assert!(
+            listed_fresh.is_fresh(&p),
+            "remote ListedFreshness must not expire against 500ms local PARENT_CACHE_TTL"
+        );
+        plan.validate_with_parents(
+            row,
+            &p,
+            true,
+            Some(&parents_after_ttl),
+            [false, true],
+            Some(&listed_fresh),
+        )
+        .expect("remote listed_fresh must remain valid after >500ms elapsed");
+
+        // 2. `waiting_for_input()` (both interactive `asking` and `paused`) immediately
+        //    invalidates `ListedFreshness`.
+        p.decisions
+            .asking
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(p.waiting_for_input());
+        assert!(
+            !listed_fresh.is_fresh(&p),
+            "ListedFreshness must be stale while prompting"
+        );
+        p.decisions
+            .asking
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(!p.waiting_for_input());
+        assert!(listed_fresh.is_fresh(&p));
+
+        p.toggle_pause();
+        assert!(p.waiting_for_input());
+        assert!(
+            !listed_fresh.is_fresh(&p),
+            "ListedFreshness must be stale while paused"
+        );
+        p.toggle_pause();
+        assert!(!p.waiting_for_input());
+
+        // 3. Pause/resume (`wait_epoch` bump) invalidates `ListedFreshness` even when a
+        //    subsequent preflight window builds a fresh `CheckedParents`.
+        let parents_w1 = CheckedParents::prepare_rows(&plan.pairs, &[row], &p).unwrap();
+        assert!(
+            parents_w1.is_fresh(&p),
+            "subsequent window CheckedParents is fresh"
+        );
+        assert!(
+            !listed_fresh.is_fresh(&p),
+            "ListedFreshness must remain stale after wait_epoch bump"
+        );
+        assert!(
+            plan.validate_with_parents(
+                row,
+                &p,
+                true,
+                Some(&parents_w1),
+                [false, true],
+                Some(&listed_fresh),
+            )
+            .is_err(),
+            "stale ListedFreshness after pause must fall back to remote.validate even with fresh CheckedParents"
+        );
+
+        // 4. Failure (`failure_count` bump) invalidates `ListedFreshness` even when a
+        //    subsequent window builds a fresh `CheckedParents`.
+        let listed_before_fail = ListedFreshness::capture(&p);
+        assert!(listed_before_fail.is_fresh(&p));
+        p.decisions.record_failure();
+        let parents_w2 = CheckedParents::prepare_rows(&plan.pairs, &[row], &p).unwrap();
+        assert!(parents_w2.is_fresh(&p));
+        assert!(!listed_before_fail.is_fresh(&p));
+        assert!(
+            plan.validate_with_parents(
+                row,
+                &p,
+                true,
+                Some(&parents_w2),
+                [false, true],
+                Some(&listed_before_fail),
+            )
+            .is_err(),
+            "stale ListedFreshness after failure must fall back to remote.validate"
+        );
+
+        // 5. Retry (`retries` bump) invalidates `ListedFreshness` even when a
+        //    subsequent window builds a fresh `CheckedParents`.
+        let listed_before_retry = ListedFreshness::capture(&p);
+        assert!(listed_before_retry.is_fresh(&p));
+        p.retries.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let parents_w3 = CheckedParents::prepare_rows(&plan.pairs, &[row], &p).unwrap();
+        assert!(parents_w3.is_fresh(&p));
+        assert!(!listed_before_retry.is_fresh(&p));
+        assert!(
+            plan.validate_with_parents(
+                row,
+                &p,
+                true,
+                Some(&parents_w3),
+                [false, true],
+                Some(&listed_before_retry),
+            )
+            .is_err(),
+            "stale ListedFreshness after retry must fall back to remote.validate"
+        );
+
+        // 6. Passing `listed_fresh: None` (non-preflight callers / stale window gate)
+        //    always falls back to `validate_side_with_parents` even with fresh CheckedParents.
+        assert!(
+            plan.validate_with_parents(row, &p, true, Some(&parents_w3), [false, true], None)
+                .is_err(),
+            "None listed_fresh must fall back to remote.validate"
+        );
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn preflight_listed_window_batches_remote_window_and_skips_local_only_pairs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        for i in 0..4 {
+            fs::write(left.join(format!("f{i}.txt")), format!("payload-{i}")).unwrap();
+        }
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        let mut plan = compare(job, &data, &p).unwrap();
+        let rows: Vec<&Row> = plan
+            .rows
+            .iter()
+            .filter(|r| r.active() && !r.is_dir())
+            .collect();
+        assert_eq!(rows.len(), 4);
+
+        // Local-only pair returns empty flags and `None` freshness with zero work.
+        let (local_listed, local_fresh) =
+            preflight_listed_window(&plan.pairs[0], &rows, &p).unwrap();
+        assert!(local_listed[0].is_empty() && local_listed[1].is_empty());
+        assert!(local_fresh.is_none());
+
+        // Remote Drive pair batches the 4-row window in a single listing call and returns
+        // a fresh `ListedFreshness` that invalidates on wait_epoch bump.
+        let empty_remote = serde_json::json!({
+            "incompleteSearch": false,
+            "files": []
+        })
+        .to_string();
+        let (server, worker) =
+            remote::workspace_server(vec![("GET /drive/v3/files?", empty_remote)]);
+        plan.pairs[0].anchors[1].server = Some(std::sync::Arc::new(server));
+
+        let rows: Vec<&Row> = plan
+            .rows
+            .iter()
+            .filter(|r| r.active() && !r.is_dir())
+            .collect();
+        let (listed, fresh) = preflight_listed_window(&plan.pairs[0], &rows, &p).unwrap();
+        assert!(listed[0].is_empty());
+        assert_eq!(listed[1], vec![true; 4]);
+        let fresh = fresh.expect("remote window must return ListedFreshness");
+        assert!(fresh.is_fresh(&p));
+
+        p.bump_wait_epoch();
+        assert!(
+            !fresh.is_fresh(&p),
+            "wait_epoch bump must immediately invalidate window ListedFreshness"
+        );
+
+        worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recheck_stage_parents_if_waited_rejects_replaced_local_target_and_source_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        // Case 1: Local target root renamed & replaced with a new directory at the same
+        // canonical path during a pause (`wait_epoch` bump).
+        {
+            let left = root.join("t_left");
+            let right = root.join("t_right");
+            let parked = root.join("t_right_old");
+            let data = root.join("t_data");
+            fs::create_dir_all(left.join("sub")).unwrap();
+            fs::create_dir_all(right.join("sub")).unwrap();
+            fs::write(left.join("sub/file.txt"), "target-root-swap").unwrap();
+
+            let mut job = Job {
+                mode: Mode::Mirror,
+                ..Default::default()
+            };
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            let p = Progress::default();
+            let plan = compare(job, &data, &p).unwrap();
+            let row = plan
+                .rows
+                .iter()
+                .find(|r| r.active() && !r.is_dir())
+                .expect("expected file row");
+            let state = &plan.pairs[row.pair];
+            let wait_before = p.wait_epoch();
+
+            // No wait -> fast no-op.
+            Plan::recheck_stage_parents_if_waited(state, row, 1, wait_before, &p).unwrap();
+
+            // Rename & replace the target root with a fresh directory at the same canonical path.
+            fs::rename(&right, &parked).unwrap();
+            fs::create_dir_all(right.join("sub")).unwrap();
+            assert_eq!(right.canonicalize().unwrap(), state.roots[1]);
+            assert!(
+                check_parents(&state.roots[1], row.path(1), false).unwrap(),
+                "check_parents alone cannot detect a root replaced at the same canonical path"
+            );
+
+            p.toggle_pause();
+            p.toggle_pause();
+
+            let err = Plan::recheck_stage_parents_if_waited(state, row, 1, wait_before, &p)
+                .expect_err("recheck_stage_parents_if_waited must reject replaced target root");
+            assert!(
+                format!("{err:#}").contains("目录或挂载卷已改变"),
+                "unexpected target-root error: {err:#}"
+            );
+
+            let stage_err = plan
+                .stage_local_once(row, true, false, None, wait_before, &p)
+                .err()
+                .expect("stage_local_once must reject replaced target root before staging");
+            assert!(
+                format!("{stage_err:#}").contains("目录或挂载卷已改变"),
+                "unexpected stage_local_once error: {stage_err:#}"
+            );
+            assert_eq!(
+                fs::read_dir(right.join("sub")).unwrap().count(),
+                0,
+                "replaced target root must never receive .sfs_tmp files"
+            );
+        }
+
+        // Case 2: Local source root renamed & replaced with a new directory at the same
+        // canonical path during a pause (`wait_epoch` bump).
+        {
+            let left = root.join("s_left");
+            let right = root.join("s_right");
+            let parked = root.join("s_left_old");
+            let data = root.join("s_data");
+            fs::create_dir_all(left.join("sub")).unwrap();
+            fs::create_dir_all(right.join("sub")).unwrap();
+            fs::write(left.join("sub/file.txt"), "source-root-swap").unwrap();
+
+            let mut job = Job {
+                mode: Mode::Mirror,
+                ..Default::default()
+            };
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            let p = Progress::default();
+            let plan = compare(job, &data, &p).unwrap();
+            let row = plan
+                .rows
+                .iter()
+                .find(|r| r.active() && !r.is_dir())
+                .expect("expected file row");
+            let state = &plan.pairs[row.pair];
+            let wait_before = p.wait_epoch();
+
+            // Rename & replace the source root with a fresh directory at the same canonical path.
+            fs::rename(&left, &parked).unwrap();
+            fs::create_dir_all(left.join("sub")).unwrap();
+            fs::write(left.join("sub/file.txt"), "source-root-swap").unwrap();
+            assert_eq!(left.canonicalize().unwrap(), state.roots[0]);
+
+            p.toggle_pause();
+            p.toggle_pause();
+
+            let err = Plan::recheck_stage_parents_if_waited(state, row, 1, wait_before, &p)
+                .expect_err("recheck_stage_parents_if_waited must reject replaced source root");
+            assert!(
+                format!("{err:#}").contains("目录或挂载卷已改变"),
+                "unexpected source-root error: {err:#}"
+            );
+
+            let stage_err = plan
+                .stage_local_once(row, true, false, None, wait_before, &p)
+                .err()
+                .expect("stage_local_once must reject replaced source root before staging");
+            assert!(
+                format!("{stage_err:#}").contains("目录或挂载卷已改变"),
+                "unexpected stage_local_once error: {stage_err:#}"
+            );
+            assert_eq!(
+                fs::read_dir(right.join("sub")).unwrap().count(),
+                0,
+                "target must not receive .sfs_tmp files after source root replacement"
+            );
+        }
+
+        // Case 3: Remote source + local target: intact target succeeds after pause, while a
+        // replaced local target root is still rejected.
+        {
+            let left = root.join("r_left");
+            let right = root.join("r_right");
+            let parked = root.join("r_right_old");
+            let data = root.join("r_data");
+            fs::create_dir_all(left.join("sub")).unwrap();
+            fs::create_dir_all(right.join("sub")).unwrap();
+            fs::write(left.join("sub/file.txt"), "remote-src").unwrap();
+
+            let mut job = Job {
+                mode: Mode::Mirror,
+                ..Default::default()
+            };
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            let p = Progress::default();
+            let mut plan = compare(job, &data, &p).unwrap();
+            let (server, worker) = remote::workspace_server(vec![]);
+            plan.pairs[0].anchors[0].server = Some(std::sync::Arc::new(server));
+
+            let row = plan
+                .rows
+                .iter()
+                .find(|r| r.active() && !r.is_dir())
+                .expect("expected file row");
+            let state = &plan.pairs[row.pair];
+            let wait_before = p.wait_epoch();
+
+            p.toggle_pause();
+            p.toggle_pause();
+            Plan::recheck_stage_parents_if_waited(state, row, 1, wait_before, &p)
+                .expect("intact local target with remote source must pass after pause");
+
+            fs::rename(&right, &parked).unwrap();
+            fs::create_dir_all(right.join("sub")).unwrap();
+            let err = Plan::recheck_stage_parents_if_waited(state, row, 1, wait_before, &p)
+                .expect_err("replaced local target with remote source must fail");
+            assert!(
+                format!("{err:#}").contains("目录或挂载卷已改变"),
+                "unexpected remote-source target-root error: {err:#}"
+            );
+            worker.join().unwrap();
+        }
     }
 }

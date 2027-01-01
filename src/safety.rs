@@ -113,20 +113,144 @@ pub fn read_to_string_limited(path: &Path, max_bytes: u64) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("文件不是有效的 UTF-8：{}", path.display()))
 }
 
+#[cfg(any(unix, test))]
+fn is_sync_unsupported(err: &io::Error, enotty: i32) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    ) || err.raw_os_error() == Some(enotty)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn retry_eintr(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn flush_barrier_then_fsync(
+    barrier: impl FnMut() -> io::Result<()>,
+    fsync: impl FnMut() -> io::Result<()>,
+    enotty: i32,
+) -> io::Result<()> {
+    match retry_eintr(barrier) {
+        Ok(()) => Ok(()),
+        Err(err) if is_sync_unsupported(&err, enotty) => retry_eintr(fsync),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sync_full_then_barrier_then_fsync(
+    full: impl FnMut() -> io::Result<()>,
+    barrier: impl FnMut() -> io::Result<()>,
+    fsync: impl FnMut() -> io::Result<()>,
+    enotty: i32,
+) -> io::Result<()> {
+    match retry_eintr(full) {
+        Ok(()) => Ok(()),
+        Err(err) if is_sync_unsupported(&err, enotty) => {
+            flush_barrier_then_fsync(barrier, fsync, enotty)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn flush_directory_fallback(
+    full: impl FnMut() -> io::Result<()>,
+    barrier: impl FnMut() -> io::Result<()>,
+    fsync: impl FnMut() -> io::Result<()>,
+    enotty: i32,
+) -> io::Result<()> {
+    match sync_full_then_barrier_then_fsync(full, barrier, fsync, enotty) {
+        Ok(()) => Ok(()),
+        Err(err) if is_sync_unsupported(&err, enotty) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_barrier_fsync(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: `fd` belongs to a live `File` descriptor for this synchronous call.
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_posix_fsync(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: `fd` belongs to a live `File` descriptor for this synchronous call.
+    if unsafe { libc::fsync(fd) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Issue a macOS drive-level write-ordering barrier (`F_BARRIERFSYNC`) without
+/// `F_FULLFSYNC`'s full drive-cache flush stall, falling back to `fsync` on
+/// mounts that do not support `F_BARRIERFSYNC`.
+#[cfg(target_os = "macos")]
+pub(crate) fn flush_file_data(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    flush_barrier_then_fsync(
+        || macos_barrier_fsync(fd),
+        || macos_posix_fsync(fd),
+        libc::ENOTTY,
+    )
+}
+
+/// Flush file data and metadata durably across platforms.
+/// On macOS, degrades `F_FULLFSYNC` (`sync_all`) -> `F_BARRIERFSYNC` -> `fsync`
+/// when a mount reports `Unsupported`, `InvalidInput`, or `ENOTTY`.
+pub(crate) fn sync_file_durable(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = file.as_raw_fd();
+        sync_full_then_barrier_then_fsync(
+            || file.sync_all(),
+            || macos_barrier_fsync(fd),
+            || macos_posix_fsync(fd),
+            libc::ENOTTY,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
+
 // Some network and removable filesystems do not implement directory
 // fsync. Only ignore an explicit lack of support, never EIO or ENOSPC.
 #[cfg(unix)]
 pub fn flush_directory(dir: &File) -> io::Result<()> {
-    match dir.sync_all() {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) =>
-        {
-            Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = dir.as_raw_fd();
+        flush_directory_fallback(
+            || dir.sync_all(),
+            || macos_barrier_fsync(fd),
+            || macos_posix_fsync(fd),
+            libc::ENOTTY,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match dir.sync_all() {
+            Err(e) if is_sync_unsupported(&e, libc::ENOTTY) => Ok(()),
+            result => result,
         }
-        result => result,
     }
 }
 
@@ -336,5 +460,197 @@ mod tests {
         })
         .join();
         assert_eq!(*mutex.lock_ok(), 99);
+    }
+
+    #[test]
+    fn sync_file_durable_and_flush_directory_fallback_classification() {
+        const TEST_ENOTTY: i32 = 25;
+
+        // Ensure raw ENOTTY exercises the raw_os_error branch distinctly from ErrorKind.
+        let enotty_err = io::Error::from_raw_os_error(TEST_ENOTTY);
+        assert!(
+            !matches!(
+                enotty_err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ),
+            "TEST_ENOTTY must exercise raw_os_error fallback"
+        );
+        assert!(is_sync_unsupported(&enotty_err, TEST_ENOTTY));
+        assert!(is_sync_unsupported(
+            &io::Error::new(io::ErrorKind::Unsupported, "enotsup"),
+            TEST_ENOTTY
+        ));
+        assert!(is_sync_unsupported(
+            &io::Error::new(io::ErrorKind::InvalidInput, "einval"),
+            TEST_ENOTTY
+        ));
+        assert!(!is_sync_unsupported(
+            &io::Error::from(io::ErrorKind::Interrupted),
+            TEST_ENOTTY
+        ));
+        assert!(!is_sync_unsupported(
+            &io::Error::new(io::ErrorKind::StorageFull, "enospc"),
+            TEST_ENOTTY
+        ));
+        assert!(!is_sync_unsupported(
+            &io::Error::from_raw_os_error(TEST_ENOTTY + 1),
+            TEST_ENOTTY
+        ));
+
+        // 1. Barrier succeeds after EINTR retries without invoking fsync.
+        let mut barrier_calls = 0;
+        let mut fsync_calls = 0;
+        flush_barrier_then_fsync(
+            || {
+                barrier_calls += 1;
+                if barrier_calls < 3 {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+            TEST_ENOTTY,
+        )
+        .unwrap();
+        assert_eq!(barrier_calls, 3);
+        assert_eq!(fsync_calls, 0);
+
+        // 2. Full -> barrier -> fsync degrades cleanly on Unsupported/InvalidInput/ENOTTY
+        //    and retries EINTR at every stage.
+        let unsupported_makers: [fn() -> io::Error; 3] = [
+            || io::Error::new(io::ErrorKind::Unsupported, "enotsup"),
+            || io::Error::new(io::ErrorKind::InvalidInput, "einval"),
+            || io::Error::from_raw_os_error(TEST_ENOTTY),
+        ];
+        for make_err in unsupported_makers {
+            let mut full_calls = 0;
+            let mut barrier_calls = 0;
+            let mut fsync_calls = 0;
+            sync_full_then_barrier_then_fsync(
+                || {
+                    full_calls += 1;
+                    if full_calls == 1 {
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    } else {
+                        Err(make_err())
+                    }
+                },
+                || {
+                    barrier_calls += 1;
+                    if barrier_calls == 1 {
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    } else {
+                        Err(make_err())
+                    }
+                },
+                || {
+                    fsync_calls += 1;
+                    if fsync_calls == 1 {
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    } else {
+                        Ok(())
+                    }
+                },
+                TEST_ENOTTY,
+            )
+            .unwrap();
+            assert_eq!(full_calls, 2);
+            assert_eq!(barrier_calls, 2);
+            assert_eq!(fsync_calls, 2);
+
+            // File durable sync MUST fail if fsync itself also fails (even with unsupported).
+            let err = sync_full_then_barrier_then_fsync(
+                || Err(make_err()),
+                || Err(make_err()),
+                || Err(make_err()),
+                TEST_ENOTTY,
+            )
+            .unwrap_err();
+            assert!(is_sync_unsupported(&err, TEST_ENOTTY));
+        }
+
+        // 3. Hard errors (ENOSPC/EIO/PermissionDenied/EBADF) stop immediately without falling back.
+        let hard_errors = [
+            io::Error::new(io::ErrorKind::StorageFull, "enospc"),
+            io::Error::other("eio"),
+            io::Error::new(io::ErrorKind::PermissionDenied, "eperm"),
+            io::Error::from_raw_os_error(9),
+        ];
+        for hard_err in hard_errors {
+            let expected_kind = hard_err.kind();
+            let expected_raw = hard_err.raw_os_error();
+            let mut slot = Some(hard_err);
+            let mut barrier_calls = 0;
+            let mut fsync_calls = 0;
+            let got = flush_directory_fallback(
+                || Err(slot.take().unwrap()),
+                || {
+                    barrier_calls += 1;
+                    Ok(())
+                },
+                || {
+                    fsync_calls += 1;
+                    Ok(())
+                },
+                TEST_ENOTTY,
+            )
+            .unwrap_err();
+            assert_eq!(got.kind(), expected_kind);
+            assert_eq!(got.raw_os_error(), expected_raw);
+            assert_eq!(barrier_calls, 0);
+            assert_eq!(fsync_calls, 0);
+        }
+
+        // 4. flush_directory_fallback tolerates unsupported ONLY after full, barrier, AND fsync
+        //    all report unsupported; a hard error on barrier or fsync MUST still propagate!
+        for make_err in unsupported_makers {
+            let mut full_calls = 0;
+            let mut barrier_calls = 0;
+            let mut fsync_calls = 0;
+            flush_directory_fallback(
+                || {
+                    full_calls += 1;
+                    Err(make_err())
+                },
+                || {
+                    barrier_calls += 1;
+                    Err(make_err())
+                },
+                || {
+                    fsync_calls += 1;
+                    Err(make_err())
+                },
+                TEST_ENOTTY,
+            )
+            .unwrap();
+            assert_eq!(full_calls, 1);
+            assert_eq!(barrier_calls, 1);
+            assert_eq!(fsync_calls, 1);
+
+            // Hard error on fsync after unsupported full/barrier MUST propagate.
+            let err = flush_directory_fallback(
+                || Err(make_err()),
+                || Err(make_err()),
+                || Err(io::Error::new(io::ErrorKind::StorageFull, "enospc")),
+                TEST_ENOTTY,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        }
+
+        // 5. Real file & directory smoke test.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("durable.bin");
+        let mut file = File::create(&path).unwrap();
+        io::Write::write_all(&mut file, b"durable-sync-test").unwrap();
+        sync_file_durable(&file).unwrap();
+        #[cfg(target_os = "macos")]
+        flush_file_data(&file).unwrap();
+        #[cfg(unix)]
+        flush_directory(&File::open(dir.path()).unwrap()).unwrap();
     }
 }

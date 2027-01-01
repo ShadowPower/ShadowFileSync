@@ -72,6 +72,14 @@ use std::{
 #[derive(Default)]
 struct CachePad;
 
+struct ActiveTracking(AtomicBool);
+
+impl Default for ActiveTracking {
+    fn default() -> Self {
+        Self(AtomicBool::new(true))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ScanSideMeta {
     pub label: String,
@@ -98,6 +106,7 @@ pub struct Progress {
     pub checking_root: std::sync::Mutex<Option<String>>,
     pub lock_wait: std::sync::Mutex<Option<String>>,
     pub offline: std::sync::Mutex<Option<String>>,
+    track_active: ActiveTracking,
     active: std::sync::Mutex<progress::ActiveFiles>,
     pub retries: AtomicU64,
     pub skipped_conflicts: AtomicU64,
@@ -321,7 +330,7 @@ impl Progress {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
     pub fn paused(&self) -> bool {
-        self.paused.load(Relaxed)
+        self.paused.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn toggle_pause(&self) {
         self.paused
@@ -329,7 +338,11 @@ impl Progress {
         self.bump_wait_epoch();
     }
     pub(crate) fn waiting_for_input(&self) -> bool {
-        self.paused() || self.decisions.asking.load(Relaxed)
+        self.paused()
+            || self
+                .decisions
+                .asking
+                .load(std::sync::atomic::Ordering::Acquire)
     }
     pub(crate) fn stopping(&self) -> bool {
         self.cancel.load(Relaxed) || self.lock_lost.load(Relaxed)

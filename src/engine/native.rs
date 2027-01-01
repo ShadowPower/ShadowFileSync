@@ -35,6 +35,20 @@ pub(super) fn try_reflink(
 }
 
 #[cfg(target_os = "linux")]
+fn copy_file_range_chunk(policy: Policy) -> u64 {
+    use crate::storage::Medium;
+    let fast_local = matches!(policy.left, Medium::Nvme | Medium::Ssd | Medium::Ram)
+        && matches!(policy.right, Medium::Nvme | Medium::Ssd | Medium::Ram)
+        && !policy.network_volume.contains(&true)
+        && !policy.manual;
+    if fast_local {
+        policy.buffer.max(8 * 1024 * 1024) as u64
+    } else {
+        policy.buffer as u64
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn copy(
     input: &mut File,
     output: &mut File,
@@ -49,10 +63,14 @@ pub(super) fn copy(
     if size < 128 * 1024 {
         return Ok(0);
     }
+    if size >= 8 * 1024 * 1024 {
+        let _ = rustix::fs::fadvise(&*input, 0, None, rustix::fs::Advice::Sequential);
+    }
     let mut copied = 0;
+    let chunk = copy_file_range_chunk(policy);
     while copied < size {
         p.check()?;
-        let len = (size - copied).min(policy.buffer.max(1024 * 1024) as u64);
+        let len = (size - copied).min(chunk);
         match rustix::fs::copy_file_range(&*input, None, &*output, None, len as usize) {
             Ok(0) => break,
             Ok(n) => {
@@ -102,6 +120,30 @@ pub(super) fn copy(
 }
 
 #[cfg(windows)]
+fn supports_block_refcounting(file: &File) -> bool {
+    use std::{os::windows::io::AsRawHandle, ptr};
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetVolumeInformationByHandleW,
+        System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING,
+    };
+    let mut flags = 0u32;
+    // SAFETY: `file` stays open and `flags` is a valid writable `u32` for this synchronous call.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    ok != 0 && (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0
+}
+
+#[cfg(windows)]
 pub(super) fn copy(
     input: &mut File,
     output: &mut File,
@@ -119,7 +161,10 @@ pub(super) fn copy(
         IO::DeviceIoControl,
         Ioctl::{DUPLICATE_EXTENTS_DATA, FSCTL_DUPLICATE_EXTENTS_TO_FILE},
     };
-    if policy.relation != crate::storage::Relation::Shared || size < 1024 * 1024 {
+    if policy.relation != crate::storage::Relation::Shared
+        || size < 1024 * 1024
+        || !supports_block_refcounting(output)
+    {
         return Ok(0);
     }
     // Extent cloning is supported by some Windows volumes, including ReFS.
@@ -170,4 +215,61 @@ pub(super) fn copy(
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(super) fn copy(_: &mut File, _: &mut File, _: u64, _: Policy, _: &Progress) -> Result<u64> {
     Ok(0)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::storage::{Medium, Relation};
+
+    fn policy(
+        left: Medium,
+        right: Medium,
+        network_volume: [bool; 2],
+        buffer: usize,
+        manual: bool,
+    ) -> Policy {
+        Policy {
+            reflink: false,
+            network_volume,
+            left,
+            right,
+            relation: Relation::Separate,
+            workers: 4,
+            buffer,
+            native: true,
+            manual,
+        }
+    }
+
+    #[test]
+    fn copy_file_range_chunk_applies_8mib_floor_only_for_auto_fast_local_media() {
+        const MIB: usize = 1024 * 1024;
+        // Fast local auto policies get the 8 MiB floor.
+        for (l, r) in [
+            (Medium::Nvme, Medium::Nvme),
+            (Medium::Ssd, Medium::Nvme),
+            (Medium::Ram, Medium::Ssd),
+        ] {
+            assert_eq!(
+                copy_file_range_chunk(policy(l, r, [false, false], MIB, false)),
+                (8 * MIB) as u64
+            );
+            // Larger buffer than 8 MiB is preserved.
+            assert_eq!(
+                copy_file_range_chunk(policy(l, r, [false, false], 16 * MIB, false)),
+                (16 * MIB) as u64
+            );
+        }
+        // Network, Auto, Hdd, network_volume=true, or manual tuning keep `policy.buffer`.
+        for p in [
+            policy(Medium::Network, Medium::Nvme, [false, false], MIB, false),
+            policy(Medium::Nvme, Medium::Auto, [false, false], MIB, false),
+            policy(Medium::Hdd, Medium::Ssd, [false, false], 2 * MIB, false),
+            policy(Medium::Nvme, Medium::Nvme, [false, true], MIB, false),
+            policy(Medium::Nvme, Medium::Nvme, [false, false], 256 * 1024, true),
+        ] {
+            assert_eq!(copy_file_range_chunk(p), p.buffer as u64);
+        }
+    }
 }

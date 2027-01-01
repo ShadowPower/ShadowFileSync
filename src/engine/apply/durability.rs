@@ -133,6 +133,17 @@ impl<'a> Commit<'a> {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn note_if_untrusted_dev(&self, dev: u64) {
+        if !self
+            .untrusted_seen
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !self.has_volume(dev)
+        {
+            self.note_untrusted_mount();
+        }
+    }
+
     pub fn note_if_untrusted_path(&self, path: &Path) {
         #[cfg(target_os = "linux")]
         {
@@ -751,6 +762,49 @@ mod tests {
         };
         nested_commit.note_if_untrusted_path(&right.join("sub/newdir"));
         assert!(nested_commit.untrusted_seen.load(Ordering::Acquire));
+
+        // note_if_untrusted_dev must have identical semantics for trusted vs untrusted/nested devs.
+        let good_dir2 = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&right)
+            .unwrap();
+        let dev_commit = Commit {
+            archives: &archives,
+            pending: &pending,
+            writers: &writers,
+            volumes: vec![
+                (
+                    real_dev,
+                    right.clone(),
+                    true,
+                    std::sync::Mutex::new(good_dir2),
+                ),
+                (
+                    real_dev.wrapping_add(2),
+                    right.clone(),
+                    false,
+                    std::sync::Mutex::new(
+                        File::options()
+                            .read(true)
+                            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                            .open(&right)
+                            .unwrap(),
+                    ),
+                ),
+            ],
+            failed: std::sync::atomic::AtomicBool::new(false),
+            untrusted_seen: std::sync::atomic::AtomicBool::new(false),
+        };
+        dev_commit.note_if_untrusted_dev(real_dev);
+        assert!(!dev_commit.untrusted_seen.load(Ordering::Acquire));
+        // Untrusted volume dev must mark untrusted_seen.
+        dev_commit.note_if_untrusted_dev(real_dev.wrapping_add(2));
+        assert!(dev_commit.untrusted_seen.load(Ordering::Acquire));
+        // Unknown (nested mount) dev must also mark untrusted_seen.
+        dev_commit.untrusted_seen.store(false, Ordering::Release);
+        dev_commit.note_if_untrusted_dev(real_dev.wrapping_add(99));
+        assert!(dev_commit.untrusted_seen.load(Ordering::Acquire));
     }
 }
 

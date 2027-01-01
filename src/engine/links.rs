@@ -247,7 +247,19 @@ pub(super) fn publish_entry(
         {
             return replace_link(dest, _old, _p, || moves::rename(src, dest));
         }
+        if let Err(err) = fs::rename(src, dest) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                transfer::clear_readonly(dest);
+                if fs::rename(src, dest).is_err() {
+                    return Err(err.into());
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
+        Ok(())
     }
+    #[cfg(not(windows))]
     Ok(fs::rename(src, dest)?)
 }
 
@@ -318,7 +330,15 @@ impl Stamp {
         }
         #[cfg(windows)]
         if self.extra().link.is_none() {
-            transfer::clear_readonly(path);
+            match fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    transfer::clear_readonly(path);
+                    fs::remove_file(path)?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         fs::remove_file(path)?;
         Ok(())

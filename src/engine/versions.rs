@@ -232,6 +232,59 @@ pub(super) enum Removal {
     Discarded,
 }
 
+struct ArchiveParents {
+    cache: apply::CheckedParents,
+    last_wait_epoch: u64,
+    last_failed: u64,
+    last_retries: u64,
+    generation: u64,
+}
+
+impl ArchiveParents {
+    fn new() -> Self {
+        Self {
+            cache: apply::CheckedParents::new(0).with_progress_baseline(0, 0),
+            last_wait_epoch: u64::MAX,
+            last_failed: u64::MAX,
+            last_retries: u64::MAX,
+            generation: 0,
+        }
+    }
+
+    fn refresh_if_stale(&mut self, p: &Progress) -> bool {
+        let refreshed = self.cache.refresh_if_stale(
+            p,
+            &mut self.last_wait_epoch,
+            &mut self.last_failed,
+            &mut self.last_retries,
+        );
+        if refreshed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        refreshed
+    }
+
+    fn invalidate(&mut self) {
+        self.cache.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn try_note_verified(
+        &mut self,
+        p: &Progress,
+        captured_gen: u64,
+        base: &Path,
+        backup: &Path,
+    ) -> bool {
+        let refreshed = self.refresh_if_stale(p);
+        if !refreshed && self.generation == captured_gen && self.cache.is_fresh(p) {
+            self.cache.note_verified_parents(base, backup);
+            return true;
+        }
+        false
+    }
+}
+
 pub(super) struct Store {
     metadata: crate::model::MetadataOptions,
     loc: Location,
@@ -245,6 +298,7 @@ pub(super) struct Store {
     // Previous Style::Replace backup parked to a temp name until the new live
     // file is published (or restored if live publication fails and rolls back).
     displaced: Mutex<HashMap<PathBuf, (PathBuf, PathBuf, Stamp)>>,
+    checked_parents: Mutex<Box<ArchiveParents>>,
     layout: ReplaceLayout,
     latest: HashMap<PathBuf, Stamp>,
     latest_by_key: HashMap<String, Vec<PathBuf>>,
@@ -636,6 +690,7 @@ impl Store {
             added: Mutex::default(),
             retired: Mutex::default(),
             displaced: Mutex::default(),
+            checked_parents: Mutex::new(Box::new(ArchiveParents::new())),
             latest,
             layout,
             latest_by_key,
@@ -666,6 +721,22 @@ impl Store {
         Ok(None)
     }
 
+    fn ensure_archive_parents(&self, backup: &Path, p: &Progress) -> Result<()> {
+        p.check()?;
+        let captured_gen = {
+            let mut guard = self.checked_parents.lock_ok();
+            guard.refresh_if_stale(p);
+            if guard.cache.is_fresh(p) && guard.cache.lookup(&self.loc.base, backup) == Some(true) {
+                return Ok(());
+            }
+            guard.generation
+        };
+        check_parents(&self.loc.base, backup, true)?;
+        let mut guard = self.checked_parents.lock_ok();
+        guard.try_note_verified(p, captured_gen, &self.loc.base, backup);
+        Ok(())
+    }
+
     pub fn archive(
         &self,
         rel: &Path,
@@ -673,6 +744,20 @@ impl Store {
         linked_parent: Option<&Path>,
         stamp: &Stamp,
         p: &Progress,
+    ) -> Result<Removal> {
+        self.archive_with_hooks(rel, source, linked_parent, stamp, p, || {}, || {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn archive_with_hooks(
+        &self,
+        rel: &Path,
+        source: (&Path, &Path),
+        linked_parent: Option<&Path>,
+        stamp: &Stamp,
+        p: &Progress,
+        after_portable_hash: impl FnOnce(),
+        after_replace_validate: impl FnOnce(),
     ) -> Result<Removal> {
         let mut saved = Saved {
             metadata: self.metadata,
@@ -686,7 +771,7 @@ impl Store {
         };
         saved.choose_layout(&self.layout)?;
         let backup = self.loc.rel(&saved)?;
-        check_parents(&self.loc.base, &backup, true)?;
+        self.ensure_archive_parents(&backup, p)?;
         let dst = self.loc.base.join(&backup);
         let src = source.0.join(source.1);
         if self.portable && linked_parent.is_none() && saved.file.hash.is_none() {
@@ -702,6 +787,8 @@ impl Store {
                 false,
                 self.policy.buffer,
             )?;
+            after_portable_hash();
+            self.ensure_archive_parents(&backup, p)?;
         }
         let mut replaced_rel = None;
         let old = if saved.style == Style::Replace {
@@ -755,11 +842,14 @@ impl Store {
             };
             // Reading the previous archive may have taken a long time.
             apply::validate_preview(source.0, source.1, Some(stamp), p, true, self.policy.buffer)?;
+            after_replace_validate();
+            self.ensure_archive_parents(&backup, p)?;
             let temp = dst.with_file_name(format!(".shadow-old-{hex}.sfs_tmp"));
             moves::rename(&dst, &temp)
                 .with_context(|| format!("无法暂存旧历史版本：{}", dst.display()))?;
             Some((temp, old_dst, old_stamp))
         } else {
+            self.ensure_archive_parents(&backup, p)?;
             None
         };
         let restore_parked = |parked: &Option<(PathBuf, PathBuf, Stamp)>| {
@@ -802,6 +892,7 @@ impl Store {
                     false,
                     self.policy.buffer,
                 )?;
+                self.ensure_archive_parents(&backup, p)?;
                 tmp.check(link)?;
                 tmp.publish(&dst, None, p)?;
             } else {
@@ -820,6 +911,7 @@ impl Store {
                     false,
                     self.policy.buffer,
                 )?;
+                self.ensure_archive_parents(&backup, p)?;
                 let tmp = apply::Staged::capture_copy(tmp, stamp.modified)?;
                 saved.file.modified = tmp.time;
                 tmp.publish(&dst, false)?;
@@ -831,6 +923,7 @@ impl Store {
         let removal = match archive_result {
             Ok(r) => r,
             Err(e) => {
+                self.checked_parents.lock_ok().invalidate();
                 if let Err(restore) = restore_parked(&parked) {
                     return Err(e).context(format!("无法恢复旧历史版本：{restore:#}"));
                 }
@@ -1389,6 +1482,7 @@ impl Archives {
         let side = row.action.target().unwrap();
         let state = &plan.pairs[row.pair];
         let store = &self.stores[&(row.pair, side)];
+        store.checked_parents.lock_ok().invalidate();
         if let Some(guard) = self.guards.get(store.base()) {
             guard.verify()?;
         }
@@ -1434,6 +1528,7 @@ impl Archives {
         let Some(store) = self.stores.get(&(row.pair, side)) else {
             return Ok(());
         };
+        store.checked_parents.lock_ok().invalidate();
         let rel = row.path(side);
         let has_displaced = store.displaced.lock_ok().contains_key(rel);
         // For timestamped styles (Folder/File), keep a cross-device copy if live
@@ -2056,5 +2151,448 @@ fn archives_untrusted_moved_sync_and_touched_local_dirs() {
         if ancestor == right {
             break;
         }
+    }
+}
+
+#[test]
+fn store_archive_checked_parents_caches_siblings_and_invalidates_after_wait_epoch() {
+    for style in [Style::Folder, Style::Replace] {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let vault = tmp.path().join("vault");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir_all(right.join("a/b")).unwrap();
+        fs::create_dir(&vault).unwrap();
+        for i in 0..6 {
+            fs::write(right.join(format!("a/b/f_{i}.txt")), format!("old-{i}")).unwrap();
+        }
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        job.protection.deletion = Deletion::Versions;
+        job.protection.style = style;
+        job.protection.folder = vault.display().to_string();
+
+        let p = Progress::default();
+        let plan = compare(job.clone(), &data, &p).unwrap();
+        plan.apply(&p).unwrap();
+        let archived = list(&job, 0, &data).unwrap();
+        assert_eq!(archived.len(), 6);
+    }
+
+    // Pause/resume (`wait_epoch` bump) must invalidate `Store::checked_parents` so a
+    // symlink-swapped archive directory is immediately caught on the next `Store::archive`.
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let vault = tmp.path().join("vault");
+        let outside = tmp.path().join("outside");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(right.join("sub/f0.txt"), "v0").unwrap();
+        fs::write(right.join("sub/f1.txt"), "v1").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        job.protection.deletion = Deletion::Versions;
+        job.protection.style = Style::Replace;
+        job.protection.folder = vault.display().to_string();
+
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let row0 = plan
+            .rows
+            .iter()
+            .find(|r| r.rel == Path::new("sub/f0.txt"))
+            .unwrap();
+        let row1 = plan
+            .rows
+            .iter()
+            .find(|r| r.rel == Path::new("sub/f1.txt"))
+            .unwrap();
+        let archives = Archives::prepare(
+            &plan,
+            &[row0, row1],
+            &std::collections::HashSet::new(),
+            &mut remote::CreatedParents::default(),
+            &p,
+        )
+        .unwrap();
+
+        let Removal::Moved(first_archived) = archives.remove(&plan, row0, &p).unwrap() else {
+            panic!("expected same-fs move");
+        };
+        let sub_archive_dir = first_archived.parent().unwrap().to_owned();
+        assert!(sub_archive_dir.is_dir());
+
+        // Simulate pause/resume and swap the cached archive parent dir with a symlink.
+        p.toggle_pause();
+        fs::remove_dir_all(&sub_archive_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub_archive_dir).unwrap();
+        p.toggle_pause();
+
+        let err = archives
+            .remove(&plan, row1, &p)
+            .err()
+            .expect("symlinked archive parent must be rejected after wait_epoch bump");
+        assert!(
+            format!("{err:#}").contains("链接") || format!("{err:#}").contains("父目录"),
+            "unexpected error: {err:#}"
+        );
+        assert!(right.join("sub/f1.txt").exists());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn archive_parents_generation_blocks_stale_repopulation_after_rollback_or_pause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let left = root.join("left");
+    let right = root.join("right");
+    let vault = root.join("vault");
+    let data = root.join("data");
+    fs::create_dir(&left).unwrap();
+    fs::create_dir_all(right.join("sub")).unwrap();
+    fs::create_dir_all(vault.join("a/b")).unwrap();
+    fs::write(right.join("sub/f0.txt"), "v0").unwrap();
+
+    let p = Progress::default();
+    let mut parents = ArchiveParents::new();
+    let backup = Path::new("a/b/file.txt");
+
+    // 1. Pre-rollback race: Worker A captures `gen_before_rollback`, releases lock for
+    // `check_parents`, then `invalidate()` runs (e.g. `Archives::rollback`), without
+    // changing `wait_epoch`/`failed`/`retries`. Worker A must NOT repopulate the cache.
+    parents.refresh_if_stale(&p);
+    let gen_before_rollback = parents.generation;
+    parents.invalidate();
+    assert_ne!(parents.generation, gen_before_rollback);
+    assert!(!parents.try_note_verified(&p, gen_before_rollback, &vault, backup));
+    assert_eq!(parents.cache.lookup(&vault, backup), None);
+
+    // 2. Pre-pause race: Worker A captures `gen_before_pause`, pause/resume occurs, and
+    // Worker B calls `refresh_if_stale(&p)` (catching up `last_wait_epoch` to current).
+    // Worker A's stale `gen_before_pause` must NOT repopulate the freshly refreshed cache.
+    let gen_before_pause = parents.generation;
+    p.toggle_pause();
+    p.toggle_pause();
+    assert!(parents.refresh_if_stale(&p));
+    assert_ne!(parents.generation, gen_before_pause);
+    assert!(!parents.try_note_verified(&p, gen_before_pause, &vault, backup));
+    assert_eq!(parents.cache.lookup(&vault, backup), None);
+
+    // 3. Matching generation with fresh progress succeeds and caches the verified parents.
+    let gen_fresh = parents.generation;
+    assert!(parents.try_note_verified(&p, gen_fresh, &vault, backup));
+    assert_eq!(parents.cache.lookup(&vault, backup), Some(true));
+
+    // 4. End-to-end check: `Archives::rollback` clears cache AND advances generation.
+    let mut job = Job {
+        mode: Mode::Mirror,
+        ..Default::default()
+    };
+    job.pairs[0].left = left.display().to_string();
+    job.pairs[0].right = right.display().to_string();
+    job.protection.deletion = Deletion::Versions;
+    job.protection.style = Style::Replace;
+    job.protection.folder = vault.display().to_string();
+
+    let plan = compare(job, &data, &p).unwrap();
+    let row0 = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("sub/f0.txt"))
+        .unwrap();
+    let archives = Archives::prepare(
+        &plan,
+        &[row0],
+        &std::collections::HashSet::new(),
+        &mut remote::CreatedParents::default(),
+        &p,
+    )
+    .unwrap();
+    let Removal::Moved(archived) = archives.remove(&plan, row0, &p).unwrap() else {
+        panic!("expected same-fs move");
+    };
+    let store = &archives.stores[&(0, 1)];
+    let (gen_before, cached_rel) = {
+        let guard = store.checked_parents.lock_ok();
+        let rel = archived.strip_prefix(store.base()).unwrap().to_owned();
+        assert_eq!(guard.cache.lookup(store.base(), &rel), Some(true));
+        (guard.generation, rel)
+    };
+    archives
+        .rollback(&plan, row0, &archived, &right.join("sub/f0.txt"))
+        .unwrap();
+    {
+        let mut guard = store.checked_parents.lock_ok();
+        assert_ne!(guard.generation, gen_before);
+        assert_eq!(guard.cache.lookup(store.base(), &cached_rel), None);
+        assert!(!guard.try_note_verified(&p, gen_before, store.base(), &cached_rel));
+        assert_eq!(guard.cache.lookup(store.base(), &cached_rel), None);
+    }
+
+    // 5. While paused (`waiting_for_input() == true`), `ArchiveParents` must neither
+    //    serve cached hits nor populate new entries.
+    {
+        let mut guard = store.checked_parents.lock_ok();
+        guard.refresh_if_stale(&p);
+        let gen_ok = guard.generation;
+        assert!(guard.try_note_verified(&p, gen_ok, store.base(), &cached_rel));
+        assert_eq!(guard.cache.lookup(store.base(), &cached_rel), Some(true));
+
+        p.toggle_pause();
+        assert!(p.waiting_for_input());
+        assert!(guard.refresh_if_stale(&p));
+        let gen_paused = guard.generation;
+        assert_eq!(guard.cache.lookup(store.base(), &cached_rel), None);
+        assert!(!guard.try_note_verified(&p, gen_paused, store.base(), &cached_rel));
+        assert_eq!(guard.cache.lookup(store.base(), &cached_rel), None);
+        p.toggle_pause();
+    }
+
+    // 6. `Store::archive` failure invalidates `checked_parents` (clears cache and bumps
+    //    generation) before returning `Err`.
+    {
+        // Re-populate cache for `cached_rel` first.
+        {
+            let mut guard = store.checked_parents.lock_ok();
+            guard.refresh_if_stale(&p);
+            let gen_ok = guard.generation;
+            assert!(guard.try_note_verified(&p, gen_ok, store.base(), &cached_rel));
+            assert_eq!(guard.cache.lookup(store.base(), &cached_rel), Some(true));
+        }
+        let gen_before_err = store.checked_parents.lock_ok().generation;
+        // Remove the source file so `archive_result` fails inside `Store::archive`.
+        fs::remove_file(right.join("sub/f0.txt")).unwrap();
+        let stamp = row0.sides[1].as_ref().unwrap();
+        assert!(
+            store
+                .archive(
+                    Path::new("sub/f0.txt"),
+                    (&right, Path::new("sub/f0.txt")),
+                    None,
+                    stamp,
+                    &p,
+                )
+                .is_err()
+        );
+        let guard = store.checked_parents.lock_ok();
+        assert_ne!(guard.generation, gen_before_err);
+        assert_eq!(guard.cache.lookup(store.base(), &cached_rel), None);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn store_archive_rechecks_parents_after_pause_during_portable_hash_and_replace_validate() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+
+    // Case 1: `portable_history` + `Style::Folder` — pause/symlink swap during `fingerprint`.
+    {
+        let left = root.join("p_left");
+        let right = root.join("p_right");
+        let vault = root.join("p_vault");
+        let outside = root.join("p_outside");
+        let data = root.join("p_data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(right.join("sub/doc.txt"), "portable-payload").unwrap();
+
+        let mut job = Job {
+            mode: Mode::TwoWay,
+            portable_history: true,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        job.protection.deletion = Deletion::Versions;
+        job.protection.style = Style::Folder;
+        job.protection.folder = vault.display().to_string();
+
+        let p = Progress::default();
+        // Establish baseline so `tracked` is true and `portable` activates on next deletion.
+        compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+        fs::remove_file(left.join("sub/doc.txt")).unwrap();
+
+        let plan = compare(job, &data, &p).unwrap();
+        let row = plan
+            .rows
+            .iter()
+            .find(|r| r.rel == Path::new("sub/doc.txt"))
+            .unwrap();
+        let archives = Archives::prepare(
+            &plan,
+            &[row],
+            &std::collections::HashSet::new(),
+            &mut remote::CreatedParents::default(),
+            &p,
+        )
+        .unwrap();
+        let store = &archives.stores[&(0, 1)];
+        assert!(store.portable);
+        let stamp = row.sides[1].as_ref().unwrap();
+        assert!(stamp.hash.is_none());
+
+        let versions_root = store.loc.base.join(&store.loc.prefix);
+        let mut hook_ran = false;
+        let err = store
+            .archive_with_hooks(
+                Path::new("sub/doc.txt"),
+                (&right, Path::new("sub/doc.txt")),
+                None,
+                stamp,
+                &p,
+                || {
+                    hook_ran = true;
+                    // Locate the created timestamp folder inside `versions_root` and replace its
+                    // `sub` directory with a symlink pointing outside the vault, then bump
+                    // wait_epoch to simulate a pause during `fingerprint`.
+                    let stamp_dir = fs::read_dir(&versions_root)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|path| path.join("sub").is_dir())
+                        .expect("archive parent directory created before fingerprint");
+                    let sub_dir = stamp_dir.join("sub");
+                    fs::remove_dir(&sub_dir).unwrap();
+                    symlink(&outside, &sub_dir).unwrap();
+                    p.bump_wait_epoch();
+                },
+                || {},
+            )
+            .err()
+            .expect("expected error after portable hash pause");
+        assert!(hook_ran);
+        assert!(
+            format!("{err:#}").contains("链接"),
+            "expected symlink rejection after portable hash pause, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "outside directory must not receive archived files"
+        );
+        assert_eq!(
+            fs::read_to_string(right.join("sub/doc.txt")).unwrap(),
+            "portable-payload",
+            "source file must remain untouched"
+        );
+    }
+
+    // Case 2: `Style::Replace` — pause/symlink swap during `validate_preview` before parking old.
+    {
+        let left = root.join("r_left");
+        let right = root.join("r_right");
+        let vault = root.join("r_vault");
+        let outside = root.join("r_outside");
+        let data = root.join("r_data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir_all(right.join("sub")).unwrap();
+        fs::create_dir(&vault).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(right.join("sub/doc.txt"), "v1-archived").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0].left = left.display().to_string();
+        job.pairs[0].right = right.display().to_string();
+        job.protection.deletion = Deletion::Versions;
+        job.protection.style = Style::Replace;
+        job.protection.folder = vault.display().to_string();
+
+        let p = Progress::default();
+        // First mirror deletes `right/sub/doc.txt` into the vault's `latest/sub/doc.txt` so
+        // `old.is_some()` on the next replacement.
+        compare(job.clone(), &data, &p).unwrap().apply(&p).unwrap();
+
+        // Recreate `right/sub/doc.txt` with v2 content so next archive replaces existing v1 in vault.
+        fs::create_dir_all(right.join("sub")).unwrap();
+        fs::write(right.join("sub/doc.txt"), "v2-live").unwrap();
+        let plan = compare(job, &data, &p).unwrap();
+        let row = plan
+            .rows
+            .iter()
+            .find(|r| r.rel == Path::new("sub/doc.txt"))
+            .unwrap();
+        let archives = Archives::prepare(
+            &plan,
+            &[row],
+            &std::collections::HashSet::new(),
+            &mut remote::CreatedParents::default(),
+            &p,
+        )
+        .unwrap();
+        let store = &archives.stores[&(0, 1)];
+        let stamp = row.sides[1].as_ref().unwrap();
+        let latest_sub = store.loc.base.join(&store.loc.prefix).join("latest/sub");
+        assert_eq!(
+            fs::read_to_string(latest_sub.join("doc.txt")).unwrap(),
+            "v1-archived"
+        );
+
+        let moved_sub = root.join("r_moved_sub");
+        let mut hook_ran = false;
+        let err = store
+            .archive_with_hooks(
+                Path::new("sub/doc.txt"),
+                (&right, Path::new("sub/doc.txt")),
+                None,
+                stamp,
+                &p,
+                || {},
+                || {
+                    hook_ran = true;
+                    // Swap `latest/sub` to a symlink pointing outside the vault, then bump
+                    // wait_epoch to simulate a pause during `validate_preview`.
+                    fs::rename(&latest_sub, &moved_sub).unwrap();
+                    symlink(&outside, &latest_sub).unwrap();
+                    p.bump_wait_epoch();
+                },
+            )
+            .err()
+            .expect("expected error after validate_preview pause");
+        assert!(hook_ran);
+        assert!(
+            format!("{err:#}").contains("链接"),
+            "expected symlink rejection after validate_preview pause, got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "outside directory must not receive parked or archived files"
+        );
+        assert_eq!(
+            fs::read_to_string(right.join("sub/doc.txt")).unwrap(),
+            "v2-live",
+            "live source file must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(moved_sub.join("doc.txt")).unwrap(),
+            "v1-archived",
+            "original archived version must remain untouched"
+        );
     }
 }

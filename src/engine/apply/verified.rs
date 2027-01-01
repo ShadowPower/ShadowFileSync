@@ -18,16 +18,11 @@ impl Plan {
         // Share only the first validation pass, as for unverified batches.
         // Recheck the destination parents before creating each stage, and
         // validate the opened source descriptor inside copy_staged.
-        let failed_before = p.decisions.failure_count.load(Acquire);
-        let retries_before = p.retries.load(Acquire);
-        let parents = (!p.can_prompt()).then(|| {
-            CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch())
-                .with_progress_baseline(failed_before, retries_before)
-        });
+        let parents = CheckedParents::prepare_existing_rows(&self.pairs, rows, p)?;
         let pending = rows
             .par_iter()
             .map(|row| {
-                let _file = p.track(self.file_task(row));
+                let _file = p.track_with(|| self.file_task(row));
                 let state = &self.pairs[row.pair];
                 let target = row.action.target().unwrap();
                 let root = &state.roots[target];
@@ -36,11 +31,15 @@ impl Plan {
                         row,
                         p,
                         retry,
-                        parents.as_ref().filter(|c| !retry && c.is_fresh(p)),
+                        (!retry && parents.is_fresh(p)).then_some(&parents),
                         [false; 2],
+                        None,
                     )?;
+                    let wait_before = p.wait_epoch();
                     row.ensure_parents(self, commit.pending, root, row.path(target), None)?;
                     let dst = root.join(row.path(target));
+                    p.check()?;
+                    Self::recheck_stage_parents_if_waited(state, row, target, wait_before, p)?;
                     let mut tmp = transfer::stage(&dst)?;
                     let src = row.physical(state, 1 - target, false);
                     let copy = transfer::copy_staged_hashed(
@@ -80,13 +79,17 @@ impl Plan {
             .zip(pending)
             .map(|(row, file)| {
                 let Some(file) = file else { return Ok(None) };
-                let _file = p.track(self.file_task(row));
+                let _file = p.track_with(|| self.file_task(row));
                 let mut pending = Some(file);
                 self.file_step(row, p, |retry| {
                     if retry {
                         // A dialog may have outlived either path. Start over
                         // with the normal per-file validation and verification.
-                        return self.prepare(row, true, true, 4, Some(commit), p);
+                        let target = row.action.target().unwrap();
+                        let root = &self.pairs[row.pair].roots[target];
+                        let wait_before = p.wait_epoch();
+                        row.ensure_parents(self, commit.pending, root, row.path(target), None)?;
+                        return self.prepare(row, true, true, 4, Some(commit), wait_before, p);
                     }
                     let Pending { mut tmp, copy } = pending.take().unwrap();
                     let policy = row.policy(&self.pairs[row.pair]);

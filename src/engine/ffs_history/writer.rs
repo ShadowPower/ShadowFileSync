@@ -346,7 +346,7 @@ fn container(
 fn stage(path: &Path, data: &[u8]) -> Result<transfer::StageFile> {
     let mut file = transfer::stage(path)?;
     file.write_all(data)?;
-    file.as_file().sync_all()?;
+    crate::safety::sync_file_durable(file.as_file())?;
     Ok(file)
 }
 

@@ -307,7 +307,7 @@ impl Endpoint {
             let mut tmp = transfer::stage(&abs)?;
             let hash = src.download(from, &mut tmp, stamp.size, p)?;
             tmp.as_file().set_modified(stamp.modified)?;
-            tmp.as_file().sync_all()?;
+            crate::safety::sync_file_durable(tmp.as_file())?;
             transfer::drop_page_cache(tmp.as_file());
             ensure!(
                 fingerprint(tmp.path(), p, 1024 * 1024)? == hash,

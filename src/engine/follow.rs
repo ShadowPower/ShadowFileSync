@@ -408,6 +408,14 @@ impl Row {
         self.route.0.as_ref().map_or(state.policy, |r| r.policy)
     }
 
+    pub(super) fn verify_hop(&self, root: &Path, i: usize, p: &Progress) -> Result<()> {
+        if let Some(hop) = self.route.hop(i) {
+            hop.verify(root, p)
+                .with_context(|| format!("请重新比较链接：{}", self.path(i).display()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_side(
         &self,
         state: &PairState,
@@ -418,10 +426,7 @@ impl Row {
         if let Some(remote) = state.server(i) {
             return remote.validate(self.path(i), self.sides[i].as_ref(), hash, p);
         }
-        if let Some(hop) = self.route.hop(i) {
-            hop.verify(&state.roots[i], p)
-                .with_context(|| format!("请重新比较链接：{}", self.path(i).display()))?;
-        }
+        self.verify_hop(&state.roots[i], i, p)?;
         let (root, rel) = self.location(&state.roots[i], i, false);
         apply::validate_preview(
             root,

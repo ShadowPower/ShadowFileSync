@@ -255,7 +255,7 @@ impl<'a> Catalog<'a> {
                 let abs = root.join(path);
                 let mut staged = transfer::stage(&abs)?;
                 std::io::Write::write_all(&mut staged, &bytes)?;
-                staged.as_file().sync_all()?;
+                crate::safety::sync_file_durable(staged.as_file())?;
                 ensure!(
                     self.vault.read(path, p)?.as_deref().map(transfer::digest) == self.revision,
                     "另一设备已修改保留记录"

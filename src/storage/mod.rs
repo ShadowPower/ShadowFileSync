@@ -439,16 +439,28 @@ impl Policy {
         )
     }
     fn pool(&self, background: bool) -> anyhow::Result<rayon::ThreadPool> {
-        Ok(rayon::ThreadPoolBuilder::new()
-            .num_threads(self.workers)
-            .start_handler(move |_| {
-                if background {
-                    priority::lower();
-                }
-            })
-            .thread_name(|n| format!("sync-io-{n}"))
-            .build()?)
+        build_pool(self.workers, background, "sync-io")
     }
+}
+
+pub(crate) fn lower_thread_priority() {
+    priority::lower();
+}
+
+pub(crate) fn build_pool(
+    threads: usize,
+    background: bool,
+    prefix: &'static str,
+) -> anyhow::Result<rayon::ThreadPool> {
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .start_handler(move |_| {
+            if background {
+                priority::lower();
+            }
+        })
+        .thread_name(move |n| format!("{prefix}-{n}"))
+        .build()?)
 }
 
 /// Separate mounts of a share draw on the same free space. A rename
