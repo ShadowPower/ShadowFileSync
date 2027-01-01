@@ -127,8 +127,13 @@ fn grant(path: &[u16], user: &ENCRYPTION_CERTIFICATE_HASH) -> Result<()> {
     bail!("本机证书库缺少源文件授权用户的 EFS 公钥证书，已停止复制")
 }
 
-pub(super) fn copy_users(src: &Path, input: &File, tmp: &tempfile::NamedTempFile) -> Result<()> {
-    if input.metadata()?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED == 0 {
+pub(super) fn copy_users(
+    src: &Path,
+    input: &File,
+    input_meta: &Metadata,
+    tmp: &tempfile::NamedTempFile,
+) -> Result<()> {
+    if input_meta.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED == 0 {
         return Ok(());
     }
     let wide = |path: &Path| {

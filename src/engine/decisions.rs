@@ -44,6 +44,7 @@ pub(super) struct Decisions {
     enabled: AtomicBool,
     pub asking: AtomicBool,
     pub failed: AtomicBool,
+    pub failure_count: AtomicU64,
     skip_all: AtomicBool,
     has_skipped_dirs: AtomicBool,
     has_external_file_errors: AtomicBool,
@@ -52,6 +53,13 @@ pub(super) struct Decisions {
     skipped_dirs: RwLock<HashMap<usize, HashSet<String>>>,
     serial: Mutex<()>,
     current: Mutex<Option<Arc<FileIssue>>>,
+}
+
+impl Decisions {
+    pub(super) fn record_failure(&self) {
+        self.failed.store(true, Release);
+        self.failure_count.fetch_add(1, Release);
+    }
 }
 
 impl Progress {
@@ -255,7 +263,7 @@ impl Plan {
                 Decision::Cancel => return Err(error),
                 Decision::Retry if !retryable => return Err(error),
                 Decision::Retry => {
-                    p.retries.fetch_add(1, Relaxed);
+                    p.retries.fetch_add(1, Release);
                     return Ok(true);
                 }
                 Decision::Skip | Decision::SkipAll => (),
@@ -274,7 +282,7 @@ impl Plan {
         if kind == IssueKind::CreateVersionFolder {
             p.decisions.has_external_file_errors.store(true, Release);
         }
-        p.decisions.failed.store(true, Release);
+        p.decisions.record_failure();
         Ok(false)
     }
 
@@ -373,7 +381,7 @@ impl Scanner<'_> {
             if !self.job.continue_on_error {
                 match p.ask(self.pair, path, action, IssueKind::Other, &error, true)? {
                     Decision::Retry => {
-                        p.retries.fetch_add(1, Relaxed);
+                        p.retries.fetch_add(1, Release);
                         continue;
                     }
                     Decision::Cancel => return Err(error),
@@ -419,7 +427,7 @@ impl Plan {
         drop(skipped);
         drop(errors);
         if any {
-            p.decisions.failed.store(true, Release);
+            p.decisions.record_failure();
         }
     }
 }
@@ -588,5 +596,58 @@ mod tests {
             p.wait_epoch() > e_during_ask,
             "Progress::ask() should bump wait_epoch on exit"
         );
+    }
+
+    #[test]
+    fn failure_count_increments_monotonically_across_multiple_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        let mut job = Job {
+            continue_on_error: true,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        assert!(!p.decisions.failed.load(Acquire));
+        assert_eq!(p.decisions.failure_count.load(Acquire), 0);
+
+        let retry1 = plan
+            .retry_or_skip(
+                &p,
+                0,
+                Path::new("a.txt"),
+                "写入",
+                anyhow::anyhow!("e1"),
+                true,
+            )
+            .unwrap();
+        assert!(!retry1);
+        assert!(p.decisions.failed.load(Acquire));
+        assert_eq!(p.decisions.failure_count.load(Acquire), 1);
+
+        let retry2 = plan
+            .retry_or_skip(
+                &p,
+                0,
+                Path::new("b.txt"),
+                "写入",
+                anyhow::anyhow!("e2"),
+                true,
+            )
+            .unwrap();
+        assert!(!retry2);
+        assert!(p.decisions.failed.load(Acquire));
+        assert_eq!(p.decisions.failure_count.load(Acquire), 2);
     }
 }

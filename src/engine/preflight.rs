@@ -145,13 +145,12 @@ impl Budget {
     }
 }
 
-pub(super) fn check_space(
-    plan: &Plan,
-    actions: &[&Row],
-    archives: &versions::Archives,
-) -> Result<()> {
-    let mut demands: HashMap<String, (u64, u64, PathBuf)> = HashMap::new();
-    let mut pending: HashMap<(usize, usize, &Path), (Budget, u64)> = HashMap::new();
+fn estimate_pending<'a>(
+    plan: &'a Plan,
+    actions: &[&'a Row],
+    archives: &'a versions::Archives,
+) -> HashMap<(usize, usize, &'a Path), (Budget, u64)> {
+    let mut pending: HashMap<(usize, usize, &'a Path), (Budget, u64)> = HashMap::new();
     for row in actions {
         if row.is_dir() || row.moves_only() {
             continue;
@@ -194,37 +193,70 @@ pub(super) fn check_space(
             );
         }
     }
+    let record_batch_hold = |pending: &mut HashMap<(usize, usize, &'a Path), (Budget, u64)>,
+                             pair: usize,
+                             batch: &[&Row]| {
+        let mut holds = [0u64; 2];
+        for row in batch {
+            let t = row.action.target().unwrap();
+            if let Some(old) = &row.sides[t] {
+                holds[t] =
+                    holds[t].saturating_add(old.size.min(row.sides[1 - t].as_ref().unwrap().size));
+            }
+        }
+        for (side, hold) in holds.into_iter().enumerate() {
+            if let Some((budget, _)) =
+                pending.get_mut(&(pair, side, plan.pairs[pair].roots[side].as_path()))
+            {
+                budget.peak_batch = budget.peak_batch.max(hold);
+            }
+        }
+    };
     // The action list is already sorted in execution order. Each Linux
-    // batch keeps all old targets until every temporary file is flushed.
+    // batch (or shared-HDD wave) keeps all old targets until every temporary
+    // file is flushed.
     let files = &actions[actions
         .partition_point(|r| r.is_dir() && !r.action.deletes() && !r.moves_only())
         ..actions.partition_point(|r| !r.action.deletes() && !(r.is_dir() && r.moves_only()))];
-    for group in files.chunk_by(|a, b| a.pair == b.pair && plan.can_batch(a) == plan.can_batch(b)) {
+    for group in files.chunk_by(|a, b| {
+        a.pair == b.pair && plan.transfer_policy(a).workers == plan.transfer_policy(b).workers
+    }) {
         let pair = group[0].pair;
-        if group.len() < apply::BATCH_MIN
-            || !plan.can_batch(group[0])
-            || plan.job.protection_for(pair).deletion != Deletion::Permanent
-        {
+        if plan.job.protection_for(pair).deletion != Deletion::Permanent {
             continue;
         }
-        for batch in apply::batches(plan, group) {
-            let mut holds = [0u64; 2];
-            for row in batch {
-                let t = row.action.target().unwrap();
-                if let Some(old) = &row.sides[t] {
-                    holds[t] = holds[t]
-                        .saturating_add(old.size.min(row.sides[1 - t].as_ref().unwrap().size));
-                }
+        let eligible = group.partition_point(|r| plan.can_batch(r));
+        let rest = if eligible >= apply::BATCH_MIN && plan.batch_limit() >= apply::BATCH_MIN {
+            for batch in apply::batches(plan, &group[..eligible]) {
+                record_batch_hold(&mut pending, pair, batch);
             }
-            for (side, hold) in holds.into_iter().enumerate() {
-                if let Some((budget, _)) =
-                    pending.get_mut(&(pair, side, plan.pairs[pair].roots[side].as_path()))
-                {
-                    budget.peak_batch = budget.peak_batch.max(hold);
+            &group[eligible..]
+        } else {
+            group
+        };
+        #[cfg(target_os = "linux")]
+        if rest.iter().filter(|r| plan.can_hdd_batch(r)).count() >= apply::HDD_BATCH_MIN {
+            for run in rest.chunk_by(|a, b| plan.can_hdd_batch(a) == plan.can_hdd_batch(b)) {
+                if plan.can_hdd_batch(run[0]) && run.len() >= 2 {
+                    for wave in apply::hdd_batches(run) {
+                        record_batch_hold(&mut pending, pair, wave);
+                    }
                 }
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = rest;
     }
+    pending
+}
+
+pub(super) fn check_space(
+    plan: &Plan,
+    actions: &[&Row],
+    archives: &versions::Archives,
+) -> Result<()> {
+    let mut demands: HashMap<String, (u64, u64, PathBuf)> = HashMap::new();
+    let pending = estimate_pending(plan, actions, archives);
     let mut add = |id: String, free: u64, size: u64, path: &Path| {
         let (total, available, _) = demands
             .entry(id)
@@ -275,5 +307,78 @@ mod tests {
         assert_eq!(budget.bytes(), 144);
         budget.peak_batch = 50;
         assert_eq!(budget.bytes(), 152);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_preflight_accounts_for_hdd_batch_staging_overlap() {
+        use crate::storage::{Medium, Relation};
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = t1 + Duration::from_secs(60);
+        let file_size = 300 * 1024usize;
+        for i in 0..8usize {
+            let name = format!("f{i:02}.bin");
+            let src = left.join(&name);
+            let dst = right.join(&name);
+            fs::write(&src, vec![0x11; file_size]).unwrap();
+            fs::write(&dst, vec![0x22; file_size]).unwrap();
+            File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(t2)
+                .unwrap();
+            File::options()
+                .write(true)
+                .open(&dst)
+                .unwrap()
+                .set_modified(t1)
+                .unwrap();
+        }
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.protection.deletion = Deletion::Permanent;
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.pairs[0].local.io.left = Medium::Hdd;
+        job.pairs[0].local.io.right = Medium::Hdd;
+        job.pairs[0].local.io.relation = Relation::Shared;
+
+        let p = Progress::default();
+        let mut plan = compare(job, &data, &p).unwrap();
+        plan.pairs[0].policy.reflink = false;
+        let writes: Vec<&Row> = plan.rows.iter().filter(|r| r.active()).collect();
+        assert_eq!(writes.len(), 8);
+        assert!(
+            writes
+                .iter()
+                .all(|r| !plan.can_batch(r) && plan.can_hdd_batch(r))
+        );
+
+        let archives = versions::Archives::prepare(
+            &plan,
+            &writes,
+            &std::collections::HashSet::new(),
+            &mut remote::CreatedParents::default(),
+            &p,
+        )
+        .unwrap();
+        let pending = estimate_pending(&plan, &writes, &archives);
+        let (budget, _) = &pending[&(0, 1, plan.pairs[0].roots[1].as_path())];
+        assert_eq!(budget.peak_batch, (8 * file_size) as u64);
+        assert_eq!(budget.bytes(), (8 * file_size) as u64);
     }
 }

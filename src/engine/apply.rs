@@ -7,6 +7,7 @@ use super::*;
 use crate::model::Deletion;
 use durability::{Commit, FlushFailure};
 use std::io::ErrorKind;
+use std::sync::atomic::Ordering::Acquire;
 use versions::Archives;
 
 // Capture identity from the open handle, then check the name immediately
@@ -321,8 +322,13 @@ impl Staged {
 
 const BATCH_SIZE: usize = 2048;
 const DELETE_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+const PARENT_CACHE_TTL: Duration = Duration::from_millis(500);
 const BATCH_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const BATCH_MIN: usize = 16;
+const HDD_BATCH_FILE_MAX: u64 = 4 * 1024 * 1024;
+pub(super) const HDD_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const HDD_BATCH_FILES: usize = 512;
+pub(super) const HDD_BATCH_MIN: usize = 4;
 
 #[cfg(target_os = "linux")]
 pub(super) fn verified_batch_limit(limit: usize, open: usize, pairs: usize) -> usize {
@@ -365,6 +371,34 @@ pub(super) fn batches<'a, T: std::ops::Deref<Target = Row>>(
         let (chunk, rest) = rows.split_at(count);
         rows = rest;
         Some(chunk)
+    })
+}
+
+// Same wave chunking for preflight space estimation (Linux) and shared-HDD execution.
+pub(super) fn hdd_batches<T: std::ops::Deref<Target = Row>>(
+    mut rows: &[T],
+) -> impl Iterator<Item = &[T]> {
+    std::iter::from_fn(move || {
+        if rows.is_empty() {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for row in rows.iter().take(HDD_BATCH_FILES) {
+            let src = 1 - row.action.target().unwrap();
+            let size = row.sides[src].as_ref().unwrap().size;
+            if count != 0 && size > HDD_BATCH_BYTES - bytes {
+                break;
+            }
+            count += 1;
+            bytes += size;
+            if bytes >= HDD_BATCH_BYTES {
+                break;
+            }
+        }
+        let (wave, rest) = rows.split_at(count);
+        rows = rest;
+        Some(wave)
     })
 }
 
@@ -432,6 +466,8 @@ struct CheckedParents {
     mtp: remote::mtp::Preview,
     by_root: HashMap<PathBuf, HashMap<PathBuf, bool>>,
     wait_epoch: u64,
+    checked_at: std::time::Instant,
+    progress_baseline: Option<(u64, u64)>,
 }
 
 impl CheckedParents {
@@ -440,11 +476,47 @@ impl CheckedParents {
             mtp: remote::mtp::Preview::default(),
             by_root: HashMap::new(),
             wait_epoch,
+            checked_at: std::time::Instant::now(),
+            progress_baseline: None,
         }
+    }
+
+    fn with_progress_baseline(mut self, failures_before: u64, retries_before: u64) -> Self {
+        self.progress_baseline = Some((failures_before, retries_before));
+        self
     }
 
     fn is_fresh(&self, p: &Progress) -> bool {
         p.wait_epoch() == self.wait_epoch
+            && self.checked_at.elapsed() < PARENT_CACHE_TTL
+            && self.progress_baseline.is_none_or(|(failures, retries)| {
+                p.decisions.failure_count.load(Acquire) == failures
+                    && p.retries.load(Acquire) == retries
+            })
+    }
+
+    fn refresh_if_stale(
+        &mut self,
+        p: &Progress,
+        last_wait_epoch: &mut u64,
+        last_failed: &mut u64,
+        last_retries: &mut u64,
+    ) -> bool {
+        let cur_wait_epoch = p.wait_epoch();
+        let cur_failed = p.decisions.failure_count.load(Acquire);
+        let cur_retries = p.retries.load(Acquire);
+        if cur_wait_epoch != *last_wait_epoch
+            || cur_failed != *last_failed
+            || cur_retries != *last_retries
+            || !self.is_fresh(p)
+        {
+            *self = Self::new(cur_wait_epoch).with_progress_baseline(cur_failed, cur_retries);
+            *last_wait_epoch = cur_wait_epoch;
+            *last_failed = cur_failed;
+            *last_retries = cur_retries;
+            return true;
+        }
+        false
     }
 
     fn ensure_root(&mut self, root: &Path) -> Option<&mut HashMap<PathBuf, bool>> {
@@ -1353,12 +1425,14 @@ impl Plan {
                         }
                     }
                     let parents_epoch = p.wait_epoch();
-                    let parents_failed = p.decisions.failed.load(Relaxed);
+                    let parents_failed = p.decisions.failure_count.load(Acquire);
+                    let parents_retries = p.retries.load(Acquire);
                     let parents = if p.can_prompt() {
                         CheckedParents::new(parents_epoch)
                     } else {
                         CheckedParents::prepare_rows(&self.pairs, group, parents_epoch)
-                    };
+                    }
+                    .with_progress_baseline(parents_failed, parents_retries);
                     let state = &self.pairs[group[0].pair];
                     let listed = |side| -> Result<Vec<bool>> {
                         let mut flags = Vec::new();
@@ -1387,10 +1461,7 @@ impl Plan {
                         self.file_step(r, p, |retry| {
                             let mut first = !retry;
                             retry::run(&self.job, p, || {
-                                let cache = (first
-                                    && parents.is_fresh(p)
-                                    && p.decisions.failed.load(Relaxed) == parents_failed)
-                                    .then_some(&parents);
+                                let cache = (first && parents.is_fresh(p)).then_some(&parents);
                                 first = false;
                                 self.validate_with_parents(
                                     r,
@@ -1528,13 +1599,16 @@ impl Plan {
                 Ok(totals)
             });
         p.set_phase(Phase::Saving);
-        let failed_flush = outcome.as_ref().is_err_and(|e| e.is::<FlushFailure>());
-        let flushed = if failed_flush {
+        let outcome_flush_failed = outcome.as_ref().is_err_and(FlushFailure::matches);
+        let failed_flush = commit.failed() || outcome_flush_failed;
+        let flushed = if outcome_flush_failed {
             Ok(())
+        } else if failed_flush {
+            Err(anyhow::Error::new(FlushFailure::new()))
         } else {
-            commit
-                .flush(self, &operations)
-                .and_then(|()| peer_batch::peer_flush_volumes(self, &operations))
+            commit.flush(self, &operations).and_then(|()| {
+                peer_batch::peer_flush_volumes(self, &operations).map_err(FlushFailure::wrap)
+            })
         };
         #[cfg(target_os = "linux")]
         drop(commit);
@@ -1546,7 +1620,7 @@ impl Plan {
                     .map(|op| (op.row.pair, op.row.rel.as_path())),
             );
         }
-        let history = if failed_flush {
+        let history = if outcome_flush_failed {
             // The transfer error already explains why history is unsafe.
             Ok(())
         } else {
@@ -1940,8 +2014,10 @@ impl Plan {
                     // invalidate across any pause/wait or error decision.
                     let allow_dir_cache = !p.can_prompt();
                     let mut last_wait_epoch = p.wait_epoch();
-                    let mut last_failed = p.decisions.failed.load(Relaxed);
-                    let mut dir_parents = CheckedParents::new(last_wait_epoch);
+                    let mut last_failed = p.decisions.failure_count.load(Acquire);
+                    let mut last_retries = p.retries.load(Acquire);
+                    let mut dir_parents = CheckedParents::new(last_wait_epoch)
+                        .with_progress_baseline(last_failed, last_retries);
                     let peer = self.copy_destination.is_none()
                         && peer_batch::pair_has_peer(&self.pairs[group[0].pair]);
                     for run in
@@ -1963,14 +2039,14 @@ impl Plan {
                             } else {
                                 None
                             };
-                            let failed_before = p.decisions.failed.load(Relaxed);
+                            let failed_before = p.decisions.failure_count.load(Acquire);
                             let wait_before = p.wait_epoch();
                             let mut advanced = 0usize;
                             for row in window {
                                 if advanced > 0
                                     && allow_batch
                                     && checked_at.is_some_and(|at| at.elapsed() >= DELETE_RECHECK)
-                                    && p.decisions.failed.load(Relaxed) == failed_before
+                                    && p.decisions.failure_count.load(Acquire) == failed_before
                                     && p.wait_epoch() == wait_before
                                 {
                                     // Refresh the remaining window in 1 BatchValidate RTT instead
@@ -1982,13 +2058,12 @@ impl Plan {
                                     continue;
                                 }
                                 p.check()?;
-                                let cur_wait_epoch = p.wait_epoch();
-                                let cur_failed = p.decisions.failed.load(Relaxed);
-                                if cur_wait_epoch != last_wait_epoch || cur_failed != last_failed {
-                                    dir_parents = CheckedParents::new(cur_wait_epoch);
-                                    last_wait_epoch = cur_wait_epoch;
-                                    last_failed = cur_failed;
-                                }
+                                dir_parents.refresh_if_stale(
+                                    p,
+                                    &mut last_wait_epoch,
+                                    &mut last_failed,
+                                    &mut last_retries,
+                                );
                                 let t = row.action.target().unwrap();
                                 let state = &self.pairs[row.pair];
                                 if allow_dir_cache && !row.follows_links() {
@@ -2013,13 +2088,13 @@ impl Plan {
                                         first = false;
                                         let cache = (allow_dir_cache
                                             && is_first
-                                            && dir_parents.is_fresh(p)
-                                            && p.decisions.failed.load(Relaxed) == last_failed)
-                                            .then_some(&dir_parents);
+                                            && dir_parents.is_fresh(p))
+                                        .then_some(&dir_parents);
                                         let reuse_source = is_first
                                             && checked_at
                                                 .is_some_and(|at| at.elapsed() < DELETE_RECHECK)
-                                            && p.decisions.failed.load(Relaxed) == failed_before
+                                            && p.decisions.failure_count.load(Acquire)
+                                                == failed_before
                                             && p.wait_epoch() == wait_before;
                                         if reuse_source {
                                             Self::validate_side_with_parents(
@@ -2046,11 +2121,8 @@ impl Plan {
                                             return remote.ensure_dir(row.path(t));
                                         }
                                         let (target, rel) = row.location(&state.roots[t], t, false);
-                                        let ensure_cache = cache.filter(|c| {
-                                            !row.follows_links()
-                                                && c.is_fresh(p)
-                                                && p.decisions.failed.load(Relaxed) == last_failed
-                                        });
+                                        let ensure_cache =
+                                            cache.filter(|c| !row.follows_links() && c.is_fresh(p));
                                         row.ensure_parents(
                                             self,
                                             commit.pending,
@@ -2059,6 +2131,7 @@ impl Plan {
                                             ensure_cache,
                                         )?;
                                         let path = target.join(rel);
+                                        commit.note_if_untrusted_path(&path);
                                         let source = row.physical(state, 1 - t, false);
                                         permissions::directory(
                                             &source,
@@ -2071,14 +2144,12 @@ impl Plan {
                                         )
                                     })
                                 })?;
-                                let post_wait_epoch = p.wait_epoch();
-                                let post_failed = p.decisions.failed.load(Relaxed);
-                                if post_wait_epoch != last_wait_epoch || post_failed != last_failed
-                                {
-                                    dir_parents = CheckedParents::new(post_wait_epoch);
-                                    last_wait_epoch = post_wait_epoch;
-                                    last_failed = post_failed;
-                                }
+                                dir_parents.refresh_if_stale(
+                                    p,
+                                    &mut last_wait_epoch,
+                                    &mut last_failed,
+                                    &mut last_retries,
+                                );
                                 if created.is_some() {
                                     if allow_dir_cache
                                         && !row.follows_links()
@@ -2171,7 +2242,7 @@ impl Plan {
                         let eligible = group.partition_point(|r| self.can_batch(r));
                         if eligible >= BATCH_MIN
                             && self.batch_limit() >= BATCH_MIN
-                            && (!p.can_prompt()
+                            && (!(p.can_prompt() || self.job.continue_on_error)
                                 || group[..eligible].iter().all(|r| r.independent_copy()))
                         {
                             for chunk in batches(self, &group[..eligible]) {
@@ -2182,7 +2253,76 @@ impl Plan {
                             group
                         }
                     };
-                    group.par_iter().try_for_each(transfer)
+                    if group.is_empty() {
+                        return Ok(());
+                    }
+                    let solo_large = group
+                        .iter()
+                        .filter(|r| {
+                            !r.moves_only()
+                                && r.action.target().is_some_and(|t| {
+                                    r.sides[1 - t].as_ref().is_some_and(|s| {
+                                        s.extra().link.is_none()
+                                            && s.size >= transfer::PIPELINE_THRESHOLD
+                                    })
+                                })
+                        })
+                        .count()
+                        <= 1;
+                    let transfer_slice = |slice: &[Operation<'_>]| -> Result<()> {
+                        let slice_parents =
+                            (!state.remote() && !p.can_prompt() && slice.len() >= 2).then(|| {
+                                let failed_before = p.decisions.failure_count.load(Acquire);
+                                let retries_before = p.retries.load(Acquire);
+                                CheckedParents::prepare_rows(&self.pairs, slice, p.wait_epoch())
+                                    .with_progress_baseline(failed_before, retries_before)
+                            });
+                        slice.par_iter().try_for_each(|row| {
+                            let _file = p.track(self.file_task(row));
+                            if row.moves_only() {
+                                return self.transfer_move(row, commit, p);
+                            }
+                            let fresh_parents = slice_parents.as_ref().filter(|c| c.is_fresh(p));
+                            let Err(error) = self.transfer_file_with_parents(
+                                row,
+                                commit,
+                                p,
+                                fresh_parents,
+                                solo_large,
+                            ) else {
+                                return Ok(());
+                            };
+                            self.publication_error(row, archives, writers, p, error)
+                        })
+                    };
+                    let hdd_shared = is_hdd_shared_policy(state, state.policy);
+                    if hdd_shared
+                        && group
+                            .iter()
+                            .filter(|r| {
+                                self.can_hdd_batch(r) && (!p.can_prompt() || r.independent_copy())
+                            })
+                            .count()
+                            >= HDD_BATCH_MIN
+                    {
+                        for run in group.chunk_by(|a, b| {
+                            let ea =
+                                self.can_hdd_batch(a) && (!p.can_prompt() || a.independent_copy());
+                            let eb =
+                                self.can_hdd_batch(b) && (!p.can_prompt() || b.independent_copy());
+                            ea == eb
+                        }) {
+                            let eligible = self.can_hdd_batch(&run[0])
+                                && (!p.can_prompt() || run[0].independent_copy());
+                            if eligible && run.len() >= 2 {
+                                self.hdd_batch(run, commit, p)?;
+                            } else {
+                                transfer_slice(run)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    transfer_slice(group)
                 })
             },
         )?;
@@ -2208,7 +2348,7 @@ impl Plan {
         }
         if !deletes.is_empty() {
             commit.flush(self, copies)?;
-            peer_batch::peer_flush_volumes(self, copies).context(FlushFailure)?;
+            peer_batch::peer_flush_volumes(self, copies).map_err(FlushFailure::wrap)?;
         }
         self.verify_operation_roots(deletes, writers, p, true)?;
         let mut created_parents = std::collections::HashSet::new();
@@ -2279,7 +2419,7 @@ impl Plan {
                     break;
                 }
                 let _file = p.track(self.file_task(row));
-                match self.delete_one(row, archives, writers, p, checked)? {
+                match self.delete_one(row, commit, p, checked)? {
                     true => row.finish(p, None),
                     false => {
                         totals.count -= 1;
@@ -2376,11 +2516,12 @@ impl Plan {
     fn delete_one(
         &self,
         row: &Row,
-        archives: &Archives,
-        writers: &dir_lock::Writers,
+        commit: &Commit<'_>,
         p: &Progress,
         source_absence_checked: Option<std::time::Instant>,
     ) -> Result<bool> {
+        let archives = commit.archives;
+        let writers = commit.writers;
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
         let stamp = row.entry_stamp(t);
@@ -2470,27 +2611,30 @@ impl Plan {
                         p,
                     );
                 }
-            } else if external {
-                stamp.unlink(&target)?;
-            } else if stamp.dir {
-                let removed = match fs::remove_dir(&target) {
-                    #[cfg(windows)]
-                    Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                        transfer::clear_readonly(&target);
-                        fs::remove_dir(&target)
-                    }
-                    other => other,
-                };
-                match removed {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(false),
-                    Err(e) => {
-                        return Err(e)
-                            .with_context(|| format!("无法删除目录 {}", target.display()));
-                    }
-                }
             } else {
-                archives.remove(self, row, p)?;
+                commit.note_if_untrusted_path(&target);
+                if external {
+                    stamp.unlink(&target)?;
+                } else if stamp.dir {
+                    let removed = match fs::remove_dir(&target) {
+                        #[cfg(windows)]
+                        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                            transfer::clear_readonly(&target);
+                            fs::remove_dir(&target)
+                        }
+                        other => other,
+                    };
+                    match removed {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => return Ok(false),
+                        Err(e) => {
+                            return Err(e)
+                                .with_context(|| format!("无法删除目录 {}", target.display()));
+                        }
+                    }
+                } else {
+                    archives.remove(self, row, p)?;
+                }
             }
             Ok(true)
         };
@@ -2675,6 +2819,10 @@ impl Plan {
             let Some(remote) = state.server(target) else {
                 if row.is_dir() {
                     self.validate(row, p, false)?;
+                    let from = row.physical(state, target, true);
+                    let to = from.with_file_name(row.path(1 - target).file_name().unwrap());
+                    commit.note_if_untrusted_path(&from);
+                    commit.note_if_untrusted_path(&to);
                     row.fix_name(&state.roots[target])?;
                     row.finish(p, None);
                     return Ok(());
@@ -2734,7 +2882,57 @@ impl Plan {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn needs_per_file_flush_policy(&self, row: &Row, windows_mode: bool) -> bool {
+        // On Windows, NTFS $LogFile journals MFT size + mtime + rename
+        // independently of ValidDataLength lazy data writeback; never skip
+        // FlushFileBuffers before MoveFileExW or a crash can leave zero-filled
+        // files with matching (size, mtime) that Compare::Time would skip.
+        if windows_mode {
+            return true;
+        }
+        let Some(t) = row.action.target() else {
+            return true;
+        };
+        let state = &self.pairs[row.pair];
+        let is_network = state.policy.network_volume[t]
+            || [state.policy.left, state.policy.right][t] == crate::storage::Medium::Network;
+        let large = row.sides[1 - t]
+            .as_ref()
+            .is_none_or(|s| s.size > 4 * 1024 * 1024);
+        row.sides[t].is_some()
+            || self.job.verify
+            || self.job.pairs[row.pair].local.io.per_file_flush
+            || is_network
+            || state.server(1 - t).is_some()
+            || row.follows_links()
+            || large
+    }
+
+    fn needs_per_file_flush(&self, row: &Row) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.needs_per_file_flush_policy(row, false)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = row;
+            true
+        }
+    }
+
     fn transfer_file(&self, row: &Operation<'_>, commit: &Commit<'_>, p: &Progress) -> Result<()> {
+        self.transfer_file_with_parents(row, commit, p, None, false)
+    }
+
+    fn transfer_file_with_parents(
+        &self,
+        row: &Operation<'_>,
+        commit: &Commit<'_>,
+        p: &Progress,
+        parents: Option<&CheckedParents>,
+        solo_large: bool,
+    ) -> Result<()> {
         let archives = commit.archives;
         p.check()?;
         let t = row.action.target().unwrap();
@@ -2754,15 +2952,20 @@ impl Plan {
             return Ok(());
         }
         let target = &self.pairs[row.pair].roots[t];
+        let mut target_parent_cached = false;
         if self
             .file_step(row, p, |retry| {
-                self.validate(row, p, retry)?;
+                let cache = parents.filter(|c| !retry && c.is_fresh(p));
+                self.validate_with_parents(row, p, retry, cache, [false; 2])?;
                 let (base, rel) = if row.diff == Diff::Moved {
                     (target.as_path(), row.path(1 - t))
                 } else {
                     row.location(target, t, row.moves_only())
                 };
-                row.ensure_parents(self, commit.pending, base, rel, None)
+                let ensure_cache = cache.filter(|c| !row.follows_links() && c.is_fresh(p));
+                target_parent_cached = !row.moves_only()
+                    && ensure_cache.and_then(|c| c.lookup(base, rel)) == Some(true);
+                row.ensure_parents(self, commit.pending, base, rel, ensure_cache)
             })?
             .is_none()
         {
@@ -2788,8 +2991,12 @@ impl Plan {
             }
             p.check()?;
             if row.diff == Diff::Rename {
+                let renamed = row.physical(&self.pairs[row.pair], t, true);
+                commit.note_if_untrusted_path(&renamed);
                 row.fix_name(target)?;
             } else {
+                commit.note_if_untrusted_path(&from);
+                commit.note_if_untrusted_path(&to);
                 moves::rename(&from, &to)
                     .with_context(|| format!("无法移动 {} 至 {}", from.display(), to.display()))?;
             }
@@ -2799,12 +3006,19 @@ impl Plan {
         if let Some(link) = &row.sides[1 - t].as_ref().unwrap().extra().link {
             let dst = target.join(row.path(t));
             let source = row.physical(&self.pairs[row.pair], 1 - t, false);
-            let Some(tmp) = self.file_step(row, p, |_| {
+            let Some(tmp) = self.file_step(row, p, |retry| {
+                let mut first = !retry;
                 retry::run(&self.job, p, || {
-                    self.validate(row, p, false)?;
+                    let cache = first
+                        .then_some(parents)
+                        .flatten()
+                        .filter(|c| c.is_fresh(p) && target_parent_cached);
+                    first = false;
+                    self.validate_with_parents(row, p, false, cache, [false; 2])?;
                     let tmp = link.stage(&dst, row.sides[1 - t].as_ref().unwrap().modified)?;
                     permissions::link(&source, &tmp.path, self.job.metadata)?;
-                    self.validate(row, p, false)?;
+                    let cache = cache.filter(|c| c.is_fresh(p));
+                    self.validate_with_parents(row, p, false, cache, [false; 2])?;
                     tmp.check(link)?;
                     Ok(tmp)
                 })
@@ -2813,6 +3027,7 @@ impl Plan {
                 return Ok(());
             };
             let time = tmp.modified;
+            commit.note_if_untrusted_path(&dst);
             self.publish(row, archives, p, &dst, |replace| {
                 tmp.publish(&dst, row.sides[t].as_ref().filter(|_| replace), p)
             })?;
@@ -2826,18 +3041,39 @@ impl Plan {
                 },
             );
         }
-        let Some(tmp) = self.file_step(row, p, |retry| self.prepare(row, true, retry, 4, p))?
+        let flush = self.needs_per_file_flush(row);
+        let failed_before = p.decisions.failure_count.load(Acquire);
+        let retries_before = p.retries.load(Acquire);
+        let mut prepared_retry = false;
+        let Some(tmp) = self.file_step(row, p, |retry| {
+            if retry {
+                prepared_retry = true;
+            }
+            self.prepare_with_pipeline(row, flush, retry, 4, solo_large, Some(commit), p, None)
+        })?
         else {
             return Ok(());
         };
         let published = tmp.published();
-        self.commit(row, tmp, archives, p).with_context(|| {
-            format!(
-                "{}   {}",
-                row.label(row.action),
-                target.join(row.path(t)).display()
-            )
-        })?;
+        let commit_cache = parents.filter(|c| {
+            target_parent_cached
+                && !prepared_retry
+                && !row.follows_links()
+                && row.sides[1 - t]
+                    .as_ref()
+                    .is_some_and(|s| s.size < 256 * 1024)
+                && p.decisions.failure_count.load(Acquire) == failed_before
+                && p.retries.load(Acquire) == retries_before
+                && c.is_fresh(p)
+        });
+        self.commit_with_parents(row, tmp, archives, p, commit_cache)
+            .with_context(|| {
+                format!(
+                    "{}   {}",
+                    row.label(row.action),
+                    target.join(row.path(t)).display()
+                )
+            })?;
         row.finish_copy(target, p, published).with_context(|| {
             format!(
                 "{}   {}",
@@ -2865,7 +3101,7 @@ impl Plan {
         policy
     }
 
-    fn batch_limit(&self) -> usize {
+    pub(super) fn batch_limit(&self) -> usize {
         #[cfg(target_os = "linux")]
         if self.job.verify {
             // Two descriptors per copy, shared across pairs and capped at a
@@ -2885,20 +3121,273 @@ impl Plan {
         let Some(t) = row.action.target() else {
             return false;
         };
-        let limit = self.policy(row.pair).batch_file_limit(t);
+        let policy = self.policy(row.pair);
+        let limit = policy.batch_file_limit(t);
         cfg!(target_os = "linux")
             && !self.pairs[row.pair].remote()
+            && !policy.network_volume.contains(&true)
             && limit > 0
-            && (!self.job.verify
-                || (self.job.retry_count == 0
-                    && !self.policy(row.pair).network_volume.contains(&true)))
-            && !self.job.continue_on_error
+            && (!self.job.verify || self.job.retry_count == 0)
+            && (!self.job.continue_on_error || row.independent_copy())
             && !row.follows_links()
             && !row.moves_only()
             && !row.action.deletes()
             && !row.sides.iter().flatten().any(|m| m.extra().link.is_some())
             && !self.job.pairs[row.pair].local.io.per_file_flush
             && row.sides[1 - t].as_ref().unwrap().size <= limit
+    }
+
+    pub(super) fn can_hdd_batch(&self, row: &Row) -> bool {
+        let Some(t) = row.action.target() else {
+            return false;
+        };
+        let state = &self.pairs[row.pair];
+        let policy = self.policy(row.pair);
+        is_hdd_shared_policy(state, policy)
+            && !self.job.verify
+            && !self.job.metadata.permissions
+            && !self.job.metadata.xattrs
+            && !self.job.metadata.audit
+            && !self.job.pairs[row.pair].local.io.per_file_flush
+            && (!self.job.continue_on_error || row.independent_copy())
+            && !row.follows_links()
+            && !row.moves_only()
+            && !row.action.deletes()
+            && !row.sides.iter().flatten().any(|m| m.extra().link.is_some())
+            && row.sides[1 - t].as_ref().unwrap().size <= HDD_BATCH_FILE_MAX
+    }
+
+    fn hdd_batch(&self, rows: &[Operation<'_>], commit: &Commit<'_>, p: &Progress) -> Result<()> {
+        for wave in hdd_batches(rows) {
+            p.check()?;
+            self.hdd_batch_wave(wave, commit, p)?;
+        }
+        Ok(())
+    }
+
+    fn hdd_batch_wave(
+        &self,
+        wave: &[Operation<'_>],
+        commit: &Commit<'_>,
+        p: &Progress,
+    ) -> Result<()> {
+        enum HddItem {
+            Buffered { bytes: Vec<u8>, meta: Metadata },
+            Fallback,
+            Skipped,
+        }
+
+        let archives = commit.archives;
+        let writers = commit.writers;
+        let retries_before = p.retries.load(Acquire);
+        let failed_before = p.decisions.failure_count.load(Acquire);
+        let stage_parents = (!p.can_prompt()).then(|| {
+            CheckedParents::prepare_rows(&self.pairs, wave, p.wait_epoch())
+                .with_progress_baseline(failed_before, retries_before)
+        });
+        let fresh_stage_parents = || stage_parents.as_ref().filter(|c| c.is_fresh(p));
+
+        // Phase 1: Sequential reads into bounded RAM (<= 64 MiB) to avoid
+        // interleaving read/write seeks on a shared spindle.
+        let verify_source = cfg!(unix);
+        let mut items = Vec::with_capacity(wave.len());
+        for row in wave {
+            let _file = p.track(self.file_task(row));
+            let t = row.action.target().unwrap();
+            let stamp = row.sides[1 - t].as_ref().unwrap();
+            let read = self.file_step(row, p, |retry| {
+                let mut first = !retry;
+                retry::run(&self.job, p, || {
+                    let is_first = first;
+                    first = false;
+                    let cache = if is_first {
+                        fresh_stage_parents()
+                    } else {
+                        None
+                    };
+                    self.validate_with_parents(row, p, !is_first, cache, [false; 2])?;
+                    self.stage_source(row, p, |src| {
+                        transfer::read_buffered_small(src, stamp, verify_source, p)
+                    })
+                })
+            })?;
+            items.push(match read {
+                Some(Some((bytes, meta))) => HddItem::Buffered { bytes, meta },
+                Some(None) => HddItem::Fallback,
+                None => HddItem::Skipped,
+            });
+        }
+        p.check()?;
+
+        // Phase 2: Sequential writes & commits, dropping each payload right
+        // after writing so peak RAM decreases progressively.
+        let mut fallbacks: Vec<&Operation<'_>> = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut staged_wave: Vec<Option<Staged>> = Vec::with_capacity(wave.len());
+
+        for (row, item) in wave.iter().zip(items) {
+            let HddItem::Buffered { bytes, meta } = item else {
+                if matches!(item, HddItem::Fallback) {
+                    fallbacks.push(row);
+                }
+                #[cfg(target_os = "linux")]
+                staged_wave.push(None);
+                continue;
+            };
+            let _file = p.track(self.file_task(row));
+            let t = row.action.target().unwrap();
+            let state = &self.pairs[row.pair];
+            let target = &state.roots[t];
+            let dst = row.physical(state, t, false);
+            let stamp = row.sides[1 - t].as_ref().unwrap();
+            let policy = row.policy(state);
+            let check_close_time = cfg!(any(target_os = "macos", windows))
+                || policy.network_volume[t]
+                || [policy.left, policy.right][t] == crate::storage::Medium::Network;
+            #[cfg(not(target_os = "linux"))]
+            let flush_item = self.needs_per_file_flush(row);
+            #[cfg(not(target_os = "linux"))]
+            let mut item_parent_cached = false;
+
+            let staged = self.file_step(row, p, |interactive_retry| {
+                let mut attempt = usize::from(interactive_retry);
+                retry::run(&self.job, p, || {
+                    let cur = attempt;
+                    attempt += 1;
+                    if cur == 0 {
+                        let ensure_cache = fresh_stage_parents();
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            item_parent_cached = ensure_cache
+                                .and_then(|c| c.lookup(target, row.path(t)))
+                                == Some(true);
+                        }
+                        row.ensure_parents(
+                            self,
+                            commit.pending,
+                            target,
+                            row.path(t),
+                            ensure_cache,
+                        )?;
+                        let mut tmp = transfer::stage(&dst)?;
+                        #[cfg(target_os = "linux")]
+                        let flush_attempt = false;
+                        #[cfg(not(target_os = "linux"))]
+                        let flush_attempt = flush_item;
+                        let written_meta = transfer::write_buffered_small(
+                            &bytes,
+                            &meta,
+                            &mut tmp,
+                            stamp,
+                            flush_attempt,
+                            p,
+                        )
+                        .with_context(|| format!("暂存失败：{}", dst.display()))?;
+                        let staged = (|| -> Result<Staged> {
+                            #[cfg(target_os = "linux")]
+                            {
+                                use std::os::unix::fs::MetadataExt;
+                                if !commit.has_volume(written_meta.dev()) {
+                                    commit.note_untrusted_mount();
+                                    tmp.as_file()
+                                        .sync_all()
+                                        .with_context(|| format!("暂存失败：{}", dst.display()))?;
+                                }
+                            }
+                            Staged::capture_local_copy(
+                                tmp,
+                                written_meta,
+                                stamp.modified,
+                                check_close_time,
+                            )
+                        })();
+                        if staged.is_err() && !bytes.is_empty() {
+                            atomic_saturating_sub(&p.bytes, bytes.len() as u64);
+                        }
+                        staged
+                    } else {
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            item_parent_cached = false;
+                        }
+                        self.validate(row, p, true)?;
+                        row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
+                        #[cfg(target_os = "linux")]
+                        let retry_flush = false;
+                        #[cfg(not(target_os = "linux"))]
+                        let retry_flush = flush_item;
+                        self.stage_local_once(row, retry_flush, false, Some(commit), p)
+                    }
+                })
+            })?;
+            drop(bytes);
+            drop(_file);
+
+            #[cfg(target_os = "linux")]
+            staged_wave.push(staged);
+
+            #[cfg(not(target_os = "linux"))]
+            if let Some(tmp) = staged {
+                let published = tmp.published();
+                let _commit = p.track(FileTask::Commit(dst.clone()));
+                let commit_cache =
+                    fresh_stage_parents().filter(|_| item_parent_cached && stamp.size < 256 * 1024);
+                if let Err(error) = self.commit_with_parents(row, tmp, archives, p, commit_cache) {
+                    self.publication_error(row, archives, writers, p, error)?;
+                    continue;
+                }
+                row.finish_copy(target, p, published)
+                    .with_context(|| format!("{}   {}", row.label(row.action), dst.display()))?;
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            p.check()?;
+            let mut synced_devs = std::collections::HashSet::new();
+            for tmp in staged_wave.iter().flatten() {
+                let dev = tmp.identity.0;
+                if commit.has_volume(dev) && synced_devs.insert(dev) {
+                    commit.sync_dev(dev)?;
+                }
+            }
+            let commit_retries_before = p.retries.load(Acquire);
+            let commit_failed_before = p.decisions.failure_count.load(Acquire);
+            let commit_parents = (!p.can_prompt()).then(|| {
+                CheckedParents::prepare_rows(&self.pairs, wave, p.wait_epoch())
+                    .with_progress_baseline(commit_failed_before, commit_retries_before)
+            });
+            for (row, tmp) in wave.iter().zip(staged_wave) {
+                let Some(tmp) = tmp else {
+                    continue;
+                };
+                let published = tmp.published();
+                let t = row.action.target().unwrap();
+                let target = &self.pairs[row.pair].roots[t];
+                let dst = row.physical(&self.pairs[row.pair], t, false);
+                let _commit = p.track(FileTask::Commit(dst.clone()));
+                if let Err(error) = self.commit_with_parents(
+                    row,
+                    tmp,
+                    archives,
+                    p,
+                    commit_parents.as_ref().filter(|c| c.is_fresh(p)),
+                ) {
+                    self.publication_error(row, archives, writers, p, error)?;
+                    continue;
+                }
+                row.finish_copy(target, p, published)
+                    .with_context(|| format!("{}   {}", row.label(row.action), dst.display()))?;
+            }
+        }
+
+        for row in fallbacks {
+            let _file = p.track(self.file_task(row));
+            if let Err(error) = self.transfer_file_with_parents(row, commit, p, None, false) {
+                self.publication_error(row, archives, writers, p, error)?;
+            }
+        }
+        Ok(())
     }
 
     // Keep the old targets live until all staged data reaches the filesystem.
@@ -2913,8 +3402,12 @@ impl Plan {
         let staged = if self.job.verify {
             self.verified_batch(rows, commit, p)?
         } else {
-            let stage_parents =
-                cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch()));
+            let stage_failed_before = p.decisions.failure_count.load(Acquire);
+            let stage_retries_before = p.retries.load(Acquire);
+            let stage_parents = cache.then(|| {
+                CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch())
+                    .with_progress_baseline(stage_failed_before, stage_retries_before)
+            });
             let staged: Result<Vec<_>> = rows
                 .par_iter()
                 .map(|row| {
@@ -2928,7 +3421,7 @@ impl Plan {
                         else {
                             self.validate(row, p, retry)?;
                             row.ensure_parents(self, commit.pending, target, row.path(t), None)?;
-                            return self.prepare(row, false, false, 4, p);
+                            return self.prepare(row, false, false, 4, Some(commit), p);
                         };
                         row.ensure_parents(
                             self,
@@ -2943,7 +3436,7 @@ impl Plan {
                         {
                             self.validate(row, p, false)?;
                         }
-                        self.prepare(row, false, false, 4, p)
+                        self.prepare(row, false, false, 4, Some(commit), p)
                     })
                 })
                 .collect();
@@ -2951,15 +3444,19 @@ impl Plan {
             p.check()?;
             let mut synced_devs = std::collections::HashSet::new();
             for tmp in staged.iter().flatten() {
-                if synced_devs.insert(tmp.identity.0) {
-                    tmp.verify_object(&fs::symlink_metadata(tmp.path())?)?;
-                    commit.sync_dev(tmp.identity.0, tmp.path())?;
+                let dev = tmp.identity.0;
+                if commit.has_volume(dev) && synced_devs.insert(dev) {
+                    commit.sync_dev(dev)?;
                 }
             }
             staged
         };
-        let commit_parents =
-            cache.then(|| CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch()));
+        let commit_failed_before = p.decisions.failure_count.load(Acquire);
+        let commit_retries_before = p.retries.load(Acquire);
+        let commit_parents = cache.then(|| {
+            CheckedParents::prepare_rows(&self.pairs, rows, p.wait_epoch())
+                .with_progress_baseline(commit_failed_before, commit_retries_before)
+        });
         rows.par_iter()
             .zip(staged)
             .try_for_each(|(row, tmp)| -> Result<()> {
@@ -3013,25 +3510,40 @@ impl Plan {
         result
     }
 
+    #[cfg(target_os = "linux")]
     fn prepare(
         &self,
         row: &Row,
         flush: bool,
         retry: bool,
         lanes: usize,
+        commit: Option<&Commit<'_>>,
         p: &Progress,
     ) -> Result<Staged> {
-        self.prepare_with_progress(row, flush, retry, lanes, p, None)
+        self.prepare_with_pipeline(row, flush, retry, lanes, false, commit, p, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_with_progress(
         &self,
         row: &Row,
         flush: bool,
         retry: bool,
         lanes: usize,
+        commit: Option<&Commit<'_>>,
         p: &Progress,
         peer_prog: Option<&dyn sfs_peer::host::TransferProgress>,
+    ) -> Result<Staged> {
+        self.prepare_with_pipeline(row, flush, retry, lanes, false, commit, p, peer_prog)
+    }
+
+    fn stage_local_once(
+        &self,
+        row: &Row,
+        flush: bool,
+        solo_large: bool,
+        commit: Option<&Commit<'_>>,
+        p: &Progress,
     ) -> Result<Staged> {
         let t = row.action.target().unwrap();
         let state = &self.pairs[row.pair];
@@ -3041,6 +3553,74 @@ impl Plan {
         let check_close_time = cfg!(any(target_os = "macos", windows))
             || policy.network_volume[t]
             || [policy.left, policy.right][t] == crate::storage::Medium::Network;
+        #[cfg(not(target_os = "linux"))]
+        let _ = commit;
+        self.stage_source(row, p, |src| {
+            let mut tmp = transfer::stage(&dst)?;
+            let options = transfer::Options {
+                verify: self.job.verify,
+                flush,
+                metadata: self.job.metadata,
+            };
+            // Check the handle we actually copy, including non-batched
+            // files. A Windows snapshot can have a separate identity.
+            let verify_source = cfg!(unix) && !row.follows_links();
+            let copied = transfer::copy_staged_hashed(
+                src,
+                &mut tmp,
+                stamp,
+                policy,
+                options,
+                verify_source,
+                false,
+                solo_large || policy.workers <= 1,
+                p,
+            )
+            .with_context(|| format!("暂存失败：{}", dst.display()))?;
+            #[cfg(target_os = "linux")]
+            if let Some(c) = commit {
+                use std::os::unix::fs::MetadataExt;
+                if !c.has_volume(copied.meta.dev()) {
+                    c.note_untrusted_mount();
+                    if !flush && !self.job.verify {
+                        tmp.as_file()
+                            .sync_all()
+                            .with_context(|| format!("暂存失败：{}", dst.display()))?;
+                    }
+                }
+            }
+            #[allow(unused_mut)]
+            let mut staged =
+                Staged::capture_local_copy(tmp, copied.meta, stamp.modified, check_close_time)?;
+            #[cfg(windows)]
+            {
+                staged.omitted = copied.omitted;
+            }
+            #[cfg(not(windows))]
+            {
+                debug_assert!(copied.omitted.is_empty());
+            }
+            Ok(staged)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_with_pipeline(
+        &self,
+        row: &Row,
+        flush: bool,
+        retry: bool,
+        lanes: usize,
+        solo_large: bool,
+        commit: Option<&Commit<'_>>,
+        p: &Progress,
+        peer_prog: Option<&dyn sfs_peer::host::TransferProgress>,
+    ) -> Result<Staged> {
+        let t = row.action.target().unwrap();
+        let state = &self.pairs[row.pair];
+        let dst = row.physical(state, t, false);
+        let stamp = row.sides[1 - t].as_ref().unwrap();
+        let policy = row.policy(state);
         let mut first = !retry;
         retry::run(&self.job, p, || {
             if let Some(pp) = peer_prog {
@@ -3050,70 +3630,54 @@ impl Plan {
                 self.validate(row, p, true)?;
             }
             first = false;
-            self.stage_source(row, p, |src| {
+            if let Some(remote) = state.server(1 - t) {
+                p.check()?;
                 let mut tmp = transfer::stage(&dst)?;
-                let options = transfer::Options {
-                    verify: self.job.verify,
-                    flush,
-                    metadata: self.job.metadata,
-                };
-                if let Some(remote) = state.server(1 - t) {
-                    let hash = if let Some(peer) = &remote.peer {
-                        peer.download_checked(
-                            row.path(1 - t),
-                            tmp.as_file_mut(),
-                            stamp,
-                            lanes,
-                            peer_prog.unwrap_or(p),
-                        )?
-                    } else {
-                        remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?
-                    };
-                    ensure!(
-                        stamp.hash.is_none_or(|h| h == hash),
-                        "远程来源内容已改变，请重新比较"
-                    );
-                    tmp.as_file().set_modified(stamp.modified)?;
-                    tmp.as_file().sync_all()?;
-                    if self.job.verify {
-                        let _verify = p.verifying();
-                        transfer::drop_page_cache(tmp.as_file());
-                        transfer::verify_file_digest(
-                            tmp.as_file_mut(),
-                            hash,
-                            stamp.size,
-                            p,
-                            policy.buffer,
-                        )
-                        .context("远程下载校验失败")?;
+                #[cfg(target_os = "linux")]
+                if let Some(c) = commit {
+                    use std::os::unix::fs::MetadataExt;
+                    if !tmp
+                        .as_file()
+                        .metadata()
+                        .is_ok_and(|m| c.has_volume(m.dev()))
+                    {
+                        c.note_untrusted_mount();
                     }
-                    p.bytes.fetch_add(stamp.size, Relaxed);
-                    return Staged::capture_copy(tmp, stamp.modified);
                 }
-                // Check the handle we actually copy, including non-batched
-                // files. A Windows snapshot can have a separate identity.
-                let verify_source = cfg!(unix) && !row.follows_links();
-                let copied =
-                    transfer::copy_staged(src, &mut tmp, stamp, policy, options, verify_source, p)
-                        .with_context(|| format!("暂存失败：{}", dst.display()))?;
-                #[allow(unused_mut)]
-                let mut staged =
-                    Staged::capture_local_copy(tmp, copied.meta, stamp.modified, check_close_time)?;
-                #[cfg(windows)]
-                {
-                    staged.omitted = copied.omitted;
+                let hash = if let Some(peer) = &remote.peer {
+                    peer.download_checked(
+                        row.path(1 - t),
+                        tmp.as_file_mut(),
+                        stamp,
+                        lanes,
+                        peer_prog.unwrap_or(p),
+                    )?
+                } else {
+                    remote.download(row.path(1 - t), &mut tmp, stamp.size, p)?
+                };
+                ensure!(
+                    stamp.hash.is_none_or(|h| h == hash),
+                    "远程来源内容已改变，请重新比较"
+                );
+                tmp.as_file().set_modified(stamp.modified)?;
+                tmp.as_file().sync_all()?;
+                if self.job.verify {
+                    let _verify = p.verifying();
+                    transfer::drop_page_cache(tmp.as_file());
+                    transfer::verify_file_digest(
+                        tmp.as_file_mut(),
+                        hash,
+                        stamp.size,
+                        p,
+                        policy.buffer,
+                    )
+                    .context("远程下载校验失败")?;
                 }
-                #[cfg(not(windows))]
-                {
-                    debug_assert!(copied.omitted.is_empty());
-                }
-                Ok(staged)
-            })
+                p.bytes.fetch_add(stamp.size, Relaxed);
+                return Staged::capture_copy(tmp, stamp.modified);
+            }
+            self.stage_local_once(row, flush, solo_large, commit, p)
         })
-    }
-
-    fn commit(&self, row: &Row, tmp: Staged, archives: &Archives, p: &Progress) -> Result<()> {
-        self.commit_with_parents(row, tmp, archives, p, None)
     }
 
     fn commit_with_parents(
@@ -3223,6 +3787,30 @@ impl Plan {
         }
         Ok(())
     }
+}
+
+fn atomic_saturating_sub(counter: &AtomicU64, delta: u64) {
+    let mut cur = counter.load(Relaxed);
+    while let Err(next) =
+        counter.compare_exchange_weak(cur, cur.saturating_sub(delta), Relaxed, Relaxed)
+    {
+        cur = next;
+    }
+}
+
+fn is_hdd_shared_policy(state: &PairState, policy: Policy) -> bool {
+    #[cfg(target_os = "linux")]
+    let reflink = policy.reflink && policy.native;
+    #[cfg(not(target_os = "linux"))]
+    let reflink = false;
+    !state.remote()
+        && policy.relation == crate::storage::Relation::Shared
+        && (policy.left == crate::storage::Medium::Hdd
+            || policy.right == crate::storage::Medium::Hdd)
+        && policy.left != crate::storage::Medium::Network
+        && policy.right != crate::storage::Medium::Network
+        && !policy.network_volume.contains(&true)
+        && !reflink
 }
 
 fn normalize_history_parents(
@@ -3586,11 +4174,14 @@ mod tests {
     fn checked_parents_invalidated_across_pause_resume() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
-        let outside = tmp.path().join("outside");
         fs::create_dir_all(root.join("sub")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
         let root = root.canonicalize().unwrap();
-        let outside = outside.canonicalize().unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let dir = tmp.path().join("outside");
+            fs::create_dir_all(&dir).unwrap();
+            dir.canonicalize().unwrap()
+        };
 
         let p = Progress::default();
         let mut cache = CheckedParents::new(p.wait_epoch());
@@ -3637,6 +4228,835 @@ mod tests {
         assert!(
             msg.contains("路径含链接或特殊文件") || msg.contains("父目录已改变"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_batch_continue_on_error_isolates_missing_file_without_aborting_siblings() {
+        use crate::storage::Medium;
+        for verify in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let left = tmp.path().join("left");
+            let right = tmp.path().join("right");
+            let data = tmp.path().join("data");
+            fs::create_dir(&left).unwrap();
+            fs::create_dir(&right).unwrap();
+
+            let mut expected_verified = 0u64;
+            for i in 0..24 {
+                let body = format!("payload-{i:02}-{}", "x".repeat(i * 13));
+                fs::write(left.join(format!("f{i:02}.txt")), &body).unwrap();
+                if i != 11 {
+                    expected_verified += body.len() as u64;
+                }
+            }
+            fs::write(right.join("obsolete.txt"), "keep-me").unwrap();
+
+            let mut job = Job {
+                mode: Mode::Mirror,
+                continue_on_error: true,
+                verify,
+                ..Default::default()
+            };
+            job.protection.deletion = Deletion::Permanent;
+            job.pairs[0] = crate::model::Pair {
+                local: crate::model::Overrides::default(),
+                left: left.display().to_string(),
+                right: right.display().to_string(),
+            };
+            job.pairs[0].local.io.left = Medium::Ssd;
+            job.pairs[0].local.io.right = Medium::Ssd;
+
+            let p = Progress::default();
+            let plan = compare(job, &data, &p).unwrap();
+            assert_eq!(plan.rows.iter().filter(|r| plan.can_batch(r)).count(), 24);
+
+            // Remove one source file after comparison to trigger a mid-batch failure.
+            fs::remove_file(left.join("f11.txt")).unwrap();
+            let err = plan
+                .apply(&p)
+                .err()
+                .expect("expected error on missing source");
+            assert!(
+                err.to_string().contains("1 项出错"),
+                "unexpected error for verify={verify}: {err:#}"
+            );
+            assert!(
+                p.file_errors
+                    .lock_ok()
+                    .contains_key(&(0, PathBuf::from("f11.txt")))
+            );
+            assert!(right.join("obsolete.txt").exists());
+            assert!(!right.join("f11.txt").exists());
+            for i in (0..24).filter(|i| *i != 11) {
+                let expected = format!("payload-{i:02}-{}", "x".repeat(i * 13));
+                assert_eq!(
+                    fs::read_to_string(right.join(format!("f{i:02}.txt"))).unwrap(),
+                    expected
+                );
+            }
+            if verify {
+                assert_eq!(p.verified.load(Relaxed), expected_verified);
+            }
+            assert!(!fs::read_dir(&right).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "sfs_tmp")
+            }));
+        }
+    }
+
+    #[test]
+    fn hdd_batch_copies_overwrites_preserves_mtimes_and_archives_versions() {
+        use crate::storage::{Medium, Relation};
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        let vault = tmp.path().join("vault");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut expected = Vec::new();
+        for i in 0..8usize {
+            let name = format!("item_{i:02}.bin");
+            let mut body = vec![(i as u8).wrapping_mul(31).wrapping_add(7); 300 * 1024 + i * 97];
+            body[0] = i as u8;
+            let mtime = base_time + Duration::from_secs((i as u64 + 1) * 60);
+            let src = left.join(&name);
+            fs::write(&src, &body).unwrap();
+            File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            if i < 4 {
+                let dst = right.join(&name);
+                let old_body = format!("old-version-{i}");
+                fs::write(&dst, &old_body).unwrap();
+                File::options()
+                    .write(true)
+                    .open(&dst)
+                    .unwrap()
+                    .set_modified(base_time)
+                    .unwrap();
+            }
+            expected.push((name, body, mtime));
+        }
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.protection.deletion = Deletion::Versions;
+        job.protection.style = crate::model::Style::Replace;
+        job.protection.folder = vault.display().to_string();
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.pairs[0].local.io.left = Medium::Hdd;
+        job.pairs[0].local.io.right = Medium::Hdd;
+        job.pairs[0].local.io.relation = Relation::Shared;
+
+        let p = Progress::default();
+        let mut plan = compare(job.clone(), &data, &p).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            plan.pairs[0].policy.reflink = false;
+        }
+        plan.pairs[0].policy.network_volume = [false, false];
+        let active: Vec<_> = plan.rows.iter().filter(|r| r.active()).collect();
+        assert_eq!(active.len(), 8);
+        for row in &active {
+            assert!(!plan.can_batch(row));
+            assert!(plan.can_hdd_batch(row));
+        }
+
+        let totals = plan.apply(&p).unwrap();
+        assert_eq!(totals.count, 8);
+        let expected_bytes: u64 = expected.iter().map(|(_, b, _)| b.len() as u64).sum();
+        assert_eq!(p.bytes.load(Relaxed), expected_bytes);
+        for (name, body, mtime) in &expected {
+            let dst = right.join(name);
+            assert_eq!(fs::read(&dst).unwrap(), *body);
+            assert_eq!(fs::metadata(&dst).unwrap().modified().unwrap(), *mtime);
+        }
+        let after = compare(job.clone(), &data, &p).unwrap();
+        assert_eq!(Totals::calculate(&after.rows).count, 0);
+
+        let archived = versions::list(&job, 0, &data).unwrap();
+        assert_eq!(archived.len(), 4);
+        let vault_canon = vault.canonicalize().unwrap();
+        for (i, (name, _, _)) in expected.iter().take(4).enumerate() {
+            let entry = archived
+                .iter()
+                .find(|v| v.name() == Path::new(name))
+                .expect("expected archived version for overwritten file");
+            assert!(entry.directory().unwrap().starts_with(&vault_canon));
+            let restored = entry.restore(&data, &p).unwrap();
+            assert_eq!(
+                fs::read_to_string(restored).unwrap(),
+                format!("old-version-{i}")
+            );
+        }
+    }
+
+    #[test]
+    fn hdd_batch_continue_on_error_isolates_failed_file() {
+        use crate::storage::{Medium, Relation};
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        let base_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_100_000);
+        for i in 0..8usize {
+            let name = format!("file_{i}.bin");
+            let body = vec![(i as u8) + 1; 300 * 1024 + i * 17];
+            let path = left.join(&name);
+            fs::write(&path, &body).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base_time + Duration::from_secs(i as u64 * 10))
+                .unwrap();
+        }
+        fs::write(right.join("keep_me.txt"), "still-here").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            continue_on_error: true,
+            ..Default::default()
+        };
+        job.protection.deletion = Deletion::Permanent;
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.pairs[0].local.io.left = Medium::Hdd;
+        job.pairs[0].local.io.right = Medium::Hdd;
+        job.pairs[0].local.io.relation = Relation::Shared;
+
+        let p = Progress::default();
+        let mut plan = compare(job, &data, &p).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            plan.pairs[0].policy.reflink = false;
+        }
+        plan.pairs[0].policy.network_volume = [false, false];
+        let copy_rows: Vec<_> = plan
+            .rows
+            .iter()
+            .filter(|r| r.active() && !r.action.deletes())
+            .collect();
+        assert_eq!(copy_rows.len(), 8);
+        assert!(copy_rows.iter().all(|r| plan.can_hdd_batch(r)));
+
+        fs::remove_file(left.join("file_3.bin")).unwrap();
+        let err = plan
+            .apply(&p)
+            .err()
+            .expect("expected error on missing source");
+        assert!(err.to_string().contains("1 项出错"), "{err:#}");
+        assert!(
+            p.file_errors
+                .lock_ok()
+                .contains_key(&(0, PathBuf::from("file_3.bin")))
+        );
+        assert!(right.join("keep_me.txt").exists());
+        assert!(!right.join("file_3.bin").exists());
+        let mut expected_bytes = 0u64;
+        for i in (0..8usize).filter(|i| *i != 3) {
+            let expected = vec![(i as u8) + 1; 300 * 1024 + i * 17];
+            expected_bytes += expected.len() as u64;
+            let dst = right.join(format!("file_{i}.bin"));
+            assert_eq!(fs::read(&dst).unwrap(), expected);
+            assert_eq!(
+                fs::metadata(&dst).unwrap().modified().unwrap(),
+                base_time + Duration::from_secs(i as u64 * 10)
+            );
+        }
+        assert_eq!(p.bytes.load(Relaxed), expected_bytes);
+        assert!(!fs::read_dir(&right).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "sfs_tmp")
+        }));
+    }
+
+    #[test]
+    fn checked_parents_expires_after_ttl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let dir = tmp.path().join("outside");
+            fs::create_dir_all(&dir).unwrap();
+            dir.canonicalize().unwrap()
+        };
+
+        let p = Progress::default();
+        let mut cache = CheckedParents::new(p.wait_epoch());
+        cache.record(&root, Path::new("sub/file.txt"), false);
+        assert!(cache.is_fresh(&p));
+
+        // Simulate TTL expiry without sleeping, then replace `sub` with a symlink/file.
+        cache.checked_at -= PARENT_CACHE_TTL + Duration::from_millis(1);
+        assert!(
+            !cache.is_fresh(&p),
+            "CheckedParents must expire after PARENT_CACHE_TTL"
+        );
+
+        fs::remove_dir(root.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(root.join("sub"), "not-a-dir").unwrap();
+
+        let err = validate_with_parents(
+            &root,
+            Path::new("sub/file.txt"),
+            None,
+            &p,
+            false,
+            64 * 1024,
+            Validation::Preview(Some(&cache)),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("路径含链接或特殊文件") || msg.contains("父目录已改变"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn checked_parents_invalidated_on_failure_or_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let root = root.canonicalize().unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let dir = tmp.path().join("outside");
+            fs::create_dir_all(&dir).unwrap();
+            dir.canonicalize().unwrap()
+        };
+
+        // First failure must invalidate a baseline-bound cache.
+        let p_fail = Progress::default();
+        let mut cache_fail = CheckedParents::new(p_fail.wait_epoch()).with_progress_baseline(
+            p_fail.decisions.failure_count.load(Acquire),
+            p_fail.retries.load(Acquire),
+        );
+        cache_fail.record(&root, Path::new("sub/file.txt"), false);
+        assert!(cache_fail.is_fresh(&p_fail));
+
+        p_fail.decisions.record_failure();
+        assert!(p_fail.decisions.failed.load(Acquire));
+        assert!(
+            !cache_fail.is_fresh(&p_fail),
+            "CheckedParents must be invalidated after first failure"
+        );
+        fs::remove_dir(root.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(root.join("sub"), "not-a-dir").unwrap();
+        let err = validate_with_parents(
+            &root,
+            Path::new("sub/file.txt"),
+            None,
+            &p_fail,
+            false,
+            64 * 1024,
+            Validation::Preview(Some(&cache_fail)),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("路径含链接或特殊文件") || msg.contains("父目录已改变"),
+            "unexpected error: {err:#}"
+        );
+
+        // Restore `sub` and verify a SECOND failure (after `decisions.failed` is already true!)
+        // STILL invalidates a newly created CheckedParents baseline.
+        fs::remove_file(root.join("sub")).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        assert!(p_fail.decisions.failed.load(Acquire));
+        let mut cache_fail2 = CheckedParents::new(p_fail.wait_epoch()).with_progress_baseline(
+            p_fail.decisions.failure_count.load(Acquire),
+            p_fail.retries.load(Acquire),
+        );
+        cache_fail2.record(&root, Path::new("sub/file.txt"), false);
+        assert!(cache_fail2.is_fresh(&p_fail));
+
+        p_fail.decisions.record_failure();
+        assert!(
+            !cache_fail2.is_fresh(&p_fail),
+            "CheckedParents must be invalidated after a second failure even when failed was already true"
+        );
+        fs::remove_dir(root.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(root.join("sub"), "not-a-dir").unwrap();
+        let err = validate_with_parents(
+            &root,
+            Path::new("sub/file.txt"),
+            None,
+            &p_fail,
+            false,
+            64 * 1024,
+            Validation::Preview(Some(&cache_fail2)),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("路径含链接或特殊文件") || msg.contains("父目录已改变"),
+            "unexpected error: {err:#}"
+        );
+
+        // Restore `sub` as a directory and verify incrementing `retries` invalidates too.
+        fs::remove_file(root.join("sub")).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let p_retry = Progress::default();
+        let mut cache_retry = CheckedParents::new(p_retry.wait_epoch()).with_progress_baseline(
+            p_retry.decisions.failure_count.load(Acquire),
+            p_retry.retries.load(Acquire),
+        );
+        cache_retry.record(&root, Path::new("sub/file.txt"), false);
+        assert!(cache_retry.is_fresh(&p_retry));
+
+        p_retry
+            .retries
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(
+            !cache_retry.is_fresh(&p_retry),
+            "CheckedParents must be invalidated after retries increments"
+        );
+        fs::remove_dir(root.join("sub")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        #[cfg(not(unix))]
+        fs::write(root.join("sub"), "not-a-dir").unwrap();
+        let err = validate_with_parents(
+            &root,
+            Path::new("sub/file.txt"),
+            None,
+            &p_retry,
+            false,
+            64 * 1024,
+            Validation::Preview(Some(&cache_retry)),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("路径含链接或特殊文件") || msg.contains("父目录已改变"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn can_batch_excludes_detected_network_volume_even_unverified_and_ssd_override() {
+        use crate::storage::Medium;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("small.txt"), b"hello").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            verify: false,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.pairs[0].local.io.left = Medium::Ssd;
+        job.pairs[0].local.io.right = Medium::Ssd;
+
+        let p = Progress::default();
+        let mut plan = compare(job, &data, &p).unwrap();
+        plan.pairs[0].policy.left = Medium::Ssd;
+        plan.pairs[0].policy.right = Medium::Ssd;
+        plan.pairs[0].policy.network_volume = [false, false];
+        let idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("small.txt"))
+            .unwrap();
+
+        #[cfg(target_os = "linux")]
+        assert!(plan.can_batch(&plan.rows[idx]));
+        #[cfg(not(target_os = "linux"))]
+        assert!(!plan.can_batch(&plan.rows[idx]));
+
+        // Detected network volume on target must exclude can_batch even with verify=false & SSD override.
+        plan.pairs[0].policy.network_volume = [false, true];
+        assert!(!plan.can_batch(&plan.rows[idx]));
+
+        // Detected network volume on source must also exclude can_batch.
+        plan.pairs[0].policy.network_volume = [true, false];
+        assert!(!plan.can_batch(&plan.rows[idx]));
+
+        // Also remains excluded when verify=true.
+        plan.job.verify = true;
+        plan.pairs[0].policy.network_volume = [false, true];
+        assert!(!plan.can_batch(&plan.rows[idx]));
+    }
+
+    #[test]
+    fn can_hdd_batch_excludes_manual_network_and_linux_reflink() {
+        use crate::storage::{Medium, Relation};
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("sample.bin"), vec![0xAB; 300 * 1024]).unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+        job.pairs[0].local.io.left = Medium::Hdd;
+        job.pairs[0].local.io.right = Medium::Hdd;
+        job.pairs[0].local.io.relation = Relation::Shared;
+
+        let p = Progress::default();
+        let mut plan = compare(job, &data, &p).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            plan.pairs[0].policy.reflink = false;
+        }
+        plan.pairs[0].policy.network_volume = [false, false];
+        let idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("sample.bin"))
+            .unwrap();
+        assert!(plan.can_hdd_batch(&plan.rows[idx]));
+
+        // Manual Medium::Network override on either side must exclude hdd_batch.
+        plan.pairs[0].policy.right = Medium::Network;
+        assert!(!plan.can_hdd_batch(&plan.rows[idx]));
+        plan.pairs[0].policy.right = Medium::Hdd;
+        plan.pairs[0].policy.left = Medium::Network;
+        assert!(!plan.can_hdd_batch(&plan.rows[idx]));
+        plan.pairs[0].policy.left = Medium::Hdd;
+        assert!(plan.can_hdd_batch(&plan.rows[idx]));
+
+        // On Linux, Btrfs CoW reflink must bypass hdd_batch when native copy is enabled.
+        #[cfg(target_os = "linux")]
+        {
+            plan.pairs[0].policy.reflink = true;
+            plan.pairs[0].policy.native = true;
+            assert!(!plan.can_hdd_batch(&plan.rows[idx]));
+            plan.pairs[0].policy.native = false;
+            assert!(plan.can_hdd_batch(&plan.rows[idx]));
+        }
+    }
+
+    #[test]
+    fn needs_per_file_flush_protects_overwrites_and_special_modes() {
+        use crate::storage::Medium;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t2 = t1 + Duration::from_secs(60);
+        fs::write(left.join("new.txt"), "brand-new").unwrap();
+        fs::write(left.join("exact_4m.bin"), vec![1u8; 4 * 1024 * 1024]).unwrap();
+        fs::write(left.join("large_4m.bin"), vec![2u8; 4 * 1024 * 1024 + 1]).unwrap();
+        fs::write(left.join("overwrite.txt"), "newer-data").unwrap();
+        File::options()
+            .write(true)
+            .open(left.join("overwrite.txt"))
+            .unwrap()
+            .set_modified(t2)
+            .unwrap();
+        fs::write(right.join("overwrite.txt"), "older-data").unwrap();
+        File::options()
+            .write(true)
+            .open(right.join("overwrite.txt"))
+            .unwrap()
+            .set_modified(t1)
+            .unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        #[cfg(unix)]
+        let mut link_job = job.clone();
+        let mut plan = compare(job, &data, &p).unwrap();
+        plan.pairs[0].policy.network_volume = [false, false];
+        plan.pairs[0].policy.left = Medium::Ssd;
+        plan.pairs[0].policy.right = Medium::Ssd;
+        let new_idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("new.txt"))
+            .unwrap();
+        let exact_4m_idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("exact_4m.bin"))
+            .unwrap();
+        let large_4m_idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("large_4m.bin"))
+            .unwrap();
+        let overwrite_idx = plan
+            .rows
+            .iter()
+            .position(|r| r.rel == Path::new("overwrite.txt"))
+            .unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!plan.needs_per_file_flush(&plan.rows[new_idx]));
+            assert!(plan.needs_per_file_flush(&plan.rows[overwrite_idx]));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(plan.needs_per_file_flush(&plan.rows[new_idx]));
+            assert!(plan.needs_per_file_flush(&plan.rows[overwrite_idx]));
+        }
+
+        // macOS (windows_mode = false): fast libc::fsync (false) ONLY for brand-new
+        // <= 4 MiB local ordinary files; full F_FULLFSYNC (true) for overwrites and > 4 MiB.
+        assert!(!plan.needs_per_file_flush_policy(&plan.rows[new_idx], false));
+        assert!(!plan.needs_per_file_flush_policy(&plan.rows[exact_4m_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[large_4m_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[overwrite_idx], false));
+
+        // Windows (windows_mode = true): ALWAYS requires FlushFileBuffers before MoveFileExW.
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], true));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[exact_4m_idx], true));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[large_4m_idx], true));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[overwrite_idx], true));
+
+        // Two-Way history keeps fast fsync on macOS, always flushes on Windows.
+        plan.job.mode = Mode::TwoWay;
+        assert!(plan.job.tracks_history());
+        assert!(!plan.needs_per_file_flush_policy(&plan.rows[new_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], true));
+        plan.job.mode = Mode::Mirror;
+
+        // Verify mode forces per-file full flush on both platforms.
+        plan.job.verify = true;
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], true));
+        plan.job.verify = false;
+
+        // Explicit per_file_flush tuning forces per-file full flush on both platforms.
+        plan.job.pairs[0].local.io.per_file_flush = true;
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], true));
+        plan.job.pairs[0].local.io.per_file_flush = false;
+
+        // Detected network target volume forces per-file full flush on both platforms.
+        let t = plan.rows[new_idx].action.target().unwrap();
+        plan.pairs[0].policy.network_volume[t] = true;
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], true));
+        plan.pairs[0].policy.network_volume[t] = false;
+
+        // Manual Medium::Network override forces per-file full flush on both platforms.
+        plan.pairs[0].policy.right = Medium::Network;
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], false));
+        assert!(plan.needs_per_file_flush_policy(&plan.rows[new_idx], true));
+        plan.pairs[0].policy.right = Medium::Ssd;
+
+        // Followed symlink forces per-file full flush on both platforms.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(left.join("new.txt"), left.join("linked.txt")).unwrap();
+            link_job.links = LinkMode::Follow;
+            let link_plan = compare(link_job, &data, &p).unwrap();
+            let linked = link_plan
+                .rows
+                .iter()
+                .find(|r| r.rel == Path::new("linked.txt"))
+                .unwrap();
+            assert!(linked.follows_links());
+            assert!(link_plan.needs_per_file_flush_policy(linked, false));
+            assert!(link_plan.needs_per_file_flush_policy(linked, true));
+        }
+    }
+
+    #[test]
+    fn checked_parents_refresh_if_stale_resets_on_ttl_retry_failure_and_wait_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let p = Progress::default();
+        let mut last_wait_epoch = p.wait_epoch();
+        let mut last_failed = p.decisions.failure_count.load(Acquire);
+        let mut last_retries = p.retries.load(Acquire);
+        let mut cache =
+            CheckedParents::new(last_wait_epoch).with_progress_baseline(last_failed, last_retries);
+        cache.record(&root, Path::new("a/b/child"), false);
+        assert!(cache.is_fresh(&p));
+        assert_eq!(cache.lookup(&root, Path::new("a/b/child")), Some(true));
+
+        // Fresh cache with unchanged counters must not be reset.
+        assert!(!cache.refresh_if_stale(
+            &p,
+            &mut last_wait_epoch,
+            &mut last_failed,
+            &mut last_retries,
+        ));
+        assert_eq!(cache.lookup(&root, Path::new("a/b/child")), Some(true));
+
+        // TTL expiry must reset and drop stale entries rather than accumulating dead entries.
+        cache.checked_at -= PARENT_CACHE_TTL + Duration::from_millis(1);
+        assert!(!cache.is_fresh(&p));
+        assert!(cache.refresh_if_stale(
+            &p,
+            &mut last_wait_epoch,
+            &mut last_failed,
+            &mut last_retries,
+        ));
+        assert!(cache.is_fresh(&p));
+        assert!(cache.by_root.is_empty());
+        // mark_existing on a freshly reset cache must not inject entries before root re-verification.
+        cache.mark_existing(&root, Path::new("a/b"));
+        assert!(cache.by_root.is_empty());
+
+        // Retries increment must reset cache and advance last_retries.
+        cache.record(&root, Path::new("a/b/child"), false);
+        assert_eq!(cache.lookup(&root, Path::new("a/b/child")), Some(true));
+        p.retries.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(!cache.is_fresh(&p));
+        assert!(cache.refresh_if_stale(
+            &p,
+            &mut last_wait_epoch,
+            &mut last_failed,
+            &mut last_retries,
+        ));
+        assert_eq!(last_retries, 1);
+        assert!(cache.is_fresh(&p));
+        assert!(cache.by_root.is_empty());
+
+        // Failure increment must reset cache and advance last_failed.
+        cache.record(&root, Path::new("a/b/child"), false);
+        p.decisions.record_failure();
+        assert!(!cache.is_fresh(&p));
+        assert!(cache.refresh_if_stale(
+            &p,
+            &mut last_wait_epoch,
+            &mut last_failed,
+            &mut last_retries,
+        ));
+        assert_eq!(last_failed, 1);
+        assert!(cache.is_fresh(&p));
+        assert!(cache.by_root.is_empty());
+
+        // Pause/resume (wait_epoch bump) must reset cache and advance last_wait_epoch.
+        cache.record(&root, Path::new("a/b/child"), false);
+        p.toggle_pause();
+        p.toggle_pause();
+        assert!(!cache.is_fresh(&p));
+        assert!(cache.refresh_if_stale(
+            &p,
+            &mut last_wait_epoch,
+            &mut last_failed,
+            &mut last_retries,
+        ));
+        assert_eq!(last_wait_epoch, p.wait_epoch());
+        assert!(cache.is_fresh(&p));
+        assert!(cache.by_root.is_empty());
+    }
+
+    #[test]
+    fn preflight_prepare_rows_baseline_invalidates_on_retry_and_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(left.join("sub")).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(left.join("sub/file.txt"), "hello").unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        let plan = compare(job, &data, &p).unwrap();
+        let group: Vec<&Row> = plan.rows.iter().filter(|r| r.active()).collect();
+        let parents = CheckedParents::prepare_rows(&plan.pairs, &group, p.wait_epoch())
+            .with_progress_baseline(
+                p.decisions.failure_count.load(Acquire),
+                p.retries.load(Acquire),
+            );
+        assert!(parents.is_fresh(&p));
+
+        p.retries.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(
+            !parents.is_fresh(&p),
+            "preflight CheckedParents must invalidate when retries increments"
+        );
+
+        let parents2 = CheckedParents::prepare_rows(&plan.pairs, &group, p.wait_epoch())
+            .with_progress_baseline(
+                p.decisions.failure_count.load(Acquire),
+                p.retries.load(Acquire),
+            );
+        assert!(parents2.is_fresh(&p));
+        p.decisions.record_failure();
+        assert!(
+            !parents2.is_fresh(&p),
+            "preflight CheckedParents must invalidate when failure_count increments"
         );
     }
 }

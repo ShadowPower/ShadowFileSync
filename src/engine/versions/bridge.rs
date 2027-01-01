@@ -518,6 +518,22 @@ impl Bridge {
     pub(super) fn local_base(&self) -> Option<&Path> {
         self.vault.server.is_none().then_some(self.root())
     }
+    #[cfg(unix)]
+    pub(super) fn touched_local_dirs(&self, out: &mut std::collections::HashSet<PathBuf>) {
+        let Some(base) = self.local_base() else {
+            return;
+        };
+        for saved in self.added.lock_ok().iter() {
+            if let Ok(rel) = saved.archived() {
+                let archived = base.join(&self.prefix).join(rel);
+                collect_archive_dirs(out, &archived, base);
+            }
+        }
+        for (parked, old_path, _) in self.displaced.lock_ok().values() {
+            collect_archive_dirs(out, &base.join(parked), base);
+            collect_archive_dirs(out, &base.join(old_path), base);
+        }
+    }
     pub(super) fn lock(&self, lock_directories: bool, p: &Progress) -> Result<Guard> {
         self.vault.hold(lock_directories, p)
     }
@@ -1442,4 +1458,77 @@ fn copy_from_post_publish_verification_failure_restores_or_records_displaced() {
     let warnings = p2.cleanup_warnings.lock_ok();
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains(".shadow-old-test.sfs_tmp"));
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_touched_local_dirs_walks_added_and_displaced_and_skips_remote_vault() {
+    let (_temp, mut bridge, latest, parked) = rollback_fixture();
+    let base = bridge.local_base().unwrap().to_owned();
+
+    // Add a nested folder-style archive entry and a displaced entry in a distinct subdir.
+    let mut nested = bridge.added.lock_ok()[0].clone();
+    nested.rel = PathBuf::from("sub/deep/report.txt");
+    nested.style = Style::Folder;
+    let nested_archived = base.join(&bridge.prefix).join(nested.archived().unwrap());
+    bridge.added.lock_ok().push(nested);
+
+    let alt_old = bridge.prefix.join("latest-2/alt/dir/entry");
+    let alt_parked = bridge
+        .prefix
+        .join("latest-2/park/dir/.shadow-old-alt.sfs_tmp");
+    let stamp = bridge.displaced.lock_ok()[Path::new("entry")].2.clone();
+    bridge.displaced.lock_ok().insert(
+        PathBuf::from("alt/dir/entry"),
+        (alt_parked.clone(), alt_old.clone(), stamp),
+    );
+
+    let mut direct = std::collections::HashSet::new();
+    bridge.touched_local_dirs(&mut direct);
+
+    for expected_file in [
+        latest.as_path(),
+        parked.as_path(),
+        nested_archived.as_path(),
+        &base.join(&alt_old),
+        &base.join(&alt_parked),
+    ] {
+        assert!(!direct.contains(expected_file));
+        for ancestor in expected_file.ancestors().skip(1) {
+            if !ancestor.starts_with(&base) {
+                break;
+            }
+            assert!(
+                direct.contains(ancestor),
+                "missing touched bridge dir: {}",
+                ancestor.display()
+            );
+            if ancestor == base {
+                break;
+            }
+        }
+    }
+    if let Some(above_base) = base.parent() {
+        assert!(!direct.contains(above_base));
+    }
+
+    // Remote vault must not emit any local directories.
+    let (server, worker) = remote::workspace_server(vec![]);
+    bridge.vault.server = Some(Arc::new(server));
+    let mut remote_dirs = std::collections::HashSet::new();
+    bridge.touched_local_dirs(&mut remote_dirs);
+    assert!(remote_dirs.is_empty());
+
+    // Restore local vault and confirm Archives::touched_local_dirs queries self.bridges directly.
+    bridge.vault.server = None;
+    let archives = Archives {
+        stores: HashMap::new(),
+        bridges: HashMap::from([((0, 1), bridge)]),
+        test_bridge_dirs: Vec::new(),
+        guards: HashMap::new(),
+    };
+    let via_archives: std::collections::HashSet<PathBuf> =
+        archives.touched_local_dirs().into_iter().collect();
+    assert_eq!(via_archives, direct);
+    worker.join().unwrap();
 }

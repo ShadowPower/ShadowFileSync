@@ -248,8 +248,12 @@ fn validate_window_detail(
         }
     }
 
-    let parents =
-        (!remote_only).then(|| CheckedParents::prepare_rows(&plan.pairs, group, p.wait_epoch()));
+    let parents = (!remote_only).then(|| {
+        let failed_before = p.decisions.failure_count.load(Acquire);
+        let retries_before = p.retries.load(Acquire);
+        CheckedParents::prepare_rows(&plan.pairs, group, p.wait_epoch())
+            .with_progress_baseline(failed_before, retries_before)
+    });
 
     let (remote_res, local_res) = rayon::join(
         || -> Result<Vec<usize>> {
@@ -435,7 +439,7 @@ fn is_lock_lost_err(err: &anyhow::Error) -> bool {
 }
 
 fn is_fatal_batch_err(err: &anyhow::Error) -> bool {
-    if sfs_peer::platform::is_disk_full_error(err) {
+    if sfs_peer::platform::is_disk_full_error(err) || FlushFailure::matches(err) {
         return true;
     }
     let msg = format!("{err:#}");
@@ -443,6 +447,21 @@ fn is_fatal_batch_err(err: &anyhow::Error) -> bool {
         return true;
     }
     err.chain().any(|c| has_fatal_peer_marker(&c.to_string()))
+}
+
+fn should_abort_batch_err(
+    plan: &Plan,
+    p: &Progress,
+    err: &anyhow::Error,
+    commit_failed: bool,
+) -> bool {
+    if format!("{err:#}").contains("无法确认提交后的文件状态") {
+        return true;
+    }
+    if FlushFailure::matches(err) || commit_failed {
+        return true;
+    }
+    !is_prompting(plan, p) && is_fatal_batch_err(err)
 }
 
 fn invalidate_pair_locks(state: &PairState) {
@@ -557,15 +576,6 @@ impl<'a> UncommittedStaged<'a> {
 
     fn disarm(&mut self) {
         self.size = 0;
-    }
-}
-
-fn atomic_saturating_sub(counter: &AtomicU64, delta: u64) {
-    let mut cur = counter.load(Relaxed);
-    while let Err(next) =
-        counter.compare_exchange_weak(cur, cur.saturating_sub(delta), Relaxed, Relaxed)
-    {
-        cur = next;
     }
 }
 
@@ -871,10 +881,7 @@ pub(super) fn peer_batch_files(
                     p.lock_lost.store(true, Relaxed);
                     return Err(e);
                 }
-                if format!("{e:#}").contains("无法确认提交后的文件状态") {
-                    return Err(e);
-                }
-                if !is_prompting(plan, p) && is_fatal_batch_err(&e) {
+                if should_abort_batch_err(plan, p, &e, commit.failed()) {
                     return Err(e);
                 }
                 if !((interactive || plan.job.copy_locked || plan.job.retry_count > 0)
@@ -1138,7 +1145,11 @@ fn transfer_window(
                 let to = op.path(1 - target_side);
                 check_parents(root, to, true)?;
                 op.validate_side(state, target_side, p, false)?;
-                moves::rename(&root.join(op.path(target_side)), &root.join(to))?;
+                let from_path = root.join(op.path(target_side));
+                let to_path = root.join(to);
+                commit.note_if_untrusted_path(&from_path);
+                commit.note_if_untrusted_path(&to_path);
+                moves::rename(&from_path, &to_path)?;
                 op.finish(p, None);
             }
         }
@@ -1479,8 +1490,11 @@ fn transfer_window(
 
                 // Pre-validate & create local parent directories safely (never following symlinks)
                 let cached_epoch = p.wait_epoch();
+                let initial_failures = p.decisions.failure_count.load(Acquire);
+                let initial_retries = p.retries.load(Acquire);
                 let mut created_dirs = std::collections::HashSet::new();
-                let mut parents_table = CheckedParents::new(cached_epoch);
+                let mut parents_table = CheckedParents::new(cached_epoch)
+                    .with_progress_baseline(initial_failures, initial_retries);
                 for (idx, ..) in batch.iter() {
                     let op = &group[*idx as usize];
                     let rel = op.path(target_side);
@@ -1499,7 +1513,6 @@ fn transfer_window(
                 let parents = std::sync::RwLock::new(
                     (p.wait_epoch() == cached_epoch).then_some(parents_table),
                 );
-                let initial_retries = p.retries.load(Relaxed);
                 let invalidate_parents = || {
                     let mut guard = parents.write().unwrap_or_else(|e| e.into_inner());
                     *guard = None;
@@ -1516,7 +1529,8 @@ fn transfer_window(
                         |pf| {
                             p.check()?;
                             if p.wait_epoch() != cached_epoch
-                                || p.retries.load(Relaxed) != initial_retries
+                                || p.decisions.failure_count.load(Acquire) != initial_failures
+                                || p.retries.load(Acquire) != initial_retries
                             {
                                 invalidate_parents();
                             }
@@ -1558,14 +1572,78 @@ fn transfer_window(
                             let replace = files.iter().any(|entry| {
                                 group[entry.file.op_id as usize].sides[target_side].is_some()
                             });
-                            let outcomes = fs_ops::publish_ready(
+                            let is_network = state.policy.network_volume[target_side]
+                                || [state.policy.left, state.policy.right][target_side]
+                                    == crate::storage::Medium::Network;
+                            let force_per_file =
+                                plan.job.pairs[pair_idx].local.io.per_file_flush || is_network;
+                            #[cfg(target_os = "linux")]
+                            let mode = {
+                                use std::os::unix::fs::MetadataExt;
+                                if commit.failed() {
+                                    let mut slot =
+                                        fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+                                    if slot.is_none() {
+                                        *slot = Some(anyhow::Error::new(FlushFailure::new()));
+                                    }
+                                    get_abort.store(true, std::sync::atomic::Ordering::Release);
+                                    return Err(anyhow::anyhow!("卷落盘已失败"));
+                                }
+                                let mut force_per_file = force_per_file;
+                                let mut devs = std::collections::HashSet::new();
+                                let mut untrusted = false;
+                                for entry in &files {
+                                    if let Ok(Some((stage, _))) = &entry.stage {
+                                        let dev = stage.metadata().dev();
+                                        if commit.has_volume(dev) {
+                                            devs.insert(dev);
+                                        } else {
+                                            untrusted = true;
+                                        }
+                                    }
+                                }
+                                if untrusted {
+                                    commit.note_untrusted_mount();
+                                    force_per_file = true;
+                                }
+                                if !force_per_file && (plan.job.verify || replace) {
+                                    for dev in devs {
+                                        if let Err(e) = commit.sync_dev(dev) {
+                                            let mut slot =
+                                                fatal_err.lock().unwrap_or_else(|e| e.into_inner());
+                                            if slot.is_none() {
+                                                *slot = Some(e);
+                                            }
+                                            get_abort
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                            return Err(anyhow::anyhow!("批量落盘失败"));
+                                        }
+                                    }
+                                    fs_ops::ReadyFlushMode::PreSyncedTrusted
+                                } else if force_per_file {
+                                    fs_ops::ReadyFlushMode::PerFile
+                                } else {
+                                    fs_ops::ReadyFlushMode::Deferred
+                                }
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let mode = if force_per_file {
+                                fs_ops::ReadyFlushMode::PerFile
+                            } else if replace {
+                                fs_ops::ReadyFlushMode::BatchSync
+                            } else {
+                                fs_ops::ReadyFlushMode::Deferred
+                            };
+                            let outcomes = fs_ops::publish_ready_ex(
                                 files,
                                 plan.job.verify,
-                                replace,
+                                mode,
                                 |pf, tmp, dst| {
                                     let epoch_before = p.wait_epoch();
                                     if epoch_before != cached_epoch
-                                        || p.retries.load(Relaxed) != initial_retries
+                                        || p.decisions.failure_count.load(Acquire)
+                                            != initial_failures
+                                        || p.retries.load(Acquire) != initial_retries
                                     {
                                         invalidate_parents();
                                     }
@@ -1661,10 +1739,12 @@ fn transfer_window(
                                     Ok(())
                                 },
                             );
-                            if let Some(err) =
-                                fatal_err.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            if fatal_err
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .is_some()
                             {
-                                return Err(err);
+                                return Err(anyhow::anyhow!("小文件发布状态校验失败"));
                             }
                             for (op_id, result) in outcomes {
                                 if let Err(e) = result {
@@ -1688,9 +1768,9 @@ fn transfer_window(
                         },
                     )
                 };
-                if resilient {
-                    let gp = sfs_peer::host::GroupAbortProgress::new(prog, &get_abort);
-                    let res = sess.stream_get_small_files_resilient(
+                let gp = sfs_peer::host::GroupAbortProgress::new(prog, &get_abort);
+                let res = if resilient {
+                    sess.stream_get_small_files_resilient(
                         &peer.root_wire,
                         batch,
                         lanes,
@@ -1711,14 +1791,14 @@ fn transfer_window(
                             }
                         },
                         &consume_small,
-                    );
-                    if let Some(err) = fatal_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
-                        return Err(err);
-                    }
-                    res
+                    )
                 } else {
-                    sess.stream_get_small_files(&peer.root_wire, batch, lanes, prog, &consume_small)
+                    sess.stream_get_small_files(&peer.root_wire, batch, lanes, &gp, &consume_small)
+                };
+                if let Some(err) = fatal_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
                 }
+                res
             },
             |width, total, prog| {
                 // As soon as a lane stages a file it can start the next one.
@@ -1814,8 +1894,15 @@ fn transfer_window(
                             op.validate_side(state, target_side, p, false)?;
                             check_parents(&state.roots[target_side], op.path(target_side), true)?;
                             let sz = op.sides[src_side].as_ref().unwrap().size;
-                            let tmp =
-                                plan.prepare_with_progress(op, true, false, total, p, Some(&gp))?;
+                            let tmp = plan.prepare_with_progress(
+                                op,
+                                true,
+                                false,
+                                total,
+                                Some(commit),
+                                p,
+                                Some(&gp),
+                            )?;
                             Ok(UncommittedStaged::new(idx, tmp, sz, plan.job.verify, p))
                         })();
                         match step {
@@ -2106,4 +2193,87 @@ pub(super) fn peer_flush_volumes(plan: &Plan, operations: &[Operation<'_>]) -> R
         peer.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_fatal_batch_err_recognizes_flush_failure_and_wrapped_contexts() {
+        let direct = anyhow::Error::new(FlushFailure::new());
+        assert!(is_fatal_batch_err(&direct));
+
+        let wrapped = anyhow::Error::new(FlushFailure::new()).context("批量落盘失败");
+        assert!(is_fatal_batch_err(&wrapped));
+
+        let deeply_wrapped =
+            FlushFailure::wrap(anyhow::anyhow!("io error")).context("下载提交失败");
+        assert!(is_fatal_batch_err(&deeply_wrapped));
+
+        let context_top = anyhow::anyhow!("io error").context(FlushFailure::new());
+        assert!(is_fatal_batch_err(&context_top));
+
+        let transient = anyhow::anyhow!("临时读取失败");
+        assert!(!is_fatal_batch_err(&transient));
+    }
+
+    #[test]
+    fn flush_failure_or_latched_commit_aborts_even_when_prompting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        let data = tmp.path().join("data");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+
+        let mut job = Job {
+            mode: Mode::Mirror,
+            continue_on_error: false,
+            ..Default::default()
+        };
+        job.pairs[0] = crate::model::Pair {
+            local: crate::model::Overrides::default(),
+            left: left.display().to_string(),
+            right: right.display().to_string(),
+        };
+
+        let p = Progress::default();
+        p.enable_questions();
+        let plan = compare(job, &data, &p).unwrap();
+        assert!(is_prompting(&plan, &p));
+
+        let direct_flush = anyhow::Error::new(FlushFailure::new());
+        let wrapped_flush =
+            FlushFailure::wrap(anyhow::anyhow!("syncfs EIO")).context("批量落盘失败");
+        let transient = anyhow::anyhow!("并行小文件传输中断");
+        let disk_full = anyhow::anyhow!("ERR_DISK_FULL: 目标磁盘空间不足");
+        let unknown_post_commit = anyhow::anyhow!("无法确认提交后的文件状态：changed");
+
+        // FlushFailure and latched commit.failed() must abort unconditionally,
+        // even in interactive Desktop GUI prompting mode.
+        assert!(should_abort_batch_err(&plan, &p, &direct_flush, false));
+        assert!(should_abort_batch_err(&plan, &p, &wrapped_flush, false));
+        assert!(should_abort_batch_err(&plan, &p, &transient, true));
+        assert!(should_abort_batch_err(
+            &plan,
+            &p,
+            &unknown_post_commit,
+            false
+        ));
+
+        // Non-flush errors still allow interactive fallback when prompting and commit is intact.
+        assert!(!should_abort_batch_err(&plan, &p, &transient, false));
+        assert!(!should_abort_batch_err(&plan, &p, &disk_full, false));
+
+        // Without prompting (non-interactive CLI), disk full aborts immediately.
+        let p_noninteractive = Progress::default();
+        assert!(!is_prompting(&plan, &p_noninteractive));
+        assert!(should_abort_batch_err(
+            &plan,
+            &p_noninteractive,
+            &disk_full,
+            false
+        ));
+    }
 }

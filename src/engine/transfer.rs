@@ -31,6 +31,7 @@ pub(super) fn key(value: &impl Serialize) -> Result<String> {
 
 thread_local! {
     static SCRATCH:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};
+    static PIPELINE_POOL:RefCell<Vec<Vec<u8>>>=const{RefCell::new(Vec::new())};
 }
 
 fn open_input(path: &Path) -> std::io::Result<File> {
@@ -211,6 +212,10 @@ pub(super) fn verify_file_digest(
     buffer: usize,
 ) -> Result<()> {
     file.rewind()?;
+    #[cfg(target_os = "linux")]
+    if expected_len >= 8 * 1024 * 1024 {
+        let _ = rustix::fs::fadvise(&*file, 0, None, rustix::fs::Advice::Sequential);
+    }
     let buffer = expected_len.min(buffer as u64).max(8192) as usize;
     let mut scratch = SCRATCH.take();
     let result = (|| {
@@ -222,7 +227,10 @@ pub(super) fn verify_file_digest(
         let mut done = 0u64;
         loop {
             p.check()?;
-            let n = file.read(buf)?;
+            let n = match file.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                n => n?,
+            };
             if n == 0 {
                 break;
             }
@@ -623,11 +631,243 @@ pub(super) struct Options {
 }
 
 pub(super) struct CopyOutput {
-    // Keep the actual input handle until a batched read-back completes.
+    // Keep the actual input handle only when a batched read-back has no
+    // `source_hash` (e.g., Btrfs reflink) and must fall back to `verify_bytes`.
     #[cfg(target_os = "linux")]
-    pub input: File,
+    pub input: Option<File>,
+    #[cfg(any(target_os = "linux", test))]
+    pub source_hash: Option<Digest>,
     pub meta: Metadata,
     pub omitted: Vec<std::ffi::OsString>,
+}
+
+fn validate_source(src: &Path, input_meta: &Metadata, stamp: &Stamp) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(id) = stamp.file_id.or(stamp.extra().preview_id) {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            id.get() == input_meta.ino(),
+            "源文件已被替换，请重新比较：{}",
+            src.display()
+        );
+    }
+    ensure!(
+        !special(input_meta) && Stamp::read(input_meta)?.same(stamp),
+        "比较后路径已改变，请重新比较：{}",
+        src.display()
+    );
+    Ok(())
+}
+
+fn preallocate(output: &File, size: u64) {
+    if size < 256 * 1024 {
+        return;
+    }
+    // On Linux, ext4/XFS/Btrfs already batch sequential extents via delayed
+    // allocation (`delalloc`), whereas `fallocate(KEEP_SIZE)` zero-fills RAM
+    // pages upfront on `tmpfs` and causes synchronous extent-tree stalls on
+    // `btrfs`. Preallocation is therefore enabled only on Windows/macOS where
+    // NTFS/HFS+ benefit from reserving contiguous clusters before writes.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(length) = libc::off_t::try_from(size) else {
+            return;
+        };
+        let mut store = libc::fstore_t {
+            fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: length,
+            fst_bytesalloc: 0,
+        };
+        // SAFETY: `output` is a live descriptor and `store` is a valid `fstore_t`.
+        if unsafe { libc::fcntl(output.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
+            store.fst_flags = libc::F_ALLOCATEALL;
+            store.fst_bytesalloc = 0;
+            let _ = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+        };
+        let Ok(allocation) = i64::try_from(size) else {
+            return;
+        };
+        let info = FILE_ALLOCATION_INFO {
+            AllocationSize: allocation,
+        };
+        // SAFETY: `output` is a live handle and `info` stays valid through this synchronous call.
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                output.as_raw_handle(),
+                FileAllocationInfo,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<FILE_ALLOCATION_INFO>() as u32,
+            )
+        };
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = output;
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_fcntl_sync_unsupported(err: &std::io::Error, enotty: i32) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+    ) || err.raw_os_error() == Some(enotty)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn retry_eintr(mut op: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn flush_barrier_then_fsync(
+    barrier: impl FnMut() -> std::io::Result<()>,
+    fsync: impl FnMut() -> std::io::Result<()>,
+    enotty: i32,
+) -> std::io::Result<()> {
+    match retry_eintr(barrier) {
+        Ok(()) => Ok(()),
+        Err(err) if is_fcntl_sync_unsupported(&err, enotty) => retry_eintr(fsync),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn flush_file_data(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    // Issue a drive-level write-ordering barrier (`F_BARRIERFSYNC`) without
+    // `F_FULLFSYNC`'s full drive-cache flush stall, falling back to `fsync` on
+    // mounts that do not support `F_BARRIERFSYNC`.
+    flush_barrier_then_fsync(
+        || {
+            // SAFETY: `fd` belongs to the live `file` descriptor for this synchronous call.
+            if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        },
+        || {
+            // SAFETY: `fd` belongs to the live `file` descriptor for this synchronous call.
+            if unsafe { libc::fsync(fd) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        },
+        libc::ENOTTY,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn sync_file_durable(file: &File) -> std::io::Result<()> {
+    // Degrade cleanly as `F_FULLFSYNC` (`sync_all`) -> `F_BARRIERFSYNC` -> `fsync`.
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(err) if is_fcntl_sync_unsupported(&err, libc::ENOTTY) => flush_file_data(file),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn read_buffered_small(
+    src: &Path,
+    stamp: &Stamp,
+    verify_source: bool,
+    p: &Progress,
+) -> Result<Option<(Vec<u8>, Metadata)>> {
+    p.check()?;
+    let (mut input, input_meta) = open_input_with_meta(src).context(SourceRead)?;
+    if verify_source {
+        validate_source(src, &input_meta, stamp)?;
+    }
+    ensure!(
+        input_meta.is_file() && !special(&input_meta),
+        "源文件不是普通文件：{}",
+        src.display()
+    );
+    ensure!(input_meta.len() == stamp.size, "读取时文件长度改变");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_SPARSE_FILE,
+        };
+        if input_meta.file_attributes()
+            & (FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)
+            != 0
+            || streams::has_alternate_streams(&input, src)?
+        {
+            return Ok(None);
+        }
+    }
+    let size = usize::try_from(stamp.size).context("文件过大，无法缓冲读取")?;
+    p.check()?;
+    let mut bytes = vec![0u8; size];
+    if !bytes.is_empty() {
+        input.read_exact(&mut bytes).context(SourceRead)?;
+    }
+    loop {
+        match input.read(&mut [0]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) => break,
+            Ok(_) => bail!("读取时文件长度改变"),
+            Err(e) => return Err(e).context(SourceRead),
+        }
+    }
+    if let Some(expected) = stamp.hash {
+        let actual = digest(&bytes);
+        p.read.fetch_add(stamp.size, Relaxed);
+        ensure!(actual == expected, "源文件内容已改变");
+    }
+    p.check()?;
+    Ok(Some((bytes, input_meta)))
+}
+
+pub(super) fn write_buffered_small(
+    bytes: &[u8],
+    input_meta: &Metadata,
+    tmp: &mut tempfile::NamedTempFile,
+    stamp: &Stamp,
+    flush: bool,
+    p: &Progress,
+) -> Result<Metadata> {
+    p.check()?;
+    ensure!(bytes.len() as u64 == stamp.size, "写入字节数与预览不一致");
+    let output = tmp.as_file_mut();
+    if !bytes.is_empty() {
+        output.write_all(bytes)?;
+    }
+    permissions::copy_basic_with_meta(input_meta, output, stamp.modified)?;
+    if flush {
+        #[cfg(target_os = "macos")]
+        sync_file_durable(output)?;
+        #[cfg(not(target_os = "macos"))]
+        output.sync_all()?;
+    } else {
+        #[cfg(target_os = "macos")]
+        flush_file_data(output)?;
+    }
+    let meta = output.metadata()?;
+    ensure!(meta.len() == stamp.size, "写入字节数与预览不一致");
+    if !bytes.is_empty() {
+        p.bytes.fetch_add(bytes.len() as u64, Relaxed);
+    }
+    Ok(meta)
 }
 
 pub(super) fn copy(
@@ -650,28 +890,40 @@ pub(super) fn copy_staged(
     verify_source: bool,
     p: &Progress,
 ) -> Result<CopyOutput> {
+    copy_staged_hashed(
+        src,
+        tmp,
+        stamp,
+        policy,
+        options,
+        verify_source,
+        false,
+        policy.workers <= 1,
+        p,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_staged_hashed(
+    src: &Path,
+    tmp: &mut tempfile::NamedTempFile,
+    stamp: &Stamp,
+    policy: Policy,
+    options: Options,
+    verify_source: bool,
+    hash_source: bool,
+    allow_pipeline: bool,
+    p: &Progress,
+) -> Result<CopyOutput> {
     let (mut input, input_meta) = open_input_with_meta(src).context(SourceRead)?;
     if verify_source {
-        #[cfg(unix)]
-        if let Some(id) = stamp.file_id.or(stamp.extra().preview_id) {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                id.get() == input_meta.ino(),
-                "源文件已被替换，请重新比较：{}",
-                src.display()
-            );
-        }
-        ensure!(
-            !special(&input_meta) && Stamp::read(&input_meta)?.same(stamp),
-            "比较后路径已改变，请重新比较：{}",
-            src.display()
-        );
+        validate_source(src, &input_meta, stamp)?;
     }
     #[cfg(windows)]
-    streams::ensure_encryption(&input, tmp)?;
+    streams::ensure_encryption(&input_meta, tmp)?;
     #[cfg(windows)]
     if options.metadata.permissions {
-        efs::copy_users(src, &input, tmp)?;
+        efs::copy_users(src, &input, &input_meta, tmp)?;
     }
     let output = tmp.as_file_mut();
     #[cfg(target_os = "macos")]
@@ -684,86 +936,385 @@ pub(super) fn copy_staged(
             }
         }
     }
+    let want_hash = stamp.hash.is_some() || options.verify || hash_source;
     let minimum = 128 * 1024;
     #[cfg(target_os = "linux")]
     let minimum = if policy.reflink { 4096 } else { minimum };
     #[cfg(windows)]
     permissions::compression(&input_meta, output);
     #[cfg(windows)]
-    let sparse = streams::enable_sparse(&input, output)?;
+    let sparse = streams::enable_sparse(&input_meta, output)?;
     #[cfg(not(windows))]
     let sparse = false;
     let native = if !sparse && policy.native && stamp.hash.is_none() && stamp.size >= minimum {
-        native::copy(&mut input, output, stamp.size, policy, p)?
+        #[cfg(target_os = "linux")]
+        {
+            if want_hash {
+                // Keep instant Btrfs CoW reflink, but skip copy_file_range so
+                // `stream_to_file` computes XXH3-128 in one pass.
+                native::try_reflink(&input, output, stamp.size, policy, p)?
+            } else {
+                native::copy(&mut input, output, stamp.size, policy, p)?
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if want_hash {
+                0
+            } else {
+                native::copy(&mut input, output, stamp.size, policy, p)?
+            }
+        }
     } else {
         0
     };
-    let hash = if native != 0 && native == stamp.size {
+    let source_hash = if native != 0 && native == stamp.size {
         None
     } else {
+        let remaining = stamp.size - native;
+        let compute_hash = want_hash && native == 0;
+        if !sparse && native == 0 {
+            preallocate(output, stamp.size);
+        }
         #[cfg(windows)]
-        let mut holes;
-        #[cfg(windows)]
-        let sink: &mut dyn Write = if sparse {
-            holes = streams::Sparse(output);
-            &mut holes
+        if sparse {
+            let mut holes = streams::Sparse(output);
+            stream(
+                &mut input,
+                Some(&mut holes),
+                p,
+                policy.buffer,
+                compute_hash,
+                remaining,
+            )?
         } else {
-            output
-        };
+            stream_to_file(
+                &mut input,
+                output,
+                p,
+                policy,
+                compute_hash,
+                remaining,
+                allow_pipeline,
+            )?
+        }
         #[cfg(not(windows))]
-        let sink = &mut *output;
-        stream(
-            &mut input,
-            Some(sink),
-            p,
-            policy.buffer,
-            stamp.hash.is_some(),
-            stamp.size - native,
-        )?
+        {
+            stream_to_file(
+                &mut input,
+                output,
+                p,
+                policy,
+                compute_hash,
+                remaining,
+                allow_pipeline,
+            )?
+        }
     };
     p.check()?;
-    ensure!(hash == stamp.hash, "源文件内容已改变");
+    if let Some(expected) = stamp.hash {
+        ensure!(source_hash == Some(expected), "源文件内容已改变");
+    }
     if sparse {
         // Seeking across a trailing hole does not extend the logical EOF.
         output.set_len(stamp.size)?;
     }
-    #[cfg(windows)]
-    ensure!(
-        output.metadata()?.len() == stamp.size,
-        "写入字节数与预览不一致"
-    );
     #[cfg(windows)]
     let omitted = streams::copy(src, &input, tmp, &options, p, policy.buffer)?;
     #[cfg(not(windows))]
     let omitted = Vec::new();
     #[cfg(windows)]
     let output = tmp.as_file_mut();
-    // Some Windows implementations reset DOS flags when setting time.
-    // Apply attributes last, including read-only, before sealing the file.
-    #[cfg(windows)]
-    output.set_modified(stamp.modified)?;
     let finalize = (|| -> Result<Metadata> {
-        permissions::copy_with_meta(&input, &input_meta, output, options.metadata)?;
-        #[cfg(not(windows))]
-        output.set_modified(stamp.modified)?;
+        permissions::copy_with_meta(
+            &input,
+            &input_meta,
+            output,
+            options.metadata,
+            Some(stamp.modified),
+        )?;
         if options.flush || options.verify {
+            #[cfg(target_os = "macos")]
+            sync_file_durable(output)?;
+            #[cfg(not(target_os = "macos"))]
             output.sync_all()?;
+        } else {
+            #[cfg(target_os = "macos")]
+            flush_file_data(output)?;
         }
         let meta = output.metadata()?;
         ensure!(meta.len() == stamp.size, "写入字节数与预览不一致");
         if options.verify {
             drop_page_cache(output);
-            verify_bytes(&mut input, output, p, policy.buffer)?;
+            if let Some(expected) = source_hash {
+                let _verify = p.verifying();
+                verify_file_digest(output, expected, stamp.size, p, policy.buffer)?;
+            } else {
+                verify_bytes(&mut input, output, p, policy.buffer)?;
+            }
         }
         Ok(meta)
     })();
     let meta = finalize?;
     Ok(CopyOutput {
         #[cfg(target_os = "linux")]
-        input,
+        input: if source_hash.is_some() {
+            None
+        } else {
+            Some(input)
+        },
+        #[cfg(any(target_os = "linux", test))]
+        source_hash,
         meta,
         omitted,
     })
+}
+
+pub(super) const PIPELINE_THRESHOLD: u64 = 4 * 1024 * 1024;
+const HDD_BURST_MAX: usize = 64 * 1024 * 1024;
+
+fn check_eof_no_growth(input: &mut File) -> Result<()> {
+    loop {
+        match input.read(&mut [0]) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(0) => return Ok(()),
+            Ok(_) => bail!("读取时文件增长"),
+            Err(e) => return Err(e).context(SourceRead),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Single,
+    HddBurst,
+    Pipelined,
+}
+
+fn select_stream_mode(policy: Policy, size: u64, allow_pipeline: bool) -> StreamMode {
+    if size < PIPELINE_THRESHOLD {
+        return StreamMode::Single;
+    }
+    let shared_hdd = policy.relation == crate::storage::Relation::Shared
+        && (policy.left == crate::storage::Medium::Hdd
+            || policy.right == crate::storage::Medium::Hdd);
+    if shared_hdd && (allow_pipeline || policy.workers <= 1) {
+        StreamMode::HddBurst
+    } else if !shared_hdd && (allow_pipeline || policy.workers <= 1) {
+        StreamMode::Pipelined
+    } else {
+        StreamMode::Single
+    }
+}
+
+fn stream_to_file(
+    input: &mut File,
+    output: &mut File,
+    p: &Progress,
+    policy: Policy,
+    hash: bool,
+    size: u64,
+    allow_pipeline: bool,
+) -> Result<Option<Digest>> {
+    match select_stream_mode(policy, size, allow_pipeline) {
+        StreamMode::HddBurst => stream_hdd_burst(input, output, p, policy, hash, size),
+        StreamMode::Pipelined => stream_pipelined(input, output, p, policy, hash, size),
+        StreamMode::Single => {
+            // For sub-threshold files, or when multiple rayon workers are already
+            // copying large files concurrently, keep each worker single-threaded
+            // with its L2/L3-hot `SCRATCH` buffer to avoid 2x thread
+            // oversubscription, cross-core cache migration, or allocating
+            // `workers * HDD_BURST_MAX` concurrently on a shared HDD.
+            stream(input, Some(output), p, policy.buffer, hash, size)
+        }
+    }
+}
+
+// Same-disk HDD copy: absorb up to 64 MiB sequentially before switching
+// the actuator to the destination write, while still checking cancellation
+// every 1-4 MiB chunk.
+fn stream_hdd_burst(
+    input: &mut File,
+    output: &mut File,
+    p: &Progress,
+    policy: Policy,
+    hash: bool,
+    size: u64,
+) -> Result<Option<Digest>> {
+    p.check()?;
+    #[cfg(target_os = "linux")]
+    let _ = rustix::fs::fadvise(&*input, 0, None, rustix::fs::Advice::Sequential);
+    let chunk = policy.buffer.clamp(1 << 20, 4 << 20);
+    let burst_cap = size.min(HDD_BURST_MAX as u64) as usize;
+    let mut buf = vec![0u8; burst_cap];
+    let mut hasher = hash.then(XxHash3_128::new);
+    let mut remaining = size;
+    while remaining > 0 {
+        let target = remaining.min(burst_cap as u64) as usize;
+        let mut filled = 0;
+        while filled < target {
+            p.check()?;
+            let end = (filled + chunk).min(target);
+            let n = match input.read(&mut buf[filled..end]) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                n => n.context(SourceRead)?,
+            };
+            if n == 0 {
+                bail!("读取时文件缩短");
+            }
+            if let Some(h) = &mut hasher {
+                h.write(&buf[filled..filled + n]);
+                p.read.fetch_add(n as u64, Relaxed);
+            }
+            filled += n;
+        }
+        remaining -= filled as u64;
+        if remaining == 0 {
+            check_eof_no_growth(input)?;
+        }
+        let mut written = 0;
+        while written < filled {
+            p.check()?;
+            let end = (written + chunk).min(filled);
+            output.write_all(&buf[written..end])?;
+            p.bytes.fetch_add((end - written) as u64, Relaxed);
+            written = end;
+        }
+    }
+    Ok(hasher.map(|h| h.finish_128().to_le_bytes()))
+}
+
+// FastCopy-style bounded producer-consumer pipeline overlapping source
+// reads (+ on-the-fly XXH3-128 hashing) with sequential destination writes.
+// Reuses compact L2/L3-cache-friendly buffers from `PIPELINE_POOL` to avoid
+// per-file mmap/zero-fault/munmap overhead.
+fn stream_pipelined(
+    input: &mut File,
+    output: &mut File,
+    p: &Progress,
+    policy: Policy,
+    hash: bool,
+    size: u64,
+) -> Result<Option<Digest>> {
+    p.check()?;
+    let chunk = policy.buffer.clamp(512 << 10, 2 << 20);
+    let slots = size.div_ceil(chunk as u64).clamp(2, 4) as usize;
+    let mut cached = PIPELINE_POOL.take();
+    let (free_tx, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(slots);
+    let (full_tx, full_rx) = crossbeam_channel::bounded::<(Vec<u8>, usize)>(slots);
+    for _ in 0..slots {
+        let mut buf = cached.pop().unwrap_or_default();
+        if buf.len() != chunk {
+            buf.resize(chunk, 0);
+        }
+        let _ = free_tx.send(buf);
+    }
+    let stop_reader = std::sync::atomic::AtomicBool::new(false);
+    let stop_reader_ref = &stop_reader;
+    let spawned = {
+        let reader_input = &mut *input;
+        let free_rx_ref = &free_rx;
+        std::thread::scope(|scope| -> Option<Result<Option<Digest>>> {
+            let reader = match std::thread::Builder::new()
+                .name("sync-read".into())
+                .spawn_scoped(scope, move || -> Result<Option<Digest>> {
+                    #[cfg(target_os = "linux")]
+                    let _ = rustix::fs::fadvise(
+                        &*reader_input,
+                        0,
+                        None,
+                        rustix::fs::Advice::Sequential,
+                    );
+                    let mut hasher = hash.then(XxHash3_128::new);
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        p.check()?;
+                        let Ok(mut buf) = free_rx_ref.recv() else {
+                            return Ok(None);
+                        };
+                        if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        let want = remaining.min(buf.len() as u64) as usize;
+                        let mut filled = 0;
+                        while filled < want {
+                            if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            p.check()?;
+                            let n = match reader_input.read(&mut buf[filled..want]) {
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                n => n.context(SourceRead)?,
+                            };
+                            if n == 0 {
+                                bail!("读取时文件缩短");
+                            }
+                            filled += n;
+                        }
+                        remaining -= filled as u64;
+                        if let Some(h) = &mut hasher {
+                            h.write(&buf[..filled]);
+                            p.read.fetch_add(filled as u64, Relaxed);
+                        }
+                        if remaining == 0 {
+                            check_eof_no_growth(reader_input)?;
+                        }
+                        if full_tx.send((buf, filled)).is_err() {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(hasher.map(|h| h.finish_128().to_le_bytes()))
+                }) {
+                Ok(handle) => handle,
+                Err(_) => return None,
+            };
+            let mut written = 0u64;
+            let write_res: Result<()> = (|| {
+                while let Ok((buf, n)) = full_rx.recv() {
+                    p.check()?;
+                    output.write_all(&buf[..n])?;
+                    written += n as u64;
+                    p.bytes.fetch_add(n as u64, Relaxed);
+                    let _ = free_tx.send(buf);
+                }
+                Ok(())
+            })();
+            // Immediately stop the reader and close both channels so a reader
+            // blocked on either `free_rx.recv()` or `full_tx.send()` wakes up.
+            stop_reader.store(true, std::sync::atomic::Ordering::Release);
+            drop(full_rx);
+            drop(free_tx);
+            let read_res = match reader.join() {
+                Ok(res) => res,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            Some(match (read_res, write_res) {
+                (Err(read_err), _) => Err(read_err),
+                (Ok(_), Err(write_err)) => Err(write_err),
+                (Ok(digest), Ok(())) => {
+                    if written == size {
+                        Ok(digest)
+                    } else {
+                        Err(anyhow::anyhow!("写入字节数与预览不一致"))
+                    }
+                }
+            })
+        })
+    };
+    while let Ok(buf) = free_rx.try_recv() {
+        if cached.len() < 4 {
+            cached.push(buf);
+        }
+    }
+    cached.truncate(4);
+    PIPELINE_POOL.set(cached);
+    match spawned {
+        Some(res) => res,
+        None => stream(input, Some(output), p, policy.buffer, hash, size),
+    }
 }
 
 fn stream(
@@ -939,6 +1490,624 @@ mod tests {
         .unwrap();
         assert_eq!(p.bytes.load(Relaxed), 31);
         verify_bytes(&mut input, &mut output, &p, 65536).unwrap();
+    }
+
+    fn test_policy(
+        dir: &Path,
+        left: crate::storage::Medium,
+        right: crate::storage::Medium,
+        relation: crate::storage::Relation,
+        workers: usize,
+        buffer: usize,
+    ) -> Policy {
+        let mut policy = Policy::for_roots(dir, dir, &Default::default());
+        policy.left = left;
+        policy.right = right;
+        policy.relation = relation;
+        policy.workers = workers;
+        policy.buffer = buffer;
+        policy.native = false;
+        #[cfg(target_os = "linux")]
+        {
+            policy.reflink = false;
+        }
+        policy
+    }
+
+    #[test]
+    fn stream_to_file_pipelined_copies_hashes_and_rejects_size_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = test_policy(
+            dir.path(),
+            crate::storage::Medium::Nvme,
+            crate::storage::Medium::Nvme,
+            crate::storage::Relation::Separate,
+            4,
+            1 << 20,
+        );
+        let len = 5 * 1024 * 1024 + 123;
+        let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let expected = digest(&data);
+
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(&data).unwrap();
+
+        for want_hash in [true, false] {
+            input.rewind().unwrap();
+            let mut output = tempfile::tempfile().unwrap();
+            let p = Progress::default();
+            let got = stream_to_file(
+                &mut input,
+                &mut output,
+                &p,
+                policy,
+                want_hash,
+                len as u64,
+                true,
+            )
+            .unwrap();
+            assert_eq!(got, want_hash.then_some(expected));
+            assert_eq!(p.bytes.load(Relaxed), len as u64);
+            assert_eq!(p.read.load(Relaxed), if want_hash { len as u64 } else { 0 });
+            output.rewind().unwrap();
+            let mut copied = Vec::with_capacity(len);
+            output.read_to_end(&mut copied).unwrap();
+            assert_eq!(copied, data);
+        }
+
+        // Truncated source (expected more bytes than available).
+        input.rewind().unwrap();
+        let mut out_short = tempfile::tempfile().unwrap();
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_short,
+                &Progress::default(),
+                policy,
+                true,
+                len as u64 + 1,
+                true,
+            )
+            .is_err()
+        );
+
+        // Grown source (trailing byte beyond expected length).
+        input.rewind().unwrap();
+        let mut out_grown = tempfile::tempfile().unwrap();
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_grown,
+                &Progress::default(),
+                policy,
+                true,
+                len as u64 - 1,
+                true,
+            )
+            .is_err()
+        );
+
+        // Cancellation returns promptly without hanging.
+        input.rewind().unwrap();
+        let mut out_cancel = tempfile::tempfile().unwrap();
+        let p = Progress::default();
+        p.cancel.store(true, Relaxed);
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_cancel,
+                &p,
+                policy,
+                true,
+                len as u64,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stream_to_file_hdd_burst_copies_hashes_and_rejects_size_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = test_policy(
+            dir.path(),
+            crate::storage::Medium::Hdd,
+            crate::storage::Medium::Hdd,
+            crate::storage::Relation::Shared,
+            1,
+            2 << 20,
+        );
+        let len = 5 * 1024 * 1024 + 77;
+        let data: Vec<u8> = (0..len).map(|i| ((i * 17 + 13) % 251) as u8).collect();
+        let expected = digest(&data);
+
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(&data).unwrap();
+
+        for want_hash in [true, false] {
+            input.rewind().unwrap();
+            let mut output = tempfile::tempfile().unwrap();
+            let p = Progress::default();
+            let got = stream_to_file(
+                &mut input,
+                &mut output,
+                &p,
+                policy,
+                want_hash,
+                len as u64,
+                true,
+            )
+            .unwrap();
+            assert_eq!(got, want_hash.then_some(expected));
+            assert_eq!(p.bytes.load(Relaxed), len as u64);
+            assert_eq!(p.read.load(Relaxed), if want_hash { len as u64 } else { 0 });
+            output.rewind().unwrap();
+            let mut copied = Vec::with_capacity(len);
+            output.read_to_end(&mut copied).unwrap();
+            assert_eq!(copied, data);
+        }
+
+        // Truncated and grown inputs must both fail.
+        input.rewind().unwrap();
+        let mut out_short = tempfile::tempfile().unwrap();
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_short,
+                &Progress::default(),
+                policy,
+                true,
+                len as u64 + 1,
+                true,
+            )
+            .is_err()
+        );
+        input.rewind().unwrap();
+        let mut out_grown = tempfile::tempfile().unwrap();
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_grown,
+                &Progress::default(),
+                policy,
+                true,
+                len as u64 - 1,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn copy_staged_hashed_verifies_single_side_and_detects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = test_policy(
+            dir.path(),
+            crate::storage::Medium::Nvme,
+            crate::storage::Medium::Nvme,
+            crate::storage::Relation::Separate,
+            2,
+            1 << 20,
+        );
+        for len in [13 * 1024 + 5, 5 * 1024 * 1024 + 37] {
+            let src = dir.path().join(format!("src-{len}"));
+            let dst = dir.path().join(format!("dst-{len}"));
+            let data: Vec<u8> = (0..len).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+            fs::write(&src, &data).unwrap();
+            let expected = digest(&data);
+            let stamp = Stamp::read(&fs::metadata(&src).unwrap()).unwrap();
+            let mut tmp = stage(&dst).unwrap();
+            let p = Progress::default();
+            let out = copy_staged_hashed(
+                &src,
+                &mut tmp,
+                &stamp,
+                policy,
+                Options {
+                    verify: true,
+                    flush: false,
+                    metadata: Default::default(),
+                },
+                true,
+                false,
+                true,
+                &p,
+            )
+            .unwrap();
+            assert_eq!(out.source_hash, Some(expected));
+            assert_eq!(p.verified.load(Relaxed), len as u64);
+            #[cfg(target_os = "linux")]
+            assert!(out.input.is_none());
+            assert_eq!(fs::read(tmp.path()).unwrap(), data);
+
+            // Tampering with staged content must be detected by verify_file_digest.
+            let file = tmp.as_file_mut();
+            file.seek(std::io::SeekFrom::Start(len as u64 / 2)).unwrap();
+            let mut byte = [0u8; 1];
+            file.read_exact(&mut byte).unwrap();
+            file.seek(std::io::SeekFrom::Start(len as u64 / 2)).unwrap();
+            file.write_all(&[byte[0] ^ 0xFF]).unwrap();
+            assert!(
+                verify_file_digest(
+                    file,
+                    expected,
+                    len as u64,
+                    &Progress::default(),
+                    policy.buffer
+                )
+                .is_err()
+            );
+
+            // A mismatched expected stamp hash must reject the copy.
+            let mut bad_stamp = stamp.clone();
+            bad_stamp.hash = Some(digest(b"wrong"));
+            let mut tmp_bad = stage(&dst).unwrap();
+            assert!(
+                copy_staged_hashed(
+                    &src,
+                    &mut tmp_bad,
+                    &bad_stamp,
+                    policy,
+                    Options {
+                        verify: true,
+                        flush: false,
+                        metadata: Default::default(),
+                    },
+                    true,
+                    false,
+                    true,
+                    &Progress::default(),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn read_and_write_buffered_small_roundtrip_preserves_bytes_time_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+
+        for (name, payload) in [
+            ("empty", b"".as_slice()),
+            ("small", b"hello fastcopy small batch payload"),
+        ] {
+            let src = dir.path().join(format!("src-{name}"));
+            let dst = dir.path().join(format!("dst-{name}"));
+            fs::write(&src, payload).unwrap();
+            File::options()
+                .write(true)
+                .open(&src)
+                .unwrap()
+                .set_modified(target_time)
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+
+            let mut stamp = Stamp::read(&fs::metadata(&src).unwrap()).unwrap();
+            stamp.hash = Some(digest(payload));
+            let p = Progress::default();
+            let (bytes, input_meta) = read_buffered_small(&src, &stamp, true, &p)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, payload);
+            assert_eq!(p.read.load(Relaxed), payload.len() as u64);
+
+            let mut tmp = stage(&dst).unwrap();
+            let written_meta =
+                write_buffered_small(&bytes, &input_meta, &mut tmp, &stamp, true, &p).unwrap();
+            assert_eq!(written_meta.len(), payload.len() as u64);
+            assert_eq!(p.bytes.load(Relaxed), payload.len() as u64);
+            assert_eq!(fs::read(tmp.path()).unwrap(), payload);
+            assert_eq!(written_meta.modified().unwrap(), stamp.modified);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(written_meta.permissions().mode() & 0o777, 0o640);
+            }
+
+            // Mismatched hash must be rejected.
+            let mut wrong_hash = stamp.clone();
+            wrong_hash.hash = Some(digest(b"different"));
+            assert!(read_buffered_small(&src, &wrong_hash, true, &Progress::default()).is_err());
+        }
+
+        // Source modified after scan must fail verify_source check.
+        let src = dir.path().join("changed");
+        fs::write(&src, b"before").unwrap();
+        let stamp = Stamp::read(&fs::metadata(&src).unwrap()).unwrap();
+        fs::write(&src, b"after!").unwrap();
+        File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(stamp.modified + Duration::from_secs(2))
+            .unwrap();
+        assert!(read_buffered_small(&src, &stamp, true, &Progress::default()).is_err());
+    }
+
+    #[test]
+    fn stream_to_file_shared_hdd_multi_worker_falls_back_to_single_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let multi = test_policy(
+            dir.path(),
+            crate::storage::Medium::Hdd,
+            crate::storage::Medium::Hdd,
+            crate::storage::Relation::Shared,
+            4,
+            1 << 20,
+        );
+        let solo = test_policy(
+            dir.path(),
+            crate::storage::Medium::Hdd,
+            crate::storage::Medium::Hdd,
+            crate::storage::Relation::Shared,
+            1,
+            1 << 20,
+        );
+        let len = 5 * 1024 * 1024 + 53;
+        assert_eq!(
+            select_stream_mode(multi, len as u64, false),
+            StreamMode::Single
+        );
+        assert_eq!(
+            select_stream_mode(multi, len as u64, true),
+            StreamMode::HddBurst
+        );
+        assert_eq!(
+            select_stream_mode(solo, len as u64, false),
+            StreamMode::HddBurst
+        );
+
+        let data: Vec<u8> = (0..len).map(|i| ((i * 23 + 11) % 251) as u8).collect();
+        let expected = digest(&data);
+        let mut input = tempfile::tempfile().unwrap();
+        input.write_all(&data).unwrap();
+
+        for want_hash in [true, false] {
+            input.rewind().unwrap();
+            let mut output = tempfile::tempfile().unwrap();
+            let p = Progress::default();
+            let got = stream_to_file(
+                &mut input,
+                &mut output,
+                &p,
+                multi,
+                want_hash,
+                len as u64,
+                false,
+            )
+            .unwrap();
+            assert_eq!(got, want_hash.then_some(expected));
+            assert_eq!(p.bytes.load(Relaxed), len as u64);
+            assert_eq!(p.read.load(Relaxed), if want_hash { len as u64 } else { 0 });
+            output.rewind().unwrap();
+            let mut copied = Vec::with_capacity(len);
+            output.read_to_end(&mut copied).unwrap();
+            assert_eq!(copied, data);
+        }
+
+        // Truncated and grown inputs still fail on the single-buffer path.
+        input.rewind().unwrap();
+        let mut out_short = tempfile::tempfile().unwrap();
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_short,
+                &Progress::default(),
+                multi,
+                true,
+                len as u64 + 1,
+                false,
+            )
+            .is_err()
+        );
+        input.rewind().unwrap();
+        let mut out_grown = tempfile::tempfile().unwrap();
+        assert!(
+            stream_to_file(
+                &mut input,
+                &mut out_grown,
+                &Progress::default(),
+                multi,
+                true,
+                len as u64 - 1,
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_buffered_small_rejects_mismatched_length_and_non_file_without_verify_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("short");
+        fs::write(&src, b"hello").unwrap();
+        let actual_stamp = Stamp::read(&fs::metadata(&src).unwrap()).unwrap();
+
+        // Both off-by-one mismatches and huge sizes fail before buffer allocation.
+        for bad_size in [actual_stamp.size + 1, actual_stamp.size - 1, u64::MAX] {
+            let mut mismatched = actual_stamp.clone();
+            mismatched.size = bad_size;
+            let err =
+                read_buffered_small(&src, &mismatched, false, &Progress::default()).unwrap_err();
+            assert!(
+                err.to_string().contains("读取时文件长度改变"),
+                "unexpected error for size {bad_size}: {err:#}"
+            );
+        }
+
+        let subdir = dir.path().join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        let mut dir_stamp = actual_stamp.clone();
+        dir_stamp.size = fs::metadata(&subdir).unwrap().len();
+        assert!(read_buffered_small(&subdir, &dir_stamp, false, &Progress::default()).is_err());
+    }
+
+    #[test]
+    fn write_buffered_small_does_not_count_bytes_on_post_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        let payload = b"hello";
+        fs::write(&src, payload).unwrap();
+        let input_meta = fs::metadata(&src).unwrap();
+        let stamp = Stamp::read(&input_meta).unwrap();
+
+        for flush in [false, true] {
+            let mut tmp = stage(&dst).unwrap();
+            tmp.write_all(b"!").unwrap();
+            let p = Progress::default();
+            let err = write_buffered_small(payload, &input_meta, &mut tmp, &stamp, flush, &p)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("写入字节数与预览不一致"),
+                "unexpected error for flush={flush}: {err:#}"
+            );
+            assert_eq!(p.bytes.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn flush_barrier_then_fsync_retries_eintr_falls_back_on_unsupported_and_propagates_hard_errors()
+    {
+        const TEST_ENOTTY: i32 = 25;
+
+        // 1. Barrier succeeds after EINTR retries without invoking fsync.
+        let mut barrier_calls = 0;
+        let mut fsync_calls = 0;
+        flush_barrier_then_fsync(
+            || {
+                barrier_calls += 1;
+                if barrier_calls < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+            TEST_ENOTTY,
+        )
+        .unwrap();
+        assert_eq!(barrier_calls, 3);
+        assert_eq!(fsync_calls, 0);
+
+        // 2. Unsupported, InvalidInput, and ENOTTY fall back to EINTR-retrying fsync.
+        let enotty_err = std::io::Error::from_raw_os_error(TEST_ENOTTY);
+        assert!(
+            !matches!(
+                enotty_err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+            ),
+            "TEST_ENOTTY must exercise the raw_os_error fallback branch"
+        );
+        let fallback_errors = [
+            || std::io::Error::new(std::io::ErrorKind::Unsupported, "enotsup"),
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, "einval"),
+            || std::io::Error::from_raw_os_error(TEST_ENOTTY),
+        ];
+        for make_err in fallback_errors {
+            let mut barrier_calls = 0;
+            let mut fsync_calls = 0;
+            flush_barrier_then_fsync(
+                || {
+                    barrier_calls += 1;
+                    if barrier_calls == 1 {
+                        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                    } else {
+                        Err(make_err())
+                    }
+                },
+                || {
+                    fsync_calls += 1;
+                    if fsync_calls == 1 {
+                        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                    } else {
+                        Ok(())
+                    }
+                },
+                TEST_ENOTTY,
+            )
+            .unwrap();
+            assert_eq!(barrier_calls, 2);
+            assert_eq!(fsync_calls, 2);
+        }
+
+        // 3. Fallback fsync errors propagate directly without retrying barrier.
+        let mut barrier_calls = 0;
+        let mut fsync_calls = 0;
+        let err = flush_barrier_then_fsync(
+            || {
+                barrier_calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "enotsup",
+                ))
+            },
+            || {
+                fsync_calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "enospc",
+                ))
+            },
+            TEST_ENOTTY,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(fsync_calls, 1);
+
+        // 4. Hard errors (EIO/ENOSPC/EBADF/EPERM) propagate directly without fsync fallback.
+        let hard_errors = [
+            std::io::Error::new(std::io::ErrorKind::StorageFull, "enospc"),
+            std::io::Error::other("eio"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "eperm"),
+            std::io::Error::from_raw_os_error(9), // EBADF on Unix
+        ];
+        for hard_err in hard_errors {
+            let expected_kind = hard_err.kind();
+            let expected_raw = hard_err.raw_os_error();
+            let mut err_slot = Some(hard_err);
+            let mut fsync_calls = 0;
+            let got = flush_barrier_then_fsync(
+                || Err(err_slot.take().unwrap()),
+                || {
+                    fsync_calls += 1;
+                    Ok(())
+                },
+                TEST_ENOTTY,
+            )
+            .unwrap_err();
+            assert_eq!(got.kind(), expected_kind);
+            assert_eq!(got.raw_os_error(), expected_raw);
+            assert_eq!(fsync_calls, 0);
+        }
+
+        // 5. Predicate rejects Interrupted and unrelated raw errnos.
+        assert!(!is_fcntl_sync_unsupported(
+            &std::io::Error::from(std::io::ErrorKind::Interrupted),
+            TEST_ENOTTY
+        ));
+        assert!(!is_fcntl_sync_unsupported(
+            &std::io::Error::from_raw_os_error(TEST_ENOTTY + 1),
+            TEST_ENOTTY
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_flush_and_durable_sync_succeed_on_regular_file() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"barrier-sync-test").unwrap();
+        flush_file_data(&file).unwrap();
+        sync_file_durable(&file).unwrap();
     }
 }
 

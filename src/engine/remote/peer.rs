@@ -783,6 +783,7 @@ impl PeerRemote {
         lanes: usize,
         p: &dyn sfs_peer::host::TransferProgress,
     ) -> Result<Digest> {
+        sfs_peer::platform::preallocate_file(dst, stamp.size);
         let (digest, meta) = self.session()?.get_file_to_writer(
             &self.root_wire,
             &rel_to_wire(rel)?,

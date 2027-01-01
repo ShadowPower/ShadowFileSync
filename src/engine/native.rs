@@ -3,8 +3,8 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
-pub(super) fn copy(
-    input: &mut File,
+pub(super) fn try_reflink(
+    input: &File,
     output: &mut File,
     size: u64,
     policy: Policy,
@@ -12,25 +12,42 @@ pub(super) fn copy(
 ) -> Result<u64> {
     // Reflink only into empty private files. A full clone has no buffered
     // tail. Keep larger transfers chunked so they can be cancelled.
-    if policy.reflink && size <= 256 * 1024 * 1024 {
-        p.check()?;
-        match rustix::fs::ioctl_ficlone(&*output, &*input) {
-            Ok(()) => {
-                p.bytes.fetch_add(size, Relaxed);
-                p.native_bytes.fetch_add(size, Relaxed);
-                return Ok(size);
-            }
-            Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::XDEV | rustix::io::Errno::INVAL) => {
-            }
-            Err(_) => {
-                if output.metadata()?.len() != 0 {
-                    output.set_len(0)?;
-                }
-            }
+    if !policy.reflink || size > 256 * 1024 * 1024 {
+        return Ok(0);
+    }
+    p.check()?;
+    match rustix::fs::ioctl_ficlone(&*output, input) {
+        Ok(()) => {
+            p.bytes.fetch_add(size, Relaxed);
+            p.native_bytes.fetch_add(size, Relaxed);
+            Ok(size)
         }
-        if size < 128 * 1024 {
-            return Ok(0);
+        Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::XDEV | rustix::io::Errno::INVAL) => {
+            Ok(0)
         }
+        Err(_) => {
+            if output.metadata()?.len() != 0 {
+                output.set_len(0)?;
+            }
+            Ok(0)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn copy(
+    input: &mut File,
+    output: &mut File,
+    size: u64,
+    policy: Policy,
+    p: &Progress,
+) -> Result<u64> {
+    let cloned = try_reflink(input, output, size, policy, p)?;
+    if cloned != 0 {
+        return Ok(cloned);
+    }
+    if size < 128 * 1024 {
+        return Ok(0);
     }
     let mut copied = 0;
     while copied < size {

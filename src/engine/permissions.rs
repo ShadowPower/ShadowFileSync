@@ -25,7 +25,7 @@ pub(super) fn supported(options: MetadataOptions) -> Result<()> {
 
 // Some mounted volumes report a creation time but cannot set one.
 #[cfg(any(target_os = "macos", windows))]
-fn basic_metadata(source: &Metadata, output: &File) -> Result<()> {
+fn basic_metadata(source: &Metadata, output: &File, modified: Option<SystemTime>) -> Result<()> {
     #[cfg(target_os = "macos")]
     use std::os::darwin::fs::FileTimesExt;
     #[cfg(windows)]
@@ -34,11 +34,47 @@ fn basic_metadata(source: &Metadata, output: &File) -> Result<()> {
     if source.is_dir() {
         compression(source, output);
     }
-    if let Ok(time) = source.created() {
-        let _ = output.set_times(fs::FileTimes::new().set_created(time));
+    match (source.created().ok(), modified) {
+        (Some(created), Some(modified)) => {
+            if output
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_created(created)
+                        .set_modified(modified),
+                )
+                .is_err()
+            {
+                output.set_modified(modified)?;
+            }
+        }
+        (Some(created), None) => {
+            let _ = output.set_times(fs::FileTimes::new().set_created(created));
+        }
+        (None, Some(modified)) => {
+            output.set_modified(modified)?;
+        }
+        (None, None) => {}
     }
+    // Some Windows implementations reset DOS flags when setting time.
+    // Apply attributes after set_times, including read-only, before sealing.
     #[cfg(windows)]
     windows::attributes(source, output)?;
+    Ok(())
+}
+
+pub(super) fn copy_basic_with_meta(
+    source: &Metadata,
+    output: &File,
+    modified: SystemTime,
+) -> Result<()> {
+    #[cfg(any(target_os = "macos", windows))]
+    basic_metadata(source, output, Some(modified))?;
+    #[cfg(not(windows))]
+    if source.is_file() {
+        output.set_permissions(source.permissions())?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    output.set_modified(modified)?;
     Ok(())
 }
 
@@ -47,6 +83,7 @@ pub(super) fn copy_with_meta(
     source: &Metadata,
     output: &File,
     options: MetadataOptions,
+    modified: Option<SystemTime>,
 ) -> Result<()> {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = input;
@@ -55,7 +92,7 @@ pub(super) fn copy_with_meta(
         windows::extended(input, output)?;
     }
     #[cfg(any(target_os = "macos", windows))]
-    basic_metadata(source, output)?;
+    basic_metadata(source, output, modified)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if options.permissions {
         use rustix::fs::{Gid, Uid, fchown};
@@ -109,17 +146,26 @@ pub(super) fn copy_with_meta(
         if result != 0 {
             return Err(std::io::Error::last_os_error()).context("无法保留访问控制列表或扩展属性");
         }
+        if options.xattrs
+            && let Some(modified) = modified
+        {
+            output.set_modified(modified)?;
+        }
     }
     #[cfg(windows)]
     if options.permissions {
         windows::copy(input, output, options.audit)?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    if let Some(modified) = modified {
+        output.set_modified(modified)?;
     }
     Ok(())
 }
 
 pub(super) fn copy(input: &File, output: &File, options: MetadataOptions) -> Result<()> {
     let source = input.metadata()?;
-    copy_with_meta(input, &source, output, options)
+    copy_with_meta(input, &source, output, options, None)
 }
 
 #[cfg(unix)]
@@ -275,7 +321,7 @@ pub(super) fn directory(
             && let Ok(meta) = input.metadata()
             && let Ok(output) = open_output_directory(dst)
         {
-            let _ = basic_metadata(&meta, &output);
+            let _ = basic_metadata(&meta, &output, None);
         }
         return Ok(());
     }

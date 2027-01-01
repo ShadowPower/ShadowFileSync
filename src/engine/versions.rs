@@ -193,6 +193,39 @@ impl Location {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(in crate::engine) fn is_syncfs_trusted_magic(f_type: u64) -> bool {
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+    const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+    const SMB_SUPER_MAGIC: u64 = 0x517b;
+    const V9FS_MAGIC: u64 = 0x0102_1997;
+    !matches!(
+        f_type & 0xFFFF_FFFF,
+        FUSE_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC | SMB_SUPER_MAGIC | V9FS_MAGIC
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::engine) fn is_syncfs_trusted_fd(dir: &File) -> bool {
+    rustix::fs::fstatfs(dir).is_ok_and(|st| {
+        #[allow(clippy::unnecessary_cast)]
+        let magic = (st.f_type as u64) & 0xFFFF_FFFF;
+        is_syncfs_trusted_magic(magic)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_syncfs_trusted_dir(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()
+        .is_some_and(|dir| is_syncfs_trusted_fd(&dir))
+}
+
 pub(super) enum Removal {
     Moved(PathBuf),
     Copied(PathBuf),
@@ -205,6 +238,8 @@ pub(super) struct Store {
     rule: Protection,
     time: DateTime<Local>,
     policy: Policy,
+    #[cfg(target_os = "linux")]
+    syncfs_trusted: bool,
     added: Mutex<Vec<Saved>>,
     retired: Mutex<Vec<(PathBuf, PathBuf)>>,
     // Previous Style::Replace backup parked to a temp name until the new live
@@ -538,6 +573,17 @@ impl Store {
     pub fn base(&self) -> &Path {
         &self.loc.base
     }
+    #[cfg(unix)]
+    fn needs_moved_dir_sync(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            !self.syncfs_trusted
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
     pub fn new(plan: &Plan, pair: usize, side: usize, time: DateTime<Local>) -> Result<Self> {
         let root = &plan.pairs[pair].roots[side];
         let rule = plan.job.protection_for(pair).clone();
@@ -577,12 +623,16 @@ impl Store {
         } else {
             Policy::for_roots(root, &loc.base, &Default::default())
         };
+        #[cfg(target_os = "linux")]
+        let syncfs_trusted = is_syncfs_trusted_dir(&loc.base);
         Ok(Self {
             metadata: plan.job.metadata,
             loc,
             rule,
             time,
             policy,
+            #[cfg(target_os = "linux")]
+            syncfs_trusted,
             added: Mutex::default(),
             retired: Mutex::default(),
             displaced: Mutex::default(),
@@ -912,9 +962,28 @@ impl Store {
     }
 }
 
+#[cfg(unix)]
+fn collect_archive_dirs(
+    out: &mut std::collections::HashSet<PathBuf>,
+    archived: &Path,
+    base: &Path,
+) {
+    for ancestor in archived.ancestors().skip(1) {
+        if !ancestor.starts_with(base) {
+            break;
+        }
+        out.insert(ancestor.to_owned());
+        if ancestor == base {
+            break;
+        }
+    }
+}
+
 pub(super) struct Archives {
     stores: HashMap<(usize, usize), Store>,
     bridges: HashMap<(usize, usize), bridge::Bridge>,
+    #[cfg(all(test, unix))]
+    test_bridge_dirs: Vec<(PathBuf, PathBuf)>,
     guards: HashMap<PathBuf, bridge::Guard>,
 }
 impl Archives {
@@ -1028,6 +1097,8 @@ impl Archives {
         Ok(Self {
             stores,
             bridges,
+            #[cfg(all(test, unix))]
+            test_bridge_dirs: Vec::new(),
             guards,
         })
     }
@@ -1046,6 +1117,40 @@ impl Archives {
             .get(&(i, t))
             .map(Store::base)
             .or_else(|| self.bridges.get(&(i, t))?.local_base())
+    }
+    #[cfg(unix)]
+    pub(super) fn touched_local_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = std::collections::HashSet::new();
+        for store in self.stores.values() {
+            for saved in store.added.lock_ok().iter() {
+                if let Ok(rel) = store.loc.rel(saved) {
+                    let archived = store.loc.base.join(rel);
+                    collect_archive_dirs(&mut dirs, &archived, &store.loc.base);
+                }
+            }
+            for (temp, old_dst, _) in store.displaced.lock_ok().values() {
+                collect_archive_dirs(&mut dirs, temp, &store.loc.base);
+                collect_archive_dirs(&mut dirs, old_dst, &store.loc.base);
+            }
+        }
+        for bridge in self.bridges.values() {
+            bridge.touched_local_dirs(&mut dirs);
+        }
+        #[cfg(test)]
+        for (base, archived) in &self.test_bridge_dirs {
+            collect_archive_dirs(&mut dirs, archived, base);
+        }
+        dirs.into_iter().collect()
+    }
+    #[cfg(all(test, unix))]
+    pub(super) fn record_test_bridge_archive(
+        &mut self,
+        _pair: usize,
+        _side: usize,
+        base: PathBuf,
+        archived: PathBuf,
+    ) {
+        self.test_bridge_dirs.push((base, archived));
     }
     pub fn backup(&self, plan: &Plan, row: &Row, p: &Progress) -> Result<()> {
         let t = row.action.target().unwrap();
@@ -1238,8 +1343,9 @@ impl Archives {
                 let store = &self.stores[&(row.pair, side)];
                 let removal =
                     store.archive(row.path(side), source, row.link_ancestor(side), stamp, p)?;
-                #[cfg(all(unix, not(target_os = "linux")))]
-                if let Removal::Moved(archived) = &removal
+                #[cfg(unix)]
+                if store.needs_moved_dir_sync()
+                    && let Removal::Moved(archived) = &removal
                     && let Err(err) = crate::safety::sync_parent_dir_checked(archived)
                 {
                     if let Err(rollback) = self.rollback(plan, row, archived, &path) {
@@ -1879,6 +1985,76 @@ fn replace_cleanup_waits_for_a_successful_commit_and_protects_other_writers() {
             "normal" => assert!(!parked.exists()),
             "replaced" => assert_eq!(fs::read(&parked).unwrap(), b"abc"),
             _ => assert_eq!(fs::read(&parked).unwrap(), b"old"),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn archives_untrusted_moved_sync_and_touched_local_dirs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::create_dir_all(left.join("sub")).unwrap();
+    fs::create_dir_all(right.join("sub")).unwrap();
+    fs::write(left.join("sub/file.txt"), b"updated-content").unwrap();
+    fs::write(right.join("sub/file.txt"), b"old").unwrap();
+
+    let mut job = Job {
+        mode: Mode::Mirror,
+        ..Default::default()
+    };
+    job.pairs[0].left = left.display().to_string();
+    job.pairs[0].right = right.display().to_string();
+    job.protection.deletion = Deletion::Versions;
+    job.protection.style = Style::Folder;
+
+    let p = Progress::default();
+    let plan = compare(job, &root.join("data"), &p).unwrap();
+    let row = plan
+        .rows
+        .iter()
+        .find(|r| r.rel == Path::new("sub/file.txt"))
+        .unwrap();
+    let archives = Archives::prepare(
+        &plan,
+        &[row],
+        &std::collections::HashSet::new(),
+        &mut remote::CreatedParents::default(),
+        &p,
+    )
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    let mut archives = archives;
+
+    #[cfg(target_os = "linux")]
+    {
+        let store = archives.stores.get_mut(&(0, 1)).unwrap();
+        store.syncfs_trusted = true;
+        assert!(!store.needs_moved_dir_sync());
+        store.syncfs_trusted = false;
+        assert!(store.needs_moved_dir_sync());
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(archives.stores[&(0, 1)].needs_moved_dir_sync());
+
+    let Removal::Moved(archived) = archives.remove(&plan, row, &p).unwrap() else {
+        panic!("expected same-filesystem move archive");
+    };
+    let touched: std::collections::HashSet<PathBuf> =
+        archives.touched_local_dirs().into_iter().collect();
+    for ancestor in archived.ancestors().skip(1) {
+        if !ancestor.starts_with(&right) {
+            break;
+        }
+        assert!(
+            touched.contains(ancestor),
+            "missing touched archive dir: {}",
+            ancestor.display()
+        );
+        if ancestor == right {
+            break;
         }
     }
 }
