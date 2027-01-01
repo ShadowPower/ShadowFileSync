@@ -2781,6 +2781,10 @@ fn handle_transfer_upload(
                                         );
                                         let tmp = StageFile::in_dir(parent)?;
                                         prepare_nocache_before_io(tmp.as_file());
+                                        crate::platform::preallocate_file(
+                                            tmp.as_file(),
+                                            begin.size,
+                                        );
                                         (tmp, 0, XxHash3_128::new(), TailRing::new())
                                     };
 
@@ -3074,7 +3078,15 @@ fn handle_transfer_upload(
         let pub_worker = std::thread::Builder::new()
             .name("peer-v2-publish".into())
             .spawn_scoped(scope, move || -> Result<()> {
-                let can_defer_new_small = fs_ops::supports_volume_syncfs(root_ref);
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let supports_syncfs = fs_ops::supports_volume_syncfs(root_ref);
+                #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+                let root_dev = {
+                    use std::os::unix::fs::MetadataExt;
+                    fs::metadata(root_ref).ok().map(|m| m.dev())
+                };
+                #[cfg(target_os = "macos")]
+                let root_fullfsync = fs_ops::supports_fullfsync(root_ref);
                 let mut detail_budget = 16 * 1024usize;
                 let mut batch: Vec<PendingPublish> = Vec::with_capacity(handles);
                 let mut last_lock_check: Option<Instant> = None;
@@ -3165,20 +3177,40 @@ fn handle_transfer_upload(
                         return Err(e);
                     }
 
-                    // Defer brand-new small-file flush to end-of-sync `FlushVolumes` ONLY when the
-                    // target filesystem supports a durable volume-wide `syncfs()` barrier (Linux,
-                    // and Android non-FUSE storage). On Windows, macOS, and FUSE-denied Android,
-                    // durably flush every file in parallel across the batch before publishing.
-                    let any_replace = batch
-                        .iter()
-                        .any(|e| init_ref.expected.contains_key(&e.op_id));
-                    let batch_needs_pre_flush =
-                        !can_defer_new_small || any_replace || init_ref.verify || batch[0].is_large;
-                    let use_batch_syncfs = cfg!(any(target_os = "linux", target_os = "android"))
-                        && can_defer_new_small
-                        && batch_needs_pre_flush
-                        && !batch[0].is_large
-                        && batch.len() > 1;
+                    // Brand-new small files skip per-file `fsync` on trusted Linux/Android volumes
+                    // (deferred to end-of-sync `FlushVolumes` `syncfs()`), use fast `F_BARRIERFSYNC`
+                    // + deferred parent dir sync on local journaled macOS mounts (`root_fullfsync`,
+                    // sealed by `FlushVolumes` directory `F_FULLFSYNC`), and flush per-file + parent
+                    // dir on Linux/Android FUSE/sdcardfs/SMB/9P (`!supports_syncfs`), macOS
+                    // non-APFS/non-journaled/network/FUSE mounts (`!root_fullfsync`), nested
+                    // submounts (`!on_root_dev` on Linux/Android/macOS), and Windows/iOS/BSD (where
+                    // `FlushVolumes` does not flush closed files across subdirectories). Overwrites,
+                    // verified files, and large files always durably flush (and sync parent dir on
+                    // macOS) before publish.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let any_large = batch.iter().any(|e| e.is_large);
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let all_on_root_dev = {
+                        use std::os::unix::fs::MetadataExt;
+                        batch.iter().all(|e| match &e.stage {
+                            Ok(Some(s)) => Some(s.metadata().dev()) == root_dev,
+                            _ => true,
+                        })
+                    };
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let (batch_needs_pre_flush, use_batch_syncfs) = {
+                        let any_replace = batch
+                            .iter()
+                            .any(|e| init_ref.expected.contains_key(&e.op_id));
+                        upload_batch_flush_policy(
+                            supports_syncfs,
+                            all_on_root_dev,
+                            any_replace,
+                            init_ref.verify,
+                            any_large,
+                            batch.len(),
+                        )
+                    };
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     let flushed: std::result::Result<bool, std::io::Error> = if use_batch_syncfs {
                         (|| {
@@ -3259,32 +3291,70 @@ fn handle_transfer_upload(
                         };
 
                         let is_replace = init_ref.expected.contains_key(&op_id);
-                        let need_flush =
-                            !can_defer_new_small || is_replace || init_ref.verify || entry.is_large;
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos"
+                        ))]
+                        let on_root_dev = {
+                            use std::os::unix::fs::MetadataExt;
+                            Some(stage.metadata().dev()) == root_dev
+                        };
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        let (need_flush, full_sync) = upload_entry_flush_policy(
+                            supports_syncfs,
+                            on_root_dev,
+                            is_replace,
+                            init_ref.verify,
+                            entry.is_large,
+                        );
+                        #[cfg(target_os = "macos")]
+                        let need_flush = macos_upload_entry_needs_flush(
+                            root_fullfsync,
+                            on_root_dev,
+                            is_replace,
+                            init_ref.verify,
+                            entry.is_large,
+                        );
+                        #[cfg(not(any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos"
+                        )))]
+                        let need_flush = true;
                         let pub_res = (|| -> Result<fs_ops::Publication> {
                             #[cfg(any(target_os = "linux", target_os = "android"))]
-                            if need_flush {
-                                match &flushed {
-                                    Err(e) => {
-                                        return Err(anyhow::Error::new(
-                                            crate::platform::clone_io_error(e),
-                                        )
-                                        .context("落盘失败，未提交文件"));
-                                    }
-                                    Ok(false) => {
-                                        sync_file_durable(
-                                            stage.file(),
-                                            entry.is_large || init_ref.verify,
-                                        )?;
-                                    }
-                                    Ok(true) => {}
+                            {
+                                // Always fail EVERY entry in a mixed batch (including brand-new
+                                // small files with `need_flush == false`) if batch `syncfs()`
+                                // failed with `EIO`/`ENOSPC` so nothing publishes onto a failing disk.
+                                if let Err(e) = &flushed {
+                                    return Err(anyhow::Error::new(
+                                        crate::platform::clone_io_error(e),
+                                    )
+                                    .context("落盘失败，未提交文件"));
+                                }
+                                if need_flush && matches!(flushed, Ok(false)) {
+                                    sync_file_durable(stage.file(), full_sync)?;
                                 }
                             }
-                            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                            #[cfg(target_os = "macos")]
+                            if need_flush {
+                                sync_file_durable(stage.file(), true)?;
+                            } else {
+                                crate::platform::sync_apple_fsync(stage.file()).map_err(|e| {
+                                    anyhow::Error::new(e).context("落盘失败，未提交文件")
+                                })?;
+                            }
+                            #[cfg(not(any(
+                                target_os = "linux",
+                                target_os = "android",
+                                target_os = "macos"
+                            )))]
                             if need_flush {
                                 sync_file_durable(stage.file(), true)?;
                             }
-                            if entry.is_large {
+                            if entry.is_large && !init_ref.verify {
                                 drop_page_cache(stage.file());
                             }
                             if init_ref.verify {
@@ -3323,8 +3393,23 @@ fn handle_transfer_upload(
                                 }
                                 Ok(())
                             };
+                            #[cfg(target_os = "macos")]
+                            let sync_parent = need_flush || !root_fullfsync || !on_root_dev;
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            let sync_parent = !supports_syncfs || !on_root_dev;
+                            #[cfg(all(
+                                unix,
+                                not(any(
+                                    target_os = "macos",
+                                    target_os = "linux",
+                                    target_os = "android"
+                                ))
+                            ))]
+                            let sync_parent = true;
+                            #[cfg(not(unix))]
+                            let sync_parent = false;
                             if let Some(Ok(parent)) = resolved_dirs_ref.get(entry.dir_id as usize) {
-                                fs_ops::publish_stage_in_dir(
+                                fs_ops::publish_stage_in_dir_with_parent_sync(
                                     &live_pol,
                                     root_ref,
                                     parent,
@@ -3341,9 +3426,10 @@ fn handle_transfer_upload(
                                     state.host.as_ref(),
                                     &ctrl.cancel,
                                     &check_live_pub,
+                                    sync_parent,
                                 )
                             } else {
-                                fs_ops::publish_stage(
+                                fs_ops::publish_stage_with_parent_sync(
                                     &live_pol,
                                     root_ref,
                                     &entry.rel,
@@ -3358,6 +3444,7 @@ fn handle_transfer_upload(
                                     state.host.as_ref(),
                                     &ctrl.cancel,
                                     &check_live_pub,
+                                    sync_parent,
                                 )
                             }
                         })();
@@ -3405,7 +3492,7 @@ fn handle_transfer_upload(
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     let needs_per_file_sync = batch_needs_pre_flush && matches!(flushed, Ok(false));
                     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                    let needs_per_file_sync = batch_needs_pre_flush;
+                    let needs_per_file_sync = true;
                     let use_parallel = drained.len() > 1
                         && (init_ref.verify
                             || init_ref.retain
@@ -4521,5 +4608,144 @@ fn handle_delta_sig(
                 false,
             )
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn upload_batch_flush_policy(
+    supports_syncfs: bool,
+    all_on_root_dev: bool,
+    any_replace: bool,
+    verify: bool,
+    any_large: bool,
+    batch_len: usize,
+) -> (bool, bool) {
+    let batch_needs_pre_flush =
+        !supports_syncfs || !all_on_root_dev || any_replace || verify || any_large;
+    let use_batch_syncfs =
+        supports_syncfs && all_on_root_dev && batch_needs_pre_flush && !any_large && batch_len > 1;
+    (batch_needs_pre_flush, use_batch_syncfs)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn upload_entry_flush_policy(
+    supports_syncfs: bool,
+    on_root_dev: bool,
+    is_replace: bool,
+    verify: bool,
+    is_large: bool,
+) -> (bool, bool) {
+    let need_flush = !supports_syncfs || !on_root_dev || is_replace || verify || is_large;
+    let full = is_large || verify || !supports_syncfs || !on_root_dev;
+    (need_flush, full)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_upload_entry_needs_flush(
+    root_fullfsync: bool,
+    on_root_dev: bool,
+    is_replace: bool,
+    verify: bool,
+    is_large: bool,
+) -> bool {
+    is_replace || verify || is_large || !root_fullfsync || !on_root_dev
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn upload_flush_policy_protects_fuse_and_nested_submounts() {
+        // Trusted root + same dev: brand-new small defers to FlushVolumes syncfs().
+        assert_eq!(
+            upload_batch_flush_policy(true, true, false, false, false, 4),
+            (false, false)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(true, true, false, false, false),
+            (false, false)
+        );
+
+        // Trusted root + same dev + multi-file replace batch uses volume syncfs().
+        assert_eq!(
+            upload_batch_flush_policy(true, true, true, false, false, 4),
+            (true, true)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(true, true, true, false, false),
+            (true, false)
+        );
+
+        // Untrusted root (Linux/Android FUSE): forces per-file full fsync and disables batch syncfs.
+        assert_eq!(
+            upload_batch_flush_policy(false, true, false, false, false, 4),
+            (true, false)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(false, true, false, false, false),
+            (true, true)
+        );
+
+        // Nested submount (stage_dev != root_dev): disables batch syncfs, enables parallel pre-flush,
+        // and forces full per-file fsync on off-root stages while keeping on-root brand-new deferred.
+        assert_eq!(
+            upload_batch_flush_policy(true, false, false, false, false, 4),
+            (true, false)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(true, false, false, false, false),
+            (true, true)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(true, true, false, false, false),
+            (false, false)
+        );
+
+        // Verified and large entries always force full fsync and never batch syncfs when large.
+        assert_eq!(
+            upload_batch_flush_policy(true, true, false, false, true, 4),
+            (true, false)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(true, true, false, true, false),
+            (true, true)
+        );
+        assert_eq!(
+            upload_entry_flush_policy(true, true, false, false, true),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn macos_upload_flush_policy_gates_deferral_on_root_fullfsync_and_dev() {
+        // Local APFS / journaled HFS+ root on same dev: brand-new small defers full flush to
+        // F_BARRIERFSYNC + end-of-sync directory F_FULLFSYNC.
+        assert!(!macos_upload_entry_needs_flush(
+            true, true, false, false, false
+        ));
+
+        // Non-fullfsync root (SMB/NFS/exFAT/FAT32/macFUSE/non-journaled HFS+): forces full flush
+        // even for brand-new small files on root dev.
+        assert!(macos_upload_entry_needs_flush(
+            false, true, false, false, false
+        ));
+
+        // Nested submount off root dev: forces full flush.
+        assert!(macos_upload_entry_needs_flush(
+            true, false, false, false, false
+        ));
+
+        // Replace, verify, and large files always force full flush.
+        assert!(macos_upload_entry_needs_flush(
+            true, true, true, false, false
+        ));
+        assert!(macos_upload_entry_needs_flush(
+            true, true, false, true, false
+        ));
+        assert!(macos_upload_entry_needs_flush(
+            true, true, false, false, true
+        ));
     }
 }

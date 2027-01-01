@@ -704,6 +704,12 @@ pub fn collect_roots(
     }
 }
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
 fn enumerate_volumes(host: &dyn PeerHost) -> Vec<VolumeEntry> {
     let mut out = Vec::new();
 
@@ -889,6 +895,16 @@ fn enumerate_volumes(host: &dyn PeerHost) -> Vec<VolumeEntry> {
     }
 
     out
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+)))]
+fn enumerate_volumes(_host: &dyn PeerHost) -> Vec<VolumeEntry> {
+    Vec::new()
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -1132,7 +1148,8 @@ pub fn create_directory(policy: &SecurityPolicy, req: &MkdirReq) -> Result<Mkdir
     // Validate through SecurityPolicy so forbidden lock names, data_dir, and scope are enforced.
     let target = policy.resolve_child_in_dir(&parent, name, false)?;
     fs::create_dir(&target).with_context(|| format!("创建远程目录失败：{}", target.display()))?;
-    sync_parent_dir_macos(&target);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    sync_parent_dir_checked(&target)?;
     let created_path = SecurityPolicy::to_wire_path(&target);
     Ok(MkdirResp { created_path })
 }
@@ -1140,7 +1157,23 @@ pub fn create_directory(policy: &SecurityPolicy, req: &MkdirReq) -> Result<Mkdir
 // --- ProbeRoot & Capabilities ---
 
 pub fn detect_root_capabilities(dir: &Path) -> RootCapabilities {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     let mut caps = RootCapabilities::default();
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
+    let caps = {
+        let _ = dir;
+        RootCapabilities::default()
+    };
     #[cfg(target_os = "linux")]
     {
         const MSDOS: u64 = 0x4d44;
@@ -1278,15 +1311,6 @@ pub fn detect_root_capabilities(dir: &Path) -> RootCapabilities {
         caps.supports_file_id = !is_shared;
         caps.supports_trash = false;
         caps.mtime_granularity_ns = if is_shared { 1_000_000_000 } else { 1 };
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "android",
-        windows
-    )))]
-    {
-        let _ = dir;
     }
     caps
 }
@@ -3172,6 +3196,37 @@ pub fn archive_or_trash_file(
     cancel: &AtomicBool,
     check_policy: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<bool> {
+    archive_or_trash_file_inner(
+        policy,
+        root,
+        target,
+        rel_path,
+        deletion,
+        version_folder,
+        version_style,
+        timestamp_tag,
+        DEFAULT_SYNC_PARENT,
+        host,
+        cancel,
+        check_policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn archive_or_trash_file_inner(
+    policy: &SecurityPolicy,
+    root: &Path,
+    target: &Path,
+    rel_path: &str,
+    deletion: Deletion,
+    version_folder: &str,
+    version_style: Style,
+    timestamp_tag: &str,
+    sync_parent: bool,
+    host: &dyn PeerHost,
+    cancel: &AtomicBool,
+    check_policy: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<bool> {
     check_policy()?;
     match deletion {
         Deletion::Permanent => {
@@ -3224,6 +3279,7 @@ pub fn archive_or_trash_file(
                     version_folder,
                     version_style,
                     timestamp_tag,
+                    sync_parent,
                     cancel,
                     check_policy,
                     |src, copied| {
@@ -3263,7 +3319,9 @@ pub fn archive_or_trash_file(
                 clear_readonly_windows(&dest);
                 clear_readonly_windows(target);
                 fs::rename(target, &dest)?;
-                sync_parent_dir_macos(&dest);
+                if sync_parent {
+                    sync_parent_dir_checked(&dest)?;
+                }
             } else {
                 clear_readonly_windows(target);
                 let mut offset = 0u16;
@@ -3280,7 +3338,9 @@ pub fn archive_or_trash_file(
                     )?;
                     match rename_noreplace(target, &dest) {
                         Ok(()) => {
-                            sync_parent_dir_macos(&dest);
+                            if sync_parent {
+                                sync_parent_dir_checked(&dest)?;
+                            }
                             break;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3296,18 +3356,62 @@ pub fn archive_or_trash_file(
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn sync_parent_dir_macos(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        // On macOS, try F_FULLFSYNC and fall back to libc::fsync on SMB/NFS/FAT32/exFAT/FUSE mounts.
-        let _ = crate::platform::sync_apple_durable(&dir, true);
-    }
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios"))), test))]
+fn is_tolerable_dir_sync_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::PermissionDenied
+    )
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn sync_parent_dir_macos(_path: &Path) {}
+/// Parent-directory durability barrier after atomic publish/rename:
+/// - Unix: opens `parent` with `O_DIRECTORY | O_NOFOLLOW` (falling back to `O_DIRECTORY` for
+///   symlinked roots like `/tmp`, `/var`, `/sdcard`, propagating open errors):
+///   - macOS/iOS: runs `F_FULLFSYNC` -> `F_BARRIERFSYNC` -> `fsync` (tolerating
+///     unsupported/permission errors on network/virtual mounts while propagating real
+///     `EIO`/`ENOSPC`/`EROFS`).
+///   - Linux/Android/BSD: calls `dir.sync_all()`, tolerating ONLY
+///     `Unsupported | InvalidInput | PermissionDenied` while propagating real
+///     `EIO`/`ENOSPC`/`EROFS`.
+/// - Windows/other: no-op returning `Ok(())`.
+pub(crate) fn sync_parent_dir_checked(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)
+            .or_else(|_| {
+                File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY)
+                    .open(parent)
+            })
+            .with_context(|| format!("父目录落盘失败：{}", parent.display()))?;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        crate::platform::sync_apple_durable(&dir, true).context("父目录落盘失败")?;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        match dir.sync_all() {
+            Ok(()) => {}
+            Err(e) if is_tolerable_dir_sync_error(&e) => {}
+            Err(e) => return Err(anyhow::Error::new(e).context("父目录落盘失败")),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 
 fn is_cross_device(err: &std::io::Error) -> bool {
     #[cfg(unix)]
@@ -3325,9 +3429,25 @@ fn is_cross_device(err: &std::io::Error) -> bool {
     }
 }
 
+#[cfg(any(unix, test))]
+fn unix_archive_needs_parent_sync(
+    sync_parent: bool,
+    target_parent_dev: Option<u64>,
+    archive_root_dev: Option<u64>,
+) -> bool {
+    if sync_parent {
+        return true;
+    }
+    match (target_parent_dev, archive_root_dev) {
+        (Some(td), Some(vd)) => td != vd,
+        _ => true,
+    }
+}
+
 fn copy_file_to_archive_stage(
     src: &Path,
     dst: &Path,
+    sync_parent: bool,
     cancel: &AtomicBool,
     check_policy: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
@@ -3358,13 +3478,17 @@ fn copy_file_to_archive_stage(
     }
     crate::platform::sync_file_durable(
         stage.as_file(),
-        !cfg!(any(target_os = "linux", target_os = "android")),
+        sync_parent || !cfg!(any(target_os = "linux", target_os = "android")),
     )?;
     ensure!(!cancel.load(Relaxed), "会话已取消");
     check_policy()?;
     let sealed = PeerStage::seal(stage, meta.len())?;
     sealed.persist(dst, false)?;
-    sync_parent_dir_macos(dst);
+    if sync_parent && let Err(err) = sync_parent_dir_checked(dst) {
+        clear_readonly_windows(dst);
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -3376,6 +3500,7 @@ fn archive_custom_and_commit(
     version_folder: &str,
     version_style: Style,
     timestamp_tag: &str,
+    sync_parent: bool,
     cancel: &AtomicBool,
     check_policy: &(dyn Fn() -> Result<()> + Sync),
     commit: impl FnOnce(&Path, bool) -> Result<()>,
@@ -3420,6 +3545,20 @@ fn archive_custom_and_commit(
         }
         vroot = policy.authorize_root(version_folder, true)?;
     }
+    #[cfg(unix)]
+    let sync_archive_parent = if sync_parent {
+        true
+    } else {
+        use std::os::unix::fs::MetadataExt;
+        let target_parent_dev = target
+            .parent()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.dev());
+        let vroot_dev = fs::metadata(&vroot).ok().map(|m| m.dev());
+        unix_archive_needs_parent_sync(false, target_parent_dev, vroot_dev)
+    };
+    #[cfg(not(unix))]
+    let sync_archive_parent = sync_parent;
     let clean_rel = rel.trim_start_matches('/');
     if version_style != Style::Replace {
         let date = parse_archive_timestamp(timestamp_tag)?;
@@ -3451,7 +3590,12 @@ fn archive_custom_and_commit(
             clear_readonly_windows(target);
             match rename_noreplace(target, &cand) {
                 Ok(()) => {
-                    sync_parent_dir_macos(&cand);
+                    if sync_archive_parent && let Err(error) = sync_parent_dir_checked(&cand) {
+                        rename_noreplace(&cand, target).with_context(|| {
+                            format!("存档目录落盘失败，原件保存在 {}：{error:#}", cand.display())
+                        })?;
+                        return Err(error);
+                    }
                     let run_commit = commit.take().context("内部提交闭包丢失")?;
                     if let Err(error) = run_commit(target, false) {
                         rename_noreplace(&cand, target).with_context(|| {
@@ -3470,7 +3614,13 @@ fn archive_custom_and_commit(
                         offset += 1;
                         continue;
                     }
-                    match copy_file_to_archive_stage(target, &cand, cancel, check_policy) {
+                    match copy_file_to_archive_stage(
+                        target,
+                        &cand,
+                        sync_archive_parent || cfg!(unix),
+                        cancel,
+                        check_policy,
+                    ) {
                         Ok(()) => {
                             let post = (|| -> Result<()> {
                                 ensure!(!cancel.load(Relaxed), "会话已取消");
@@ -3549,8 +3699,12 @@ fn archive_custom_and_commit(
     let mut outcome = ArchiveOutcome::default();
     let result = match rename_noreplace(target, &dest) {
         Ok(()) => {
-            sync_parent_dir_macos(&dest);
-            if let Err(error) = commit(target, false) {
+            if sync_archive_parent && let Err(error) = sync_parent_dir_checked(&dest) {
+                rename_noreplace(&dest, target).with_context(|| {
+                    format!("存档目录落盘失败，原件保存在 {}：{error:#}", dest.display())
+                })?;
+                Err(error)
+            } else if let Err(error) = commit(target, false) {
                 rename_noreplace(&dest, target).with_context(|| {
                     format!("提交失败，原件保存在 {}：{error:#}", dest.display())
                 })?;
@@ -3562,7 +3716,13 @@ fn archive_custom_and_commit(
         Err(e) if is_cross_device(&e) => (|| -> Result<()> {
             // Cross-volume version folder: stage durable copy to archive first, then atomically replace target!
             // Wrapped in IIFE so any copy error still falls through to restore `previous` on Style::Replace!
-            copy_file_to_archive_stage(target, &dest, cancel, check_policy)?;
+            copy_file_to_archive_stage(
+                target,
+                &dest,
+                sync_archive_parent || cfg!(unix),
+                cancel,
+                check_policy,
+            )?;
             let post = (|| -> Result<()> {
                 ensure!(!cancel.load(Relaxed), "会话已取消");
                 check_policy()?;
@@ -3625,6 +3785,7 @@ pub(crate) fn archive_and_commit(
     style: Style,
     tag: &str,
     retain: bool,
+    sync_parent: bool,
     cancel: &AtomicBool,
     check_policy: &(dyn Fn() -> Result<()> + Sync),
     commit: impl FnOnce(&Path) -> Result<()>,
@@ -3694,10 +3855,25 @@ pub(crate) fn archive_and_commit(
             None
         };
         clear_readonly_windows(&target);
-        let result = move_and_commit(&target, &backup, commit);
-        if result.is_ok() {
-            sync_parent_dir_macos(&backup);
-        }
+        let result = (|| -> Result<()> {
+            rename_noreplace(&target, &backup)?;
+            if sync_parent && let Err(error) = sync_parent_dir_checked(&backup) {
+                rename_noreplace(&backup, &target).with_context(|| {
+                    format!(
+                        "存档目录落盘失败，原件保存在 {}：{error:#}",
+                        backup.display()
+                    )
+                })?;
+                return Err(error);
+            }
+            if let Err(error) = commit(&target) {
+                rename_noreplace(&backup, &target).with_context(|| {
+                    format!("提交失败，原件保存在 {}：{error:#}", backup.display())
+                })?;
+                return Err(error);
+            }
+            Ok(())
+        })();
         let mut outcome = ArchiveOutcome {
             receipt: digest.map(|hash| ArchiveReceipt { offset: 0, hash }),
             ..Default::default()
@@ -3735,7 +3911,15 @@ pub(crate) fn archive_and_commit(
         clear_readonly_windows(&target);
         match rename_noreplace(&target, &backup) {
             Ok(()) => {
-                sync_parent_dir_macos(&backup);
+                if sync_parent && let Err(error) = sync_parent_dir_checked(&backup) {
+                    rename_noreplace(&backup, &target).with_context(|| {
+                        format!(
+                            "存档目录落盘失败，原件保存在 {}：{error:#}",
+                            backup.display()
+                        )
+                    })?;
+                    return Err(error);
+                }
                 let run_commit = commit.take().context("内部提交闭包丢失")?;
                 if let Err(error) = run_commit(&target) {
                     rename_noreplace(&backup, &target).with_context(|| {
@@ -3769,6 +3953,19 @@ pub fn batch_delete(
 ) -> Result<Vec<BatchOpOutcome>> {
     policy.require_writable()?;
     let root = policy.authorize_root(&req.root_path, true)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let root_supports_syncfs = if req.deletion == Deletion::Versions {
+        supports_volume_syncfs(&root)
+    } else {
+        true
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let root_dev = if req.deletion == Deletion::Versions {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&root).ok().map(|m| m.dev())
+    } else {
+        None
+    };
     let mut live_policy: Option<Arc<SecurityPolicy>> = None;
     let mut out = Vec::with_capacity(req.items.len());
     let mut stopped = false;
@@ -3849,7 +4046,20 @@ pub fn batch_delete(
                     Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
                     Err(e) => Err(e.into()),
                 };
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let sync_parent = if req.deletion == Deletion::Versions {
+                use std::os::unix::fs::MetadataExt;
+                let on_root_dev = fs::symlink_metadata(&target)
+                    .ok()
+                    .is_some_and(|m| Some(m.dev()) == root_dev);
+                !root_supports_syncfs || !on_root_dev
             } else {
+                false
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let sync_parent = DEFAULT_SYNC_PARENT;
+            {
                 let expected = FileExpectation {
                     size: item.expected_size,
                     mtime_sec: item.expected_mtime_sec,
@@ -3868,6 +4078,7 @@ pub fn batch_delete(
                         req.version_style,
                         &req.timestamp_tag,
                         req.retain,
+                        sync_parent,
                         cancel,
                         &check_pol_ok,
                         |_| Ok(()),
@@ -3880,7 +4091,7 @@ pub fn batch_delete(
             ensure!(!cancel.load(Relaxed), "会话已取消");
             let check_pol_ok = || refresh_policy().map(|_| ());
             check_pol_ok()?;
-            archive_or_trash_file(
+            archive_or_trash_file_inner(
                 cur_policy,
                 &root,
                 &target,
@@ -3889,6 +4100,7 @@ pub fn batch_delete(
                 &req.version_folder,
                 req.version_style,
                 &req.timestamp_tag,
+                sync_parent,
                 host,
                 cancel,
                 &check_pol_ok,
@@ -4148,39 +4360,76 @@ pub fn stage_stream<T: Send>(
     })
 }
 
+/// Whether a Linux/Android `statfs.f_type` filesystem magic represents a native filesystem
+/// whose `syncfs()` durably flushes file data and metadata across subdirectories.
+/// Rejects FUSE (including Android 11+ MediaProvider FUSE `/storage/emulated/0`), Android
+/// `sdcardfs`, CIFS/SMB2/SMB network mounts, and 9P (`v9fs`) where `syncfs()` may be a silent
+/// no-op or fail to commit remote storage.
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+pub(crate) fn is_syncfs_trusted_magic(f_type: u64) -> bool {
+    const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+    const SDCARDFS_SUPER_MAGIC: u64 = 0x5dca_2df5;
+    const SDCARDFS_LEGACY_MAGIC: u64 = 0xb550_ca10;
+    const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+    const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+    const SMB_SUPER_MAGIC: u64 = 0x517b;
+    const V9FS_MAGIC: u64 = 0x0102_1997;
+    // Mask to 32 bits so 32-bit targets (armv7/i686) with signed `FsWord` cannot sign-extend
+    // high-bit magics like `SDCARDFS_LEGACY_MAGIC` / `CIFS_SUPER_MAGIC` / `SMB2_SUPER_MAGIC`.
+    let magic = f_type & 0xFFFF_FFFF;
+    !matches!(
+        magic,
+        FUSE_SUPER_MAGIC
+            | SDCARDFS_SUPER_MAGIC
+            | SDCARDFS_LEGACY_MAGIC
+            | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | SMB_SUPER_MAGIC
+            | V9FS_MAGIC
+    )
+}
+
 /// Whether the filesystem at `path` supports a true volume-wide `syncfs()` barrier that durably
 /// flushes all dirty file data and metadata across subdirectories.
-/// - Linux: always true (`syncfs()` flushes the entire filesystem and propagates errors).
-/// - Android: probed once per root (`syncfs()` succeeds on native storage, may be denied on FUSE).
-/// - Windows / macOS: false (`FlushVolumes` / directory `F_FULLFSYNC` does not flush closed files'
-///   dirty data pages, so brand-new small files must still be durably flushed before publish).
+/// - Linux: true on native filesystems (`syncfs()` flushes the entire filesystem and propagates
+///   errors); false on FUSE/CIFS/SMB2/SMB/9P mounts where `syncfs()` can be a silent no-op and
+///   per-file `fsync` + parent dir sync is required.
+/// - Android: checks `is_syncfs_trusted_fd` first (immediately rejecting FUSE `/storage/emulated/0`
+///   and `sdcardfs`), then probes `syncfs()` on the directory fd without a stale global cache.
+/// - macOS: false (`FlushVolumes` / directory `F_FULLFSYNC` does not flush closed files' UBC dirty
+///   data pages on its own, so callers pair per-file `F_BARRIERFSYNC`/`fsync` with a final
+///   directory `F_FULLFSYNC` barrier).
+/// - Windows: false (`FlushVolumes` is a no-op without volume-wide flush, so per-file
+///   `FlushFileBuffers` is required).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn is_syncfs_trusted_fd(file: &File) -> bool {
+    rustix::fs::fstatfs(file).is_ok_and(|st| {
+        #[allow(clippy::unnecessary_cast)]
+        let magic = st.f_type as u64;
+        is_syncfs_trusted_magic(magic)
+    })
+}
+
 pub fn supports_volume_syncfs(path: &Path) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let _ = path;
-        true
-    }
-    #[cfg(target_os = "android")]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        use std::sync::OnceLock;
-        static CACHE: OnceLock<Mutex<HashMap<u64, bool>>> = OnceLock::new();
-        let Ok(meta) = fs::metadata(path) else {
-            return false;
-        };
-        let dev = meta.dev();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(&cached) = cache.lock_ok().get(&dev) {
-            return cached;
-        }
-        let ok = File::options()
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(dir) = File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
-            .ok()
-            .is_some_and(|dir| rustix::fs::syncfs(&dir).is_ok());
-        cache.lock_ok().insert(dev, ok);
-        ok
+            .or_else(|_| File::open(path))
+        else {
+            return false;
+        };
+        #[cfg(target_os = "android")]
+        {
+            is_syncfs_trusted_fd(&dir) && rustix::fs::syncfs(&dir).is_ok()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            is_syncfs_trusted_fd(&dir)
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -4189,16 +4438,131 @@ pub fn supports_volume_syncfs(path: &Path) -> bool {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_fullfsync_fstype(
+    fstype: &[u8],
+    f_flags: u32,
+    mnt_local: u32,
+    mnt_journaled: u32,
+) -> bool {
+    if (f_flags & mnt_local) == 0 {
+        return false;
+    }
+    fstype == b"apfs" || (fstype == b"hfs" && (f_flags & mnt_journaled) != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_fullfsync_fd(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+        return false;
+    }
+    let mut raw_name = [0u8; 16];
+    let mut name_len = 0usize;
+    for &c in st.f_fstypename.iter().take(raw_name.len()) {
+        #[allow(clippy::unnecessary_cast)]
+        let b = c as u8;
+        if b == 0 {
+            break;
+        }
+        raw_name[name_len] = b;
+        name_len += 1;
+    }
+    is_macos_fullfsync_fstype(
+        &raw_name[..name_len],
+        st.f_flags,
+        libc::MNT_LOCAL as u32,
+        libc::MNT_JOURNALED as u32,
+    )
+}
+
+/// Whether the macOS volume at `path` supports local journaled directory `F_FULLFSYNC` barriers
+/// (true ONLY on local APFS or journaled HFS+ where `F_FULLFSYNC` succeeds, so a single
+/// end-of-sync root directory `F_FULLFSYNC` commits the filesystem journal across subdirectories;
+/// false on non-journaled HFS+, FAT32, exFAT, SMB, NFS, or macFUSE mounts where touched
+/// subdirectories must be synced individually).
+#[cfg(target_os = "macos")]
+pub(crate) fn supports_fullfsync(path: &Path) -> bool {
+    let Ok(dir) = File::open(path) else {
+        return false;
+    };
+    is_macos_fullfsync_fd(&dir) && dir.sync_all().is_ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_publish_ready_use_barrier(
+    verify: bool,
+    mode: ReadyFlushMode,
+    fullfsync_trusted: bool,
+) -> bool {
+    !verify && matches!(mode, ReadyFlushMode::Deferred) && fullfsync_trusted
+}
+
+/// Pre-publish durability policy for [`publish_ready_ex`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadyFlushMode {
+    /// Brand-new small files on trusted volumes defer durability to the caller's end-of-sync
+    /// volume flush (`syncfs()` on Linux, directory `F_FULLFSYNC` on macOS after per-file
+    /// `F_BARRIERFSYNC`). Untrusted mounts (FUSE/SMB/9P) and Windows still flush per file.
+    Deferred,
+    /// Flush before publishing: uses a single volume `syncfs()` across trusted multi-file
+    /// Linux/Android batches (falling back per-file if unsupported), or per-file durable sync.
+    BatchSync,
+    /// Caller already ran `syncfs()` on every trusted device in this batch; skip redundant
+    /// `syncfs()` on trusted devices while still flushing any untrusted (FUSE/SMB/9P) device.
+    PreSyncedTrusted,
+    /// Always run per-file full durable sync (`fsync` / `F_FULLFSYNC` / `FlushFileBuffers`).
+    PerFile,
+}
+
 pub fn publish_ready<T: Send, R: Send>(
     files: Vec<StagedFile<T>>,
     verify: bool,
     flush_before_publish: bool,
     publish: impl Fn(&StreamFile, PeerStage, T) -> Result<R> + Sync,
 ) -> Vec<(u32, Result<R>)> {
-    #[cfg(target_os = "linux")]
-    let use_volume_syncfs = files.len() > 1 && (verify || flush_before_publish);
-    #[cfg(target_os = "linux")]
-    let flushed: std::result::Result<(), std::io::Error> = if use_volume_syncfs {
+    publish_ready_ex(
+        files,
+        verify,
+        if flush_before_publish {
+            ReadyFlushMode::BatchSync
+        } else {
+            ReadyFlushMode::Deferred
+        },
+        publish,
+    )
+}
+
+pub fn publish_ready_ex<T: Send, R: Send>(
+    files: Vec<StagedFile<T>>,
+    verify: bool,
+    mode: ReadyFlushMode,
+    publish: impl Fn(&StreamFile, PeerStage, T) -> Result<R> + Sync,
+) -> Vec<(u32, Result<R>)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let trusted_by_dev: HashMap<u64, bool> = {
+        use std::os::unix::fs::MetadataExt;
+        let mut map = HashMap::new();
+        for e in &files {
+            if let Ok(Some((s, _))) = &e.stage {
+                map.entry(s.meta.dev())
+                    .or_insert_with(|| is_syncfs_trusted_fd(s.tmp.as_file()));
+            }
+        }
+        map
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let all_trusted = trusted_by_dev.values().all(|&t| t);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let want_flush = verify || mode == ReadyFlushMode::BatchSync;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let use_volume_syncfs = matches!(mode, ReadyFlushMode::Deferred | ReadyFlushMode::BatchSync)
+        && want_flush
+        && all_trusted
+        && files.len() > 1;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let flushed: std::result::Result<bool, std::io::Error> = if use_volume_syncfs {
         (|| {
             use std::os::unix::fs::MetadataExt;
             let mut volumes = std::collections::HashSet::new();
@@ -4206,32 +4570,40 @@ pub fn publish_ready<T: Send, R: Send>(
                 if let Ok(Some((stage, _))) = &entry.stage
                     && volumes.insert(stage.meta.dev())
                 {
-                    rustix::fs::syncfs(stage.tmp.as_file()).map_err(std::io::Error::from)?;
+                    match rustix::fs::syncfs(stage.tmp.as_file()) {
+                        Ok(()) => {}
+                        #[cfg(target_os = "android")]
+                        Err(
+                            rustix::io::Errno::NOSYS
+                            | rustix::io::Errno::PERM
+                            | rustix::io::Errno::ACCESS
+                            | rustix::io::Errno::INVAL
+                            | rustix::io::Errno::OPNOTSUPP,
+                        ) => return Ok(false),
+                        Err(e) => return Err(std::io::Error::from(e)),
+                    }
                 }
             }
-            Ok(())
+            Ok(true)
         })()
     } else {
-        Ok(())
+        Ok(false)
     };
-    #[cfg(target_os = "android")]
-    let android_volume_synced = if files.len() > 1 && (verify || flush_before_publish) {
-        use std::os::unix::fs::MetadataExt;
-        let mut volumes = std::collections::HashSet::new();
-        let mut ok = true;
-        for entry in &files {
-            if let Ok(Some((stage, _))) = &entry.stage
-                && volumes.insert(stage.meta.dev())
-                && rustix::fs::syncfs(stage.tmp.as_file()).is_err()
-            {
-                ok = false;
-                break;
+    #[cfg(target_os = "macos")]
+    let fullfsync_by_dev: HashMap<u64, bool> =
+        if !verify && matches!(mode, ReadyFlushMode::Deferred) {
+            use std::os::unix::fs::MetadataExt;
+            let mut map = HashMap::new();
+            for e in &files {
+                if let Ok(Some((s, _))) = &e.stage {
+                    map.entry(s.meta.dev())
+                        .or_insert_with(|| is_macos_fullfsync_fd(s.tmp.as_file()));
+                }
             }
-        }
-        ok
-    } else {
-        false
-    };
+            map
+        } else {
+            HashMap::new()
+        };
     let finish = |entry: StagedFile<T>| {
         let file = &entry.file;
         let (mut stage, target) = match entry.stage {
@@ -4240,21 +4612,61 @@ pub fn publish_ready<T: Send, R: Send>(
             Err(e) => return Some((file.op_id, Err(e))),
         };
         let outcome = (|| {
-            #[cfg(target_os = "linux")]
-            if use_volume_syncfs {
-                if let Err(e) = &flushed {
-                    return Err(anyhow::Error::new(crate::platform::clone_io_error(e))
-                        .context("落盘失败，未提交文件"));
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            match mode {
+                ReadyFlushMode::PreSyncedTrusted => {
+                    use std::os::unix::fs::MetadataExt;
+                    let trusted = trusted_by_dev
+                        .get(&stage.meta.dev())
+                        .copied()
+                        .unwrap_or_else(|| is_syncfs_trusted_fd(stage.tmp.as_file()));
+                    if !trusted {
+                        sync_file_durable(stage.tmp.as_file(), true)?;
+                    }
                 }
-            } else if verify || flush_before_publish {
-                sync_file_durable(stage.tmp.as_file(), verify)?;
+                ReadyFlushMode::PerFile => {
+                    sync_file_durable(stage.tmp.as_file(), true)?;
+                }
+                ReadyFlushMode::Deferred | ReadyFlushMode::BatchSync => match &flushed {
+                    Err(e) => {
+                        return Err(anyhow::Error::new(crate::platform::clone_io_error(e))
+                            .context("落盘失败，未提交文件"));
+                    }
+                    Ok(true) => {}
+                    Ok(false) => {
+                        use std::os::unix::fs::MetadataExt;
+                        let trusted = trusted_by_dev
+                            .get(&stage.meta.dev())
+                            .copied()
+                            .unwrap_or_else(|| is_syncfs_trusted_fd(stage.tmp.as_file()));
+                        if want_flush || !trusted || cfg!(target_os = "android") {
+                            sync_file_durable(
+                                stage.tmp.as_file(),
+                                verify || !trusted || cfg!(target_os = "android"),
+                            )?;
+                        }
+                    }
+                },
             }
-            #[cfg(target_os = "android")]
-            if !android_volume_synced {
-                sync_file_durable(stage.tmp.as_file(), verify || flush_before_publish)?;
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let fullfsync_trusted = fullfsync_by_dev
+                    .get(&stage.meta.dev())
+                    .copied()
+                    .unwrap_or(false);
+                if macos_publish_ready_use_barrier(verify, mode, fullfsync_trusted) {
+                    crate::platform::sync_apple_fsync(stage.tmp.as_file())
+                        .map_err(|e| anyhow::Error::new(e).context("落盘失败，未提交文件"))?;
+                } else {
+                    sync_file_durable(stage.tmp.as_file(), true)?;
+                }
             }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            sync_file_durable(stage.tmp.as_file(), true)?;
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            {
+                let _ = mode;
+                sync_file_durable(stage.tmp.as_file(), true)?;
+            }
             if verify {
                 verify_stream_stage(stage.tmp.as_file_mut(), file.data())?;
             }
@@ -4262,7 +4674,18 @@ pub fn publish_ready<T: Send, R: Send>(
         })();
         Some((file.op_id, outcome))
     };
-    if files.len() == 1 || (cfg!(target_os = "linux") && !verify && !flush_before_publish) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let serial = files.len() <= 1
+        || (cfg!(target_os = "linux")
+            && !verify
+            && matches!(
+                mode,
+                ReadyFlushMode::Deferred | ReadyFlushMode::PreSyncedTrusted
+            )
+            && all_trusted);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let serial = files.len() <= 1;
+    if serial {
         files.into_iter().filter_map(finish).collect()
     } else {
         files.into_par_iter().filter_map(finish).collect()
@@ -4270,6 +4693,11 @@ pub fn publish_ready<T: Send, R: Send>(
 }
 
 pub type Publication = (i64, u32, u64, ArchiveOutcome);
+
+const DEFAULT_SYNC_PARENT: bool = cfg!(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android"))
+));
 
 #[allow(clippy::too_many_arguments)]
 pub fn publish_stage(
@@ -4304,6 +4732,45 @@ pub fn publish_stage(
         host,
         cancel,
         check_policy,
+        DEFAULT_SYNC_PARENT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_stage_with_parent_sync(
+    policy: &SecurityPolicy,
+    root: &Path,
+    rel: &str,
+    tmp: PeerStage,
+    replace: bool,
+    expected: Option<&FileExpectation>,
+    deletion: Deletion,
+    version_folder: &str,
+    version_style: Style,
+    timestamp_tag: &str,
+    retain: bool,
+    host: &dyn PeerHost,
+    cancel: &AtomicBool,
+    check_policy: &(dyn Fn() -> Result<()> + Sync),
+    sync_parent: bool,
+) -> Result<Publication> {
+    publish_stage_inner(
+        policy,
+        root,
+        None,
+        rel,
+        tmp,
+        replace,
+        expected,
+        deletion,
+        version_folder,
+        version_style,
+        timestamp_tag,
+        retain,
+        host,
+        cancel,
+        check_policy,
+        sync_parent,
     )
 }
 
@@ -4344,6 +4811,47 @@ pub fn publish_stage_in_dir(
         host,
         cancel,
         check_policy,
+        DEFAULT_SYNC_PARENT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_stage_in_dir_with_parent_sync(
+    policy: &SecurityPolicy,
+    root: &Path,
+    canon_parent: &Path,
+    name: &str,
+    rel: &str,
+    tmp: PeerStage,
+    replace: bool,
+    expected: Option<&FileExpectation>,
+    deletion: Deletion,
+    version_folder: &str,
+    version_style: Style,
+    timestamp_tag: &str,
+    retain: bool,
+    host: &dyn PeerHost,
+    cancel: &AtomicBool,
+    check_policy: &(dyn Fn() -> Result<()> + Sync),
+    sync_parent: bool,
+) -> Result<Publication> {
+    publish_stage_inner(
+        policy,
+        root,
+        Some((canon_parent, name)),
+        rel,
+        tmp,
+        replace,
+        expected,
+        deletion,
+        version_folder,
+        version_style,
+        timestamp_tag,
+        retain,
+        host,
+        cancel,
+        check_policy,
+        sync_parent,
     )
 }
 
@@ -4364,6 +4872,7 @@ fn publish_stage_inner(
     host: &dyn PeerHost,
     cancel: &AtomicBool,
     check_policy: &(dyn Fn() -> Result<()> + Sync),
+    sync_parent: bool,
 ) -> Result<Publication> {
     policy.require_writable()?;
     check_policy()?;
@@ -4380,6 +4889,7 @@ fn publish_stage_inner(
     }
     let custom_vf = version_folder.trim();
     if replace && deletion == Deletion::Versions && custom_vf.is_empty() {
+        let mut published_dst: Option<PathBuf> = None;
         let outcome = archive_and_commit(
             policy,
             root,
@@ -4388,15 +4898,21 @@ fn publish_stage_inner(
             version_style,
             timestamp_tag,
             retain,
+            sync_parent,
             cancel,
             check_policy,
             |dst| {
                 tmp.persist(dst, false)?;
-                sync_parent_dir_macos(dst);
-                host.on_file_published(dst);
+                published_dst = Some(dst.to_path_buf());
                 Ok(())
             },
         )?;
+        if let Some(ref dst) = published_dst {
+            if sync_parent {
+                sync_parent_dir_checked(dst)?;
+            }
+            host.on_file_published(dst);
+        }
         return Ok((sec, nsec, file_id, outcome));
     }
     let target = if let Some((parent, name)) = fast_child {
@@ -4416,10 +4932,12 @@ fn publish_stage_inner(
         if host.try_atomic_recycle_replace(&target, &mut |dst| {
             let stage = opt_tmp.take().context("内部暂存句柄丢失")?;
             stage.persist(dst, false)?;
-            sync_parent_dir_macos(dst);
-            host.on_file_published(dst);
             Ok(())
         })? {
+            if sync_parent {
+                sync_parent_dir_checked(&target)?;
+            }
+            host.on_file_published(&target);
             return Ok((sec, nsec, file_id, outcome));
         }
         let tmp = opt_tmp.context("内部暂存句柄丢失")?;
@@ -4431,12 +4949,7 @@ fn publish_stage_inner(
             .path()
             .join(target.file_name().context("目标缺少文件名")?);
         let dir = dir.keep();
-        let result = move_and_commit(&target, &backup, |dst| {
-            tmp.persist(dst, false)?;
-            sync_parent_dir_macos(dst);
-            host.on_file_published(dst);
-            Ok(())
-        });
+        let result = move_and_commit(&target, &backup, |dst| tmp.persist(dst, false));
         if result.is_ok()
             && let Err(error) = host.recycle_file(&backup)
         {
@@ -4444,6 +4957,10 @@ fn publish_stage_inner(
         }
         let _ = fs::remove_dir(dir);
         result?;
+        if sync_parent {
+            sync_parent_dir_checked(&target)?;
+        }
+        host.on_file_published(&target);
         return Ok((sec, nsec, file_id, outcome));
     }
     if replace && deletion == Deletion::Versions && !custom_vf.is_empty() {
@@ -4454,15 +4971,15 @@ fn publish_stage_inner(
             custom_vf,
             version_style,
             timestamp_tag,
+            sync_parent,
             cancel,
             check_policy,
-            |dst, overwrite| {
-                tmp.persist(dst, overwrite)?;
-                sync_parent_dir_macos(dst);
-                host.on_file_published(dst);
-                Ok(())
-            },
+            |dst, overwrite| tmp.persist(dst, overwrite),
         )?;
+        if sync_parent {
+            sync_parent_dir_checked(&target)?;
+        }
+        host.on_file_published(&target);
         return Ok((sec, nsec, file_id, outcome));
     }
     let overwrite = replace && deletion == Deletion::Permanent;
@@ -4470,7 +4987,9 @@ fn publish_stage_inner(
         clear_readonly_windows(&target);
     }
     tmp.persist(&target, overwrite)?;
-    sync_parent_dir_macos(&target);
+    if sync_parent {
+        sync_parent_dir_checked(&target)?;
+    }
     host.on_file_published(&target);
     Ok((sec, nsec, file_id, outcome))
 }
@@ -4486,16 +5005,26 @@ pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVol
                     .read(true)
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                     .open(&root)?;
-                rustix::fs::syncfs(&dir)?;
+                if is_syncfs_trusted_fd(&dir) {
+                    rustix::fs::syncfs(&dir)?;
+                } else {
+                    match dir.sync_all() {
+                        Ok(()) => {}
+                        Err(e) if is_tolerable_dir_sync_error(&e) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
             }
             #[cfg(target_os = "android")]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                if let Ok(dir) = File::options()
+                let dir = File::options()
                     .read(true)
                     .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
                     .open(&root)
-                {
+                    .or_else(|_| File::open(&root))?;
+                let mut need_dir_sync = !is_syncfs_trusted_fd(&dir);
+                if !need_dir_sync {
                     match rustix::fs::syncfs(&dir) {
                         Ok(()) => {}
                         Err(
@@ -4504,7 +5033,16 @@ pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVol
                             | rustix::io::Errno::ACCESS
                             | rustix::io::Errno::INVAL
                             | rustix::io::Errno::OPNOTSUPP,
-                        ) => {}
+                        ) => {
+                            need_dir_sync = true;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if need_dir_sync {
+                    match dir.sync_all() {
+                        Ok(()) => {}
+                        Err(e) if is_tolerable_dir_sync_error(&e) => {}
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -4523,7 +5061,14 @@ pub fn flush_volumes(policy: &SecurityPolicy, req: &FlushVolumesReq) -> FlushVol
                     target_os = "ios"
                 ))
             ))]
-            File::open(&root)?.sync_all()?;
+            {
+                let dir = File::open(&root)?;
+                match dir.sync_all() {
+                    Ok(()) => {}
+                    Err(e) if is_tolerable_dir_sync_error(&e) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
             #[cfg(not(unix))]
             let _ = root;
             Ok(())
@@ -5191,6 +5736,7 @@ mod tests {
             &vroot.to_string_lossy(),
             Style::Folder,
             "2026-01-01 120000",
+            false,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5204,6 +5750,7 @@ mod tests {
             &vroot.to_string_lossy(),
             Style::Folder,
             "2026-01-01 120000",
+            true,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5229,6 +5776,7 @@ mod tests {
             &vfile_root.to_string_lossy(),
             Style::File,
             "2026-01-01 120000",
+            false,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5242,6 +5790,7 @@ mod tests {
             &vfile_root.to_string_lossy(),
             Style::File,
             "2026-01-01 120000",
+            true,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5265,6 +5814,7 @@ mod tests {
             &vfile_root.to_string_lossy(),
             Style::File,
             "2026-01-01 120000",
+            false,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5284,6 +5834,7 @@ mod tests {
             &vfile_root.to_string_lossy(),
             Style::File,
             "2026-01-01 120000",
+            false,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5305,6 +5856,7 @@ mod tests {
             &vrep_root.to_string_lossy(),
             Style::Replace,
             "",
+            false,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5321,6 +5873,7 @@ mod tests {
             &vrep_root.to_string_lossy(),
             Style::Replace,
             "",
+            true,
             &cancel,
             &ok_pol,
             |_, _| Ok(()),
@@ -5573,5 +6126,576 @@ mod tests {
                 XxHash3_128::oneshot(&data[..off as usize]).to_le_bytes()
             );
         }
+    }
+
+    #[test]
+    fn publish_ready_handles_deferred_new_and_verified_readback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let buf = crate::stream::Buffer::new(1024 * 1024);
+        let stopped = AtomicBool::new(false);
+
+        let make_staged = |op_id: u32, name: &str, payload: &[u8], corrupt_stage: bool| {
+            let mut cursor = std::io::Cursor::new(payload);
+            let (raw, _) = encode_stream_file(
+                &mut cursor,
+                op_id,
+                0,
+                name,
+                (0, 0),
+                0o644,
+                payload.len() as u64,
+            )
+            .unwrap();
+            let sf = decode_stream_file(raw).unwrap();
+            let mut st = StageFile::in_dir(tmp.path()).unwrap();
+            if corrupt_stage {
+                let mut bad = payload.to_vec();
+                bad[0] ^= 0xFF;
+                st.write_all(&bad).unwrap();
+            } else {
+                st.write_all(payload).unwrap();
+            }
+            st.flush().unwrap();
+            let stage = PeerStage::seal(st, payload.len() as u64).unwrap();
+            let space = crate::client::CreditSpace::untracked(
+                buf.reserve(payload.len(), &stopped).unwrap(),
+            );
+            StagedFile {
+                _space: space,
+                file: sf,
+                stage: Ok(Some((stage, tmp.path().join(name)))),
+            }
+        };
+
+        // 1. Brand-new small files with verify = false, flush_before_publish = false publish cleanly.
+        let batch_new = vec![
+            make_staged(1, "a.txt", b"alpha", false),
+            make_staged(2, "b.txt", b"beta", false),
+        ];
+        let out_new = publish_ready(batch_new, false, false, |_, stage, dst| {
+            stage.persist(&dst, false)
+        });
+        assert_eq!(out_new.len(), 2);
+        for (_, r) in out_new {
+            r.unwrap();
+        }
+        assert_eq!(fs::read(tmp.path().join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(tmp.path().join("b.txt")).unwrap(), b"beta");
+
+        // 2. Verified small files drop page cache + read back: good stage commits, corrupted stage fails!
+        let batch_verify = vec![
+            make_staged(3, "good.txt", b"verified-ok", false),
+            make_staged(4, "bad.txt", b"verified-bad", true),
+        ];
+        let out_verify = publish_ready(batch_verify, true, false, |_, stage, dst| {
+            stage.persist(&dst, false)
+        });
+        assert_eq!(out_verify.len(), 2);
+        let mut map: HashMap<u32, Result<()>> = out_verify.into_iter().collect();
+        map.remove(&3).unwrap().unwrap();
+        assert!(map.remove(&4).unwrap().is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("good.txt")).unwrap(),
+            b"verified-ok"
+        );
+        assert!(!tmp.path().join("bad.txt").exists());
+
+        // 3. `publish_ready_ex` with `ReadyFlushMode::PerFile` flushes each file individually
+        //    (bypassing volume `syncfs`) and still enforces read-back verification when requested.
+        let batch_force = vec![
+            make_staged(5, "force-a.txt", b"force-alpha", false),
+            make_staged(6, "force-b.txt", b"force-beta", false),
+        ];
+        let out_force = publish_ready_ex(
+            batch_force,
+            false,
+            ReadyFlushMode::PerFile,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        assert_eq!(out_force.len(), 2);
+        for (_, r) in out_force {
+            r.unwrap();
+        }
+        assert_eq!(
+            fs::read(tmp.path().join("force-a.txt")).unwrap(),
+            b"force-alpha"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("force-b.txt")).unwrap(),
+            b"force-beta"
+        );
+
+        let batch_force_verify = vec![
+            make_staged(7, "force-good.txt", b"force-ok", false),
+            make_staged(8, "force-bad.txt", b"force-bad", true),
+        ];
+        let out_force_verify = publish_ready_ex(
+            batch_force_verify,
+            true,
+            ReadyFlushMode::PerFile,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        assert_eq!(out_force_verify.len(), 2);
+        let mut force_map: HashMap<u32, Result<()>> = out_force_verify.into_iter().collect();
+        force_map.remove(&7).unwrap().unwrap();
+        assert!(force_map.remove(&8).unwrap().is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("force-good.txt")).unwrap(),
+            b"force-ok"
+        );
+        assert!(!tmp.path().join("force-bad.txt").exists());
+
+        // 4. `publish_ready_ex` with `ReadyFlushMode::BatchSync`: exercises both multi-file
+        //    volume `syncfs` and single-file per-batch `trusted_by_dev` lookup paths.
+        let batch_flush_multi = vec![
+            make_staged(9, "flush-a.txt", b"flush-alpha", false),
+            make_staged(10, "flush-b.txt", b"flush-beta", false),
+        ];
+        let out_flush_multi = publish_ready_ex(
+            batch_flush_multi,
+            false,
+            ReadyFlushMode::BatchSync,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        assert_eq!(out_flush_multi.len(), 2);
+        for (_, r) in out_flush_multi {
+            r.unwrap();
+        }
+        assert_eq!(
+            fs::read(tmp.path().join("flush-a.txt")).unwrap(),
+            b"flush-alpha"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("flush-b.txt")).unwrap(),
+            b"flush-beta"
+        );
+
+        let batch_flush_single = vec![make_staged(11, "flush-one.txt", b"flush-solo", false)];
+        let out_flush_single = publish_ready_ex(
+            batch_flush_single,
+            false,
+            ReadyFlushMode::BatchSync,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        assert_eq!(out_flush_single.len(), 1);
+        out_flush_single.into_iter().next().unwrap().1.unwrap();
+        assert_eq!(
+            fs::read(tmp.path().join("flush-one.txt")).unwrap(),
+            b"flush-solo"
+        );
+
+        // 5. `publish_ready_ex` with `ReadyFlushMode::PreSyncedTrusted` and `ReadyFlushMode::Deferred`:
+        //    skips redundant `syncfs` on pre-synced trusted mounts while still verifying corrupted
+        //    readbacks when `verify = true`.
+        let batch_presynced = vec![
+            make_staged(12, "pre-a.txt", b"pre-alpha", false),
+            make_staged(13, "pre-b.txt", b"pre-beta", false),
+        ];
+        let out_presynced = publish_ready_ex(
+            batch_presynced,
+            false,
+            ReadyFlushMode::PreSyncedTrusted,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        assert_eq!(out_presynced.len(), 2);
+        for (_, r) in out_presynced {
+            r.unwrap();
+        }
+        assert_eq!(
+            fs::read(tmp.path().join("pre-a.txt")).unwrap(),
+            b"pre-alpha"
+        );
+        assert_eq!(fs::read(tmp.path().join("pre-b.txt")).unwrap(), b"pre-beta");
+
+        let batch_presynced_verify = vec![
+            make_staged(14, "pre-good.txt", b"pre-ok", false),
+            make_staged(15, "pre-bad.txt", b"pre-bad", true),
+        ];
+        let out_presynced_verify = publish_ready_ex(
+            batch_presynced_verify,
+            true,
+            ReadyFlushMode::PreSyncedTrusted,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        let mut pre_map: HashMap<u32, Result<()>> = out_presynced_verify.into_iter().collect();
+        pre_map.remove(&14).unwrap().unwrap();
+        assert!(pre_map.remove(&15).unwrap().is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("pre-good.txt")).unwrap(),
+            b"pre-ok"
+        );
+        assert!(!tmp.path().join("pre-bad.txt").exists());
+
+        let batch_deferred_explicit = vec![make_staged(16, "def-a.txt", b"def-alpha", false)];
+        let out_def = publish_ready_ex(
+            batch_deferred_explicit,
+            false,
+            ReadyFlushMode::Deferred,
+            |_, stage, dst| stage.persist(&dst, false),
+        );
+        assert_eq!(out_def.len(), 1);
+        out_def.into_iter().next().unwrap().1.unwrap();
+        assert_eq!(
+            fs::read(tmp.path().join("def-a.txt")).unwrap(),
+            b"def-alpha"
+        );
+    }
+
+    #[test]
+    fn is_syncfs_trusted_magic_filters_fuse_sdcardfs_smb_and_9p() {
+        // Native filesystems are trusted.
+        assert!(is_syncfs_trusted_magic(0xef53)); // EXT4_SUPER_MAGIC
+        assert!(is_syncfs_trusted_magic(0x0102_1994)); // TMPFS_MAGIC
+        assert!(is_syncfs_trusted_magic(0x9123_683e)); // BTRFS_SUPER_MAGIC
+        assert!(is_syncfs_trusted_magic(0x5846_5342)); // XFS_SUPER_MAGIC
+        assert!(is_syncfs_trusted_magic(0xf2f5_2010)); // F2FS_SUPER_MAGIC
+
+        // Untrusted virtual/network/overlay filesystems are rejected.
+        assert!(!is_syncfs_trusted_magic(0x6573_5546)); // FUSE_SUPER_MAGIC
+        assert!(!is_syncfs_trusted_magic(0x5dca_2df5)); // SDCARDFS_SUPER_MAGIC
+        assert!(!is_syncfs_trusted_magic(0xb550_ca10)); // SDCARDFS_LEGACY_MAGIC (Android 8.x)
+        assert!(!is_syncfs_trusted_magic(0xff53_4d42)); // CIFS_SUPER_MAGIC
+        assert!(!is_syncfs_trusted_magic(0xfe53_4d42)); // SMB2_SUPER_MAGIC
+        assert!(!is_syncfs_trusted_magic(0x517b)); // SMB_SUPER_MAGIC
+        assert!(!is_syncfs_trusted_magic(0x0102_1997)); // V9FS_MAGIC
+
+        // Sign-extended 32-bit `FsWord` values on armv7/i686 must still be rejected.
+        assert!(!is_syncfs_trusted_magic(0xffff_ffff_b550_ca10));
+        assert!(!is_syncfs_trusted_magic(0xffff_ffff_ff53_4d42));
+        assert!(!is_syncfs_trusted_magic(0xffff_ffff_fe53_4d42));
+    }
+
+    #[test]
+    fn macos_fullfsync_fstype_requires_local_apfs_or_journaled_hfs() {
+        const MNT_LOCAL: u32 = 0x0000_1000;
+        const MNT_JOURNALED: u32 = 0x0080_0000;
+
+        assert!(is_macos_fullfsync_fstype(
+            b"apfs",
+            MNT_LOCAL,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        assert!(is_macos_fullfsync_fstype(
+            b"hfs",
+            MNT_LOCAL | MNT_JOURNALED,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        // Non-journaled HFS+, network/virtual mounts, FAT32/exFAT, and non-local mounts fail.
+        assert!(!is_macos_fullfsync_fstype(
+            b"hfs",
+            MNT_LOCAL,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        assert!(!is_macos_fullfsync_fstype(
+            b"apfs",
+            0,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        assert!(!is_macos_fullfsync_fstype(
+            b"smbfs",
+            0,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        assert!(!is_macos_fullfsync_fstype(
+            b"exfat",
+            MNT_LOCAL,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        assert!(!is_macos_fullfsync_fstype(
+            b"msdos",
+            MNT_LOCAL,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+        assert!(!is_macos_fullfsync_fstype(
+            b"macfuse",
+            MNT_LOCAL,
+            MNT_LOCAL,
+            MNT_JOURNALED
+        ));
+    }
+
+    #[test]
+    fn supports_volume_syncfs_detects_local_tempdir_and_rejects_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let dir = File::open(tmp.path()).unwrap();
+            let expected = rustix::fs::fstatfs(&dir).is_ok_and(|st| {
+                #[allow(clippy::unnecessary_cast)]
+                let magic = st.f_type as u64;
+                is_syncfs_trusted_magic(magic)
+            });
+            assert_eq!(is_syncfs_trusted_fd(&dir), expected);
+            assert_eq!(supports_volume_syncfs(tmp.path()), expected);
+            assert!(!supports_volume_syncfs(&tmp.path().join("missing-subdir")));
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = supports_volume_syncfs(tmp.path());
+            assert!(!supports_volume_syncfs(&tmp.path().join("missing-subdir")));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let dir = File::open(tmp.path()).unwrap();
+            let _ = is_macos_fullfsync_fd(&dir);
+            let _ = supports_fullfsync(tmp.path());
+            assert!(!supports_fullfsync(&tmp.path().join("missing-subdir")));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert!(!supports_volume_syncfs(tmp.path()));
+    }
+
+    #[test]
+    fn macos_publish_ready_use_barrier_requires_deferred_unverified_fullfsync() {
+        // Only unverified Deferred stages on verified fullfsync macOS mounts use sync_apple_fsync.
+        assert!(macos_publish_ready_use_barrier(
+            false,
+            ReadyFlushMode::Deferred,
+            true
+        ));
+        // Untrusted mounts (SMB/NFS/exFAT/FAT32/macFUSE/non-journaled HFS+) always force full sync.
+        assert!(!macos_publish_ready_use_barrier(
+            false,
+            ReadyFlushMode::Deferred,
+            false
+        ));
+        // Verify or any non-Deferred mode always forces full sync even on fullfsync mounts.
+        assert!(!macos_publish_ready_use_barrier(
+            true,
+            ReadyFlushMode::Deferred,
+            true
+        ));
+        assert!(!macos_publish_ready_use_barrier(
+            false,
+            ReadyFlushMode::BatchSync,
+            true
+        ));
+        assert!(!macos_publish_ready_use_barrier(
+            false,
+            ReadyFlushMode::PreSyncedTrusted,
+            true
+        ));
+        assert!(!macos_publish_ready_use_barrier(
+            false,
+            ReadyFlushMode::PerFile,
+            true
+        ));
+    }
+
+    #[test]
+    fn sync_parent_dir_checked_and_error_classification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.txt");
+        fs::write(&file, b"ok").unwrap();
+        sync_parent_dir_checked(&file).unwrap();
+        sync_parent_dir_checked(Path::new("relative_only.txt")).unwrap();
+        sync_parent_dir_checked(Path::new("/")).unwrap();
+
+        #[cfg(unix)]
+        {
+            assert!(
+                sync_parent_dir_checked(&tmp.path().join("missing-parent/a.txt")).is_err(),
+                "missing parent open error must propagate"
+            );
+            assert!(
+                sync_parent_dir_checked(&file.join("not-a-dir-child")).is_err(),
+                "non-directory parent ENOTDIR must propagate"
+            );
+            let real_dir = tmp.path().join("real_dir");
+            fs::create_dir_all(&real_dir).unwrap();
+            let link_dir = tmp.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            sync_parent_dir_checked(&link_dir.join("child.txt")).unwrap();
+        }
+
+        // Only Unsupported / InvalidInput / PermissionDenied are tolerated; real I/O errors fail.
+        assert!(is_tolerable_dir_sync_error(&std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported"
+        )));
+        assert!(is_tolerable_dir_sync_error(&std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "einval"
+        )));
+        assert!(is_tolerable_dir_sync_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "eperm"
+        )));
+        assert!(!is_tolerable_dir_sync_error(&std::io::Error::other("eio")));
+        #[cfg(unix)]
+        {
+            assert!(!is_tolerable_dir_sync_error(
+                &std::io::Error::from_raw_os_error(libc::EIO)
+            ));
+            assert!(!is_tolerable_dir_sync_error(
+                &std::io::Error::from_raw_os_error(libc::ENOSPC)
+            ));
+            assert!(!is_tolerable_dir_sync_error(
+                &std::io::Error::from_raw_os_error(libc::EROFS)
+            ));
+        }
+    }
+
+    #[test]
+    fn unix_archive_needs_parent_sync_detects_cross_dev_version_folder() {
+        assert!(unix_archive_needs_parent_sync(true, Some(1), Some(1)));
+        assert!(!unix_archive_needs_parent_sync(false, Some(1), Some(1)));
+        assert!(unix_archive_needs_parent_sync(false, Some(1), Some(2)));
+        assert!(unix_archive_needs_parent_sync(false, None, Some(1)));
+        assert!(unix_archive_needs_parent_sync(false, Some(1), None));
+    }
+
+    #[test]
+    fn publish_stage_with_parent_sync_variants_commit_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let policy = SecurityPolicy::new(tmp.path().join("data"), AccessScope::FullAccess, false);
+        let host = crate::host::DefaultPeerHost;
+        let cancel = AtomicBool::new(false);
+        let ok_policy = || Ok(());
+
+        let mut st1 = StageFile::in_dir(&root).unwrap();
+        st1.write_all(b"deferred-parent").unwrap();
+        let stage1 = PeerStage::seal(st1, 15).unwrap();
+        publish_stage_with_parent_sync(
+            &policy,
+            &root,
+            "deferred.txt",
+            stage1,
+            false,
+            None,
+            Deletion::Permanent,
+            "",
+            Style::Replace,
+            "",
+            false,
+            &host,
+            &cancel,
+            &ok_policy,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(root.join("deferred.txt")).unwrap(),
+            b"deferred-parent"
+        );
+
+        let canon_root = root.canonicalize().unwrap();
+        let mut st2 = StageFile::in_dir(&root).unwrap();
+        st2.write_all(b"in-dir-parent").unwrap();
+        let stage2 = PeerStage::seal(st2, 13).unwrap();
+        publish_stage_in_dir_with_parent_sync(
+            &policy,
+            &root,
+            &canon_root,
+            "in_dir.txt",
+            "in_dir.txt",
+            stage2,
+            false,
+            None,
+            Deletion::Permanent,
+            "",
+            Style::Replace,
+            "",
+            false,
+            &host,
+            &cancel,
+            &ok_policy,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("in_dir.txt")).unwrap(), b"in-dir-parent");
+
+        // Built-in versioned overwrite (Style::Folder + Style::Replace) with sync_parent threaded.
+        let mut st3 = StageFile::in_dir(&root).unwrap();
+        st3.write_all(b"v2-folder").unwrap();
+        let stage3 = PeerStage::seal(st3, 9).unwrap();
+        publish_stage_with_parent_sync(
+            &policy,
+            &root,
+            "deferred.txt",
+            stage3,
+            true,
+            None,
+            Deletion::Versions,
+            "",
+            Style::Folder,
+            "2026-01-01 120000",
+            false,
+            &host,
+            &cancel,
+            &ok_policy,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("deferred.txt")).unwrap(), b"v2-folder");
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/2026-01-01 120000/deferred.txt")).unwrap(),
+            b"deferred-parent"
+        );
+
+        let mut st4 = StageFile::in_dir(&root).unwrap();
+        st4.write_all(b"v3-replace").unwrap();
+        let stage4 = PeerStage::seal(st4, 10).unwrap();
+        publish_stage_with_parent_sync(
+            &policy,
+            &root,
+            "deferred.txt",
+            stage4,
+            true,
+            None,
+            Deletion::Versions,
+            "",
+            Style::Replace,
+            "",
+            false,
+            &host,
+            &cancel,
+            &ok_policy,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("deferred.txt")).unwrap(), b"v3-replace");
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/latest/deferred.txt")).unwrap(),
+            b"v2-folder"
+        );
+
+        // Custom version_folder overwrite with sync_parent threaded.
+        let vfolder = tmp.path().join("ext_versions");
+        let mut st5 = StageFile::in_dir(&root).unwrap();
+        st5.write_all(b"v4-custom").unwrap();
+        let stage5 = PeerStage::seal(st5, 9).unwrap();
+        publish_stage_with_parent_sync(
+            &policy,
+            &root,
+            "deferred.txt",
+            stage5,
+            true,
+            None,
+            Deletion::Versions,
+            &vfolder.to_string_lossy(),
+            Style::Replace,
+            "",
+            false,
+            &host,
+            &cancel,
+            &ok_policy,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("deferred.txt")).unwrap(), b"v4-custom");
+        assert_eq!(
+            fs::read(vfolder.join("deferred.txt")).unwrap(),
+            b"v3-replace"
+        );
     }
 }

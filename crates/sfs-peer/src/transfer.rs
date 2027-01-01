@@ -3768,11 +3768,24 @@ pub fn execute_local_dir_sync_with_options(
         progress.items_done.fetch_add(1, Relaxed);
     }
 
-    // 2. Copy files in parallel across up to 2 workers (keeps UFS/eMMC flash saturated with low RAM)
+    // 2. Copy files in parallel across adaptive workers (4 on desktop, 2 on Android to keep UFS/eMMC
+    // saturated with low RAM), using best-effort extent preallocation, Linux kernel zero-copy
+    // (`ioctl_ficlone` + chunked `copy_file_range`), and a decoupled 2-thread pipeline for large
+    // userspace/verified copies.
     if !copies.is_empty() {
         let left_supports_syncfs = crate::fs_ops::supports_volume_syncfs(left_root);
         let right_supports_syncfs = crate::fs_ops::supports_volume_syncfs(right_root);
-        let workers = copies.len().min(2);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (left_dev, right_dev) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                fs::metadata(left_root).ok().map(|m| m.dev()),
+                fs::metadata(right_root).ok().map(|m| m.dev()),
+            )
+        };
+        let max_workers = if cfg!(target_os = "android") { 2 } else { 4 };
+        let workers = copies.len().min(max_workers);
+        let solo_large = copies.iter().filter(|t| t.size >= 8 * 1024 * 1024).count() <= 1;
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let files_ok = std::sync::atomic::AtomicU64::new(0);
         let bytes_ok = std::sync::atomic::AtomicU64::new(0);
@@ -3868,31 +3881,187 @@ pub fn execute_local_dir_sync_with_options(
                                 )?;
                                 let dst_parent = dst_path.parent().context("缺少目标父目录")?;
                                 let mut tmp = StageFile::in_dir(dst_parent)?;
-                                if task.size >= 4 * 1024 * 1024 {
-                                    prepare_nocache_before_io(&src_file);
-                                    let _ = tmp.as_file().set_len(task.size);
-                                }
-                                use std::io::Read;
                                 let mut hasher = policy_ref.verify.then(XxHash3_128::new);
                                 let mut remaining = task.size;
-                                while remaining > 0 {
+                                #[allow(unused_mut)]
+                                let mut used_ficlone = false;
+                                let mut used_pipelined = false;
+
+                                // Fast path A (Linux, !verify): attempt O(1) CoW reflink first
+                                // before preallocating extents or advising sequential page cache reads.
+                                // Strictly Linux-only (Android filesystems don't support FICLONE).
+                                #[cfg(all(
+                                    target_os = "linux",
+                                    not(any(target_arch = "sparc", target_arch = "sparc64"))
+                                ))]
+                                if !policy_ref.verify
+                                    && task.size >= 64 * 1024
+                                    && task.size <= 256 * 1024 * 1024
+                                {
                                     progress.check()?;
                                     if fatal_abort_ref.load(std::sync::atomic::Ordering::Acquire) {
                                         bail!("操作已取消");
                                     }
-                                    let want = (remaining as usize).min(buf.len());
-                                    let n = src_file.read(&mut buf[..want])?;
-                                    if n == 0 {
-                                        bail!("源文件在复制期间被截断：{}", task.src_rel);
+                                    match rustix::fs::ioctl_ficlone(tmp.as_file(), &src_file) {
+                                        Ok(()) => {
+                                            used_ficlone = true;
+                                            copied_this_file = task.size;
+                                            remaining = 0;
+                                            progress.add_bytes(task.size);
+                                        }
+                                        Err(
+                                            e @ (rustix::io::Errno::NOSPC
+                                            | rustix::io::Errno::DQUOT),
+                                        ) => return Err(e.into()),
+                                        #[allow(unreachable_patterns)]
+                                        Err(
+                                            rustix::io::Errno::NOTSUP
+                                            | rustix::io::Errno::XDEV
+                                            | rustix::io::Errno::INVAL
+                                            | rustix::io::Errno::OPNOTSUPP
+                                            | rustix::io::Errno::NOTTY,
+                                        ) => {}
+                                        Err(_) => {
+                                            if tmp.as_file().metadata()?.len() != 0 {
+                                                tmp.as_file().set_len(0)?;
+                                                std::io::Seek::rewind(tmp.as_file_mut())?;
+                                            }
+                                        }
                                     }
-                                    if let Some(ref mut h) = hasher {
-                                        h.write(&buf[..n]);
+                                }
+
+                                if remaining > 0 {
+                                    if task.size >= 4 * 1024 * 1024 {
+                                        prepare_nocache_before_io(&src_file);
                                     }
-                                    tmp.as_file_mut().write_all(&buf[..n])?;
-                                    let n64 = n as u64;
-                                    remaining -= n64;
-                                    copied_this_file += n64;
-                                    progress.add_bytes(n64);
+                                    if task.size >= 256 * 1024 {
+                                        crate::platform::preallocate_file(tmp.as_file(), task.size);
+                                    }
+                                }
+
+                                // Fast path B (Linux, !verify): kernel zero-copy via chunked
+                                // `copy_file_range` (4 MiB chunks) with responsive cancellation checks.
+                                // Strictly Linux-only: Android 8–13 Zygote seccomp-bpf kills apps with
+                                // SIGSYS on raw `SYS_copy_file_range`.
+                                #[cfg(target_os = "linux")]
+                                if !policy_ref.verify && remaining >= 64 * 1024 {
+                                    const CFR_CHUNK: u64 = 4 * 1024 * 1024;
+                                    while remaining > 0 {
+                                        progress.check()?;
+                                        if fatal_abort_ref
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                        {
+                                            bail!("操作已取消");
+                                        }
+                                        let want = remaining.min(CFR_CHUNK) as usize;
+                                        match rustix::fs::copy_file_range(
+                                            &src_file,
+                                            None,
+                                            tmp.as_file(),
+                                            None,
+                                            want,
+                                        ) {
+                                            Ok(0) => break,
+                                            Ok(n) => {
+                                                let n64 = n as u64;
+                                                remaining = remaining.saturating_sub(n64);
+                                                copied_this_file += n64;
+                                                progress.add_bytes(n64);
+                                            }
+                                            Err(rustix::io::Errno::INTR) => continue,
+                                            Err(
+                                                e @ (rustix::io::Errno::NOSPC
+                                                | rustix::io::Errno::DQUOT),
+                                            ) => return Err(e.into()),
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+
+                                // Fast path C: decoupled 2-thread producer-consumer pipeline for large
+                                // userspace copies (>= 8 MiB, e.g. `verify == true`, non-Linux, or
+                                // `copy_file_range` fallback), when a single worker or solo large file
+                                // is active so we never oversubscribe CPU cores.
+                                if remaining >= 8 * 1024 * 1024 && (workers <= 1 || solo_large) {
+                                    used_pipelined = copy_large_pipelined(
+                                        &mut src_file,
+                                        tmp.as_file_mut(),
+                                        task.src_rel,
+                                        &mut remaining,
+                                        &mut copied_this_file,
+                                        &mut hasher,
+                                        progress,
+                                        fatal_abort_ref,
+                                    )?;
+                                }
+
+                                // Buffered copy / tail fallback: lazily grow from 256 KiB to 1 MiB
+                                // once encountering a >= 512 KiB copy so tiny-file syncs stay lean.
+                                if remaining > 0 {
+                                    if remaining >= 512 * 1024 && buf.len() < 1024 * 1024 {
+                                        buf.resize(1024 * 1024, 0);
+                                    }
+                                    use std::io::Read;
+                                    while remaining > 0 {
+                                        progress.check()?;
+                                        if fatal_abort_ref
+                                            .load(std::sync::atomic::Ordering::Acquire)
+                                        {
+                                            bail!("操作已取消");
+                                        }
+                                        let want = remaining.min(buf.len() as u64) as usize;
+                                        let n = loop {
+                                            match src_file.read(&mut buf[..want]) {
+                                                Ok(n) => break n,
+                                                Err(e)
+                                                    if e.kind()
+                                                        == std::io::ErrorKind::Interrupted =>
+                                                {
+                                                    progress.check()?;
+                                                    if fatal_abort_ref
+                                                        .load(std::sync::atomic::Ordering::Acquire)
+                                                    {
+                                                        bail!("操作已取消");
+                                                    }
+                                                }
+                                                Err(e) => return Err(e.into()),
+                                            }
+                                        };
+                                        if n == 0 {
+                                            bail!("源文件在复制期间被截断：{}", task.src_rel);
+                                        }
+                                        if let Some(ref mut h) = hasher {
+                                            h.write(&buf[..n]);
+                                        }
+                                        tmp.as_file_mut().write_all(&buf[..n])?;
+                                        let n64 = n as u64;
+                                        remaining -= n64;
+                                        copied_this_file += n64;
+                                        progress.add_bytes(n64);
+                                    }
+                                }
+                                if !used_ficlone && !used_pipelined {
+                                    use std::io::Read;
+                                    let mut extra = [0u8; 1];
+                                    let n = loop {
+                                        match src_file.read(&mut extra) {
+                                            Ok(n) => break n,
+                                            Err(e)
+                                                if e.kind() == std::io::ErrorKind::Interrupted =>
+                                            {
+                                                progress.check()?;
+                                                if fatal_abort_ref
+                                                    .load(std::sync::atomic::Ordering::Acquire)
+                                                {
+                                                    bail!("操作已取消");
+                                                }
+                                            }
+                                            Err(e) => return Err(e.into()),
+                                        }
+                                    };
+                                    if n > 0 {
+                                        bail!("源文件在复制期间变大：{}", task.src_rel);
+                                    }
                                 }
                                 let after_meta = src_file.metadata()?;
                                 let (after_sec, after_nsec) =
@@ -3906,10 +4075,32 @@ pub fn execute_local_dir_sync_with_options(
                                 );
                                 apply_modified(tmp.as_file(), sec, nsec)?;
                                 let _ = apply_unix_mode(tmp.as_file(), mode);
+                                let dst_supports_syncfs = if task.dst_root == left_root {
+                                    left_supports_syncfs
+                                } else {
+                                    right_supports_syncfs
+                                };
+                                #[cfg(any(target_os = "linux", target_os = "android"))]
+                                let effective_syncfs = {
+                                    use std::os::unix::fs::MetadataExt;
+                                    let dst_root_dev = if task.dst_root == left_root {
+                                        left_dev
+                                    } else {
+                                        right_dev
+                                    };
+                                    let stage_on_root_dev = tmp
+                                        .as_file()
+                                        .metadata()
+                                        .ok()
+                                        .zip(dst_root_dev)
+                                        .is_some_and(|(m, d)| m.dev() == d);
+                                    dst_supports_syncfs && stage_on_root_dev
+                                };
+                                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                                let effective_syncfs = dst_supports_syncfs;
                                 if let Some(h) = hasher {
                                     let expected_digest = h.finish_128().to_le_bytes();
                                     crate::platform::sync_file_durable(tmp.as_file(), true)?;
-                                    drop_page_cache(tmp.as_file());
                                     crate::fs_ops::verify_file_stage_until(
                                         tmp.as_file_mut(),
                                         task.size,
@@ -3920,29 +4111,34 @@ pub fn execute_local_dir_sync_with_options(
                                                     .load(std::sync::atomic::Ordering::Acquire)
                                         },
                                     )?;
-                                } else {
-                                    let dst_supports_syncfs = if task.dst_root == left_root {
-                                        left_supports_syncfs
-                                    } else {
-                                        right_supports_syncfs
-                                    };
-                                    if matches!(
-                                        task.dst_expected,
-                                        LocalExpectation::MustMatch { .. }
-                                    ) || !dst_supports_syncfs
-                                    {
-                                        crate::platform::sync_file_durable(
-                                            tmp.as_file(),
-                                            !cfg!(any(target_os = "linux", target_os = "android")),
-                                        )?;
-                                    }
+                                } else if matches!(
+                                    task.dst_expected,
+                                    LocalExpectation::MustMatch { .. }
+                                ) || !effective_syncfs
+                                {
+                                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                                    let full = !effective_syncfs;
+                                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                                    let full = true;
+                                    crate::platform::sync_file_durable(tmp.as_file(), full)?;
                                 }
                                 if task.size >= 4 * 1024 * 1024 {
                                     drop_page_cache(&src_file);
-                                    drop_page_cache(tmp.as_file());
+                                    if !policy_ref.verify {
+                                        drop_page_cache(tmp.as_file());
+                                    }
                                 }
                                 let stage = PeerStage::seal(tmp, task.size)?;
-                                persist_downloaded_stage_with_policy(
+                                #[cfg(any(target_os = "linux", target_os = "android"))]
+                                let sync_parent = !effective_syncfs;
+                                #[cfg(all(
+                                    unix,
+                                    not(any(target_os = "linux", target_os = "android"))
+                                ))]
+                                let sync_parent = true;
+                                #[cfg(not(unix))]
+                                let sync_parent = false;
+                                persist_downloaded_stage_with_policy_ex(
                                     stage,
                                     task.dst_root,
                                     &dst_path,
@@ -3951,6 +4147,7 @@ pub fn execute_local_dir_sync_with_options(
                                     policy_ref,
                                     host,
                                     &progress.cancel,
+                                    sync_parent,
                                 )?;
                                 host.on_file_published(&dst_path);
                                 Ok(task.size)
@@ -4092,6 +4289,168 @@ pub fn execute_local_dir_sync_with_options(
 
 const MAX_BATCH_RPC_ITEMS: usize = 4096;
 const MAX_BATCH_RPC_PATH_BYTES: usize = 2 * 1024 * 1024;
+
+thread_local! {
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
+    static LOCAL_PIPELINE_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Decoupled 2-thread producer-consumer pipeline for large userspace copies (`>= 8 MiB`),
+/// overlapping source read + optional `XXH3-128` hashing with destination writes using
+/// 4 × 1 MiB reusable buffers (4 MiB peak RAM, reused via thread-local pool). Returns
+/// `Ok(false)` only if spawning the scoped reader thread fails so the caller can seamlessly
+/// fall back to buffered copying.
+#[allow(clippy::too_many_arguments)]
+fn copy_large_pipelined(
+    src_file: &mut fs::File,
+    dst_file: &mut fs::File,
+    src_rel: &str,
+    remaining: &mut u64,
+    copied_this_file: &mut u64,
+    hasher: &mut Option<XxHash3_128>,
+    progress: &Arc<SimpleProgress>,
+    fatal_abort: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    const PIPELINE_SLOTS: usize = 4;
+    const PIPELINE_CHUNK_SIZE: usize = 1024 * 1024;
+
+    let mut cached = LOCAL_PIPELINE_POOL.take();
+    let (free_tx, free_rx) = crossbeam_channel::bounded::<Vec<u8>>(PIPELINE_SLOTS);
+    let (full_tx, full_rx) = crossbeam_channel::bounded::<(Vec<u8>, usize)>(PIPELINE_SLOTS);
+    for _ in 0..PIPELINE_SLOTS {
+        let mut buf = cached.pop().unwrap_or_default();
+        if buf.len() != PIPELINE_CHUNK_SIZE {
+            buf.resize(PIPELINE_CHUNK_SIZE, 0);
+        }
+        let _ = free_tx.send(buf);
+    }
+    let stop_reader = std::sync::atomic::AtomicBool::new(false);
+    let stop_reader_ref = &stop_reader;
+    let initial_remaining = *remaining;
+    let free_rx_ref = &free_rx;
+
+    let result = std::thread::scope(|s| {
+        let reader_handle = match std::thread::Builder::new()
+            .name("sfs-local-reader".into())
+            .spawn_scoped(s, move || -> Result<()> {
+                use std::io::Read;
+                let mut reader_remaining = initial_remaining;
+                while reader_remaining > 0 {
+                    if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    progress.check()?;
+                    if fatal_abort.load(std::sync::atomic::Ordering::Acquire) {
+                        bail!("操作已取消");
+                    }
+                    let Ok(mut chunk) = free_rx_ref.recv() else {
+                        break;
+                    };
+                    if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let want = reader_remaining.min(chunk.len() as u64) as usize;
+                    let mut filled = 0;
+                    while filled < want {
+                        if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        progress.check()?;
+                        if fatal_abort.load(std::sync::atomic::Ordering::Acquire) {
+                            bail!("操作已取消");
+                        }
+                        let n = match src_file.read(&mut chunk[filled..want]) {
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if n == 0 {
+                            bail!("源文件在复制期间被截断：{src_rel}");
+                        }
+                        filled += n;
+                    }
+                    if let Some(h) = hasher.as_mut() {
+                        h.write(&chunk[..filled]);
+                    }
+                    reader_remaining -= filled as u64;
+                    if full_tx.send((chunk, filled)).is_err() {
+                        return Ok(());
+                    }
+                }
+                if reader_remaining == 0
+                    && !stop_reader_ref.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let mut extra = [0u8; 1];
+                    let n = loop {
+                        if stop_reader_ref.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        progress.check()?;
+                        if fatal_abort.load(std::sync::atomic::Ordering::Acquire) {
+                            bail!("操作已取消");
+                        }
+                        match src_file.read(&mut extra) {
+                            Ok(n) => break n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    if n > 0 {
+                        bail!("源文件在复制期间变大：{src_rel}");
+                    }
+                }
+                Ok(())
+            }) {
+            Ok(h) => h,
+            Err(_) => return Ok(false),
+        };
+
+        let mut writer_res: Result<()> = Ok(());
+        while let Ok((chunk, n)) = full_rx.recv() {
+            if let Err(e) = progress.check() {
+                writer_res = Err(e);
+                break;
+            }
+            if fatal_abort.load(std::sync::atomic::Ordering::Acquire) {
+                writer_res = Err(anyhow::anyhow!("操作已取消"));
+                break;
+            }
+            if let Err(e) = dst_file.write_all(&chunk[..n]) {
+                writer_res = Err(e.into());
+                break;
+            }
+            let n64 = n as u64;
+            *remaining = remaining.saturating_sub(n64);
+            *copied_this_file += n64;
+            progress.add_bytes(n64);
+            let _ = free_tx.send(chunk);
+        }
+
+        // Drop both channel endpoints immediately before joining so a blocked reader unblocks
+        // with zero thread leaks on writer error or cancellation. On the normal path every
+        // buffer has already been returned to `free_rx` and is reclaimed below.
+        stop_reader.store(true, std::sync::atomic::Ordering::Release);
+        drop(full_rx);
+        drop(free_tx);
+
+        let reader_res = reader_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("本地同步读取线程异常中断"))?;
+
+        writer_res?;
+        reader_res?;
+        ensure!(*remaining == 0, "源文件在复制期间被截断：{src_rel}");
+        Ok(true)
+    });
+    while let Ok(buf) = free_rx.try_recv() {
+        if cached.len() < PIPELINE_SLOTS {
+            cached.push(buf);
+        }
+    }
+    cached.truncate(PIPELINE_SLOTS);
+    LOCAL_PIPELINE_POOL.set(cached);
+    result
+}
 
 fn record_first_err(
     abort: &std::sync::atomic::AtomicBool,
@@ -4527,6 +4886,7 @@ struct LargeDownloadItem {
     expected_local: Option<LocalExpectation>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn persist_downloaded_stage_with_policy(
     stage: PeerStage,
@@ -4537,6 +4897,34 @@ fn persist_downloaded_stage_with_policy(
     policy: &SyncExecPolicy,
     host: &dyn PeerHost,
     cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    persist_downloaded_stage_with_policy_ex(
+        stage,
+        root,
+        dst,
+        local_rel,
+        expected_local,
+        policy,
+        host,
+        cancel,
+        cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "android"))
+        )),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_downloaded_stage_with_policy_ex(
+    stage: PeerStage,
+    root: &Path,
+    dst: &Path,
+    local_rel: &str,
+    expected_local: Option<LocalExpectation>,
+    policy: &SyncExecPolicy,
+    host: &dyn PeerHost,
+    cancel: &std::sync::atomic::AtomicBool,
+    sync_parent: bool,
 ) -> Result<()> {
     let actual_mtime = stage
         .metadata()
@@ -4591,6 +4979,7 @@ fn persist_downloaded_stage_with_policy(
                     policy.version_style,
                     &policy.timestamp_tag,
                     false,
+                    sync_parent,
                     cancel,
                     &ok_pol,
                     |target| stage.persist(target, false),
@@ -4626,55 +5015,118 @@ fn persist_downloaded_stage_with_policy(
             }
         }
     }
+    if sync_parent {
+        crate::fs_ops::sync_parent_dir_checked(dst)?;
+    }
     if let Some((p_sec, p_nsec)) = actual_mtime {
         policy.record_published_mtime(local_rel, p_sec, p_nsec);
     }
-    crate::fs_ops::sync_parent_dir_macos(dst);
     Ok(())
 }
 
 fn flush_local_volume(dir_path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    if let Ok(dir) = fs::File::open(dir_path) {
-        rustix::fs::syncfs(&dir).context("同步落盘失败")?;
+    {
+        let dir = fs::File::open(dir_path).context("同步落盘失败")?;
+        if crate::fs_ops::is_syncfs_trusted_fd(&dir) {
+            rustix::fs::syncfs(&dir).context("同步落盘失败")?;
+        } else {
+            match dir.sync_all() {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(e) => return Err(anyhow::Error::new(e).context("同步落盘失败")),
+            }
+        }
     }
     #[cfg(target_os = "android")]
-    if let Ok(dir) = fs::File::open(dir_path) {
-        match rustix::fs::syncfs(&dir) {
-            Ok(()) => {}
-            Err(
-                rustix::io::Errno::NOSYS
-                | rustix::io::Errno::PERM
-                | rustix::io::Errno::ACCESS
-                | rustix::io::Errno::INVAL
-                | rustix::io::Errno::OPNOTSUPP,
-            ) => {
-                let _ = dir.sync_all();
+    {
+        let dir = fs::File::open(dir_path).context("同步落盘失败")?;
+        let mut need_dir_sync = !crate::fs_ops::is_syncfs_trusted_fd(&dir);
+        if !need_dir_sync {
+            match rustix::fs::syncfs(&dir) {
+                Ok(()) => {}
+                Err(
+                    rustix::io::Errno::NOSYS
+                    | rustix::io::Errno::PERM
+                    | rustix::io::Errno::ACCESS
+                    | rustix::io::Errno::INVAL
+                    | rustix::io::Errno::OPNOTSUPP,
+                ) => {
+                    need_dir_sync = true;
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context("同步落盘失败")),
             }
+        }
+        if need_dir_sync {
+            match dir.sync_all() {
+                Ok(()) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Unsupported
+                            | std::io::ErrorKind::InvalidInput
+                            | std::io::ErrorKind::PermissionDenied
+                    ) => {}
+                Err(e) => return Err(anyhow::Error::new(e).context("同步落盘失败")),
+            }
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let dir = fs::File::open(dir_path).context("同步落盘失败")?;
+        crate::platform::sync_apple_durable(&dir, true).context("同步落盘失败")?;
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))
+    ))]
+    {
+        let dir = fs::File::open(dir_path).context("同步落盘失败")?;
+        match dir.sync_all() {
+            Ok(()) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::PermissionDenied
+                ) => {}
             Err(e) => return Err(anyhow::Error::new(e).context("同步落盘失败")),
         }
     }
-    #[cfg(target_os = "macos")]
-    if let Ok(dir) = fs::File::open(dir_path) {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    #[cfg(not(unix))]
     let _ = dir_path;
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn small_download_full_sync(supports_syncfs: bool, on_root_dev: bool, verify: bool) -> bool {
+    !supports_syncfs || !on_root_dev || (cfg!(target_os = "linux") && verify)
+}
+
 fn small_download_needs_flush(
     verify: bool,
-    can_defer_new_small: bool,
+    allow_defer_new_small: bool,
     exp: Option<LocalExpectation>,
     dst: &Path,
 ) -> bool {
-    if verify || !can_defer_new_small {
+    if verify {
         return true;
     }
     match exp {
-        Some(LocalExpectation::MustBeAbsent) => false,
-        None => fs::symlink_metadata(dst).is_ok(),
+        Some(LocalExpectation::MustBeAbsent) => !allow_defer_new_small,
+        None => !allow_defer_new_small || fs::symlink_metadata(dst).is_ok(),
         Some(LocalExpectation::MustMatch { .. }) => true,
     }
 }
@@ -4712,7 +5164,21 @@ fn download_batches(
         let done_files = std::sync::atomic::AtomicU64::new(0);
         let done_bytes = std::sync::atomic::AtomicU64::new(0);
         let handle_budget = crate::fs_ops::stage_handle_budget();
-        let can_defer_new_small = crate::fs_ops::supports_volume_syncfs(local_dir);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let supports_syncfs = crate::fs_ops::supports_volume_syncfs(local_dir);
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        let root_dev = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(local_dir).ok().map(|m| m.dev())
+        };
+        #[cfg(target_os = "macos")]
+        let root_fullfsync = crate::fs_ops::supports_fullfsync(local_dir);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let allow_defer_new_small = supports_syncfs;
+        #[cfg(target_os = "macos")]
+        let allow_defer_new_small = root_fullfsync;
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+        let allow_defer_new_small = false;
         let gp = crate::host::GroupAbortProgress::new(progress.as_ref(), abort);
         let small_fatal: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
         let on_item_err = |op_id: u32, err: String| {
@@ -4748,20 +5214,52 @@ fn download_batches(
                 if batch.is_empty() {
                     return Ok(());
                 }
-                // Defer brand-new small-file flush to the final volume barrier ONLY when the
-                // local filesystem supports durable `syncfs()` (Linux, or non-FUSE Android)
-                // and post-write verification is not enabled. For quick-receive (`None`),
-                // check whether `dst` already exists so brand-new files defer to the end barrier.
+                // Brand-new small files skip per-file full sync on trusted Linux/Android volumes
+                // (deferred to final `flush_local_volume` `syncfs()` barrier) and use fast
+                // `F_BARRIERFSYNC` on macOS local APFS/journaled-HFS+ mounts (`root_fullfsync`,
+                // sealed by final directory `F_FULLFSYNC`). On Linux/Android FUSE/sdcardfs/SMB/9P
+                // (`!supports_syncfs`), macOS non-APFS/non-journaled/network/FUSE mounts
+                // (`!root_fullfsync`), nested submounts (`stage_dev != root_dev` on
+                // Linux/Android/macOS), Windows/iOS/BSD (`allow_defer_new_small == false`),
+                // overwrites (`MustMatch` or quick-receive `None` where `dst` exists), and
+                // verified files, stages always durably flush (and sync parent dirs on
+                // untrusted/off-root mounts) before atomic publish.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let all_on_root_dev = {
+                    use std::os::unix::fs::MetadataExt;
+                    batch
+                        .iter()
+                        .all(|(_, _, _, stage, _, _)| Some(stage.metadata().dev()) == root_dev)
+                };
                 let needs_flush: Vec<bool> = batch
                     .iter()
-                    .map(|(dst, _, exp, _, _, _)| {
-                        small_download_needs_flush(policy.verify, can_defer_new_small, *exp, dst)
+                    .map(|(dst, _, exp, stage, _, _)| {
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos"
+                        ))]
+                        let allow_defer = {
+                            use std::os::unix::fs::MetadataExt;
+                            allow_defer_new_small && Some(stage.metadata().dev()) == root_dev
+                        };
+                        #[cfg(not(any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos"
+                        )))]
+                        let allow_defer = {
+                            let _ = stage;
+                            allow_defer_new_small
+                        };
+                        small_download_needs_flush(policy.verify, allow_defer, *exp, dst)
                     })
                     .collect();
                 let any_flush = needs_flush.iter().any(|&v| v);
-                let mut synced_volume = !any_flush;
+                let any_stage_sync = any_flush || cfg!(target_os = "macos");
+                let mut synced_volume = !any_stage_sync;
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                if can_defer_new_small && any_flush && batch.len() > 1 {
+                if supports_syncfs && all_on_root_dev && any_flush && batch.len() > 1 {
                     use std::os::unix::fs::MetadataExt;
                     let mut volumes = HashSet::new();
                     #[allow(unused_mut)]
@@ -4787,18 +5285,31 @@ fn download_batches(
                     }
                     synced_volume = ok;
                 }
-                let full_sync = !cfg!(any(target_os = "linux", target_os = "android"));
+                let sync_one_stage = |stage: &PeerStage, item_needs_flush: bool| -> Result<()> {
+                    if item_needs_flush {
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        let full_sync = {
+                            use std::os::unix::fs::MetadataExt;
+                            let on_root_dev = Some(stage.metadata().dev()) == root_dev;
+                            small_download_full_sync(supports_syncfs, on_root_dev, policy.verify)
+                        };
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        let full_sync = true;
+                        crate::platform::sync_file_durable(stage.file(), full_sync)?;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if !item_needs_flush {
+                        crate::platform::sync_apple_fsync(stage.file())
+                            .map_err(|e| anyhow::Error::new(e).context("落盘失败，未提交文件"))?;
+                    }
+                    Ok(())
+                };
                 let mut sync_iter = if !synced_volume && batch.len() > 1 {
                     use rayon::prelude::*;
                     let results: Vec<Result<()>> = batch
                         .par_iter()
                         .enumerate()
-                        .map(|(i, (_, _, _, stage, _, _))| -> Result<()> {
-                            if needs_flush[i] {
-                                crate::platform::sync_file_durable(stage.file(), full_sync)?;
-                            }
-                            Ok(())
-                        })
+                        .map(|(i, (_, _, _, stage, _, _))| sync_one_stage(stage, needs_flush[i]))
                         .collect();
                     synced_volume = true;
                     results.into_iter()
@@ -4814,12 +5325,11 @@ fn download_batches(
                     let pub_res: Result<()> = (|| {
                         if let Some(sr) = sync_res {
                             sr?;
-                        } else if !synced_volume && item_needs_flush {
-                            crate::platform::sync_file_durable(stage.file(), full_sync)?;
+                        } else if !synced_volume {
+                            sync_one_stage(&stage, item_needs_flush)?;
                         }
                         if policy.verify {
                             let mut f = stage.file().try_clone()?;
-                            drop_page_cache(&f);
                             crate::fs_ops::verify_file_stage_until(
                                 &mut f,
                                 len,
@@ -4827,7 +5337,31 @@ fn download_batches(
                                 || gp.stopping(),
                             )?;
                         }
-                        persist_downloaded_stage_with_policy(
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "android",
+                            target_os = "macos"
+                        ))]
+                        let on_root_dev = {
+                            use std::os::unix::fs::MetadataExt;
+                            Some(stage.metadata().dev()) == root_dev
+                        };
+                        #[cfg(target_os = "macos")]
+                        let sync_parent = item_needs_flush || !root_fullfsync || !on_root_dev;
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        let sync_parent = !supports_syncfs || !on_root_dev;
+                        #[cfg(all(
+                            unix,
+                            not(any(
+                                target_os = "macos",
+                                target_os = "linux",
+                                target_os = "android"
+                            ))
+                        ))]
+                        let sync_parent = true;
+                        #[cfg(not(unix))]
+                        let sync_parent = false;
+                        persist_downloaded_stage_with_policy_ex(
                             stage,
                             local_dir,
                             &dst,
@@ -4836,6 +5370,7 @@ fn download_batches(
                             policy,
                             host,
                             &progress.cancel,
+                            sync_parent,
                         )
                     })();
                     match pub_res {
@@ -4961,6 +5496,13 @@ fn download_batches(
         if large.is_empty() {
             return Ok((0, 0));
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let supports_syncfs = crate::fs_ops::supports_volume_syncfs(local_dir);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let root_dev = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(local_dir).ok().map(|m| m.dev())
+        };
         // Sort largest-first + Greedy LPT bin packing into per-lane pipelined FetchOpen buckets
         // (eliminates tail stragglers, per-file FetchOpen RTTs, and synchronous fsync stalls!).
         let mut order: Vec<usize> = (0..large.len()).collect();
@@ -5036,6 +5578,9 @@ fn download_batches(
                                 };
                                 let tmp = StageFile::in_dir(dst.parent().context("缺少父目录")?)?;
                                 prepare_nocache_before_io(tmp.as_file());
+                                if item.size >= 256 * 1024 {
+                                    crate::platform::preallocate_file(tmp.as_file(), item.size);
+                                }
                                 Ok(StagedDownloadWriter { dst, tmp })
                             };
                             let on_ready =
@@ -5048,7 +5593,6 @@ fn download_batches(
                                     apply_modified(tmp.as_file(), meta.mtime_sec, meta.mtime_nsec)?;
                                     apply_unix_mode(tmp.as_file(), meta.mode)?;
                                     crate::platform::sync_file_durable(tmp.as_file(), true)?;
-                                    drop_page_cache(tmp.as_file());
                                     if policy.verify {
                                         crate::fs_ops::verify_file_stage_until(
                                             tmp.as_file_mut(),
@@ -5056,9 +5600,24 @@ fn download_batches(
                                             digest,
                                             || gp.stopping(),
                                         )?;
+                                    } else {
+                                        drop_page_cache(tmp.as_file());
                                     }
                                     let stage = PeerStage::seal(tmp, item.size)?;
-                                    persist_downloaded_stage_with_policy(
+                                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                                    let sync_parent = {
+                                        use std::os::unix::fs::MetadataExt;
+                                        let on_root_dev = Some(stage.metadata().dev()) == root_dev;
+                                        !supports_syncfs || !on_root_dev
+                                    };
+                                    #[cfg(all(
+                                        unix,
+                                        not(any(target_os = "linux", target_os = "android"))
+                                    ))]
+                                    let sync_parent = true;
+                                    #[cfg(not(unix))]
+                                    let sync_parent = false;
+                                    persist_downloaded_stage_with_policy_ex(
                                         stage,
                                         local_dir,
                                         &dst,
@@ -5067,6 +5626,7 @@ fn download_batches(
                                         policy,
                                         host,
                                         &progress.cancel,
+                                        sync_parent,
                                     )?;
                                     host.on_file_published(&dst);
                                     done_f.fetch_add(1, Relaxed);
@@ -5126,6 +5686,10 @@ fn download_batches(
         })?;
         if abort.load(std::sync::atomic::Ordering::Acquire) {
             bail!("大文件下载已中止");
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if supports_syncfs && done_files.load(Relaxed) > 0 {
+            flush_local_volume(local_dir)?;
         }
         Ok((done_files.load(Relaxed), done_bytes.load(Relaxed)))
     };
@@ -6085,16 +6649,17 @@ mod tests {
         let missing = tmp.path().join("brand_new.bin");
         let existing = tmp.path().join("already_there.bin");
         fs::write(&existing, b"old").unwrap();
+        let must_match = Some(LocalExpectation::MustMatch {
+            size: 3,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            file_id: 0,
+        });
 
-        // Quick receive (`None`): brand-new file defers flush; existing file flushes before replace.
+        // When deferring brand-new small files is allowed (Linux/Android/macOS):
+        // brand-new skips full per-file sync, overwrites flush before replace.
         assert!(!small_download_needs_flush(false, true, None, &missing));
         assert!(small_download_needs_flush(false, true, None, &existing));
-
-        // Verify mode or non-syncfs volume always flushes immediately.
-        assert!(small_download_needs_flush(true, true, None, &missing));
-        assert!(small_download_needs_flush(false, false, None, &missing));
-
-        // Explicit expectations keep exact behavior.
         assert!(!small_download_needs_flush(
             false,
             true,
@@ -6102,16 +6667,50 @@ mod tests {
             &missing
         ));
         assert!(small_download_needs_flush(
-            false,
-            true,
-            Some(LocalExpectation::MustMatch {
-                size: 3,
-                mtime_sec: 0,
-                mtime_nsec: 0,
-                file_id: 0,
-            }),
-            &existing
+            false, true, must_match, &existing
         ));
+
+        // When deferring brand-new small files is disallowed (Windows):
+        // ALL small files (including brand-new) flush durably before publish.
+        assert!(small_download_needs_flush(false, false, None, &missing));
+        assert!(small_download_needs_flush(false, false, None, &existing));
+        assert!(small_download_needs_flush(
+            false,
+            false,
+            Some(LocalExpectation::MustBeAbsent),
+            &missing
+        ));
+        assert!(small_download_needs_flush(
+            false, false, must_match, &existing
+        ));
+
+        // Verify mode ALWAYS flushes durably before read-back verification.
+        for allow_defer in [true, false] {
+            assert!(small_download_needs_flush(
+                true,
+                allow_defer,
+                None,
+                &missing
+            ));
+            assert!(small_download_needs_flush(
+                true,
+                allow_defer,
+                None,
+                &existing
+            ));
+            assert!(small_download_needs_flush(
+                true,
+                allow_defer,
+                Some(LocalExpectation::MustBeAbsent),
+                &missing
+            ));
+            assert!(small_download_needs_flush(
+                true,
+                allow_defer,
+                must_match,
+                &existing
+            ));
+        }
     }
 
     #[test]
@@ -6574,6 +7173,534 @@ mod tests {
         assert!(
             crate::platform::is_disk_full_error(&err),
             "expected disk-full error to propagate instead of being swallowed: {err:#}"
+        );
+    }
+
+    fn make_pattern_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let (chunks, rem) = out.as_chunks_mut::<8>();
+        for c in chunks {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            *c = state.to_le_bytes();
+        }
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        rem.copy_from_slice(&state.to_le_bytes()[..rem.len()]);
+        out
+    }
+
+    #[test]
+    fn preallocate_local_stage_preserves_zero_logical_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = StageFile::in_dir(tmp.path()).unwrap();
+        crate::platform::preallocate_file(stage.as_file(), 1024 * 1024);
+        assert_eq!(
+            stage.as_file().metadata().unwrap().len(),
+            0,
+            "preallocation must not extend logical file size before data is written"
+        );
+    }
+
+    #[test]
+    fn local_dir_sync_10mib_file_unverified_and_verified_exact_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right_fast = tmp.path().join("right_fast");
+        let right_verified = tmp.path().join("right_verified");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right_fast).unwrap();
+        fs::create_dir_all(&right_verified).unwrap();
+
+        // 10 MiB + 777 bytes: exercises non-chunk-aligned tails for both 4 MiB copy_file_range
+        // and 1 MiB decoupled 2-thread producer-consumer pipeline.
+        let payload = make_pattern_bytes(10 * 1024 * 1024 + 777, 0xA1B2_C3D4);
+        let expected_len = payload.len() as u64;
+        fs::write(left.join("large_payload.bin"), &payload).unwrap();
+
+        let host = crate::host::DefaultPeerHost;
+
+        // 1. verify = false: exercises preallocate_local_stage + kernel zero-copy on Linux/Android.
+        {
+            let mut opts = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+            opts.verify = false;
+            opts.continue_on_error = false;
+            let prog = SimpleProgress::new();
+            let preview =
+                preview_local_dir_sync_with_options(&left, &right_fast, opts, None, &prog).unwrap();
+            let summary =
+                execute_local_dir_sync_with_options(&preview, &host, None, &prog).unwrap();
+            assert_eq!(summary.files_transferred, 1);
+            assert_eq!(summary.bytes_transferred, expected_len);
+            assert_eq!(summary.skipped_count, 0);
+            assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+            assert_eq!(prog.bytes.load(Relaxed), expected_len);
+            assert_eq!(
+                fs::read(right_fast.join("large_payload.bin")).unwrap(),
+                payload
+            );
+            assert!(!has_sfs_tmp_entries(&right_fast));
+        }
+
+        // 2. verify = true: exercises preallocate_local_stage + decoupled 2-thread pipeline
+        //    + on-the-fly XXH3-128 hashing + post-sync durable read-back verification.
+        {
+            let mut opts = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+            opts.verify = true;
+            opts.continue_on_error = false;
+            let prog = SimpleProgress::new();
+            let preview =
+                preview_local_dir_sync_with_options(&left, &right_verified, opts, None, &prog)
+                    .unwrap();
+            let summary =
+                execute_local_dir_sync_with_options(&preview, &host, None, &prog).unwrap();
+            assert_eq!(summary.files_transferred, 1);
+            assert_eq!(summary.bytes_transferred, expected_len);
+            assert_eq!(summary.skipped_count, 0);
+            assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+            assert_eq!(prog.bytes.load(Relaxed), expected_len);
+            assert_eq!(
+                fs::read(right_verified.join("large_payload.bin")).unwrap(),
+                payload
+            );
+            assert!(!has_sfs_tmp_entries(&right_verified));
+        }
+    }
+
+    struct CancelAfterFirstPublishHost {
+        progress: Arc<SimpleProgress>,
+    }
+
+    impl PeerHost for CancelAfterFirstPublishHost {
+        fn on_file_published(&self, _path: &Path) {
+            self.progress.cancel.store(true, Relaxed);
+        }
+    }
+
+    #[test]
+    fn local_dir_sync_mixed_small_and_large_overwrite_and_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+
+        let small_v1 = b"small-v1-content".to_vec();
+        let medium_v1 = make_pattern_bytes(700 * 1024 + 33, 11);
+        let large_v1 = make_pattern_bytes(9 * 1024 * 1024 + 123, 22);
+        fs::write(left.join("empty.bin"), b"").unwrap();
+        fs::write(left.join("small.txt"), &small_v1).unwrap();
+        fs::write(left.join("medium.bin"), &medium_v1).unwrap();
+        fs::write(left.join("large.bin"), &large_v1).unwrap();
+        for i in 0..4 {
+            fs::write(
+                left.join(format!("tiny_{i}.txt")),
+                format!("tiny-payload-{i}"),
+            )
+            .unwrap();
+        }
+
+        let host = crate::host::DefaultPeerHost;
+
+        // Pass 1: initial sync of mixed empty + small + medium + large files (`verify = false`).
+        let mut opts = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+        opts.verify = false;
+        opts.continue_on_error = false;
+        let prog = SimpleProgress::new();
+        let preview =
+            preview_local_dir_sync_with_options(&left, &right, opts.clone(), None, &prog).unwrap();
+        let summary = execute_local_dir_sync_with_options(&preview, &host, None, &prog).unwrap();
+        assert_eq!(summary.files_transferred, 8);
+        assert_eq!(summary.skipped_count, 0);
+        assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+        assert_eq!(fs::read(right.join("empty.bin")).unwrap(), b"");
+        assert_eq!(fs::read(right.join("small.txt")).unwrap(), small_v1);
+        assert_eq!(fs::read(right.join("medium.bin")).unwrap(), medium_v1);
+        assert_eq!(fs::read(right.join("large.bin")).unwrap(), large_v1);
+        assert!(!has_sfs_tmp_entries(&right));
+
+        // Pass 2: overwrite mixed small + medium + large files (`verify = true`), advancing mtime.
+        let small_v2 = b"small-v2-overwritten-payload".to_vec();
+        let medium_v2 = make_pattern_bytes(720 * 1024 + 7, 33);
+        let large_v2 = make_pattern_bytes(9 * 1024 * 1024 + 456, 44);
+        let newer_sec = chrono::Utc::now().timestamp() + 30;
+        for (name, data) in [
+            ("small.txt", small_v2.as_slice()),
+            ("medium.bin", medium_v2.as_slice()),
+            ("large.bin", large_v2.as_slice()),
+        ] {
+            let p = left.join(name);
+            fs::write(&p, data).unwrap();
+            let f = fs::File::options().write(true).open(&p).unwrap();
+            apply_modified(&f, newer_sec, 0).unwrap();
+        }
+
+        let mut opts_v2 = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+        opts_v2.verify = true;
+        opts_v2.continue_on_error = false;
+        let prog_v2 = SimpleProgress::new();
+        let preview_v2 =
+            preview_local_dir_sync_with_options(&left, &right, opts_v2, None, &prog_v2).unwrap();
+        assert_eq!(preview_v2.upload_count, 3);
+        let summary_v2 =
+            execute_local_dir_sync_with_options(&preview_v2, &host, None, &prog_v2).unwrap();
+        assert_eq!(summary_v2.files_transferred, 3);
+        assert_eq!(summary_v2.skipped_count, 0);
+        assert!(summary_v2.warnings.is_empty(), "{:?}", summary_v2.warnings);
+        assert_eq!(fs::read(right.join("small.txt")).unwrap(), small_v2);
+        assert_eq!(fs::read(right.join("medium.bin")).unwrap(), medium_v2);
+        assert_eq!(fs::read(right.join("large.bin")).unwrap(), large_v2);
+        assert_eq!(
+            fs::read(right.join("tiny_0.txt")).unwrap(),
+            b"tiny-payload-0"
+        );
+        assert!(!has_sfs_tmp_entries(&right));
+
+        // Pass 3: cancellation tests (pre-cancelled and deterministic mid-sync cancellation).
+        let right_cancel = tmp.path().join("right_cancel");
+        fs::create_dir_all(&right_cancel).unwrap();
+        let mut opts_cancel = SyncOptions::basic(SyncDirectionMode::MirrorUpload);
+        opts_cancel.verify = true;
+        opts_cancel.continue_on_error = true;
+
+        let prog_pre = SimpleProgress::new();
+        let preview_cancel = preview_local_dir_sync_with_options(
+            &left,
+            &right_cancel,
+            opts_cancel.clone(),
+            None,
+            &prog_pre,
+        )
+        .unwrap();
+        prog_pre.cancel.store(true, Relaxed);
+        assert!(
+            execute_local_dir_sync_with_options(&preview_cancel, &host, None, &prog_pre).is_err()
+        );
+        assert_eq!(prog_pre.bytes.load(Relaxed), 0);
+        assert!(fs::read_dir(&right_cancel).unwrap().next().is_none());
+
+        // Mid-sync cancellation across parallel workers (small + large verified files):
+        let left_mid = tmp.path().join("left_mid");
+        let right_mid = tmp.path().join("right_mid");
+        fs::create_dir_all(&left_mid).unwrap();
+        fs::create_dir_all(&right_mid).unwrap();
+        let big_a = make_pattern_bytes(9 * 1024 * 1024 + 17, 55);
+        let big_b = make_pattern_bytes(9 * 1024 * 1024 + 29, 66);
+        let small_c = b"quick-trigger".to_vec();
+        fs::write(left_mid.join("00_trigger.txt"), &small_c).unwrap();
+        fs::write(left_mid.join("01_big_a.bin"), &big_a).unwrap();
+        fs::write(left_mid.join("02_big_b.bin"), &big_b).unwrap();
+        for i in 3..8 {
+            fs::write(left_mid.join(format!("{i:02}_small.txt")), b"extra").unwrap();
+        }
+
+        let prog_mid = SimpleProgress::new();
+        let preview_mid = preview_local_dir_sync_with_options(
+            &left_mid,
+            &right_mid,
+            opts_cancel,
+            None,
+            &prog_mid,
+        )
+        .unwrap();
+        let cancel_host = CancelAfterFirstPublishHost {
+            progress: Arc::clone(&prog_mid),
+        };
+        assert!(
+            execute_local_dir_sync_with_options(&preview_mid, &cancel_host, None, &prog_mid)
+                .is_err()
+        );
+        assert!(
+            !has_sfs_tmp_entries(&right_mid),
+            "cancelled sync must clean up all .sfs_tmp stage files"
+        );
+        // Any file that managed to publish before cancel must be 100% byte-intact.
+        for entry in fs::read_dir(&right_mid).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            assert_eq!(
+                fs::read(entry.path()).unwrap(),
+                fs::read(left_mid.join(&name)).unwrap(),
+                "published file {} must never be partial or corrupted",
+                name.to_string_lossy()
+            );
+        }
+    }
+
+    #[test]
+    fn copy_large_pipelined_handles_truncation_and_cancellation_without_hanging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("short_src.bin");
+        let dst_path = tmp.path().join("dst.bin");
+        let actual = make_pattern_bytes(2 * 1024 * 1024 + 99, 77);
+        fs::write(&src_path, &actual).unwrap();
+
+        // 1. Source shorter than expected `remaining` must detect truncation cleanly without hang.
+        {
+            let mut src = fs::File::open(&src_path).unwrap();
+            let mut dst = fs::File::create(&dst_path).unwrap();
+            let mut remaining = 9 * 1024 * 1024u64;
+            let mut copied = 0u64;
+            let mut hasher = Some(XxHash3_128::new());
+            let prog = SimpleProgress::new();
+            let abort = std::sync::atomic::AtomicBool::new(false);
+            let err = copy_large_pipelined(
+                &mut src,
+                &mut dst,
+                "short_src.bin",
+                &mut remaining,
+                &mut copied,
+                &mut hasher,
+                &prog,
+                &abort,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("被截断"),
+                "expected truncation error, got: {err:#}"
+            );
+            assert_eq!(copied, prog.bytes.load(Relaxed));
+        }
+
+        // 2. Abort flag stops pipeline immediately without leaking reader thread.
+        {
+            let mut src = fs::File::open(&src_path).unwrap();
+            let mut dst = fs::File::create(&dst_path).unwrap();
+            let mut remaining = 9 * 1024 * 1024u64;
+            let mut copied = 0u64;
+            let mut hasher = Some(XxHash3_128::new());
+            let prog = SimpleProgress::new();
+            let abort = std::sync::atomic::AtomicBool::new(true);
+            let err = copy_large_pipelined(
+                &mut src,
+                &mut dst,
+                "short_src.bin",
+                &mut remaining,
+                &mut copied,
+                &mut hasher,
+                &prog,
+                &abort,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("已取消"), "got: {err:#}");
+            assert_eq!(copied, 0);
+            assert_eq!(prog.bytes.load(Relaxed), 0);
+        }
+
+        // 3. Source larger than expected `remaining` (grew mid-copy) must fail EOF probe cleanly.
+        for expected_len in [2 * 1024 * 1024u64, 1024 * 1024 + 37] {
+            let mut src = fs::File::open(&src_path).unwrap();
+            let mut dst = fs::File::create(&dst_path).unwrap();
+            let mut remaining = expected_len;
+            let mut copied = 0u64;
+            let mut hasher = Some(XxHash3_128::new());
+            let prog = SimpleProgress::new();
+            let abort = std::sync::atomic::AtomicBool::new(false);
+            let err = copy_large_pipelined(
+                &mut src,
+                &mut dst,
+                "short_src.bin",
+                &mut remaining,
+                &mut copied,
+                &mut hasher,
+                &prog,
+                &abort,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("变大"),
+                "expected source-growth error for expected_len={expected_len}, got: {err:#}"
+            );
+            assert_eq!(copied, prog.bytes.load(Relaxed));
+        }
+
+        // 4. Exact-size pipelined copy succeeds with matching bytes and XXH3-128 hash.
+        {
+            let mut src = fs::File::open(&src_path).unwrap();
+            let mut dst = fs::File::create(&dst_path).unwrap();
+            let mut remaining = actual.len() as u64;
+            let mut copied = 0u64;
+            let mut hasher = Some(XxHash3_128::new());
+            let prog = SimpleProgress::new();
+            let abort = std::sync::atomic::AtomicBool::new(false);
+            let ran = copy_large_pipelined(
+                &mut src,
+                &mut dst,
+                "short_src.bin",
+                &mut remaining,
+                &mut copied,
+                &mut hasher,
+                &prog,
+                &abort,
+            )
+            .unwrap();
+            assert!(ran);
+            assert_eq!(remaining, 0);
+            assert_eq!(copied, actual.len() as u64);
+            assert_eq!(prog.bytes.load(Relaxed), actual.len() as u64);
+            assert_eq!(
+                hasher.unwrap().finish_128().to_le_bytes(),
+                XxHash3_128::oneshot(&actual).to_le_bytes()
+            );
+            assert_eq!(fs::read(&dst_path).unwrap(), actual);
+        }
+    }
+
+    #[test]
+    fn flush_local_volume_and_deferred_parent_persist_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut st = StageFile::in_dir(&root).unwrap();
+        st.as_file_mut().write_all(b"brand-new").unwrap();
+        let stage = PeerStage::seal(st, 9).unwrap();
+        let dst = root.join("new.txt");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let policy = SyncExecPolicy {
+            deletion: Deletion::Permanent,
+            version_style: Style::Replace,
+            version_retain: 0,
+            timestamp_tag: "2026-01-01 120000".into(),
+            verify: false,
+            continue_on_error: false,
+            archived_rels: Arc::default(),
+            skipped_dir_dels: Arc::default(),
+            published_mtimes: Arc::default(),
+        };
+        persist_downloaded_stage_with_policy_ex(
+            stage,
+            &root,
+            &dst,
+            "new.txt",
+            Some(LocalExpectation::MustBeAbsent),
+            &policy,
+            &crate::host::DefaultPeerHost,
+            &cancel,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"brand-new");
+
+        let mut st2 = StageFile::in_dir(&root).unwrap();
+        st2.as_file_mut().write_all(b"synced-parent").unwrap();
+        let stage2 = PeerStage::seal(st2, 13).unwrap();
+        let dst2 = root.join("synced.txt");
+        persist_downloaded_stage_with_policy_ex(
+            stage2,
+            &root,
+            &dst2,
+            "synced.txt",
+            Some(LocalExpectation::MustBeAbsent),
+            &policy,
+            &crate::host::DefaultPeerHost,
+            &cancel,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"synced-parent");
+
+        // Versioned overwrite with sync_parent = true & false threads through archive_and_commit.
+        let version_policy = SyncExecPolicy {
+            deletion: Deletion::Versions,
+            version_style: Style::Folder,
+            version_retain: 0,
+            timestamp_tag: "2026-01-01 120000".into(),
+            verify: false,
+            continue_on_error: false,
+            archived_rels: Arc::default(),
+            skipped_dir_dels: Arc::default(),
+            published_mtimes: Arc::default(),
+        };
+        let meta = fs::symlink_metadata(&dst2).unwrap();
+        let (sec, nsec) = system_time_to_sec_nsec(meta.modified().unwrap());
+        let mut st3 = StageFile::in_dir(&root).unwrap();
+        st3.as_file_mut().write_all(b"v2-versioned").unwrap();
+        let stage3 = PeerStage::seal(st3, 12).unwrap();
+        persist_downloaded_stage_with_policy_ex(
+            stage3,
+            &root,
+            &dst2,
+            "synced.txt",
+            Some(LocalExpectation::MustMatch {
+                size: meta.len(),
+                mtime_sec: sec,
+                mtime_nsec: nsec,
+                file_id: meta_file_id(&meta),
+            }),
+            &version_policy,
+            &crate::host::DefaultPeerHost,
+            &cancel,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"v2-versioned");
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/2026-01-01 120000/synced.txt")).unwrap(),
+            b"synced-parent"
+        );
+
+        let replace_policy = SyncExecPolicy {
+            deletion: Deletion::Versions,
+            version_style: Style::Replace,
+            version_retain: 0,
+            timestamp_tag: String::new(),
+            verify: false,
+            continue_on_error: false,
+            archived_rels: Arc::default(),
+            skipped_dir_dels: Arc::default(),
+            published_mtimes: Arc::default(),
+        };
+        let meta2 = fs::symlink_metadata(&dst2).unwrap();
+        let (sec2, nsec2) = system_time_to_sec_nsec(meta2.modified().unwrap());
+        let mut st4 = StageFile::in_dir(&root).unwrap();
+        st4.as_file_mut().write_all(b"v3-replace").unwrap();
+        let stage4 = PeerStage::seal(st4, 10).unwrap();
+        persist_downloaded_stage_with_policy_ex(
+            stage4,
+            &root,
+            &dst2,
+            "synced.txt",
+            Some(LocalExpectation::MustMatch {
+                size: meta2.len(),
+                mtime_sec: sec2,
+                mtime_nsec: nsec2,
+                file_id: meta_file_id(&meta2),
+            }),
+            &replace_policy,
+            &crate::host::DefaultPeerHost,
+            &cancel,
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dst2).unwrap(), b"v3-replace");
+        assert_eq!(
+            fs::read(root.join(".shadowfilesync/versions/latest/synced.txt")).unwrap(),
+            b"v2-versioned"
+        );
+
+        flush_local_volume(&root).unwrap();
+        #[cfg(unix)]
+        assert!(flush_local_volume(&root.join("missing-dir")).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn small_download_full_sync_forces_fsync_on_fuse_and_nested_submounts() {
+        // Trusted volume on root dev, non-verify overwrite uses fast fdatasync.
+        assert!(!small_download_full_sync(true, true, false));
+        // Untrusted FUSE volume (Linux or Android) forces full fsync.
+        assert!(small_download_full_sync(false, true, false));
+        // Nested submount (stage_dev != root_dev) forces full fsync.
+        assert!(small_download_full_sync(true, false, false));
+        assert!(small_download_full_sync(false, false, false));
+        // Verified mode forces full fsync on Linux and preserves fdatasync on native Android.
+        assert_eq!(
+            small_download_full_sync(true, true, true),
+            cfg!(target_os = "linux")
         );
     }
 }

@@ -44,17 +44,34 @@ pub fn open_nofollow_with_meta(
     path: &Path,
     options: &mut OpenOptions,
 ) -> io::Result<(File, Metadata)> {
+    open_nofollow_with_meta_inner(path, options, false)
+}
+
+fn open_nofollow_with_meta_inner(
+    path: &Path,
+    options: &mut OpenOptions,
+    sequential_read: bool,
+) -> io::Result<(File, Metadata)> {
     #[cfg(unix)]
     {
+        let _ = sequential_read;
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+        };
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if sequential_read {
+            flags |= FILE_FLAG_SEQUENTIAL_SCAN;
+        }
+        options.custom_flags(flags);
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = sequential_read;
     let file = options.open(path)?;
     let meta = file.metadata()?;
     #[cfg(windows)]
@@ -78,13 +95,13 @@ pub fn open_nofollow_with_meta(
 }
 
 pub fn open_read_with_meta(path: &Path) -> io::Result<(File, Metadata)> {
-    open_nofollow_with_meta(path, File::options().read(true))
+    open_nofollow_with_meta_inner(path, File::options().read(true), true)
 }
 
 pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    open_nofollow(path, &mut opts)
+    open_nofollow_with_meta_inner(path, &mut opts, true).map(|(file, _)| file)
 }
 
 pub fn drop_page_cache(file: &File) {
@@ -103,53 +120,129 @@ pub fn drop_page_cache(file: &File) {
     let _ = file;
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn is_apple_sync_unsupported(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENOTTY) {
+        return true;
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+fn sync_apple_durable_with(
+    tolerate_unsupported: bool,
+    full: impl FnOnce() -> io::Result<()>,
+    mut barrier: impl FnMut() -> io::Result<()>,
+    mut fsync: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    match full() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if is_apple_sync_unsupported(&e)
+                || (tolerate_unsupported && e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            loop {
+                match barrier() {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) if is_apple_sync_unsupported(&err) => break,
+                    Err(err)
+                        if tolerate_unsupported
+                            && err.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            loop {
+                match fsync() {
+                    Ok(()) => return Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if tolerate_unsupported
+                            && (is_apple_sync_unsupported(&err)
+                                || err.kind() == io::ErrorKind::PermissionDenied) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Apple (`macos`/`ios`) durability helper: `File::sync_all()` / `sync_data()` invoke
 /// `fcntl(F_FULLFSYNC)` exclusively, which fails with `ENOTSUP`/`EINVAL`/`ENOTTY` on SMB, NFS,
-/// FUSE, and some FAT32/exFAT mounts. Fall back to `libc::fsync(fd)` when `F_FULLFSYNC` is unsupported.
+/// FUSE, and some FAT32/exFAT mounts. Fall back to `fcntl(F_BARRIERFSYNC)` and then
+/// `libc::fsync(fd)` when `F_FULLFSYNC` is unsupported.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub fn sync_apple_durable(file: &File, tolerate_unsupported: bool) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    match file.sync_all() {
-        Ok(()) => Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) || e.raw_os_error() == Some(libc::ENOTTY) =>
-        {
-            let fd = file.as_raw_fd();
-            loop {
-                let rc = unsafe { libc::fsync(fd) };
-                if rc == 0 {
-                    return Ok(());
-                }
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if tolerate_unsupported
-                    && (matches!(
-                        err.kind(),
-                        io::ErrorKind::Unsupported
-                            | io::ErrorKind::InvalidInput
-                            | io::ErrorKind::PermissionDenied
-                    ) || err.raw_os_error() == Some(libc::ENOTTY))
-                {
-                    return Ok(());
-                }
-                return Err(err);
+    let fd = file.as_raw_fd();
+    sync_apple_durable_with(
+        tolerate_unsupported,
+        || file.sync_all(),
+        || {
+            if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
             }
+        },
+        || {
+            if unsafe { libc::fsync(fd) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        },
+    )
+}
+
+/// Fast macOS UBC data-page flush with write-order barrier (`fcntl(F_BARRIERFSYNC)`),
+/// falling back to `libc::fsync(fd)` only when `F_BARRIERFSYNC` is unsupported
+/// (`ENOTSUP`/`EINVAL`/`ENOTTY`, e.g. SMB/NFS/FAT32/exFAT/macFUSE). Used for brand-new
+/// staged files that will be sealed collectively by a subsequent directory `F_FULLFSYNC`
+/// (`FlushVolumes` / `Commit::flush`).
+#[cfg(target_os = "macos")]
+pub fn sync_apple_fsync(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    loop {
+        let rc = unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) };
+        if rc == 0 {
+            return Ok(());
         }
-        Err(e)
-            if tolerate_unsupported
-                && matches!(
-                    e.kind(),
-                    io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-                ) =>
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(
+            err.kind(),
+            io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+        ) || err.raw_os_error() == Some(libc::ENOTTY)
         {
-            Ok(())
+            break;
         }
-        Err(e) => Err(e),
+        return Err(err);
+    }
+    loop {
+        let rc = unsafe { libc::fsync(fd) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
 }
 
@@ -199,6 +292,63 @@ pub fn prepare_nocache_before_io(file: &File) {
         let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::Sequential);
     }
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let _ = file;
+}
+
+/// Best-effort physical extent preallocation for a newly created file (`size >= 256 KiB`)
+/// WITHOUT modifying logical EOF (`st_size` stays 0 until bytes are actually written).
+/// Ignores unsupported-filesystem errors and never fails the caller.
+///
+/// On Linux/Android, sequential writes already get contiguous extents from kernel delayed
+/// allocation (`delalloc`), whereas `fallocate(KEEP_SIZE)` zero-fills RAM pages on `tmpfs`,
+/// causes extent-tree stalls on `btrfs`, and adds extra FUSE IPC overhead on Android.
+/// Preallocation is therefore enabled only on Windows (NTFS) and macOS (APFS/HFS+).
+pub fn preallocate_file(file: &File, size: u64) {
+    if size < 256 * 1024 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+        };
+        if let Ok(alloc_size) = i64::try_from(size) {
+            let info = FILE_ALLOCATION_INFO {
+                AllocationSize: alloc_size,
+            };
+            unsafe {
+                let _ = SetFileInformationByHandle(
+                    file.as_raw_handle(),
+                    FileAllocationInfo,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<FILE_ALLOCATION_INFO>() as u32,
+                );
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(len) = libc::off_t::try_from(size) {
+            let mut store = libc::fstore_t {
+                fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+                fst_posmode: libc::F_PEOFPOSMODE,
+                fst_offset: 0,
+                fst_length: len,
+                fst_bytesalloc: 0,
+            };
+            let fd = file.as_raw_fd();
+            unsafe {
+                if libc::fcntl(fd, libc::F_PREALLOCATE, &mut store) == -1 {
+                    store.fst_flags = libc::F_ALLOCATEALL;
+                    store.fst_bytesalloc = 0;
+                    let _ = libc::fcntl(fd, libc::F_PREALLOCATE, &mut store);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = file;
 }
 
@@ -452,6 +602,7 @@ impl Drop for StageFile {
 }
 
 thread_local! {
+    #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
     static HASH_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -700,5 +851,235 @@ mod tests {
                 "dangling sync.ffs_lock symlink must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn preallocate_file_preserves_zero_logical_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut stage = StageFile::in_dir(tmp.path()).unwrap();
+        // Below 256 KiB threshold: no-op, logical EOF remains 0.
+        preallocate_file(stage.as_file(), 64 * 1024);
+        assert_eq!(stage.as_file().metadata().unwrap().len(), 0);
+        // At/above 256 KiB threshold: best-effort extent reservation must NOT extend logical EOF.
+        preallocate_file(stage.as_file(), 1024 * 1024);
+        assert_eq!(
+            stage.as_file().metadata().unwrap().len(),
+            0,
+            "preallocate_file must not extend logical file size before data is written"
+        );
+        // Subsequent writes extend logical EOF normally.
+        stage.write_all(b"hello-prealloc").unwrap();
+        stage.flush().unwrap();
+        assert_eq!(stage.as_file().metadata().unwrap().len(), 14);
+    }
+
+    #[test]
+    fn open_read_helpers_read_regular_files_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sample.bin");
+        fs::write(&path, b"sequential-read-ok").unwrap();
+
+        let (mut f1, meta) = open_read_with_meta(&path).unwrap();
+        assert_eq!(meta.len(), 18);
+        let mut buf = Vec::new();
+        f1.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"sequential-read-ok");
+
+        let mut f2 = open_read_nofollow(&path).unwrap();
+        buf.clear();
+        f2.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"sequential-read-ok");
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link.bin");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(open_read_with_meta(&link).is_err());
+            assert!(open_read_nofollow(&link).is_err());
+        }
+    }
+
+    #[test]
+    fn sync_apple_durable_permission_denied_falls_back_to_fsync() {
+        // When F_BARRIERFSYNC returns PermissionDenied with tolerate_unsupported == true,
+        // fallback must attempt fsync() before giving up.
+        let mut fsync_calls = 0usize;
+        sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::Unsupported)),
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fsync_calls, 1);
+
+        // If fsync() also returns PermissionDenied with tolerate_unsupported == true, tolerate it.
+        fsync_calls = 0;
+        sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::Unsupported)),
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                fsync_calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap();
+        assert_eq!(fsync_calls, 1);
+
+        // Real I/O error from fsync() must still propagate even with tolerate_unsupported == true.
+        let err = sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::Unsupported)),
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || Err(io::Error::other("disk i/o error")),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+
+        // With tolerate_unsupported == false, PermissionDenied from F_BARRIERFSYNC fails without fsync.
+        fsync_calls = 0;
+        let err = sync_apple_durable_with(
+            false,
+            || Err(io::Error::from(io::ErrorKind::Unsupported)),
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fsync_calls, 0);
+
+        // Interrupted on F_BARRIERFSYNC and fsync retries cleanly.
+        let mut barrier_calls = 0usize;
+        fsync_calls = 0;
+        sync_apple_durable_with(
+            false,
+            || Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            || {
+                barrier_calls += 1;
+                if barrier_calls == 1 {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Err(io::Error::from(io::ErrorKind::Unsupported))
+                }
+            },
+            || {
+                fsync_calls += 1;
+                if fsync_calls == 1 {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(barrier_calls, 2);
+        assert_eq!(fsync_calls, 2);
+
+        // When F_FULLFSYNC returns PermissionDenied with tolerate_unsupported == true,
+        // fallback must still try F_BARRIERFSYNC before falling back to fsync().
+        barrier_calls = 0;
+        fsync_calls = 0;
+        sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                barrier_calls += 1;
+                Ok(())
+            },
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(fsync_calls, 0);
+
+        // If F_FULLFSYNC and F_BARRIERFSYNC both return PermissionDenied with
+        // tolerate_unsupported == true, fallback must try fsync() next.
+        barrier_calls = 0;
+        fsync_calls = 0;
+        sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                barrier_calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(fsync_calls, 1);
+
+        // If F_FULLFSYNC, F_BARRIERFSYNC, and fsync() all return PermissionDenied with
+        // tolerate_unsupported == true, tolerate it only after trying all three.
+        barrier_calls = 0;
+        fsync_calls = 0;
+        sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                barrier_calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            || {
+                fsync_calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap();
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(fsync_calls, 1);
+
+        // Hard I/O error from fsync() after F_FULLFSYNC PermissionDenied must still propagate.
+        barrier_calls = 0;
+        fsync_calls = 0;
+        let err = sync_apple_durable_with(
+            true,
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                barrier_calls += 1;
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+            || {
+                fsync_calls += 1;
+                Err(io::Error::other("disk i/o error"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(fsync_calls, 1);
+
+        // With tolerate_unsupported == false, PermissionDenied from F_FULLFSYNC fails immediately.
+        barrier_calls = 0;
+        fsync_calls = 0;
+        let err = sync_apple_durable_with(
+            false,
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                barrier_calls += 1;
+                Ok(())
+            },
+            || {
+                fsync_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(barrier_calls, 0);
+        assert_eq!(fsync_calls, 0);
     }
 }
