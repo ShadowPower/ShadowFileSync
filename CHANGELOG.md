@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2027-01-01
+
+### Changed
+- Added a parallel, TOCTOU-safe local permanent deletion and empty-directory removal path (`src/engine/apply/delete.rs`) grouped by depth and parent directory, using pinned Unix directory descriptors (`openat2(RESOLVE_NO_SYMLINKS / RESOLVE_BENEATH)`, `statat`, `unlinkat`, with component-wise `openat` fallback on macOS/older kernels) and live parent + single-handle identity verification on Windows—cutting 15,000-file bulk permanent deletion time by ~3x while verifying live root paths, parent chains, source absence, and target file identity on every item.
+- Eliminated per-file active-task mutex locking and `PathBuf` allocations in headless CLI batch runs via `Progress::track_with` (`ActiveTracking`), and replaced global Rayon thread-pool publication in `peer_batch::transfer_window` with a lazily created scoped pool so worker threads and TLS buffers are reclaimed cleanly.
+- Extended bounded, cancellable `CheckedParents` reuse to local moves, preview parent checks, Desktop GUI (`can_prompt()`) runs, and version archiving (`ArchiveParents` with monotonic generation invalidation), and added `Commit::note_if_untrusted_dev` to avoid redundant `symlink_metadata(parent)` syscalls on Linux.
+- Improved platform-specific I/O: Windows single-handle `entry_meta_and_id` queries, `FILE_SUPPORTS_BLOCK_REFCOUNTING` probing before ReFS block-cloning `set_len`, lazy `clear_readonly` only on `PermissionDenied`, and Linux `copy_file_range` 8 MiB chunking + `fadvise(Sequential)` on local fast media.
+- Updated `README.md` with comprehensive FreeFileSync 14.14 benchmark tables (including total/net timings, CLI and desktop GUI RSS/PSS memory footprints, technical breakdown, and durability/reliability trade-offs).
+
+### Fixed
+- Unified macOS `F_FULLFSYNC -> F_BARRIERFSYNC -> fsync` fallback across `safety::sync_file_durable` and `safety::flush_directory` (covering `dir_lock`, remote download staging, version bridges/shared archives, and FFS history writers) so SMB, macFUSE, VirtioFS, and exFAT mounts returning `ENOTTY`/`ENOTSUP`/`EINVAL` do not fail or trigger false lock loss.
+- Handled overwriting `FILE_ATTRIBUTE_READONLY` destination files on Windows in `Staged::publish` and `links::publish_entry` via handle-safe `clear_readonly` retry on `PermissionDenied` without mutating symlinks or junctions.
+- Hardened pause/prompt and concurrent-modification safety across local moves (`moves_only()` revalidation after `verify_bytes`/pause), staging (`recheck_stage_parents_if_waited` verifying local root anchors and pre-`ensure_parents` `wait_epoch`), version archiving (`Store::archive` post-hash/post-validation parent rechecks), and windowed remote preflight (`ListedFreshness` scoped per window without sub-second WAN expiry).
+
 ## [0.3.1] - 2027-01-01
 
 ### Changed
